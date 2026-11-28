@@ -26,6 +26,7 @@ RECORD = "operation.json"
 SCHEMA = 1
 EARLY_START_CAUSES = frozenset(("no-live-pid", "stability-unverified"))
 IPFW_ATTACH_CAUSES = frozenset(("rule-add-rejected",))
+STOP_FORCE_INTENT_STAGE = "intent"  # inert until physical S12-B2b force gate
 MAX_RECORD = 8192
 MAX_FOUND_PLAN = 4 * 1024 * 1024
 FOUND_NAMES = ("youtube", "user", "auto")
@@ -383,6 +384,39 @@ def _first_running_pin_matches(record: dict, running, config_fd: int, *,
                                            running, config_fd=config_fd)
 
 
+
+def _validate_stop_force_intent(value: object, record: dict) -> None:
+    """Inert exact-owner evidence in the ONE existing fsynced journal."""
+    keys = {"schema", "stage", "operation_id", "candidate_sha256", "pid",
+            "started", "argv_sha256", "epoch_sha256", "observed_at"}
+    detail = record["detail"]
+    if (type(value) is not dict or set(value) != keys or
+            type(value["schema"]) is not int or value["schema"] != 1 or
+            value["stage"] != STOP_FORCE_INTENT_STAGE or
+            record["phase"] != "committed" or
+            {"found", "failure", "managed"} & set(record) or
+            record.get("manifest", {}).get("schema") != 2 or
+            value["operation_id"] != detail["id"] or
+            value["candidate_sha256"] != detail["candidate"] or
+            type(value["pid"]) is not int or not 1 < value["pid"] < 100000000 or
+            type(value["started"]) is not str or
+            not 12 <= len(value["started"]) <= 80 or
+            not value["started"].isascii() or
+            not value["started"].isprintable() or
+            value["started"].strip() != value["started"] or
+            any(type(value[key]) is not str or not DIGEST.fullmatch(value[key])
+                for key in ("argv_sha256", "epoch_sha256")) or
+            type(value["observed_at"]) is not str or
+            len(value["observed_at"]) != 20):
+        raise SharedOperationError("untrusted original Stop force intent")
+    try:
+        at = datetime.strptime(value["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        if at.strftime("%Y-%m-%dT%H:%M:%SZ") != value["observed_at"]:
+            raise ValueError("noncanonical")
+    except ValueError as exc:
+        raise SharedOperationError("untrusted original Stop force time") from exc
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -398,7 +432,7 @@ def _validate_record(record: object) -> dict:
     )
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
-                     "first_pretraffic_sha256", "first_retry_archive"}) not in allowed or
+                     "first_pretraffic_sha256", "first_retry_archive", "stop_force"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review") or
                                       "found" in record)) or
@@ -455,6 +489,8 @@ def _validate_record(record: object) -> dict:
     if "managed" in record:
         _validate_managed_write(record)
     _validate_first_running_pin(record)
+    if "stop_force" in record:
+        _validate_stop_force_intent(record["stop_force"], record)
     if "failure" in record:
         failure = record["failure"]
         late = record["phase"] == "committed"
@@ -1452,6 +1488,59 @@ class SharedApplyOperation:
         if self.read() != before:
             raise SharedOperationError("original IPFW attach journal raced")
         return self._persist_record({**before, "failure": event})
+
+    def record_bound_auto_force_intent(self, operation_id: str) -> dict:
+        """S12-B2b PRIVATE preparation: no CLI route and absolutely no signal.
+
+        Only the future original Stop timeout handler may call this under its
+        inherited FD9. A valid immutable partial-Stop witness is not by itself
+        a kill authorization. The physical signal, terminal proof and retry
+        recovery MUST be qualified separately before --force becomes public.
+        """
+        if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(operation_id) is not str or not OP_ID.fullmatch(operation_id)):
+            raise SharedOperationError("original FD9 private force intent required")
+        from auto_detect_owner import (StopContinuationProof,
+                                       attest_learning_stop_continuation)
+        from voice_ipfw_adapter import require_lifecycle_lock
+        require_lifecycle_lock()
+        before = self.read()
+        if (type(before) is not dict or before["phase"] != "committed" or
+                "found" in before or "failure" in before or
+                before["detail"]["id"] != operation_id or
+                before.get("manifest", {}).get("schema") != 2):
+            raise SharedOperationError("original force intent owner refused")
+
+        def witness():
+            require_lifecycle_lock()
+            native_bound_auto_stop_gate(operation_id, continuation=True)
+            proof = attest_learning_stop_continuation(operation_id)
+            if (type(proof) is not StopContinuationProof or
+                    proof.operation_id != operation_id or
+                    proof.candidate_sha256 != before["detail"]["candidate"] or
+                    self.read() != before):
+                raise SharedOperationError("original force intent owner changed")
+            return proof
+
+        first = witness()
+        if witness() != first:
+            raise SharedOperationError("original force intent raced")
+        intent = {
+            "schema": 1, "stage": STOP_FORCE_INTENT_STAGE,
+            "operation_id": operation_id,
+            "candidate_sha256": first.candidate_sha256,
+            "pid": first.pid, "started": first.started,
+            "argv_sha256": first.argv_sha256, "epoch_sha256": first.epoch_sha256,
+            "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        if "stop_force" in before:
+            earlier = before["stop_force"]
+            if {key: value for key, value in earlier.items() if key != "observed_at"} != {
+                    key: value for key, value in intent.items() if key != "observed_at"}:
+                raise SharedOperationError("original force intent conflict")
+            return before
+        return self._persist_record({**before, "stop_force": intent})
 
     def record_runtime_exit(self, operation_id: str) -> dict:
         """Original FD9 owner only: persist a *verified post-ready absence*.

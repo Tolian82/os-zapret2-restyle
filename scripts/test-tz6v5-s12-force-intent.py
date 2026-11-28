@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""S12-B2b source-only force intent: never a signal or public --force."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+BACKEND = Path(__file__).resolve().parents[1] / "src/opnsense/scripts/OPNsense/Zapret/backend"
+sys.path.insert(0, str(BACKEND))
+from shared_apply_operation import SharedApplyOperation, SharedOperationError, _validate_record
+
+
+def original():
+    ident = "a" * 32
+    detail = {"id": ident, "page": "strategies", "base": "b" * 64,
+              "candidate": "c" * 64, "changed_fields": []}
+    return {"schema": 1, "phase": "committed", "detail": detail,
+            "manifest": {"schema": 2, "generation": ident, "root_sha256": "d" * 64,
+                         "seal_sha256": "e" * 64, "candidate_sha256": "c" * 64}}
+
+
+def intent():
+    return {"schema": 1, "stage": "intent", "operation_id": "a" * 32,
+            "candidate_sha256": "c" * 64, "pid": 23456,
+            "started": "Sat Nov 28 22:00:01 2026",
+            "argv_sha256": "f" * 64, "epoch_sha256": "1" * 64,
+            "observed_at": "2026-11-28T19:00:04Z"}
+
+
+class ForceIntentTests(unittest.TestCase):
+    def test_single_original_journal_fsynced_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SharedApplyOperation(Path(directory) / "journal")
+            before = original()
+            store._persist_record(before)
+            old_bytes = (store.root / "operation.json").read_bytes()
+            record = {**before, "stop_force": intent()}
+            store._persist_record(record)
+            self.assertEqual(store.read(), record)
+            self.assertNotEqual((store.root / "operation.json").read_bytes(), old_bytes)
+            self.assertEqual({p.name for p in store.root.iterdir()}, {"operation.json"})
+
+    def test_unsafe_or_ambiguous_intent_refused(self):
+        valid = {**original(), "stop_force": intent()}
+        self.assertEqual(_validate_record(valid), valid)
+        for name, value in [
+            ("pid", True), ("pid", 1), ("pid", -1), ("pid", 10**9),
+            ("operation_id", "b" * 32), ("candidate_sha256", "d" * 64),
+            ("started", "bad\\nprocess"), ("started", "x" * 81),
+            ("argv_sha256", "a" * 63), ("epoch_sha256", "not-sha"),
+            ("stage", "signal-authorized"), ("observed_at", "bad")
+        ]:
+            with self.subTest(name=name, value=value):
+                changed = deepcopy(valid)
+                changed["stop_force"][name] = value
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(changed)
+        for fn in [
+            lambda x: x.update(phase="restored"),
+            lambda x: x.update(phase="activating"),
+            lambda x: x["manifest"].update(schema=1),
+            lambda x: x.update(found={}),
+            lambda x: x.update(failure={}),
+            lambda x: x["stop_force"].update(extra=True),
+            lambda x: x["stop_force"].pop("epoch_sha256"),
+        ]:
+            changed = deepcopy(valid)
+            fn(changed)
+            with self.assertRaises(SharedOperationError):
+                _validate_record(changed)
+
+    def test_no_off_platform_private_writer(self):
+        if sys.platform.startswith("freebsd"):
+            self.skipTest("Separate disposable native gate")
+        with tempfile.TemporaryDirectory() as directory:
+            store = SharedApplyOperation(Path(directory) / "journal")
+            store._persist_record(original())
+            original_bytes = (store.root / "operation.json").read_bytes()
+            with self.assertRaisesRegex(SharedOperationError, "FD9 private"):
+                store.record_bound_auto_force_intent("a" * 32)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main()
