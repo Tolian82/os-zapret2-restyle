@@ -1047,6 +1047,46 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                 stop_watcher.set()
                 watcher.join(timeout=8)
             after_failure = json.loads(JOURNAL.read_bytes())
+            if after_failure != {**prepared, "phase": "restored"}:
+                # Disposable-VM read-only refusal evidence. Never include
+                # native file contents, domains, Config values or full argv.
+                def file_shape(path: Path) -> dict:
+                    try:
+                        st = path.lstat()
+                        return {"present": True, "uid": st.st_uid,
+                                "gid": st.st_gid, "mode": oct(stat.S_IMODE(st.st_mode)),
+                                "size": st.st_size, "nlink": st.st_nlink,
+                                "regular": stat.S_ISREG(st.st_mode)}
+                    except OSError as exc:
+                        return {"present": False, "reason": type(exc).__name__}
+
+                failed_names = ("inbox.txt", "debug.log") + tuple(
+                    "learning-" + failed_generation + "-" +
+                    str(row["native_number"]) + ".txt" for row in learning)
+                epoch = EPOCHS / failed_generation
+                try:
+                    epoch_shape = sorted(x.name for x in epoch.iterdir())[:20]
+                except OSError as exc:
+                    epoch_shape = ["unavailable:" + type(exc).__name__]
+                name = ACTIVE.name
+                residue = {
+                    "stage": (ACTIVE.parent / ("." + name + ".stage." + failed_generation)).exists(),
+                    "parked": (ACTIVE.parent / ("." + name + ".old." + failed_generation)).exists(),
+                    "backup": (ACTIVE.parent / "runtime-v2-backups" /
+                               (name + "-" + failed_generation)).exists(),
+                }
+                snapshot = {
+                    "phase": after_failure.get("phase"),
+                    "engine_pid": file_shape(PID),
+                    "epoch_entries": epoch_shape,
+                    "producer": {x: file_shape(PRODUCERS / x) for x in failed_names},
+                    "residue": residue,
+                    "watcher_count": len(terminated_test_pid),
+                    "watcher_errors": watcher_errors,
+                    "rc": failed.returncode,
+                }
+                print("S11_NATIVE_EARLY_EXIT_POSTMORTEM=" +
+                      json.dumps(snapshot, sort_keys=True), flush=True)
             require(not watcher.is_alive() and not watcher_errors and
                     len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
                     failed.returncode == 70 and not failed.stdout.strip() and
