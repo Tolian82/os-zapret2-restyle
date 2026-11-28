@@ -888,8 +888,8 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             if later.returncode == 0:
                 for line in later.stdout.splitlines()[1:]:
                     pieces = line.split()
-                    if len(pieces) >= 4 and pieces[2].isdigit() and
-                            pieces[3] == "9":
+                    if (len(pieces) >= 4 and pieces[2].isdigit() and
+                            pieces[3] == "9"):
                         retained.append(int(pieces[2]))
             print("S11_NATIVE_FD9_REACQUIRE_BUSY=" +
                   json.dumps({"fstat_rc": busy.returncode,
