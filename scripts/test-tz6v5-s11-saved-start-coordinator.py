@@ -133,6 +133,51 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(successor['previous'],detail(OLD))
         self.assertEqual(successor['previous_manifest'],pin(OLD,OLD_ROOT))
         self.assertNotIn('manifest',successor)
+    def test_typed_failure_requires_restored_real_wal(self):
+        for stage, rc, cause in (
+                ('D16', 1, 'no-live-pid'), ('D16', 70, 'no-live-pid'),
+                ('D16', 1, 'stability-unverified'), ('D16', 70, 'stability-unverified'),
+                ('D17', 1, 'rule-add-rejected')):
+            with self.subTest(stage=stage, rc=rc, cause=cause):
+                self.store._persist_record(copy.deepcopy(self.initial))
+                self.calls.clear()
+                receipt = f'saved-start-physical=failed:{stage}:{rc}:{cause}\n'.encode()
+                self.reply = subprocess.CompletedProcess([],70,receipt,b'')
+                with self.assertRaises(ek.SavedStartPhysicalRestored) as result:
+                    self.start()
+                self.assertEqual((result.exception.stage, result.exception.activation_exit_status,
+                                  result.exception.cause), (stage, rc, cause))
+                self.assertEqual(self.store.read(), {**self.initial, 'phase':'restored'})
+                self.assertEqual(self.calls, ['launch'])
+                self.assertEqual(self.config.read_bytes(), b'<config/>')
+
+    def test_typed_failure_does_not_override_restore_refusal(self):
+        self.reply = subprocess.CompletedProcess([],70,
+            b'saved-start-physical=failed:D16:1:no-live-pid\n',b'')
+        with patch.object(ek, '_native_restore_pristine_saved_start_locked',
+                          side_effect=ek.EffectiveKnownRefused('restore-refused')):
+            with self.assertRaises(ek.EffectiveKnownRefused) as result:
+                self.start()
+        self.assertNotIsInstance(result.exception, ek.SavedStartPhysicalRestored)
+        self.assertEqual(self.store.read()['phase'], 'activating')
+        self.assertEqual(self.calls, ['launch'])
+
+    def test_invalid_typed_receipt_never_authorizes_restore(self):
+        for rc, receipt in (
+                (0, b'saved-start-physical=failed:D16:1:no-live-pid\n'),
+                (70, b'saved-start-physical=failed:D17:70:rule-add-rejected\n'),
+                (70, b'saved-start-physical=failed:D16:1:rule-add-rejected\n'),
+                (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n')):
+            with self.subTest(rc=rc, receipt=receipt):
+                self.store._persist_record(copy.deepcopy(self.initial))
+                self.calls.clear()
+                self.reply = subprocess.CompletedProcess([],rc,receipt,b'')
+                with self.assertRaises(ek.EffectiveKnownRefused) as result:
+                    self.start()
+                self.assertNotIsInstance(result.exception, ek.SavedStartPhysicalRestored)
+                self.assertEqual(self.store.read()['phase'], 'activating')
+                self.assertEqual(self.calls, ['launch'])
+
     def test_ambiguous_receipt_preserves_activating(self):
         self.reply=subprocess.CompletedProcess([],70,b'',b'')
         with self.assertRaises(ek.EffectiveKnownRefused): self.start()

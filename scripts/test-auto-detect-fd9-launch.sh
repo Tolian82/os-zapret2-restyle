@@ -86,10 +86,12 @@ printf '%s\n' '--port=989' '--filter-tcp=443' \
 if apply_runtime_observer_preflight "$ACTIVE_DIR"; then
     fail "UNAUTHORIZED_NATIVE_OBSERVER_ACCEPTED"
 fi
+LAUNCHER_FAILURE_STAGE=no-live-pid
 if apply_runtime_original_launcher_once "$DVTWS_BIN" \
    "$ACTIVE_DIR/dvtws.args" "$CHILD_PIDFILE" "$TEMP_DIR/log" 5; then
     fail "UNAUTHORIZED_NATIVE_OBSERVER_STARTED"
 fi
+[ -z "$LAUNCHER_FAILURE_STAGE" ] || fail "STALE_LAUNCHER_CAUSE_REUSED"
 [ ! -s "$EVENTS" ] || fail "UNAUTHORIZED_OBSERVER_STARTED_ENGINE"
 printf 'P2K8I_MISSING_GENERATION_REFUSED_BEFORE_ENGINE=PASS\n'
 

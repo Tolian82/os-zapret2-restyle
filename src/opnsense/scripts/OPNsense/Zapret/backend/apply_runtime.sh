@@ -64,6 +64,9 @@ apply_runtime_observer_preflight()
 
 apply_runtime_original_launcher_once()
 {
+    # This attempt may refuse before reaching launcher_start_once(), which
+    # normally resets the reason. Never attribute an older attempt's failure.
+    LAUNCHER_FAILURE_STAGE=
     [ "$#" -eq 5 ] || [ "$#" -eq 7 ] || [ "$#" -eq 8 ] || return 64
     if [ "$#" -eq 8 ]; then
         [ "$8" = --inherited-queue ] || return 64

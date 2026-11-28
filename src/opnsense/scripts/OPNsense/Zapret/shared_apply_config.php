@@ -569,7 +569,23 @@ final class SharedApplyConfigWorker
                         if ($failed) { @fwrite(STDERR, "S10_FIRST_TRACE=D32\n"); }
                         if ($output === '') { @fwrite(STDERR, "S10_FIRST_TRACE=D33\n"); }
                     }
-                    if ($failed || $code !== 0 || $output === '') {
+                    $savedStartFailure = false;
+                    if (!$failed && $savedStartExecute && $code === 70 && strlen($output) <= 256) {
+                        $failure = json_decode($output, true, 12);
+                        if (is_array($failure) &&
+                            array_keys($failure) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
+                            $failure['result'] === 'saved-start-restored-failure' &&
+                            $failure['id'] === $id &&
+                            (($failure['stage'] === 'D16' &&
+                              in_array($failure['activation_exit_status'], [1, 70], true) &&
+                              in_array($failure['cause'], ['no-live-pid', 'stability-unverified'], true)) ||
+                             ($failure['stage'] === 'D17' && $failure['activation_exit_status'] === 1 &&
+                              $failure['cause'] === 'rule-add-rejected')) &&
+                            $output === json_encode($failure, JSON_UNESCAPED_SLASHES) . "\n") {
+                            $savedStartFailure = true;
+                        }
+                    }
+                    if ($failed || ($code !== 0 && !$savedStartFailure) || $output === '') {
                         throw new \RuntimeException('Original locked operation outcome uncertain after join');
                     }
                 } else {
@@ -617,7 +633,9 @@ final class SharedApplyConfigWorker
                 $reply = $begin && $output === "ready\n" && !isset($pipes[0])
                     ? ['result' => 'ready']
                     : json_decode($output, true, 12, JSON_THROW_ON_ERROR);
-                if (!is_array($reply)) {
+                if (!is_array($reply) || ($savedStartExecute &&
+                    ($reply['result'] ?? null) === 'saved-start-restored-failure' &&
+                    !$savedStartFailure)) {
                     throw new \RuntimeException('Original native cold image malformed');
                 }
                 $namedAgain = @lstat('/conf/config.xml');
@@ -1247,7 +1265,9 @@ final class SharedApplyConfigWorker
                         $config, $argv[2], $mode,
                         $first['snapshot'], null, null, $queueStream);
                     $again = $factory();
-                    if ($reply !== ['result'=>$expectedResult, 'id'=>$argv[2]] ||
+                    $restoredFailure = $savedStartAttempted &&
+                        ($reply['result'] ?? null) === 'saved-start-restored-failure';
+                    if ((!$restoredFailure && $reply !== ['result'=>$expectedResult, 'id'=>$argv[2]]) ||
                         self::preflight($plan, $again->getNodes(), 'strategies', $again) !== $first ||
                         self::readPlan($argv[2], self::ROOT, 0) !== $plan) {
                         throw new \RuntimeException('Original saved Start locked readback changed');
@@ -1257,7 +1277,7 @@ final class SharedApplyConfigWorker
                     $config->unlock();
                 }
                 echo json_encode($reply, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
-                return 0;
+                return $restoredFailure ? 70 : 0;
             }
             if ($argv[1] === 'preflight' || $argv[1] === 'saved') {
                 $config->lock();

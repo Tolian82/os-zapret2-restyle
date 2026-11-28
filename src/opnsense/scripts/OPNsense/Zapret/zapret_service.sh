@@ -4092,8 +4092,20 @@ service_dispatch()
             _s11_physical_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             # Same original actuator and launcher; native child must not
             # inherit Config FD4. FD3/FD9 are closed by existing launcher.
-            if ! apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" 1 "$2" "$3" "$5" >/dev/null 4<&-; then
-                printf '%s\n' saved-start-physical=failed
+            if apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" 1 "$2" "$3" "$5" >/dev/null 4<&-; then
+                :
+            else
+                _s11_activation_rc=$?
+                # The existing actuator owns these fixed causes. Preserve
+                # its rc before another command; it is NOT dvtws2's exit code.
+                case "${APPLY_ACTIVATION_STEP:-}:${_s11_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                    D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
+                        printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                    D17:1::rule-add-rejected)
+                        printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                    *) printf '%s\n' saved-start-physical=failed ;;
+                esac
+                # Preserve the existing joined coordinator's failure rc.
                 return 70
             fi
             [ "$APPLY_PHASE" = activated ] &&

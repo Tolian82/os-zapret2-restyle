@@ -31,6 +31,16 @@ class EffectiveKnownRefused(RuntimeError):
     """Reject partial provenance or unsafe output rather than lose manual rows."""
 
 
+class SavedStartPhysicalRestored(EffectiveKnownRefused):
+    """An allowlisted actuator cause with independently restored prior state."""
+
+    def __init__(self, stage: str, activation_exit_status: int, cause: str):
+        super().__init__("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
+        self.stage = stage
+        self.activation_exit_status = activation_exit_status
+        self.cause = cause
+
+
 def compose_known(manual: dict[str, str], owned: dict[str, str]) -> dict[str, str]:
     """Preserve manual modifiers and order; append only uncovered plain rows."""
     if (not isinstance(manual, dict) or not isinstance(owned, dict) or
@@ -1904,10 +1914,23 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
                preimage.verified_wan_device, "--inherited-queue")
     reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd, queue_fd),
         budget=120, capture_output=True)
-    if reply.returncode == 70 and reply.stdout == b"saved-start-physical=failed\n":
-        _native_restore_pristine_saved_start_locked(record, preimage,
-            config_fd=config_fd, queue_fd=queue_fd)
-        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
+    failure = None
+    if reply.returncode == 70:
+        failure = re.fullmatch(
+            rb"saved-start-physical=failed:(D16):(1|70):(no-live-pid|stability-unverified)\n",
+            reply.stdout) or re.fullmatch(
+            rb"saved-start-physical=failed:(D17):(1):(rule-add-rejected)\n",
+            reply.stdout)
+        if failure is not None or reply.stdout == b"saved-start-physical=failed\n":
+            # The marker itself does not prove restoration. A refusal from
+            # the existing restore path must supersede the actuator cause.
+            _native_restore_pristine_saved_start_locked(record, preimage,
+                config_fd=config_fd, queue_fd=queue_fd)
+            if failure is not None:
+                stage, activation_rc, cause = failure.groups()
+                raise SavedStartPhysicalRestored(
+                    stage.decode("ascii"), int(activation_rc), cause.decode("ascii"))
+            raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
     if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")
     store = SharedApplyOperation(owner=0)
@@ -2016,6 +2039,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"result": "saved-start-committed", "id": argv[1]},
                              separators=(",", ":")))
             return 0
+        except SavedStartPhysicalRestored as error:
+            print(json.dumps({"result": "saved-start-restored-failure", "id": argv[1],
+                              "stage": error.stage,
+                              "activation_exit_status": error.activation_exit_status,
+                              "cause": error.cause}, separators=(",", ":")))
+            return 70
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 subprocess.SubprocessError):
             print("ERROR: original saved Start failed or outcome uncertain", file=sys.stderr)
