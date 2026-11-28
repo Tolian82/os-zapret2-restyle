@@ -839,6 +839,33 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             "s11-dual-root-independent", str(SERVICE.with_name("python_runtime.sh")),
             "-c", dual_probe, str(SERVICE.parent / "backend"), candidate_id,
             timeout=90)
+        if dual.returncode == 75:
+            # A competing/stale FD9 owner is a RED, never a recheck retry.
+            # Use original repository's native kernel fstat command on the
+            # hard-coded lifecycle inode. Report only sanitized process class,
+            # numeric PID and descriptor, not paths or arbitrary argv.
+            busy = command("/usr/bin/fstat", "-n", "-v", "-m",
+                           "/var/run/zapret2-lifecycle.lock", timeout=8)
+            safe_rows = []
+            for line in busy.stdout.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 4 or not parts[2].isdigit():
+                    continue
+                group = parts[1]
+                label = ("php" if "php" in group else
+                         "python" if "python" in group else
+                         "sh" if group in ("sh", "bash") else
+                         "lockf" if group == "lockf" else "other")
+                if len(parts[3]) <= 12 and all(c.isalnum() or c in "_-" for c in parts[3]):
+                    safe_rows.append([label, int(parts[2]), parts[3]])
+            print("S11_NATIVE_FD9_REACQUIRE_BUSY=" +
+                  json.dumps({"fstat_rc": busy.returncode,
+                              "open_descriptors": safe_rows[:16],
+                              "phase": json.loads(JOURNAL.read_bytes()).get("phase"),
+                              "config_unchanged": CONFIG.read_bytes() == config_image,
+                              "ipfw_unchanged": g04_runtime.owned_rules() == stopped_rules,
+                              "pid_absent": not PID.exists()},
+                             sort_keys=True), flush=True)
         require(dual.returncode == 0 and
                 dual.stdout.splitlines() == ["S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS"] and
                 CONFIG.read_bytes() == config_image and
