@@ -174,9 +174,56 @@ currentServiceState = 'started';
 isRussian = true;
 clickHandler.call(button, {preventDefault(){}});
 const req = requests.at(-1), beforeSuccess = successCount, beforeRefresh = refreshCount;
-req.done({status:'ok',action:'stop',state:'stopped',verified:true});
+const afterOnly = {
+    schema:1, action:'stop', operation_id:null,
+    code:'TERMINAL_STOPPED_CONFIRMED', stage:'terminal-only', exit_status:0,
+    runtime_before:'UNKNOWN', runtime_after:'STOPPED', active_generation:null,
+    verification:'verified', stderr_excerpt:null, log_ref:null
+};
+req.done({status:'ok',action:'stop',state:'stopped',verified:true,
+          lifecycle_result:afterOnly});
 check(successCount === beforeSuccess + 1 && refreshCount === beforeRefresh + 1,
       'verified Stop success no longer refreshes common service');
+// Former HTTP 200 successful facade, absent the real same-FD9 typed result,
+// must now stay unconfirmed despite verified:true in outer JSON.
+button.disabled = false;
+let badStart = shown.length, badSuccess = successCount;
+clickHandler.call(button, {preventDefault(){}});
+requests.at(-1).done({status:'ok',action:'stop',state:'stopped',verified:true});
+check(shown.length === badStart+1 && successCount === badSuccess,
+      'S11C_BEFORE_ONLY_HTTP200_WRONGLY_CONFIRMED');
+// Real unknown/partial and adversarial results never become terminal.
+for (const fake of [
+  {...afterOnly, code:'ENGINE_EXIT_EARLY'},
+  {...afterOnly, action:'start'},
+  {...afterOnly, stage:'preflight'},
+  {...afterOnly, verification:'uncertain'},
+  {...afterOnly, runtime_before:'RUNNING'},
+  {...afterOnly, runtime_after:'RUNNING'},
+  {...afterOnly, exit_status:70},
+  {...afterOnly, operation_id:'f'.repeat(32)},
+  {...afterOnly, secret:'secret.example'},
+]) {
+  button.disabled = false;
+  badStart = shown.length; badSuccess = successCount;
+  clickHandler.call(button, {preventDefault(){}});
+  requests.at(-1).done({status:'ok',action:'stop',state:'stopped',verified:true,
+                        lifecycle_result:fake});
+  check(shown.length === badStart+1 && successCount === badSuccess,
+        'S11C_UNQUALIFIED_TYPED_TERMINAL_ACCEPTED:' + JSON.stringify(fake));
+}
+// A genuine Start must carry the same typed after-only proof; no second
+// startup action or engine process is created by this inert JS test.
+currentServiceState = 'stopped';
+button.disabled = false;
+const goodStartSuccess = successCount, goodStartRefresh = refreshCount;
+clickHandler.call(button, {preventDefault(){}});
+requests.at(-1).done({status:'ok',action:'start',state:'started',verified:true,
+   lifecycle_result:{...afterOnly, action:'start',
+       code:'TERMINAL_RUNNING_CONFIRMED', runtime_after:'RUNNING'}});
+check(successCount === goodStartSuccess+1 && refreshCount === goodStartRefresh+1,
+      'typed same-FD9 Start terminal proof refused');
+currentServiceState = 'started';
 // Transport-200 without the original-FD9 terminal proof MUST be visible
 // uncertainty, not an apparently successful Stop (inert JS source test).
 button.disabled = false;

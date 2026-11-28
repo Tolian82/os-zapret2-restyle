@@ -189,12 +189,32 @@ class ServiceController extends ApiMutableServiceControllerBase
                 gettext('Service operation failed')
             );
         }
+        // S11-C: the exact original FD9 terminal marker proves ONLY the
+        // post-action physical state. It does not contain a pre-action
+        // observation, an operation ID or a verified PID generation. Keep
+        // those fields explicitly unavailable rather than inventing them.
+        // Existing success fields and all failure/HTTP contracts are kept.
+        $terminalResult = [
+            'schema' => 1,
+            'action' => $action,
+            'operation_id' => null,
+            'code' => $isStop ? 'TERMINAL_STOPPED_CONFIRMED' : 'TERMINAL_RUNNING_CONFIRMED',
+            'stage' => 'terminal-only',
+            'exit_status' => 0,
+            'runtime_before' => 'UNKNOWN',
+            'runtime_after' => $isStop ? 'STOPPED' : 'RUNNING',
+            'active_generation' => null,
+            'verification' => 'verified',
+            'stderr_excerpt' => null,
+            'log_ref' => null,
+        ];
         return [
             'response' => 'OK',
             'status' => 'ok',
             'action' => $action,
             'state' => $state,
             'verified' => true,
+            'lifecycle_result' => $terminalResult,
         ];
     }
 

@@ -1570,10 +1570,29 @@
                 timeout: 600000
             }).done(function() {
                 const receipt = arguments[0];
+                // S11-C: acceptance requires the SAME original-FD9 terminal
+                // response plus its 12-field typed after-only proof. The
+                // preceding state is not in the v1 configd marker: it MUST
+                // remain UNKNOWN here, not a guessed before/after transition.
+                const terminal = receipt && receipt.lifecycle_result;
+                const stopped = action === 'stop';
+                const typedTerminal = terminal && typeof terminal === 'object' &&
+                    !Array.isArray(terminal) && Object.keys(terminal).length === 12 &&
+                    terminal.schema === 1 && terminal.action === action &&
+                    terminal.operation_id === null &&
+                    terminal.code === (stopped ? 'TERMINAL_STOPPED_CONFIRMED'
+                        : 'TERMINAL_RUNNING_CONFIRMED') &&
+                    terminal.stage === 'terminal-only' &&
+                    terminal.exit_status === 0 &&
+                    terminal.runtime_before === 'UNKNOWN' &&
+                    terminal.runtime_after === (stopped ? 'STOPPED' : 'RUNNING') &&
+                    terminal.active_generation === null &&
+                    terminal.verification === 'verified' &&
+                    terminal.stderr_excerpt === null && terminal.log_ref === null;
                 if ((!receipt || receipt.status !== 'ok' ||
                     receipt.action !== action ||
                     receipt.state !== (action === 'stop' ? 'stopped' : 'started') ||
-                    receipt.verified !== true)) {
+                    receipt.verified !== true || typedTerminal !== true)) {
                     // A 200 without a native terminal receipt is uncertainty,
                     // not success. Never echo untrusted response contents.
                     showRuntimeError(runtimeText.serviceError, action === 'stop'

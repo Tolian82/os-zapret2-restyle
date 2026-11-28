@@ -300,9 +300,58 @@ namespace {
                   ($positive['state'] ?? null) === $state &&
                   ($positive['verified'] ?? null) === true,
                   'original exact terminal lifecycle success lost ' . $verb);
+        // S11-C: the original FD9 terminal success is NOT a before/after
+        // witness. Ensure a complete but explicitly after-only schema, with
+        // no synthetic historical operation, generation, stderr or log.
+        $expectedTerminal = [
+            'schema' => 1,
+            'action' => $verb,
+            'operation_id' => null,
+            'code' => $verb === 'stop' ? 'TERMINAL_STOPPED_CONFIRMED' : 'TERMINAL_RUNNING_CONFIRMED',
+            'stage' => 'terminal-only',
+            'exit_status' => 0,
+            'runtime_before' => 'UNKNOWN',
+            'runtime_after' => $verb === 'stop' ? 'STOPPED' : 'RUNNING',
+            'active_generation' => null,
+            'verification' => 'verified',
+            'stderr_excerpt' => null,
+            'log_ref' => null,
+        ];
+        assertion(($positive['lifecycle_result'] ?? null) === $expectedTerminal,
+                  'exact original terminal state was upgraded to invented transition ' . $verb);
         assertion(array_slice(Backend::$verifiedCalls, $before) === $expectedActions,
                   'positive path changed configd action ordering ' . $verb);
     }
+
+    // S11-C genuine terminal proof is mandatory. An empty, wrong-action,
+    // duplicate, or malformed configd receipt may NOT create lifecycle_result.
+    foreach (['start', 'stop', 'restart'] as $verb) {
+        $action = 'zapret ' . $verb . '_verified';
+        $expected = Backend::$verifiedReceipts[$action];
+        foreach (['', 'unqualified',
+                  'zapret-api-lifecycle-v1:stop:stopped' .
+                      ($verb === 'stop' ? ':extra' : ''),
+                  $expected . "\n" . $expected,
+                  $expected . "\nSECRET_BACKEND /conf/config.xml"] as $spoofed) {
+            Backend::$verifiedReceipts[$action] = $spoofed;
+            try {
+                controller()->{$verb . 'Action'}();
+                throw new \RuntimeException('S11C_FAIL:malformed terminal promoted ' . $verb);
+            } catch (UserException $exception) {
+                assertion($exception->getMessage() === (
+                    $verb === 'start'
+                        ? 'Zapret2 Start was not confirmed. Check the service status and log.'
+                        : ($verb === 'stop'
+                            ? 'Zapret2 Stop was not confirmed. Check the service status and log.'
+                            : 'Zapret2 Restart was not confirmed. Check the service status and log.')),
+                    'malformed original marker leaked cause or action ' . $verb);
+                assertion(!str_contains($exception->getMessage(), 'SECRET_BACKEND'),
+                          'backend Config path escaped as a lifecycle result');
+            }
+        }
+        Backend::$verifiedReceipts[$action] = $expected;
+    }
+    echo "S11C_ORIGINAL_TERMINAL_AFTER_ONLY_RECEIPT=PASS\n";
 
     // WAN is a separate pre-dispatch read. A failed transport can prove
     // neither WAN_REQUIRED nor a verified Start; no FD9 call is allowed.
