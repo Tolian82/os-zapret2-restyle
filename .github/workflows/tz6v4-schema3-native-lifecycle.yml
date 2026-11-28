@@ -53,6 +53,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
+          python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
           php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
           php scripts/test-shared-apply-config.php
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py

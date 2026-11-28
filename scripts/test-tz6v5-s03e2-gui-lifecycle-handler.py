@@ -33,6 +33,13 @@ def assert_source() -> tuple[str, str]:
     assert "voiceRuntimeAligned()" in voice
     assert "voiceApplyNeedsReview" in voice
     assert "serviceError: isRussian ? 'Ошибка управления службой' : 'Service operation failed'" in general
+    # A locale entry only counts when its original PHP producer is reachable.
+    controller = (ROOT / "src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php").read_text()
+    for exact in ("Zapret2 Start refused: engine is not installed.",
+                  "Zapret2 Start refused: configuration template generation failed.",
+                  "Zapret2 Start refused: original lifecycle lock is busy.",
+                  "Zapret2 Stop refused: original lifecycle lock is busy."):
+        assert exact in controller, "S11C_GUI_PHP_ERROR_PRODUCER_MISSING: " + exact
     # Match the literal production selector without hand-escaped nested parens.
     prefix = "        $('#zapretServiceControl').off('click').on('click', function(event) {"
     click = re.search(
@@ -139,6 +146,38 @@ clickOne('started','ru','Select a WAN interface',
          'Остановка Zapret2 не подтверждена.', true);
 check(!shown.at(-1)[1].includes('WAN'),
       'unqualified Stop failure falsely blamed WAN');
+// S11-C: fixed errors from the already reachable public PHP controller
+// must be correctly localized in BOTH browser locales, without any
+// fabricated new physical-Start bridge before S13.
+const genuine = [
+  ['stopped','ru','Zapret2 Start refused: engine is not installed.',
+   'Движок Zapret2 не установлен.'],
+  ['stopped','en','Zapret2 Start refused: engine is not installed.',
+   'Zapret2 engine is not installed.'],
+  ['stopped','ru','Zapret2 Start refused: configuration template generation failed.',
+   'Не удалось сформировать конфигурацию Zapret2.'],
+  ['stopped','en','Zapret2 Start refused: configuration template generation failed.',
+   'Zapret2 could not generate its configuration.'],
+  ['stopped','ru','Zapret2 Start refused: original lifecycle lock is busy.',
+   'Запуск Zapret2 отклонён: другая операция удерживает блокировку службы.'],
+  ['stopped','en','Zapret2 Start refused: original lifecycle lock is busy.',
+   'Zapret2 Start refused: original lifecycle lock is busy.'],
+  ['started','ru','Zapret2 Stop refused: original lifecycle lock is busy.',
+   'Остановка Zapret2 отклонена: другая операция удерживает блокировку службы.'],
+  ['started','en','Zapret2 Stop refused: original lifecycle lock is busy.',
+   'Zapret2 Stop refused: original lifecycle lock is busy.']
+];
+for (const [state,locale,message,expected] of genuine) {
+  clickOne(state,locale,message,expected,true);
+}
+clickOne('started','ru','Zapret2 Start refused: engine is not installed.',
+         'Остановка Zapret2 не подтверждена.',true);
+clickOne('stopped','en','Zapret2 Start refused: engine is not installed. SECRET',
+         'Zapret2 Start was not confirmed.',true);
+clickOne('stopped','ru','saved-start-restored-failure:D16:private.example',
+         'Запуск Zapret2 не подтверждён.',true);
+check(!shown.at(-1)[1].includes('private.example'),
+      'S11C_PRIVATE_RESULT_LEAKED_BEFORE_PUBLIC_MIGRATION');
 // S05l: genuine pre-fix RED on this extracted production click handler:
  // arbitrary response.message leaked backend Config/path/secret text in EN,
  // and made RU show an unrelated Strategies preflight error.
@@ -252,6 +291,7 @@ check(!shown.at(-1)[1].includes('/conf/config.xml'),
 console.log('S03E2_ACTUAL_STRATEGIES_HANDLER_INERT_RU_EN_PASS');
 console.log('S03E3D_UNCONFIRMED_HTTP_200_FAIL_CLOSED_INERT_PASS');
 console.log('S05L_REAL_HANDLER_RU_EN_UNTRUSTED_MESSAGE_FAIL_CLOSED=PASS');
+console.log('S11C_REACHABLE_LIFECYCLE_ERRORS_RU_EN=PASS');
 """
     result = subprocess.run([node, "-"], input=script, text=True,
                             capture_output=True, timeout=20, check=False)
@@ -261,6 +301,8 @@ console.log('S05L_REAL_HANDLER_RU_EN_UNTRUSTED_MESSAGE_FAIL_CLOSED=PASS');
         raise RuntimeError("S03E2_HANDLER_MISSING_WITNESS")
     if "S05L_REAL_HANDLER_RU_EN_UNTRUSTED_MESSAGE_FAIL_CLOSED=PASS" not in result.stdout:
         raise RuntimeError("S05L_SAFE_START_DIAGNOSTIC_NOT_VERIFIED")
+    if "S11C_REACHABLE_LIFECYCLE_ERRORS_RU_EN=PASS" not in result.stdout:
+        raise RuntimeError("S11C_REACHABLE_ERROR_LOCALE_NOT_VERIFIED")
     print(result.stdout.strip())
 
 
