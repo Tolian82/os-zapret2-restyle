@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 from neutral_effective_diff import EffectiveSnapshot
 from neutral_native_parity import NativeParity
@@ -72,13 +73,22 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
             argv, capture_output=True, timeout=12, check=False, pass_fds=(9,))
         if (result.returncode != 0 or type(result.stdout) is not bytes or
                 len(result.stdout) > _SIZE or not result.stdout):
+            if (argv[-1:] == ("--retired-ready",) and
+                    os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
+                print("S11_RETIRE_NATIVE_RC=" + str(result.returncode), file=sys.stderr, flush=True)
+                for line in result.stderr.decode("ascii", errors="ignore").splitlines():
+                    if re.fullmatch(r"(?:auto-detect-retire-refused|S11_RETIRE_CAUSE)=[A-Za-z0-9_:]{1,160}", line):
+                        print(line, file=sys.stderr, flush=True)
             raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_REFUSED")
         return result.stdout
     except SavedWanPreimageRefused:
         # Our own fixed refusal is a ValueError subclass. Preserve a native
         # child rc/output failure distinct from an unavailable child process.
         raise
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        if (argv[-1:] == ("--retired-ready",) and
+                os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
+            print("S11_RETIRE_NATIVE_EXCEPTION=" + type(exc).__name__, file=sys.stderr, flush=True)
         raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_UNAVAILABLE") from None
 
 

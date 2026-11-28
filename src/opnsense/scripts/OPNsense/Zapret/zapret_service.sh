@@ -2721,12 +2721,13 @@ shared_apply_saved_start_bind_service()
         echo 'S11_SAVED_BIND_REFUSED=build-receipt' >&2
         return 69
     }
-    _s11_seal=$(preflight_shared_apply_journal common-bound-saved-start-sealed "$_s11_id") || {
-        echo 'S11_SAVED_BIND_REFUSED=sealed-gate' >&2
-        return 69
-    }
-    [ "$_s11_seal" = bound-saved-start-sealed=qualified ] || {
-        echo 'S11_SAVED_BIND_REFUSED=sealed-receipt' >&2
+    # The saved-Start-specific original prepare path has already verified
+    # this completed seal and linked retired owner before exposing its
+    # exact in-memory receipt. Do not repeat that expensive read-only gate
+    # here: the ORIGINAL PREPARED writer below re-attests the full seal,
+    # retired owner, Config and source twice immediately before its WAL CAS.
+    [ "${_shared_saved_start_build:-0}" = 1 ] || {
+        echo 'S11_SAVED_BIND_REFUSED=sealed-build-scope' >&2
         return 69
     }
     _s11_prepared=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \

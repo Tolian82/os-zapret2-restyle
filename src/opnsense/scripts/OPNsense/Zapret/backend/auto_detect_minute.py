@@ -513,6 +513,18 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
     except (MinuteRefused, OriginalLockRefused, GenerationRefused,
             ReceiptRefused, OSError, ValueError, RuntimeError, KeyError) as exc:
         print('auto-detect-retire-refused=' + type(exc).__name__, file=sys.stderr)
+        if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
+            node = exc
+            for depth in range(3):
+                if node is None:
+                    break
+                reason = str(node)
+                if (not reason or len(reason) > 80 or
+                        any(not (c.isascii() and (c.isalnum() or c == "_")) for c in reason)):
+                    reason = "REDACTED"
+                print(f"S11_RETIRE_CAUSE={depth}:{type(node).__name__}:{reason}",
+                      file=sys.stderr, flush=True)
+                node = node.__cause__
         return 69
 
 

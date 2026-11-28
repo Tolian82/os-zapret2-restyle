@@ -1521,10 +1521,25 @@ raise RuntimeError("force fault boundary not reached")
             retired_dir = EPOCHS / candidate_id / "learning-retirement"
             retired_history = {p.name: (p.stat().st_ino, p.read_bytes())
                                for p in retired_dir.iterdir() if p.is_file()}
+            # This existing flag exposes ONLY bounded epoch diagnostics in
+            # the original read-only gate; no traffic/owner authorization.
+            start_env = owner_service_environment()
+            start_env["ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE"] = "1"
             public_start = subprocess.run([str(SERVICE), "start", "--configd-receipt"],
-                                          env=owner_service_environment(), capture_output=True,
+                                          env=start_env, capture_output=True,
                                           text=True, timeout=300, check=False)
             public_wal = json.loads(JOURNAL.read_bytes())
+            if public_start.returncode:
+                print("S11_NATIVE_PUBLIC_START_FAILURE_SCOPE=" + json.dumps({
+                    "phase": public_wal.get("phase"),
+                    "old_owner_unchanged": JOURNAL.read_bytes() == final_wal,
+                    "config_unchanged": CONFIG.read_bytes() == saved_image,
+                    "process_stopped": not PID.exists(),
+                    "owned_rules_empty": not g04_runtime.owned_rules(),
+                    "foreign_rules_unchanged": foreign_rules() == foreign_before,
+                    "diagnostics": [line for line in public_start.stderr.splitlines()
+                        if re.fullmatch(r"(?:S11_EPOCH_DIAGNOSTIC|S11_RETIRE_NATIVE_RC|S11_RETIRE_NATIVE_EXCEPTION|S11_RETIRE_CAUSE|auto-detect-retire-refused)=[A-Za-z0-9_:]{1,160}", line)][-20:],
+                }, sort_keys=True), flush=True)
             public_id = public_wal["detail"]["id"]
             require(public_start.returncode == 0 and public_start.stdout.splitlines() == [
                         "native-common-boot=" + public_id,
