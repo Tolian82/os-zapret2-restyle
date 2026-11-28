@@ -54,6 +54,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
           python3.13 scripts/test-tz6v5-s12-graceful-stop.py
+          sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh

@@ -62,23 +62,25 @@ common_process_matches()
 common_graceful_stop_pidfile()
 (
     [ "$#" -eq 3 ] || return 1
+    # Fixed bounded causes only; no raw process argv, PID or file path.
+    _gs_refuse() { common_error "graceful Stop refused: $1"; }
     _gs_file="$1"; _gs_expected="$2"; _gs_limit="$3"
     _gs_ps="${COMMON_PS_BIN:-/bin/ps}"
     case "$_gs_limit" in ''|*[!0-9]*) return 1 ;; esac
     [ "$_gs_limit" -le 30 ] 2>/dev/null || return 1
     [ ! -L "$_gs_file" ] || return 1
     [ -e "$_gs_file" ] || return 0
-    [ -f "$_gs_file" ] || return 1
-    _gs_pid=$(common_pidfile_read "$_gs_file") || return 1
+    [ -f "$_gs_file" ] || { _gs_refuse pidfile-not-regular; return 1; }
+    _gs_pid=$(common_pidfile_read "$_gs_file") || { _gs_refuse pidfile-unreadable; return 1; }
     if kill -0 "$_gs_pid" 2>/dev/null; then
-        common_process_matches "$_gs_pid" "$_gs_expected" || return 1
-        _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || return 1
-        [ -n "$_gs_before" ] || return 1
-        [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || return 1
-        common_process_matches "$_gs_pid" "$_gs_expected" || return 1
-        [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || return 1
+        common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-command-unverified; return 1; }
+        _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || { _gs_refuse identity-query-failed; return 1; }
+        [ -n "$_gs_before" ] || { _gs_refuse identity-empty; return 1; }
+        [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-before-term; return 1; }
+        common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-changed-before-term; return 1; }
+        [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || { _gs_refuse identity-changed-before-term; return 1; }
         if ! kill -TERM "$_gs_pid" 2>/dev/null; then
-            kill -0 "$_gs_pid" 2>/dev/null && return 1
+            if kill -0 "$_gs_pid" 2>/dev/null; then _gs_refuse term-rejected; return 1; fi
         fi
         _gs_wait=0
         while kill -0 "$_gs_pid" 2>/dev/null; do
@@ -93,8 +95,8 @@ common_graceful_stop_pidfile()
     # daemon(8) may remove its own file. Never erase replacement evidence.
     [ ! -L "$_gs_file" ] || return 1
     [ -e "$_gs_file" ] || return 0
-    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || return 1
-    kill -0 "$_gs_pid" 2>/dev/null && return 1
+    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-after-term; return 1; }
+    if kill -0 "$_gs_pid" 2>/dev/null; then _gs_refuse pid-live-after-term; return 1; fi
     rm -f "$_gs_file"
 )
 

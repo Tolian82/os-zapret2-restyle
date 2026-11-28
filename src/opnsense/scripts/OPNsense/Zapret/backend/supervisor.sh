@@ -30,8 +30,8 @@ supervisor_stop_one()
 }
 supervisor_stop()
 {
-    supervisor_stop_one "$1" || return 1
-    supervisor_stop_one "$2"
+    supervisor_stop_one "$1" || { common_error "supervisor daemon graceful Stop unconfirmed"; return 1; }
+    supervisor_stop_one "$2" || { common_error "supervisor monitor graceful Stop unconfirmed"; return 1; }
 }
 
 supervisor_start()

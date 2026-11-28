@@ -55,7 +55,10 @@ launcher_prepare_argv()
 
 launcher_stop()
 {
-    common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}"
+    common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}" || {
+        common_error "engine graceful Stop unconfirmed"
+        return 1
+    }
 }
 launcher_start_once()
 {

@@ -49,6 +49,10 @@ def exercise(kind, stubborn, foreign=False):
             result = stop(pidfile, "/bin/false" if foreign else "/bin/sleep", kind)
             if stubborn or foreign:
                 assert result.returncode != 0, (kind, result)
+                expected_reason = ("owner-command-unverified" if foreign else
+                                   "graceful Stop timed out")
+                assert expected_reason in result.stderr, (kind, result.stderr)
+                assert str(pidfile) not in result.stderr, (kind, "private path leaked")
                 assert child.poll() is None, (kind, "unexpected termination")
                 assert pidfile.read_text() == str(child.pid) + "\n", (kind, "lost evidence")
             else:
