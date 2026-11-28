@@ -1525,6 +1525,16 @@ raise RuntimeError("force fault boundary not reached")
             # the original read-only gate; no traffic/owner authorization.
             start_env = owner_service_environment()
             start_env["ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE"] = "1"
+            refused_restart = subprocess.run([str(SERVICE), "restart", "--configd-receipt"],
+                                             env=start_env, capture_output=True,
+                                             text=True, timeout=120, check=False)
+            require(refused_restart.returncode != 0 and not refused_restart.stdout.strip() and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == saved_image and
+                    config_identity(CONFIG.lstat()) == saved_meta and
+                    check_process(False) is None and not g04_runtime.owned_rules() and
+                    foreign_rules() == foreign_before,
+                    "S12_NATIVE_STOPPED_RESTART_MUTATED_OR_ACCEPTED")
+            print("S12_NATIVE_STOPPED_RESTART_REFUSED=PASS", flush=True)
             public_start = subprocess.run([str(SERVICE), "start", "--configd-receipt"],
                                           env=start_env, capture_output=True,
                                           text=True, timeout=300, check=False)
@@ -1558,7 +1568,7 @@ raise RuntimeError("force fault boundary not reached")
                     {p.name: (p.stat().st_ino, p.read_bytes())
                      for p in retired_dir.iterdir() if p.is_file()} == retired_history,
                     "S11_NATIVE_PUBLIC_START_OWNER_OR_HISTORY_CHANGED")
-            schema3_receipts(public_id, public_pid)
+            public_learning, public_debug_inode = schema3_receipts(public_id, public_pid)
             repeat_wal = JOURNAL.read_bytes()
             repeated_public = command(str(SERVICE), "start", "--configd-receipt", timeout=120)
             require(repeated_public.returncode == 0 and repeated_public.stdout.splitlines()[-2:] == [
@@ -1569,7 +1579,45 @@ raise RuntimeError("force fault boundary not reached")
                     "S11_NATIVE_PUBLIC_START_NOOP_CHANGED_OWNER")
             print("S11_NATIVE_PUBLIC_BOUND_START=PASS", flush=True)
             print("S11_NATIVE_PUBLIC_BOUND_START_RUNNING_NOOP=PASS", flush=True)
-            return {"status": "PASS_S11_PUBLIC_BOUND_START", "source_sha": head,
+            restarted = subprocess.run([str(SERVICE), "restart", "--configd-receipt"],
+                                       env=start_env, capture_output=True,
+                                       text=True, timeout=420, check=False)
+            restart_wal = json.loads(JOURNAL.read_bytes())
+            restart_id = restart_wal["detail"]["id"]
+            restart_lines = restarted.stdout.splitlines()
+            require(restarted.returncode == 0 and
+                    restart_lines.count("native-common-stopped=" + public_id) == 1 and
+                    restart_lines[-3:] == [
+                        "native-common-boot=" + restart_id,
+                        "zapret-api-lifecycle-before-v1:restart:RUNNING",
+                        "zapret-api-lifecycle-v1:restart:running"] and
+                    restart_id not in (candidate_id, public_id) and
+                    restart_wal["phase"] == "committed" and
+                    restart_wal["previous"] == public_wal["detail"] and
+                    restart_wal["previous_manifest"] == public_wal["manifest"] and
+                    restart_wal["detail"]["candidate"] == public_wal["detail"]["candidate"] and
+                    CONFIG.read_bytes() == saved_image and config_identity(CONFIG.lstat()) == saved_meta and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S12_NATIVE_PUBLIC_RESTART_REFUSED:rc=" + str(restarted.returncode) + ":" +
+                    (restarted.stdout + restarted.stderr)[-900:])
+            restart_pid = check_process(True)
+            require(restart_pid not in (None, public_pid), "S12_NATIVE_RESTART_PID_NOT_REPLACED")
+            schema3_receipts(restart_id, restart_pid)
+            public_retired = EPOCHS / public_id / "learning-retirement"
+            retirement_intent = public_retired / "intent.json"
+            retirement_ready = json.loads((public_retired / "ready.json").read_text())
+            require(retirement_ready.get("generation") == public_id and
+                    retirement_ready.get("intent_sha256") == hashlib.sha256(
+                        retirement_intent.read_bytes()).hexdigest() and
+                    (public_retired / "old-debug.log").stat().st_ino == public_debug_inode and
+                    all(not Path(row["auto_inbox"]).exists() and
+                        (public_retired / ("old-" + Path(row["auto_inbox"]).name)).is_file()
+                        for row in public_learning) and
+                    {p.name: (p.stat().st_ino, p.read_bytes())
+                     for p in retired_dir.iterdir() if p.is_file()} == retired_history,
+                    "S12_NATIVE_RESTART_ORIGINAL_RETIREMENT_CHANGED")
+            print("S12_NATIVE_PUBLIC_BOUND_RESTART=PASS", flush=True)
+            return {"status": "PASS_S12_PUBLIC_BOUND_RESTART", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
                     "verified_original_queue_config_lock": True,
@@ -1585,7 +1633,8 @@ raise RuntimeError("force fault boundary not reached")
                     "physical_start_tested": True, "early_exit_rollback_tested": True,
                     "restored_start_retry_tested": True,
                     "public_start_tested": True, "public_generation": public_id,
-                    "public_pid": public_pid}
+                    "public_pid": public_pid, "restart_generation": restart_id,
+                    "restart_pid": restart_pid, "stopped_restart_refused": True}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,

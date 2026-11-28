@@ -2818,6 +2818,27 @@ shared_apply_saved_start_public_service()
     [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf 'native-common-boot=%s\n' "$_s11_public_new"
 }
+# S12: full operator Restart for the qualified bound Strategies Auto owner.
+# The original FD9 dispatcher already owns the lock. Only the accepted
+# physical Stop and public saved Start may mutate runtime on this route.
+shared_apply_restart_bound_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _s12_restart_old=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    case "$_s12_restart_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s12_restart_old}" -eq 32 ] || return 69
+    [ "$1" = "committed $_s12_restart_old strategies" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _s12_restart_pre=$(preflight_shared_apply_journal common-bound-start \
+        "$_s12_restart_old" strategies) || return 69
+    [ "$_s12_restart_pre" = bound-start=running ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    shared_apply_stop_service "$1" operator-stop || return $?
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_saved_start_public_service "$_s12_restart_old"
+}
 # One FD9 operation now stages a submitted native request AND builds its
 # entire detached shared runtime. No kernel, Config save, or engine changes.
 shared_apply_build_service()
@@ -5002,6 +5023,14 @@ EOF_FIRST
                     _shared_owner=$(shared_apply_inspect_service) || return 69
                     case "$_shared_owner" in
                         committed\ *)
+                            if [ "${1:-}" = restart ] &&
+                               ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+                                # Bound owners must not fall through to old
+                                # Boot or the legacy runtime on any failure.
+                                shared_apply_restart_bound_service "$_shared_owner"
+                                service_api_complete "$?"
+                                return $?
+                            fi
                             if [ "${1:-}" = stop ]; then
                                 shared_apply_stop_service "$_shared_owner" operator-stop || return $?
                             else

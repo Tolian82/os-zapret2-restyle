@@ -164,6 +164,67 @@ shared_apply_status_observe_service() {{
                 require(calls.count("execute") <= 1, "PUBLIC_BOUND_START_RETRIED")
     print('S11C_PUBLIC_BOUND_START_ROUTE=PASS')
 
+    restart = extract(source, 'shared_apply_restart_bound_service()\n{',
+                      '\n# One FD9 operation now stages')
+    require('shared_apply_restart_bound_service "$_shared_owner"\n'
+            '                                service_api_complete "$?"\n'
+            '                                return $?' in source,
+            'BOUND_RESTART_NOT_WIRED_TO_ORIGINAL_DISPATCH')
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "restart.log"
+        for fault, expected_rc, expected_calls in [
+                ("ok", 0, ["stop", "start"]),
+                ("stopped", 69, []),
+                ("pre", 69, []),
+                ("foreign", 69, []),
+                ("status", 69, []),
+                ("stop", 70, ["stop"]),
+                ("after", 70, ["stop"]),
+                ("owner-after", 70, ["stop"]),
+                ("start", 70, ["stop", "start"])]:
+            log.write_text("")
+            harness = f"""
+OLD={old}; NEW={new}; FAULT={fault}; LOG='{log}'
+PHASE=running
+shared_apply_inspect_service() {{
+    if [ "$FAULT" = foreign ] || {{
+        [ "$FAULT" = owner-after ] && [ "$PHASE" = stopped ]; }}; then
+        echo "committed $NEW strategies"
+    else echo "committed $OLD strategies"; fi
+}}
+preflight_shared_apply_journal() {{
+    [ "$1:$2:$3" = "common-bound-start:$OLD:strategies" ] || return 69
+    [ "$FAULT" != pre ] || return 69
+    if [ "$FAULT" = stopped ]; then echo bound-start=stopped
+    else echo bound-start=running; fi
+}}
+shared_apply_status_observe_service() {{
+    [ "$FAULT" != status ] || return 69
+    if [ "$PHASE" = stopped ]; then
+        [ "$FAULT" != after ] || return 69
+        echo stopped
+    else echo ready; fi
+}}
+shared_apply_stop_service() {{
+    [ "$1" = "committed $OLD strategies" ] && [ "$2" = operator-stop ] || return 69
+    echo stop >> "$LOG"
+    [ "$FAULT" != stop ] || return 70
+    PHASE=stopped
+}}
+shared_apply_saved_start_public_service() {{
+    [ "$1" = "$OLD" ] && [ "$PHASE" = stopped ] || return 69
+    echo start >> "$LOG"
+    [ "$FAULT" != start ] || return 70
+    echo "native-common-boot=$NEW"
+}}
+"""
+            rc, stdout, stderr = run_shell(restart + "\n" + harness +
+                                           '\nshared_apply_restart_bound_service "committed $OLD strategies"\n')
+            require(rc == expected_rc and log.read_text().splitlines() == expected_calls and
+                    stdout == ("native-common-boot=" + new + "\n" if fault == "ok" else ""),
+                    "BOUND_RESTART_ROUTE_" + fault + repr((rc, stdout, stderr)))
+    print('S12_BOUND_RESTART_ROUTE=PASS')
+
 
 if __name__ == '__main__':
     try:
