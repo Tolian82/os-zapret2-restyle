@@ -555,6 +555,8 @@ def native_committed_owner_witness(root: Path = DEFAULT_ROOT) -> dict:
     attests saved Config, sealed release, process census and managed IPFW.
     """
     record = SharedApplyOperation(root).read()
+    if record is not None and "stop_force" in record:
+        raise SharedOperationError("original Stop force intent requires recovery")
     if record is None or record["phase"] not in TERMINAL:
         raise SharedOperationError("no terminal common Apply owner")
     owner = committed_owner(record)
@@ -629,6 +631,8 @@ class SharedApplyOperation:
                     for name in FOUND_NAMES)):
             raise SharedOperationError("unqualified original found candidate")
         before = self.read()
+        if before is not None and "stop_force" in before:
+            raise SharedOperationError("original Stop force intent blocks Found")
         if restored_first_learning(before) or restored_first_retry(before):
             raise SharedOperationError("restored first learning Found successor not qualified")
         if before is not None and before["phase"] not in TERMINAL:
@@ -928,6 +932,8 @@ class SharedApplyOperation:
             raise SharedOperationError("unrecognized common Apply phase")
         _validate_detail(detail)
         before = self.read()
+        if before is not None and "stop_force" in before:
+            raise SharedOperationError("original Stop force intent blocks Apply advance")
         if phase == "prepared":
             if restored_first_learning(before) or restored_first_retry(before):
                 raise SharedOperationError("restored first learning successor not qualified")
@@ -2337,6 +2343,8 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
         store = SharedApplyOperation(owner=0)
         record = store.read()
         restored = restored_linked_start_owner(record)
+        if record is not None and "stop_force" in record:
+            raise SharedOperationError("original Stop force intent blocks Start")
         if (record is None or (record["phase"] != "committed" and not restored) or
                 "found" in record or "failure" in record):
             raise SharedOperationError("committed ordinary owner required")
@@ -3008,6 +3016,9 @@ def native_lifecycle_gate(action: str | None = None, *,
     if action is not None and action not in exceptions:
         raise SharedOperationError("invalid native lifecycle gate action")
     record = SharedApplyOperation(root).read()
+    if record is not None and "stop_force" in record:
+        return {"state": "blocked", "reason": "original-stop-force-incomplete",
+                "phase": record["phase"], "safe_to_mutate": False}
     if action == "common-existing-unbound-auto":
         # Preserve the existing pre-S10 ordinary Auto path only for an
         # actual committed unbound owner. This is NOT a bound-root fallback,

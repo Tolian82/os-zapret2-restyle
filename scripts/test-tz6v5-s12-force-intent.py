@@ -8,7 +8,9 @@ import unittest
 
 BACKEND = Path(__file__).resolve().parents[1] / "src/opnsense/scripts/OPNsense/Zapret/backend"
 sys.path.insert(0, str(BACKEND))
-from shared_apply_operation import SharedApplyOperation, SharedOperationError, _validate_record
+from shared_apply_operation import (SharedApplyOperation, SharedOperationError,
+                                   _validate_record, native_lifecycle_gate,
+                                   native_committed_owner_witness)
 
 
 def original():
@@ -69,6 +71,25 @@ class ForceIntentTests(unittest.TestCase):
             fn(changed)
             with self.assertRaises(SharedOperationError):
                 _validate_record(changed)
+
+    def test_incomplete_force_intent_blocks_new_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SharedApplyOperation(Path(directory) / "journal")
+            initial = {**original(), "stop_force": intent()}
+            store._persist_record(initial)
+            for action in (None, "common-apply", "strategy-lab-native",
+                           "common-existing-unbound-auto", "common-recover-saved"):
+                with self.subTest(action=action):
+                    result = native_lifecycle_gate(action, root=store.root)
+                    self.assertEqual(result["reason"], "original-stop-force-incomplete")
+                    self.assertFalse(result["safe_to_mutate"])
+            with self.assertRaisesRegex(SharedOperationError, "requires recovery"):
+                native_committed_owner_witness(store.root)
+            replacement = dict(initial["detail"])
+            replacement.update(id="d" * 32, base="c" * 64, candidate="e" * 64)
+            with self.assertRaisesRegex(SharedOperationError, "blocks Apply advance"):
+                store.advance("prepared", replacement)
+            self.assertEqual(store.read(), initial)
 
     def test_no_off_platform_private_writer(self):
         if sys.platform.startswith("freebsd"):
