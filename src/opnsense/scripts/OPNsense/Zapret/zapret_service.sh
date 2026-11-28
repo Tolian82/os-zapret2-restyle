@@ -1,5 +1,51 @@
 #!/bin/sh
 
+# S11-C: public option grammar BEFORE backend imports, FD9, Config, PID or IPFW.
+# This validates syntax only. No second lifecycle owner or physical path.
+# --force is deliberately refused until S12's guarded Stop/force proof.
+zapret_cli_usage()
+{
+    case "${1:-}" in
+        start|stop|restart)
+            printf 'Usage: zapret_service.sh %s [--help]\n' "$1"
+            ;;
+        reload)
+            printf 'Usage: zapret_service.sh reload --check [--json]\n'
+            printf '       reload without --check is not yet supported\n'
+            ;;
+        status)
+            printf 'Usage: zapret_service.sh status [--json]\n'
+            ;;
+        *)
+            printf '%s\n' 'Usage: zapret_service.sh start|stop|restart|reload|status [OPTIONS]'
+            printf '%s\n' '       Use COMMAND --help for supported options.'
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    --help)
+        [ "$#" -eq 1 ] || { echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64; }
+        zapret_cli_usage
+        exit 0
+        ;;
+    start|stop|restart|reload|status)
+        if [ "${2:-}" = --help ]; then
+            [ "$#" -eq 2 ] || { echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64; }
+            zapret_cli_usage "$1"
+            exit 0
+        fi
+        case "$1" in
+            start|stop|restart)
+                case "$#:${2:-}" in
+                    1:|2:--configd-receipt) ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+        esac
+        ;;
+esac
+
 SCRIPT_DIR="${SCRIPT_DIR:-/usr/local/opnsense/scripts/OPNsense/Zapret}"
 BACKEND_DIR="${BACKEND_DIR:-${SCRIPT_DIR}/backend}"
 PYTHON_RUNTIME="${PYTHON_RUNTIME:-${SCRIPT_DIR}/python_runtime.sh}"
