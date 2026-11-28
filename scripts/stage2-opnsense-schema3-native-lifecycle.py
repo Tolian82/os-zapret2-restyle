@@ -780,6 +780,30 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                     "previous": old["detail"], "previous_manifest": old["manifest"]}
         pin = prepared.get("manifest", {})
         if bound_reply.returncode != 0:
+            # Disposable CI ONLY. The first original FD9 shell has joined
+            # and released every lock. Re-run only read-only PHP snapshots
+            # under a NEW isolated FD9 acquisition to distinguish a masked
+            # PHP refusal from a stalled/unavailable original interpreter.
+            # Never print model, plan, Config or domain list content.
+            php_probes = []
+            for action, probe_id in (("saved", ident), ("preflight", candidate_id)):
+                probe = command("/bin/sh", "-c",
+                    'exec 9</var/run/zapret2-lifecycle.lock; '
+                    '/usr/bin/lockf -s -t 2 9 || exit 75; '
+                    'exec /usr/local/bin/php "$@"',
+                    "s11-original-php-readonly", str(SERVICE.parent /
+                    "shared_apply_config.php"), action, probe_id,
+                    "strategies", timeout=20)
+                stderr_line = probe.stderr.strip()
+                if len(stderr_line) > 160 or not re.fullmatch(
+                        r"[A-Za-z0-9_ .:;=-]*", stderr_line):
+                    stderr_line = "REDACTED"
+                php_probes.append({"action": action,
+                    "rc": probe.returncode,
+                    "stdout_lines": len(probe.stdout.splitlines()),
+                    "stderr": stderr_line})
+            print("S11_NATIVE_POST_FAILURE_READONLY_PHP=" +
+                  json.dumps(php_probes, sort_keys=True), flush=True)
             diagnostic = json.loads(JOURNAL.read_bytes()) if JOURNAL.is_file() else {}
             print("S11_NATIVE_BIND_FAILURE_SCOPE=" + json.dumps({
                 "rc": bound_reply.returncode,

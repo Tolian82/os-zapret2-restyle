@@ -74,6 +74,10 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
                 len(result.stdout) > _SIZE or not result.stdout):
             raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_REFUSED")
         return result.stdout
+    except SavedWanPreimageRefused:
+        # Our own fixed refusal is a ValueError subclass. Preserve a native
+        # child rc/output failure distinct from an unavailable child process.
+        raise
     except (OSError, subprocess.SubprocessError, ValueError):
         raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_UNAVAILABLE") from None
 

@@ -5,6 +5,8 @@ on:
     paths:
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-tz6v5-s11-native-probe-result.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_saved_wan_preimage.py
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
@@ -22,6 +24,8 @@ on:
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-tz6v5-s11-native-probe-result.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_saved_wan_preimage.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
   workflow_dispatch:
@@ -51,6 +55,7 @@ jobs:
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
           python3.13 scripts/test-auto-detect-post-drop.py
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
+          python3.13 scripts/test-tz6v5-s11-native-probe-result.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
           sh scripts/test-auto-detect-fd9-launch.sh
