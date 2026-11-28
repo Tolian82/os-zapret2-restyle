@@ -53,6 +53,11 @@ jobs:
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
+          python3.13 scripts/test-tz6v5-s12-graceful-stop.py
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           sh scripts/test-shared-apply-stop.sh
           sh scripts/test-voice-common-engine-census.sh
           python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
@@ -105,6 +110,7 @@ jobs:
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
             if [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical

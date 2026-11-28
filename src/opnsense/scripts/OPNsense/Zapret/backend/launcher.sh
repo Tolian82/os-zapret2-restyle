@@ -55,35 +55,8 @@ launcher_prepare_argv()
 
 launcher_stop()
 {
-    _launcher_stop_pidfile="$1"
-    _launcher_stop_timeout="${2:-5}"
-
-    _launcher_stop_pid=$(launcher_pidfile_read "${_launcher_stop_pidfile}") || {
-        rm -f "${_launcher_stop_pidfile}"
-        return 0
-    }
-
-    if ! common_process_matches "${_launcher_stop_pid}" "${DVTWS_BIN:-}"; then
-        rm -f "${_launcher_stop_pidfile}"
-        return 0
-    fi
-
-    kill "${_launcher_stop_pid}" 2>/dev/null || true
-
-    _launcher_stop_wait=0
-    while common_process_matches "${_launcher_stop_pid}" "${DVTWS_BIN:-}" &&
-          [ "${_launcher_stop_wait}" -lt "${_launcher_stop_timeout}" ]; do
-        sleep 1
-        _launcher_stop_wait=$((_launcher_stop_wait + 1))
-    done
-
-    if common_process_matches "${_launcher_stop_pid}" "${DVTWS_BIN:-}"; then
-        kill -KILL "${_launcher_stop_pid}" 2>/dev/null || true
-    fi
-
-    rm -f "${_launcher_stop_pidfile}"
+    common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}"
 }
-
 launcher_start_once()
 {
     _launcher_once_bin="$1"
@@ -137,7 +110,11 @@ launcher_start_once()
         return 1
     }
 
-    launcher_stop "${_launcher_once_pidfile}" 1
+    launcher_stop "${_launcher_once_pidfile}" 1 || {
+        rm -f "${_launcher_once_argv}"
+        common_error "previous engine graceful Stop unconfirmed"
+        return 1
+    }
 
     set -- "${_launcher_once_bin}"
     while IFS= read -r _launcher_once_argument ||

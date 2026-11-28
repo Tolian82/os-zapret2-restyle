@@ -26,28 +26,11 @@ supervisor_is_running()
 
 supervisor_stop_one()
 {
-    _supervisor_stop_file="$1"
-    _supervisor_stop_pid=$(supervisor_pidfile_read "${_supervisor_stop_file}") || {
-        rm -f "${_supervisor_stop_file}"
-        return 0
-    }
-
-    if ! common_process_matches "${_supervisor_stop_pid}" "${SUPERVISOR_LOOP:-}"; then
-        rm -f "${_supervisor_stop_file}"
-        return 0
-    fi
-
-    kill "${_supervisor_stop_pid}" 2>/dev/null || true
-    sleep 1
-    if common_process_matches "${_supervisor_stop_pid}" "${SUPERVISOR_LOOP:-}"; then
-        kill -KILL "${_supervisor_stop_pid}" 2>/dev/null || true
-    fi
-    rm -f "${_supervisor_stop_file}"
+    common_graceful_stop_pidfile "$1" "${SUPERVISOR_LOOP:-}" 5
 }
-
 supervisor_stop()
 {
-    supervisor_stop_one "$1"
+    supervisor_stop_one "$1" || return 1
     supervisor_stop_one "$2"
 }
 
@@ -87,7 +70,7 @@ supervisor_start()
 
     supervisor_stop \
         "${_supervisor_daemon_pidfile}" \
-        "${_supervisor_monitor_pidfile}"
+        "${_supervisor_monitor_pidfile}" || return 1
 
     mkdir -p "$(dirname "${_supervisor_log}")" || return 1
 

@@ -57,6 +57,47 @@ common_process_matches()
     return 1
 }
 
+# Graceful-only primitive shared by the original launcher and supervisor.
+# A timeout is failure, not authority for KILL or discarding a live PID.
+common_graceful_stop_pidfile()
+(
+    [ "$#" -eq 3 ] || return 1
+    _gs_file="$1"; _gs_expected="$2"; _gs_limit="$3"
+    _gs_ps="${COMMON_PS_BIN:-/bin/ps}"
+    case "$_gs_limit" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_gs_limit" -le 30 ] 2>/dev/null || return 1
+    [ ! -L "$_gs_file" ] || return 1
+    [ -e "$_gs_file" ] || return 0
+    [ -f "$_gs_file" ] || return 1
+    _gs_pid=$(common_pidfile_read "$_gs_file") || return 1
+    if kill -0 "$_gs_pid" 2>/dev/null; then
+        common_process_matches "$_gs_pid" "$_gs_expected" || return 1
+        _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || return 1
+        [ -n "$_gs_before" ] || return 1
+        [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || return 1
+        common_process_matches "$_gs_pid" "$_gs_expected" || return 1
+        [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || return 1
+        if ! kill -TERM "$_gs_pid" 2>/dev/null; then
+            kill -0 "$_gs_pid" 2>/dev/null && return 1
+        fi
+        _gs_wait=0
+        while kill -0 "$_gs_pid" 2>/dev/null; do
+            if [ "$_gs_wait" -ge "$_gs_limit" ]; then
+                common_error "graceful Stop timed out; process evidence retained"
+                return 1
+            fi
+            sleep 1
+            _gs_wait=$((_gs_wait + 1))
+        done
+    fi
+    # daemon(8) may remove its own file. Never erase replacement evidence.
+    [ ! -L "$_gs_file" ] || return 1
+    [ -e "$_gs_file" ] || return 0
+    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || return 1
+    kill -0 "$_gs_pid" 2>/dev/null && return 1
+    rm -f "$_gs_file"
+)
+
 common_require_file()
 {
     _common_path="$1"
