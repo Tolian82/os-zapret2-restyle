@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
+      - scripts/test-tz6v5-s11-linked-zero-reown.py
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
@@ -18,6 +19,9 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - .github/workflows/tz6v4-schema3-native-lifecycle.yml
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
+      - scripts/test-tz6v5-s11-linked-zero-reown.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
   workflow_dispatch:
@@ -46,6 +50,7 @@ jobs:
           python3.13 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
           python3.13 scripts/test-auto-detect-post-drop.py
+          python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
           sh scripts/test-auto-detect-fd9-launch.sh
@@ -94,6 +99,7 @@ jobs:
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
             if [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             else

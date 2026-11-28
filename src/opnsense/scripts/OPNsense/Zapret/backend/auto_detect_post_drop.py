@@ -888,6 +888,121 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode)
 
     with queue.inherited_exclusive(queue_fd):
+        def reown_drained_zero_cut():
+            """Finish a killed upstream --user=nobody credential drop safely.
+
+            Normal successful launch reowns in native_restore_before_ipfw.
+            The original five-second stability failure skips that call.
+            Only the exact fsynced pretraffic seed can identify the former
+            owner of these *empty* inodes, and a global all-PID fstat must
+            prove each inode drained before the first fchown.
+            """
+            from auto_detect_fd import _command, _all_rows
+            from contextlib import ExitStack
+            import json
+            scope()
+            _verify_retired_history(record, queue, receipts, retired)
+            _directory(EPOCH_ROOT, 0)
+            _directory(folder, 0)
+            if set(os.listdir(folder)) != {"pretraffic.json"}:
+                raise PostDropRefused("linked_zero_reown_seed_only_required")
+            paths = tuple(ROOT / n for n in ("inbox.txt", "debug.log", *names))
+            raw = _read(seed, 0)
+            try:
+                rows = json.loads(raw)["files"]
+                expected = tuple(path.name for path in paths)
+                if (type(rows) is not list or len(rows) != len(expected) or
+                        any(type(row) is not dict or
+                            set(row) != {"name", "device", "inode", "nlink"} or
+                            row["name"] != name or
+                            any(type(row[key]) is not int or row[key] <= 0
+                                for key in ("device", "inode", "nlink")) or
+                            row["nlink"] != 1
+                            for row, name in zip(rows, expected))):
+                    raise ValueError("untrusted_zero_seed_files")
+                identities = tuple((row["device"], row["inode"], row["nlink"])
+                                   for row in rows)
+                witness = OriginalProducer(ROOT, 0, 0, engine.pw_uid,
+                                           engine.pw_gid, identities, names)
+                # Reconstruct the original physical witness from immutable
+                # seed+source, never from a guessed PID or current filename.
+                match_zero_cut(record, sources, witness, raw,
+                    _zero_cut_provenance(work, sources, witness), linked_start=True)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise PostDropRefused("linked_zero_reown_untrusted_seed") from exc
+
+            with ExitStack() as stack:
+                fds = []
+                before = []
+                flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                for path, identity in zip(paths, identities):
+                    fd = os.open(path, flags)
+                    stack.callback(os.close, fd)
+                    named, opened = path.lstat(), os.fstat(fd)
+                    if (not stat.S_ISREG(named.st_mode) or
+                            not stat.S_ISREG(opened.st_mode) or
+                            (named.st_dev, named.st_ino, named.st_nlink) != identity or
+                            (opened.st_dev, opened.st_ino, opened.st_nlink) != identity or
+                            named.st_uid not in (0, engine.pw_uid) or
+                            opened.st_uid != named.st_uid or
+                            named.st_gid != engine.pw_gid or
+                            opened.st_gid != engine.pw_gid or
+                            stat.S_IMODE(named.st_mode) != FILE_MODE or
+                            stat.S_IMODE(opened.st_mode) != FILE_MODE or
+                            opened.st_size != 0 or named.st_size != 0 or
+                            os.pread(fd, 1, 0) != b""):
+                        raise PostDropRefused("linked_zero_reown_inode_not_empty")
+                    fds.append(fd)
+                    before.append(file_pin(opened))
+                # Before mutation: all paths and open FDs stable, no other
+                # process holds even a read-only reference or mmap. Do NOT
+                # relax the public root-owned FD attester for this exception.
+                for path, fd, initial in zip(paths, fds, before):
+                    owner()
+                    evidence = _command(
+                        ["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
+                        subprocess.run)
+                    state = _all_rows(evidence, initial[0], initial[1],
+                                      inspector_pid=os.getpid(), inspector_fd=fd)
+                    if state is not FDState.DRAINED:
+                        raise PostDropRefused("linked_zero_reown_fd_not_drained")
+                if (not all(file_pin(os.fstat(fd)) == initial and
+                            file_pin(path.lstat()) == initial and
+                            os.pread(fd, 1, 0) == b""
+                            for path, fd, initial in zip(paths, fds, before)) or
+                        _read(seed, 0) != raw):
+                    raise PostDropRefused("linked_zero_reown_snapshot_changed")
+                scope()
+                _verify_retired_history(record, queue, receipts, retired)
+                # Nothing is renamed, removed, or created. Reown precisely
+                # these already-pinned inodes in the existing original path.
+                for path, fd, initial in zip(paths, fds, before):
+                    owner()
+                    if (file_pin(os.fstat(fd)) != initial or
+                            file_pin(path.lstat()) != initial):
+                        raise PostDropRefused("linked_zero_reown_inode_changed")
+                    if initial[6] == engine.pw_uid:
+                        os.fchown(fd, 0, engine.pw_gid)
+                        os.fsync(fd)
+                    result = os.fstat(fd)
+                    if ((result.st_dev, result.st_ino, result.st_nlink) !=
+                            (initial[0], initial[1], initial[2]) or
+                            result.st_size != 0 or result.st_uid != 0 or
+                            result.st_gid != engine.pw_gid or
+                            stat.S_IMODE(result.st_mode) != FILE_MODE or
+                            (path.lstat().st_dev, path.lstat().st_ino) !=
+                            (initial[0], initial[1])):
+                        raise PostDropRefused("linked_zero_reown_postimage_changed")
+                owner()
+                if _read(seed, 0) != raw:
+                    raise PostDropRefused("linked_zero_reown_seed_changed")
+
+        # A normal post-drop or already-owned zero cut needs no fchown.
+        # A killed child may have legitimately chowned debug and N to its
+        # configured nobody UID. The helper additionally handles a partial
+        # prior reown without trusting intermediate unjournalled state.
+        reown_drained_zero_cut()
+
         def observe():
             scope()
             _verify_retired_history(record, queue, receipts, retired)
