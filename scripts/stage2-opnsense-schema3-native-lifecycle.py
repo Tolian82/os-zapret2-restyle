@@ -1351,8 +1351,43 @@ try {
             status = command(str(SERVICE), "status", timeout=45)
             require(status.returncode == 2 and "incomplete runtime state" in status.stdout,
                     "S12_NATIVE_EXITED_PARTIAL_STATUS_NOT_INCOMPLETE")
-            # Explicit Stop now completes only the old scoped IPFW and
-            # retirement. No replacement Start, signal or Config rebuild.
+            # Native fault fixture only: crash the original cleanup
+            # coordinator immediately AFTER its first real scoped deletion.
+            # No production fault flag, no alternative IPFW mutation path.
+            fault = r'''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from shared_apply_operation import native_bound_stop_cleanup
+from voice_ipfw_adapter import FreeBSDIPFWAdapter
+native_bound_stop_cleanup(sys.argv[2], "begin")
+original = FreeBSDIPFWAdapter.delete_rule
+def interrupt(self, number):
+    original(self, number)
+    os._exit(86)
+FreeBSDIPFWAdapter.delete_rule = interrupt
+native_bound_stop_cleanup(sys.argv[2], "resume")
+raise RuntimeError("native Stop cleanup fault was not reached")
+'''
+            interrupted = command(
+                "/bin/sh", "-c",
+                'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+                "s12-cleanup-crash", str(SERVICE.with_name("python_runtime.sh")),
+                "-c", fault, str(SERVICE.parent / "backend"), candidate_id, timeout=90)
+            pending = json.loads(JOURNAL.read_bytes())
+            before_rules = g04_runtime.owned_rules()
+            require(interrupted.returncode == 86 and "stop_cleanup" in pending and
+                    pending["stop_cleanup"]["operation_id"] == candidate_id and
+                    len(before_rules) == len(active_rules) - 1 and before_rules and
+                    not PID.exists() and CONFIG.read_bytes() == drift_image and
+                    foreign_rules() == foreign_before,
+                    "S12_NATIVE_CLEANUP_FAULT_NOT_OBSERVED:rc=" +
+                    str(interrupted.returncode) + ":" + interrupted.stderr[-500:])
+            pending_status = command(str(SERVICE), "status", timeout=45)
+            require(pending_status.returncode == 2 and
+                    "incomplete runtime state" in pending_status.stdout,
+                    "S12_NATIVE_PENDING_CLEANUP_STATUS_NOT_INCOMPLETE")
+            # The exact fsynced intent, not merely missing rules, admits
+            # explicit Stop to complete the original kernel/retirement work.
             stopped = command(str(SERVICE), "stop", "--configd-receipt", timeout=180)
             require(stopped.returncode == 0 and stopped.stdout.splitlines()[-2:] == [
                         "zapret-api-lifecycle-before-v1:stop:UNKNOWN",
@@ -1365,10 +1400,10 @@ try {
                     "S12_NATIVE_EDITED_CONFIG_GUARDED_STOP_REFUSED:rc=" +
                     str(stopped.returncode) + ":" + stopped.stderr[-400:])
             require(stopped.stdout.splitlines().count(
-                        "native-common-stop-finalization=qualified") == 1,
-                    "S12_NATIVE_ORIGINAL_EXITED_STOP_NOT_FINALIZED")
+                        "native-common-stop-cleanup-resumed=qualified") == 1,
+                    "S12_NATIVE_ORIGINAL_CLEANUP_NOT_RESUMED")
             stopped_receipts(candidate_id, new_learning, new_debug_inode)
-            print("S12_NATIVE_ORIGINAL_EXITED_STOP_FINALIZATION=PASS", flush=True)
+            print("S12_NATIVE_ORIGINAL_STOP_CLEANUP_REPLAY=PASS", flush=True)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
@@ -1376,7 +1411,7 @@ try {
                     "verified_original_queue_config_lock": True,
                     "verified_unchanged_config_before_test_edit": True,
                     "tested_editable_config_drift_stop": True,
-                    "tested_original_exited_stop_finalization": True,
+                    "tested_original_stop_cleanup_replay": True,
                     "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,

@@ -3,6 +3,8 @@ name: TZ6v4 schema3 real disposable OPNsense native lifecycle canary
 on:
   pull_request:
     paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
+      - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
@@ -27,6 +29,8 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
+      - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
@@ -68,6 +72,7 @@ jobs:
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
           python3.13 scripts/test-auto-detect-post-drop.py
           python3.13 scripts/test-auto-detect-owner.py
+          python3.13 scripts/test-voice-firewall-transaction.py
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py

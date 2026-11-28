@@ -211,6 +211,56 @@ def verify_prior_state(adapter, previous: dict, desired: dict) -> None:
             raise VoiceFirewallError(f"stale or foreign IPFW stage table: {table}")
 
 
+def plan_original_stop_cleanup(adapter, previous: dict) -> tuple[dict, tuple]:
+    """Read-only replay shape AFTER a durable, exact original Stop intent.
+
+    The existing install removes rules in ascending order, then the existing
+    commit removes obsolete tables in SERVICES order. Only those prefixes
+    may be absent. No rule number or table is inferred from the live kernel.
+    The caller MUST independently attest the protected journal and owner.
+    """
+    empty = {"rule_base": previous["rule_base"], "rule_max": previous["rule_max"],
+             "rules": {}, "tables": {}}
+    first, last = checked_transition_range(adapter, previous, empty)
+    if not previous["rules"] or any(
+            name not in (TABLE_PREFIX + s for s in SERVICES)
+            for name in previous["tables"]):
+        raise VoiceFirewallError("invalid original Stop cleanup manifest")
+    current = adapter.list_rules(first, last)
+    original = sorted(previous["rules"])
+    remaining = sorted(current)
+    if (len(remaining) > len(original) or
+            remaining != original[len(original) - len(remaining):] or
+            any(current[n] != previous["rules"][n] for n in remaining)):
+        raise VoiceFirewallError("original Stop cleanup rules are not exact remaining suffix")
+    prior = {**previous, "rules": {n: previous["rules"][n] for n in remaining}}
+    if remaining:
+        # Before the final rule disappears all original tables must exist.
+        verify_prior_state(adapter, prior, empty)
+        return prior, ()
+    steps = plan_postcommit_cleanup(adapter, previous, empty)
+    names = [TABLE_PREFIX + s for s in SERVICES if TABLE_PREFIX + s in previous["tables"]]
+    pending = [name for kind, name, _ in steps if kind == "retired"]
+    if (len(pending) != len(steps) or
+            pending != names[len(names) - len(pending):]):
+        raise VoiceFirewallError("original Stop cleanup tables are not exact remaining suffix")
+    return prior, tuple((kind, name, tuple(values)) for kind, name, values in steps)
+
+
+def resume_original_stop_cleanup(adapter, previous: dict) -> None:
+    """Delegate to the existing install/commit, never a second rule actuator."""
+    prior, _ = plan_original_stop_cleanup(adapter, previous)
+    empty = {"rule_base": previous["rule_base"], "rule_max": previous["rule_max"],
+             "rules": {}, "tables": {}}
+    if prior["rules"]:
+        apply_transaction(adapter, prior, empty)
+    # Revalidate the ordered cleanup shape before existing commit.
+    observed, _ = plan_original_stop_cleanup(adapter, previous)
+    if observed["rules"]:
+        raise VoiceFirewallError("original Stop cleanup rules remain")
+    cleanup_committed(adapter, previous, empty)
+
+
 def apply_transaction(adapter, previous: dict, desired: dict) -> None:
     """Change only verified owned state, then restore it on an install failure.
 

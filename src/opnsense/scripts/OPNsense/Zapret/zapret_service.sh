@@ -1196,10 +1196,16 @@ shared_apply_stop_service()
                 # Child and supervisor already exited. Only the complete
                 # previous scoped kernel image + immutable epoch can
                 # authorize finishing the original Stop, without signals.
-                _shared_stop_resume_proof=$(preflight_shared_apply_journal \
-                    common-bound-auto-stop-finalization "$_shared_stop_id") || return 69
-                [ "$_shared_stop_resume_proof" = native-common-stop-finalization=qualified ] || return 69
-                _shared_stop_resume=2
+                if _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                    common-bound-auto-stop-finalization "$_shared_stop_id" 2>/dev/null); then
+                    [ "$_shared_stop_resume_proof" = native-common-stop-finalization=qualified ] || return 69
+                    _shared_stop_resume=2
+                else
+                    _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                        common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+                    [ "$_shared_stop_resume_proof" = native-common-stop-cleanup=inspect ] || return 69
+                    _shared_stop_resume=3
+                fi
             fi
         else
             return 69
@@ -1227,7 +1233,7 @@ shared_apply_stop_service()
         [ "$_shared_stop_engine" = 0 ] || return 69
     elif [ "$_shared_stop_resume" = 1 ]; then
         [ "$_shared_stop_engine:$_shared_stop_monitor" = 1:0 ] || return 69
-    elif [ "$_shared_stop_resume" = 2 ]; then
+    elif [ "$_shared_stop_resume" = 2 ] || [ "$_shared_stop_resume" = 3 ]; then
         [ "$_shared_stop_engine:$_shared_stop_monitor" = 0:0 ] || return 69
     else
         [ "$_shared_stop_engine" = "$_shared_stop_monitor" ] || return 69
@@ -1254,7 +1260,7 @@ shared_apply_stop_service()
     _apply_engine="$_shared_stop_engine"
     apply_runtime_attest_engine_inventory || return 69
     if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ] &&
-       [ "$_shared_stop_resume" != 2 ]; then
+       [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
         # An already stopped common runtime is idempotent only with an
         # empty, independently verified plugin-owned kernel range.
         firewall_shared_runtime verify "$ACTIVE_DIR" - || return 69
@@ -1264,8 +1270,11 @@ shared_apply_stop_service()
         printf "native-common-stopped=%s\n" "$_shared_stop_id"
         return 0
     fi
-    # Verify the exact installed owner BEFORE stopping its process.
-    firewall_shared_runtime verify - "$ACTIVE_DIR" || return 69
+    # A journaled cleanup retry has its own exact remaining-suffix proof.
+    # All other paths still require the complete original IPFW image.
+    if [ "$_shared_stop_resume" != 3 ]; then
+        firewall_shared_runtime verify - "$ACTIVE_DIR" || return 69
+    fi
     # A live original observer may be stopped ONLY with its existing
     # immutable postlaunch PID/birth epoch already verified. The later
     # post-Stop path checks exact old owner again with NO live dvtws2.
@@ -1302,7 +1311,7 @@ shared_apply_stop_service()
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
     _shared_stop_continuation=
-    if [ "$_shared_stop_resume" != 2 ]; then
+    if [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
     # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
     # and BEFORE normal child TERM. This is read-only; --force stays closed.
@@ -1350,8 +1359,24 @@ shared_apply_stop_service()
     # Common IPFW transaction installs an empty rule set, then commits
     # removal only for objects attested to this precise common release.
     # Failure retains committed ownership; no blind rule/table sweep.
-    firewall_shared_runtime install "$ACTIVE_DIR" - || return 70
-    firewall_shared_runtime commit "$ACTIVE_DIR" - || return 70
+    _shared_stop_cleanup=0
+    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_operator" = 1 ]; then
+        # The same original journal pins the exact exited owner BEFORE
+        # the first deletion. Retry uses the existing install/commit
+        # backend, with only the independently verified remaining suffix.
+        if [ "$_shared_stop_resume" != 3 ]; then
+            _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-cleanup-begin "$_shared_stop_id") || return 70
+            [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=begin ] || return 70
+        fi
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-resume "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=resume ] || return 70
+        _shared_stop_cleanup=1
+    else
+        firewall_shared_runtime install "$ACTIVE_DIR" - || return 70
+        firewall_shared_runtime commit "$ACTIVE_DIR" - || return 70
+    fi
     # COMMIT removed the reversible kernel stage; do not report successful
     # Stop if an old monitor survives, a child respawns, the installed
     # traffic/IPSET release drifts, or IPFW changes at this boundary.
@@ -1371,11 +1396,17 @@ shared_apply_stop_service()
     if [ "$_shared_stop_observer" = 1 ]; then
         shared_apply_retire_stopped_original_service || return 70
     fi
+    if [ "$_shared_stop_cleanup" = 1 ]; then
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-finish "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=finish ] || return 70
+    fi
     # Additive fixed diagnostic only after the entire original Stop verified.
     [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
     case "$_shared_stop_resume" in
         1) printf '%s\n' native-common-stop-resumed=qualified ;;
         2) printf '%s\n' native-common-stop-finalization=qualified ;;
+        3) printf '%s\n' native-common-stop-cleanup-resumed=qualified ;;
     esac
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
 }

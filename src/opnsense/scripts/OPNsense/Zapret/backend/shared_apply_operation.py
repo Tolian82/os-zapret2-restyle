@@ -417,6 +417,18 @@ def _validate_stop_force_intent(value: object, record: dict) -> None:
         raise SharedOperationError("untrusted original Stop force time") from exc
 
 
+def _validate_stop_cleanup(value: object, record: dict) -> None:
+    """Separate ordinary cleanup intent in the SAME existing journal."""
+    if (type(value) is not dict or value.get("stage") != "cleanup" or
+            "stop_force" in record or
+            type(value.get("seal_sha256")) is not str or
+            value["seal_sha256"] != record.get("manifest", {}).get("seal_sha256")):
+        raise SharedOperationError("untrusted original Stop cleanup intent")
+    projected = {key: val for key, val in value.items() if key != "seal_sha256"}
+    projected["stage"] = STOP_FORCE_INTENT_STAGE
+    _validate_stop_force_intent(projected, record)
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -432,7 +444,7 @@ def _validate_record(record: object) -> dict:
     )
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
-                     "first_pretraffic_sha256", "first_retry_archive", "stop_force"}) not in allowed or
+                     "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review") or
                                       "found" in record)) or
@@ -491,6 +503,8 @@ def _validate_record(record: object) -> dict:
     _validate_first_running_pin(record)
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
+    if "stop_cleanup" in record:
+        _validate_stop_cleanup(record["stop_cleanup"], record)
     if "failure" in record:
         failure = record["failure"]
         late = record["phase"] == "committed"
@@ -555,7 +569,7 @@ def native_committed_owner_witness(root: Path = DEFAULT_ROOT) -> dict:
     attests saved Config, sealed release, process census and managed IPFW.
     """
     record = SharedApplyOperation(root).read()
-    if record is not None and "stop_force" in record:
+    if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
         raise SharedOperationError("original Stop force intent requires recovery")
     if record is None or record["phase"] not in TERMINAL:
         raise SharedOperationError("no terminal common Apply owner")
@@ -631,7 +645,7 @@ class SharedApplyOperation:
                     for name in FOUND_NAMES)):
             raise SharedOperationError("unqualified original found candidate")
         before = self.read()
-        if before is not None and "stop_force" in before:
+        if before is not None and {"stop_force", "stop_cleanup"} & before.keys():
             raise SharedOperationError("original Stop force intent blocks Found")
         if restored_first_learning(before) or restored_first_retry(before):
             raise SharedOperationError("restored first learning Found successor not qualified")
@@ -932,7 +946,7 @@ class SharedApplyOperation:
             raise SharedOperationError("unrecognized common Apply phase")
         _validate_detail(detail)
         before = self.read()
-        if before is not None and "stop_force" in before:
+        if before is not None and {"stop_force", "stop_cleanup"} & before.keys():
             raise SharedOperationError("original Stop force intent blocks Apply advance")
         if phase == "prepared":
             if restored_first_learning(before) or restored_first_retry(before):
@@ -2188,7 +2202,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     if (type(record) is not dict or
             (record["phase"] != "committed" and not restored) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
-            "found" in record or "failure" in record or "stop_force" in record):
+            "found" in record or "failure" in record or bool({"stop_force", "stop_cleanup"} & record.keys())):
         raise SharedOperationError("bound GUI gate inert terminal owner required")
     detail, pin = committed_owner(record), committed_manifest(record)
     old_work = WORK / detail["id"]
@@ -2342,7 +2356,7 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
         store = SharedApplyOperation(owner=0)
         record = store.read()
         restored = restored_linked_start_owner(record)
-        if record is not None and "stop_force" in record:
+        if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
             raise SharedOperationError("original Stop force intent blocks Start")
         if (record is None or (record["phase"] != "committed" and not restored) or
                 "found" in record or "failure" in record):
@@ -2478,6 +2492,7 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
 
 def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                                finalization: bool = False,
+                               cleanup: bool = False,
                                allow_force_intent: bool = False) -> object | None:
     """Only the existing FD9 explicit Stop may retire a genuine schema2 owner.
 
@@ -2500,7 +2515,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(continuation) is not bool or type(finalization) is not bool or
-            type(allow_force_intent) is not bool or (continuation and finalization) or
+            type(allow_force_intent) is not bool or type(cleanup) is not bool or
+            (continuation and finalization) or (cleanup and not finalization) or
             (allow_force_intent and not continuation)):
         raise SharedOperationError("original schema2 FD9 Stop required")
     require_lifecycle_lock()
@@ -2514,6 +2530,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         raise SharedOperationError("original schema2 committed Stop owner required")
     if "stop_force" in record and not allow_force_intent:
         raise SharedOperationError("original Stop force intent requires protected recovery")
+    if ("stop_cleanup" in record) != cleanup:
+        raise SharedOperationError("original Stop cleanup requires protected recovery")
     detail, pin = record["detail"], record["manifest"]
     old_work = WORK / operation
 
@@ -2536,12 +2554,21 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             if not manifest["rules"]:
                 raise SharedOperationError("original Stop finalization requires owned rules")
             adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
-            verify_prior_state(adapter, manifest, manifest)
+            if cleanup:
+                from voice_firewall_transaction import plan_original_stop_cleanup
+                kernel = plan_original_stop_cleanup(adapter, manifest)
+            else:
+                verify_prior_state(adapter, manifest, manifest)
+                kernel = None
             proof = attest_learning_stop_finalization(operation)
             if (proof.operation_id != operation or
                     proof.candidate_sha256 != detail["candidate"] or store.read() != record):
                 raise SharedOperationError("original exited Stop owner changed")
-            return physical, "exited-stop", proof
+            if cleanup and any(record["stop_cleanup"][key] != getattr(proof, key)
+                               for key in ("operation_id", "candidate_sha256", "pid",
+                                           "started", "argv_sha256", "epoch_sha256")):
+                raise SharedOperationError("original Stop cleanup owner changed")
+            return physical, ("cleanup", kernel), proof
         if continuation:
             # The original monitor Stop has completed but the old child
             # is still live. Do NOT report a normal RUNNING/STOPPED owner.
@@ -2579,6 +2606,72 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
     return first[2] if continuation or finalization else None
 
 
+def native_bound_stop_cleanup(operation: str, action: str) -> None:
+    """One original FD9 journal and existing firewall install/commit/retire.
+
+    begin: fsync exact exited owner before the first IPFW deletion.
+    inspect: read-only protected retry admission.
+    resume: existing firewall actuator, exact remaining ordered suffix.
+    finish: prove empty IPFW and original retirement before clearing intent.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import resume_original_stop_cleanup, verify_prior_state
+    from shared_apply_seal import WORK
+    from auto_detect_owner import StopFinalizationProof
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            action not in ("begin", "inspect", "resume", "finish")):
+        raise SharedOperationError("original FD9 Stop cleanup required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("detail", {}).get("id") != operation or
+            ("stop_cleanup" in before) != (action != "begin")):
+        raise SharedOperationError("original Stop cleanup checkpoint mismatch")
+    proof = native_bound_auto_stop_gate(operation, finalization=True, cleanup=action != "begin")
+    if type(proof) is not StopFinalizationProof or store.read() != before:
+        raise SharedOperationError("original Stop cleanup owner raced")
+    if action == "begin":
+        value = {key: getattr(proof, key) for key in (
+            "operation_id", "candidate_sha256", "pid", "started", "argv_sha256", "epoch_sha256")}
+        value.update(schema=1, stage="cleanup", seal_sha256=before["manifest"]["seal_sha256"],
+                     observed_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        store._persist_record({**before, "stop_cleanup": value})
+        return
+    if action == "inspect":
+        return
+    manifest = shared_release_manifest(WORK / operation / "release")
+    adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"],
+                                allow_mutations=action == "resume")
+    empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
+             "rules": {}, "tables": {}}
+    require_lifecycle_lock()
+    if store.read() != before:
+        raise SharedOperationError("original Stop cleanup journal changed")
+    if action == "resume":
+        resume_original_stop_cleanup(adapter, manifest)
+        if native_bound_auto_stop_gate(operation, finalization=True, cleanup=True) != proof:
+            raise SharedOperationError("original Stop cleanup owner changed after IPFW")
+        verify_prior_state(adapter, empty, empty)
+        return
+    # Verify the original terminal retirement independently, not the exit
+    # status of a caller-provided worker or an untrusted ready.json alone.
+    import contextlib
+    import io
+    from auto_detect_minute import native_retired_ready
+    verify_prior_state(adapter, empty, empty)
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        rc = native_retired_ready()
+    if rc != 0 or output.getvalue().splitlines() != ["auto-detect-retire=ready"]:
+        raise SharedOperationError("original Stop cleanup retirement incomplete")
+    if (native_bound_auto_stop_gate(operation, finalization=True, cleanup=True) != proof or
+            store.read() != before):
+        raise SharedOperationError("original Stop cleanup terminal owner changed")
+    verify_prior_state(adapter, empty, empty)
+    store._persist_record({key: val for key, val in before.items() if key != "stop_cleanup"})
+
+
 def native_bound_prepare_gate(operation: str) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
@@ -2596,7 +2689,7 @@ def native_bound_prepare_gate(operation: str) -> None:
     if (type(record) is not dict or
             (record.get("phase") != "committed" and not restored) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
-            "found" in record or "failure" in record or "stop_force" in record or
+            "found" in record or "failure" in record or bool({"stop_force", "stop_cleanup"} & record.keys()) or
             operation in (record["detail"]["id"], record.get("previous", {}).get("id"))):
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
@@ -3044,8 +3137,10 @@ def native_lifecycle_gate(action: str | None = None, *,
     if action is not None and action not in exceptions:
         raise SharedOperationError("invalid native lifecycle gate action")
     record = SharedApplyOperation(root).read()
-    if record is not None and "stop_force" in record:
-        return {"state": "blocked", "reason": "original-stop-force-incomplete",
+    if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
+        return {"state": "blocked",
+                "reason": ("original-stop-force-incomplete" if "stop_force" in record
+                           else "original-stop-cleanup-incomplete"),
                 "phase": record["phase"], "safe_to_mutate": False}
     if action == "common-existing-unbound-auto":
         # Preserve the existing pre-S10 ordinary Auto path only for an
@@ -3129,6 +3224,11 @@ def main(argv: list[str]) -> int:
     bound_stop_finalization_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop-finalization"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_cleanup_request = (
+        len(argv) == 4 and argv[1] == "native-gate" and argv[2] in (
+            "common-bound-auto-stop-cleanup-begin", "common-bound-auto-stop-cleanup-inspect",
+            "common-bound-auto-stop-cleanup-resume", "common-bound-auto-stop-cleanup-finish") and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_start_request = (
         len(argv) == 5 and argv[1:3] == ["native-gate", "common-bound-start"] and
         bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("strategies", "voice"))
@@ -3189,7 +3289,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or
-            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request):
+            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3241,6 +3341,10 @@ def main(argv: list[str]) -> int:
         elif bound_stop_finalization_request:
             native_bound_auto_stop_gate(argv[3], finalization=True)
             print("native-common-stop-finalization=qualified")
+        elif bound_cleanup_request:
+            action = argv[2].rsplit("-", 1)[1]
+            native_bound_stop_cleanup(argv[3], action)
+            print("native-common-stop-cleanup=" + action)
         elif bound_start_request:
             print("bound-start=" + native_bound_start_preflight(argv[3], argv[4]))
         elif bound_prepare_request:

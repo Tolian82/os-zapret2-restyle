@@ -207,7 +207,22 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
         case "$1" in
             common-apply) return 69 ;;
             common-bound-auto-stop) [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:1 ] ;;
+            common-bound-auto-stop-cleanup-begin)
+                [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] && [ "$KERNEL_OK" = 1 ] || return 69
+                printf '%s\n' native-common-stop-cleanup=begin ;;
+            common-bound-auto-stop-cleanup-inspect)
+                [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] &&
+                    [ "${PENDING_CLEANUP:-0}" = 1 ] && [ "$KERNEL_OK" = 1 ] || return 69
+                printf '%s\n' native-common-stop-cleanup=inspect ;;
+            common-bound-auto-stop-cleanup-resume)
+                firewall_shared_runtime install "$ACTIVE_DIR" - &&
+                    firewall_shared_runtime commit "$ACTIVE_DIR" - || return 69
+                printf '%s\n' native-common-stop-cleanup=resume ;;
+            common-bound-auto-stop-cleanup-finish)
+                [ "${FINISH_OK:-1}" = 1 ] || return 69
+                printf '%s\n' native-common-stop-cleanup=finish ;;
             common-bound-auto-stop-finalization)
+                [ "${PENDING_CLEANUP:-0}" = 0 ] || return 69
                 [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] &&
                     [ "${FINALIZATION_OK:-0}" = 1 ] && [ "$KERNEL_OK" = 1 ] || return 69
                 FINALIZATION_CALLS=$((${FINALIZATION_CALLS:-0} + 1))
@@ -278,6 +293,24 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
     grep -Fqx native-common-stop-finalization=qualified "$ROOT/receipt" || fail "exited Stop receipt missing"
     grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "exited Stop terminal missing"
     printf 'S12_ORIGINAL_EXITED_STOP_FINALIZATION_ROUTE=PASS\n'
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; PENDING_CLEANUP=1
+    if shared_apply_stop_service "committed $ID voice" > "$ROOT/receipt"; then
+        fail "automatic caller resumed cleanup"
+    fi
+    ! grep -q '^guard:common-bound-auto-stop-cleanup-resume$' "$LOG" || fail "automatic cleanup mutated"
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; PENDING_CLEANUP=1
+    FINISH_OK=0
+    if shared_apply_stop_service "committed $ID voice" operator-stop > "$ROOT/receipt"; then
+        fail "unfinished cleanup reported success"
+    fi
+    [ ! -s "$ROOT/receipt" ] || fail "unfinished cleanup receipt"
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; PENDING_CLEANUP=1; FINISH_OK=1
+    shared_apply_stop_service "committed $ID voice" operator-stop > "$ROOT/receipt" || fail "protected cleanup retry"
+    ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "cleanup retry signalled"
+    ! grep -q '^guard:common-bound-auto-stop-cleanup-begin$' "$LOG" || fail "cleanup retry overwrote intent"
+    grep -Fqx native-common-stop-cleanup-resumed=qualified "$ROOT/receipt" || fail "missing cleanup resume receipt"
+    grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "missing terminal cleanup receipt"
+    printf 'S12_ORIGINAL_STOP_CLEANUP_REPLAY_ROUTE=PASS\n'
 )
 rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 

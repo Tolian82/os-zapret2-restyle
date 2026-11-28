@@ -102,6 +102,30 @@ class ForceIntentTests(unittest.TestCase):
         self.assertEqual(result["condition"], "original-stop-force-incomplete")
         self.assertFalse(result["can_activate"])
 
+    def test_cleanup_checkpoint_blocks_new_owner_and_terminal_projection(self):
+        from voice_live_inspect import examine_shared
+        cleanup = dict(intent(), stage="cleanup", seal_sha256="e" * 64)
+        initial = {**original(), "stop_cleanup": cleanup}
+        self.assertEqual(_validate_record(initial), initial)
+        for bad in (dict(cleanup, seal_sha256="f" * 64),
+                    dict(cleanup, stage="intent"), dict(cleanup, pid=True)):
+            with self.assertRaises(SharedOperationError):
+                _validate_record({**original(), "stop_cleanup": bad})
+        with self.assertRaises(SharedOperationError):
+            _validate_record({**initial, "stop_force": intent()})
+        with tempfile.TemporaryDirectory() as directory:
+            store = SharedApplyOperation(Path(directory) / "journal")
+            store._persist_record(initial)
+            self.assertEqual(native_lifecycle_gate("common-apply", root=store.root)["reason"],
+                             "original-stop-cleanup-incomplete")
+            with self.assertRaises(SharedOperationError):
+                native_committed_owner_witness(store.root)
+            with self.assertRaises(SharedOperationError):
+                store.advance("prepared", dict(initial["detail"], id="d" * 32))
+            self.assertEqual(examine_shared(store.read())["state"], "interrupted")
+            self.assertEqual(store.read(), initial)
+            self.assertEqual({p.name for p in store.root.iterdir()}, {"operation.json"})
+
     def test_no_off_platform_private_writer(self):
         if sys.platform.startswith("freebsd"):
             self.skipTest("Separate disposable native gate")

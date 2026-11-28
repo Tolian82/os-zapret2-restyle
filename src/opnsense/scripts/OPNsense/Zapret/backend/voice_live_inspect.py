@@ -293,11 +293,13 @@ def examine_shared(record: dict | None, *, work_root: Path = WORK,
     if record is None:
         return None
     phase = record["phase"]
-    if "stop_force" in record:
-        # An unfinished force intent is not a terminal owner even when
+    if {"stop_force", "stop_cleanup"} & record.keys():
+        # An unfinished force/cleanup intent is not a terminal owner even when
         # a later process observation happens to see zero children.
         return {
-            "state": "interrupted", "condition": "original-stop-force-incomplete",
+            "state": "interrupted",
+            "condition": ("original-stop-force-incomplete" if "stop_force" in record
+                          else "original-stop-cleanup-incomplete"),
             "can_activate": False, "remedy": "verified-recovery-required",
             "source": "native-common",
         }
