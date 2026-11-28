@@ -228,9 +228,9 @@ class ReadonlyLifecycleResult(unittest.TestCase):
                     self.assertIsNone(receipt["operation_id"])
                     self.assertFalse(lock.exists())
 
-    def test_php_terminal_after_only_receipt_matches_canonical_field_set(self):
-        # The real PHP API creates this only after the exact same-FD9 native
-        # terminal marker; it cannot claim a before-state or generation.
+    def test_php_fd9_before_after_state_receipt_matches_canonical_field_set(self):
+        # PHP accepts the independent original-FD9 before-state marker and
+        # after-state terminal marker, but never invents a PID/generation.
         controller = (ROOT / "src/opnsense/mvc/app/controllers/OPNsense/Zapret"
                       "/Api/ServiceController.php").read_text()
         begin = controller.index("$terminalResult = [")
@@ -238,14 +238,18 @@ class ReadonlyLifecycleResult(unittest.TestCase):
         body = controller[begin:end]
         keys = set(re.findall(r"^\s*'([a-z_]+)'\s*=>", body, re.MULTILINE))
         self.assertEqual(keys, result.FIELDS)
-        for required in ("'stage' => 'terminal-only'",
-                         "'runtime_before' => 'UNKNOWN'",
+        for required in ("'stage' => $beforeStage",
+                         "'runtime_before' => $beforeState",
                          "'operation_id' => null",
                          "'active_generation' => null",
                          "'stderr_excerpt' => null",
                          "'log_ref' => null"):
             self.assertIn(required, body)
         self.assertNotIn("Config::save", body)
+        self.assertIn("$beforeState = $beforeMatch[1]", controller)
+        self.assertIn("$beforeState === 'UNKNOWN'", controller)
+        self.assertIn("'before-after-state'", controller)
+        self.assertIn("substr_count($raw, 'zapret-api-lifecycle-before-v1:') === 1", controller)
 
     def test_no_second_owner_or_persistent_writer(self):
         source = (BACKEND / "lifecycle_result.py").read_text()

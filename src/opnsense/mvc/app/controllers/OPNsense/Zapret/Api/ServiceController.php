@@ -176,9 +176,17 @@ class ServiceController extends ApiMutableServiceControllerBase
                 gettext('Service operation failed')
             );
         }
+        // Two fixed receipts from the SAME original FD9 holder: a bounded
+        // pre-action physical observation and the existing terminal witness.
+        // Neither a separate status call nor an HTTP 200 can provide this.
+        $beforePrefix = 'zapret-api-lifecycle-before-v1:' . $action . ':';
+        $beforeMatch = [];
         $valid = strlen($raw) <= 8192 &&
             substr_count($raw, 'zapret-api-lifecycle-v1:') === 1 &&
-            preg_match('/(?:\\A|\\n)' . preg_quote($expected, '/') . '\\z/D', trim($raw)) === 1;
+            substr_count($raw, 'zapret-api-lifecycle-before-v1:') === 1 &&
+            preg_match('/(?:\\A|\\n)' . preg_quote($beforePrefix, '/') .
+                '(RUNNING|STOPPED|UNKNOWN)\\n' . preg_quote($expected, '/') .
+                '\\z/D', trim($raw), $beforeMatch) === 1;
         if (!$valid) {
             throw new UserException(
                 $isStart
@@ -189,19 +197,22 @@ class ServiceController extends ApiMutableServiceControllerBase
                 gettext('Service operation failed')
             );
         }
-        // S11-C: the exact original FD9 terminal marker proves ONLY the
-        // post-action physical state. It does not contain a pre-action
-        // observation, an operation ID or a verified PID generation. Keep
-        // those fields explicitly unavailable rather than inventing them.
-        // Existing success fields and all failure/HTTP contracts are kept.
+        // Only the single original FD9 holder observed the pre-action
+        // physical state. UNKNOWN remains possible for pending/foreign
+        // evidence and is NEVER reclassified as STOPPED. This is a STATE
+        // comparison only; no exact generation, PID/birth, or full restart
+        // proof is inferred from two state observations.
+        $beforeState = $beforeMatch[1];
+        $beforeStage = $beforeState === 'UNKNOWN'
+            ? 'terminal-only' : 'before-after-state';
         $terminalResult = [
             'schema' => 1,
             'action' => $action,
             'operation_id' => null,
             'code' => $isStop ? 'TERMINAL_STOPPED_CONFIRMED' : 'TERMINAL_RUNNING_CONFIRMED',
-            'stage' => 'terminal-only',
+            'stage' => $beforeStage,
             'exit_status' => 0,
-            'runtime_before' => 'UNKNOWN',
+            'runtime_before' => $beforeState,
             'runtime_after' => $isStop ? 'STOPPED' : 'RUNNING',
             'active_generation' => null,
             'verification' => 'verified',

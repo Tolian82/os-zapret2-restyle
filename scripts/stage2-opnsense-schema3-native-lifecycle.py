@@ -708,7 +708,15 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         active_rules = g04_runtime.owned_rules()
         require(json.loads(journal_image).get("manifest", {}).get("schema") == 2,
                 "S11_START_PREFLIGHT_BOUND_AUTO_REQUIRED")
-        for arguments in ((), ("--force",), ("--configd-receipt",)):
+        # The current CLI explicitly REFUSES --force until S12. It must
+        # neither bypass original FD9 nor alter the already live owner.
+        force = subprocess.run([str(SERVICE), "start", "--force"],
+                               env=owner_service_environment(), capture_output=True,
+                               text=True, timeout=20, check=False)
+        require(force.returncode == 64 and not force.stdout.strip() and
+                check_process(True) == first_pid and JOURNAL.read_bytes() == journal_image,
+                "S11_UNQUALIFIED_FORCE_MUTATED_OWNER")
+        for arguments in ((), ("--configd-receipt",)):
             result = subprocess.run([str(SERVICE), "start", *arguments],
                                     env=owner_service_environment(), capture_output=True,
                                     text=True, timeout=180, check=False)
@@ -716,13 +724,30 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                         else "native-common-boot=" + ident)
             require(result.returncode == 0 and expected in result.stdout.splitlines(),
                     "S11_RUNNING_START_REFUSED:rc=" + str(result.returncode) + ":" + result.stderr[-400:])
+            if arguments == ("--configd-receipt",):
+                rows = result.stdout.splitlines()
+                require(rows[-2:] == [
+                    "zapret-api-lifecycle-before-v1:start:RUNNING",
+                    "zapret-api-lifecycle-v1:start:running"] and
+                    rows.count("zapret-api-lifecycle-before-v1:start:RUNNING") == 1,
+                    "S11_NATIVE_FD9_BEFORE_RUNNING_START_UNVERIFIED")
             require(check_process(True) == first_pid and
                     JOURNAL.read_bytes() == journal_image and CONFIG.read_bytes() == config_image and
                     (ACTIVE / "dvtws.args").read_bytes() == installed_args and
                     g04_runtime.owned_rules() == active_rules,
                     "S11_RUNNING_START_CHANGED_OWNER")
-        service_action("stop")
+        # Same real original service Stop under original FD9: before RUNNING,
+        # terminal STOPPED. This is NOT a new Stop executor or restart test.
+        stop_receipt = subprocess.run([str(SERVICE), "stop", "--configd-receipt"],
+                                      env=owner_service_environment(), capture_output=True,
+                                      text=True, timeout=180, check=False)
+        require(stop_receipt.returncode == 0 and stop_receipt.stdout.splitlines()[-2:] == [
+                    "zapret-api-lifecycle-before-v1:stop:RUNNING",
+                    "zapret-api-lifecycle-v1:stop:stopped"],
+                "S11_NATIVE_FD9_RUNNING_TO_STOPPED_UNVERIFIED:rc=" +
+                str(stop_receipt.returncode) + ":" + stop_receipt.stderr[-400:])
         check_process(False)
+        print("S11_NATIVE_ORIGINAL_FD9_BEFORE_AFTER_STATE=PASS", flush=True)
         stopped_receipts(ident, learning, debug_inode)
         stopped_rules = g04_runtime.owned_rules()
         stopped_journal = JOURNAL.read_bytes()
@@ -780,30 +805,6 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                     "previous": old["detail"], "previous_manifest": old["manifest"]}
         pin = prepared.get("manifest", {})
         if bound_reply.returncode != 0:
-            # Disposable CI ONLY. The first original FD9 shell has joined
-            # and released every lock. Re-run only read-only PHP snapshots
-            # under a NEW isolated FD9 acquisition to distinguish a masked
-            # PHP refusal from a stalled/unavailable original interpreter.
-            # Never print model, plan, Config or domain list content.
-            php_probes = []
-            for action, probe_id in (("saved", ident), ("preflight", candidate_id)):
-                probe = command("/bin/sh", "-c",
-                    'exec 9</var/run/zapret2-lifecycle.lock; '
-                    '/usr/bin/lockf -s -t 2 9 || exit 75; '
-                    'exec /usr/local/bin/php "$@"',
-                    "s11-original-php-readonly", str(SERVICE.parent /
-                    "shared_apply_config.php"), action, probe_id,
-                    "strategies", timeout=20)
-                stderr_line = probe.stderr.strip()
-                if len(stderr_line) > 160 or not re.fullmatch(
-                        r"[A-Za-z0-9_ .:;=-]*", stderr_line):
-                    stderr_line = "REDACTED"
-                php_probes.append({"action": action,
-                    "rc": probe.returncode,
-                    "stdout_lines": len(probe.stdout.splitlines()),
-                    "stderr": stderr_line})
-            print("S11_NATIVE_POST_FAILURE_READONLY_PHP=" +
-                  json.dumps(php_probes, sort_keys=True), flush=True)
             diagnostic = json.loads(JOURNAL.read_bytes()) if JOURNAL.is_file() else {}
             print("S11_NATIVE_BIND_FAILURE_SCOPE=" + json.dumps({
                 "rc": bound_reply.returncode,

@@ -1570,21 +1570,26 @@
                 timeout: 600000
             }).done(function() {
                 const receipt = arguments[0];
-                // S11-C: acceptance requires the SAME original-FD9 terminal
-                // response plus its 12-field typed after-only proof. The
-                // preceding state is not in the v1 configd marker: it MUST
-                // remain UNKNOWN here, not a guessed before/after transition.
+                // S11-C: the same original FD9 supplies a pre-action status
+                // observation and independently verified terminal status.
+                // This is not an authenticated PID/generation transition:
+                // for unproven before states retain UNKNOWN/terminal-only.
                 const terminal = receipt && receipt.lifecycle_result;
                 const stopped = action === 'stop';
+                const beforeStateValid = terminal && (
+                    (terminal.runtime_before === 'UNKNOWN' &&
+                     terminal.stage === 'terminal-only') ||
+                    ((terminal.runtime_before === 'STOPPED' ||
+                      terminal.runtime_before === 'RUNNING') &&
+                     terminal.stage === 'before-after-state'));
                 const typedTerminal = terminal && typeof terminal === 'object' &&
                     !Array.isArray(terminal) && Object.keys(terminal).length === 12 &&
                     terminal.schema === 1 && terminal.action === action &&
                     terminal.operation_id === null &&
                     terminal.code === (stopped ? 'TERMINAL_STOPPED_CONFIRMED'
                         : 'TERMINAL_RUNNING_CONFIRMED') &&
-                    terminal.stage === 'terminal-only' &&
+                    beforeStateValid === true &&
                     terminal.exit_status === 0 &&
-                    terminal.runtime_before === 'UNKNOWN' &&
                     terminal.runtime_after === (stopped ? 'STOPPED' : 'RUNNING') &&
                     terminal.active_generation === null &&
                     terminal.verification === 'verified' &&

@@ -192,6 +192,14 @@ clickHandler.call(button, {preventDefault(){}});
 requests.at(-1).done({status:'ok',action:'stop',state:'stopped',verified:true});
 check(shown.length === badStart+1 && successCount === badSuccess,
       'S11C_BEFORE_ONLY_HTTP200_WRONGLY_CONFIRMED');
+// A status witness captured under original FD9 can prove the before
+// state, but neither an exact generation nor a PID/birth transition.
+button.disabled = false;
+const goodBefore = successCount;
+clickHandler.call(button, {preventDefault(){}});
+requests.at(-1).done({status:'ok',action:'stop',state:'stopped',verified:true,
+  lifecycle_result:{...afterOnly, runtime_before:'RUNNING', stage:'before-after-state'}});
+check(successCount === goodBefore+1, 'verified FD9 before/after state refused');
 // Real unknown/partial and adversarial results never become terminal.
 for (const fake of [
   {...afterOnly, code:'ENGINE_EXIT_EARLY'},
@@ -199,6 +207,9 @@ for (const fake of [
   {...afterOnly, stage:'preflight'},
   {...afterOnly, verification:'uncertain'},
   {...afterOnly, runtime_before:'RUNNING'},
+  {...afterOnly, stage:'before-after-state'},
+  {...afterOnly, runtime_before:'FOREIGN', stage:'before-after-state'},
+  {...afterOnly, runtime_before:'STOPPED', stage:'terminal-only'},
   {...afterOnly, runtime_after:'RUNNING'},
   {...afterOnly, exit_status:70},
   {...afterOnly, operation_id:'f'.repeat(32)},

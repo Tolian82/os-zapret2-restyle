@@ -4357,30 +4357,40 @@ stop_legacy_without_python_service()
 # Old public start/stop/restart callers never request a receipt.
 service_api_terminal_receipt()
 {
-    [ "$#" -eq 2 ] || return 64
+    # Standalone legacy inert tests use two arguments. The actual private
+    # original-FD9 bridge provides a third argument: the read-only state
+    # observed AFTER lock acquisition but BEFORE any lifecycle mutation.
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
     _service_api_verb="$1"
     _service_api_rc="$2"
     [ "$_service_api_rc" -eq 0 ] || return "$_service_api_rc"
+    _service_api_before=
+    if [ "$#" -eq 3 ]; then
+        case "$3" in
+            RUNNING|STOPPED|UNKNOWN) _service_api_before="$3" ;;
+            *) return 70 ;;
+        esac
+    fi
     _service_api_state_rc=0
     shared_apply_status_service >/dev/null 2>&1 || _service_api_state_rc=$?
     case "$_service_api_verb:$_service_api_state_rc" in
-        stop:1)
-            printf '%s\n' zapret-api-lifecycle-v1:stop:stopped
-            return 0
-            ;;
-        restart:0)
-            printf '%s\n' zapret-api-lifecycle-v1:restart:running
-            return 0
-            ;;
-        start:0)
-            printf '%s\n' zapret-api-lifecycle-v1:start:running
-            return 0
-            ;;
+        stop:1) _service_api_terminal=zapret-api-lifecycle-v1:stop:stopped ;;
+        restart:0) _service_api_terminal=zapret-api-lifecycle-v1:restart:running ;;
+        start:0) _service_api_terminal=zapret-api-lifecycle-v1:start:running ;;
         *)
             # rc=0 from a dispatcher is NOT a terminal runtime witness.
             return 70
             ;;
     esac
+    # The second bounded marker follows only a verified terminal status;
+    # nothing is printed if any physical verification failed. A previous
+    # UNKNOWN never masquerades as a proven before/after transition.
+    if [ -n "$_service_api_before" ]; then
+        printf 'zapret-api-lifecycle-before-v1:%s:%s\n' \
+            "$_service_api_verb" "$_service_api_before"
+    fi
+    printf '%s\n' "$_service_api_terminal"
+    return 0
 }
 
 service_with_lifecycle_lock()
@@ -4393,7 +4403,7 @@ service_with_lifecycle_lock()
         [ "$#" -eq 1 ] || return 64
         _service_complete_rc="$1"
         if [ -n "$_service_receipt_action" ]; then
-            service_api_terminal_receipt "$_service_receipt_action" "$_service_complete_rc"
+            service_api_terminal_receipt "$_service_receipt_action" "$_service_complete_rc" "$_service_before_state"
             return $?
         fi
         return "$_service_complete_rc"
@@ -4511,6 +4521,32 @@ EOF_FIRST
             fi
             return 75
         fi
+        # S11-C: original FD9 is already held. Capture an independent
+        # read-only pre-action state from the same existing native observer.
+        # This must happen before any recovery, Stop, Start or Restart.
+        # An incomplete/foreign/stale result is UNKNOWN, not STOPPED.
+        _service_before_state=UNKNOWN
+        if [ -n "$_service_receipt_action" ]; then
+            _service_before_text=
+            _service_before_rc=0
+            if _service_before_text=$(shared_apply_status_service 2>/dev/null); then
+                :
+            else
+                _service_before_rc=$?
+            fi
+            case "$_service_before_rc:$_service_before_text" in
+                '0:zapret is running') _service_before_state=RUNNING ;;
+                '1:zapret is not running') _service_before_state=STOPPED ;;
+                '0:zapret is running as pid '*)
+                    _service_before_pid=${_service_before_text#zapret is running as pid }
+                    case "$_service_before_pid" in
+                        ''|*[!0-9]*) ;;
+                        *) _service_before_state=RUNNING ;;
+                    esac
+                    ;;
+                *) : ;;
+            esac
+        fi
         # The original FD9 owns the durable guarded-package state.
         if [ -e "${PKG_UPDATE_RECORD}" ] || [ -L "${PKG_UPDATE_RECORD}" ]; then
             case "${1:-}" in
@@ -4577,7 +4613,7 @@ EOF_FIRST
             stop_legacy_without_python_service
             _service_pythonless_rc=$?
             if [ -n "$_service_receipt_action" ]; then
-                service_api_terminal_receipt "$_service_receipt_action" "$_service_pythonless_rc"
+                service_api_terminal_receipt "$_service_receipt_action" "$_service_pythonless_rc" "$_service_before_state"
                 return $?
             fi
             return "$_service_pythonless_rc"
@@ -4721,7 +4757,7 @@ EOF_FIRST
                                 _service_common_rc=$?
                             fi
                             if [ -n "$_service_receipt_action" ]; then
-                                service_api_terminal_receipt "$_service_receipt_action" "$_service_common_rc"
+                                service_api_terminal_receipt "$_service_receipt_action" "$_service_common_rc" "$_service_before_state"
                                 return $?
                             fi
                             return "$_service_common_rc"
@@ -4803,7 +4839,7 @@ EOF_FIRST
         service_dispatch "$@"
         _service_dispatch_rc=$?
         if [ -n "$_service_receipt_action" ]; then
-            service_api_terminal_receipt "$_service_receipt_action" "$_service_dispatch_rc"
+            service_api_terminal_receipt "$_service_receipt_action" "$_service_dispatch_rc" "$_service_before_state"
             return $?
         fi
         return "$_service_dispatch_rc"
