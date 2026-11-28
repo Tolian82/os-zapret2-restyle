@@ -781,6 +781,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False) -> dict:
                 "ipfw_unchanged": g04_runtime.owned_rules() == stopped_rules,
                 "stage": [s for s in bound_reply.stderr.splitlines()
                           if s.startswith("S11_SAVED_BIND_REFUSED=")],
+                "epoch_causes": [s for s in bound_reply.stderr.splitlines()
+                                 if s.startswith("S11_EPOCH_DIAGNOSTIC=")][-10:],
             }, sort_keys=True), flush=True)
         require(bound_reply.returncode == 0 and
                 bound_reply.stdout.splitlines() ==

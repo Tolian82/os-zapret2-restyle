@@ -2265,7 +2265,25 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
             raise SharedOperationError("Start preimage changed")
         return before[0][0]
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
-            subprocess.SubprocessError):
+            subprocess.SubprocessError) as exc:
+        # Disposable native CI-only diagnostic of the already-fail-closed
+        # START refusal. No other behavior, public output or user path leaks.
+        # All emitted codes are fixed identifiers, never exception payloads
+        # unless they match the source-owned constant-code grammar.
+        if (stage == "epoch" and
+                os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
+            node = exc
+            for index in range(3):
+                if node is None:
+                    break
+                token = str(node)
+                if (len(token) > 80 or not token or
+                        any(not (part.isascii() and
+                            (part.isalnum() or part == "_")) for part in token)):
+                    token = "REDACTED"
+                print(f"S11_EPOCH_DIAGNOSTIC={index}:{type(node).__name__}:{token}",
+                      file=sys.stderr, flush=True)
+                node = node.__cause__
         raise SharedOperationError("bound-start-preflight:" + stage) from None
 
 
