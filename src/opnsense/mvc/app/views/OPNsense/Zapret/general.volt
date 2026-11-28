@@ -1624,15 +1624,17 @@
                     nativeError === 'Zapret2 Stop refused: original lifecycle lock is busy.';
                 const fd9BusyStart = action === 'start' &&
                     nativeError === 'Zapret2 Start refused: original lifecycle lock is busy.';
-                // Do not claim a failed Stop was a failed Start. Preserve the
-                // bounded server gettext mapping and the actual requested verb.
+                // An unclassified transport/physical error is uncertainty,
+                // NOT proof of a WAN failure or of a completed Stop. Use the
+                // same action-specific RU/EN unconfirmed text as HTTP 200
+                // with no verified terminal receipt; never echo raw stderr.
                 const fallback = action === 'stop'
                     ? (isRussian
-                        ? 'Не удалось остановить Zapret2. Проверьте состояние службы и журнал.'
-                        : 'Zapret2 could not be stopped. Check the service state and log.')
+                        ? 'Остановка Zapret2 не подтверждена. Проверьте состояние службы и журнал.'
+                        : 'Zapret2 Stop was not confirmed. Check the service status and log.')
                     : (isRussian
-                        ? 'Не удалось запустить Zapret2. Проверьте WAN интерфейс.'
-                        : 'Zapret2 could not be started. Check the WAN interface.');
+                        ? 'Запуск Zapret2 не подтверждён. Проверьте состояние службы и журнал.'
+                        : 'Zapret2 Start was not confirmed. Check the service status and log.');
                 showRuntimeError(runtimeText.serviceError,
                     fd9BusyStop
                         ? (isRussian

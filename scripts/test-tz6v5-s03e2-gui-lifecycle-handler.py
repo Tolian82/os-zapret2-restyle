@@ -111,11 +111,11 @@ function clickOne(state, locale, failure, expectedPhrase, native = false) {
   check(shown.at(-1)[1].includes(expectedPhrase), 'wrong RU/EN verb or message: '+shown.at(-1)[1]);
   check(refreshCount === initialRefresh + 1, 'failed service action did not refresh');
 }
-clickOne('started', 'ru', null, 'Не удалось остановить Zapret2.');
-clickOne('started', 'en', null, 'Zapret2 could not be stopped.');
-clickOne('stopped', 'ru', null, 'Не удалось запустить Zapret2.');
-clickOne('stopped', 'en', null, 'Zapret2 could not be started.');
-clickOne('started', 'ru', 'Select a WAN interface', 'Не удалось остановить Zapret2.');
+clickOne('started', 'ru', null, 'Остановка Zapret2 не подтверждена.');
+clickOne('started', 'en', null, 'Zapret2 Stop was not confirmed.');
+clickOne('stopped', 'ru', null, 'Запуск Zapret2 не подтверждён.');
+clickOne('stopped', 'en', null, 'Zapret2 Start was not confirmed.');
+clickOne('started', 'ru', 'Select a WAN interface', 'Остановка Zapret2 не подтверждена.');
 // The genuine OPNsense PHP UserException producer has errorMessage/errorTitle;
 // unknown server exception bytes MUST NOT be passed directly into the dialog.
 clickOne('stopped', 'en', 'Select a WAN interface',
@@ -123,18 +123,31 @@ clickOne('stopped', 'en', 'Select a WAN interface',
 clickOne('stopped', 'ru', 'Select a WAN interface',
          'Укажите WAN интерфейс', true);
 clickOne('stopped', 'ru', '/conf/config.xml:secret-backend-error',
-         'Не удалось запустить Zapret2.', true);
-check(!shown.at(-1)[1].includes('/conf/config.xml'),
-      'raw OPNsense exception leaked to GUI');
+         'Запуск Zapret2 не подтверждён.', true);
+check(!shown.at(-1)[1].includes('/conf/config.xml') &&
+      !shown.at(-1)[1].includes('WAN'),
+      'unconfirmed original Start leaked raw diagnostic or falsely blamed WAN');
+// Even a fixed server UNCONFIRMED response is not a native WAN cause.
+clickOne('stopped','en',
+         'Zapret2 Start was not confirmed. Check the service status and log.',
+         'Zapret2 Start was not confirmed.', true);
+check(!shown.at(-1)[1].includes('WAN'),
+      'unconfirmed Start was misattributed to WAN');
+// A Stop-side backend error or even a Start-only WAN cause must not be
+// presented as a completed Stop or as a Start configuration failure.
+clickOne('started','ru','Select a WAN interface',
+         'Остановка Zapret2 не подтверждена.', true);
+check(!shown.at(-1)[1].includes('WAN'),
+      'unqualified Stop failure falsely blamed WAN');
 // S05l: genuine pre-fix RED on this extracted production click handler:
  // arbitrary response.message leaked backend Config/path/secret text in EN,
  // and made RU show an unrelated Strategies preflight error.
 clickOne('stopped', 'en', '/conf/config.xml:SECRET_FROM_BACKEND',
-         'Zapret2 could not be started.');
+         'Zapret2 Start was not confirmed.');
 check(!shown.at(-1)[1].includes('SECRET_FROM_BACKEND'),
       'S05L_START_EN_LEGACY_MESSAGE_LEAK');
 clickOne('stopped', 'ru', '/conf/config.xml:SECRET_FROM_BACKEND',
-         'Не удалось запустить Zapret2.');
+         'Запуск Zapret2 не подтверждён.');
 check(!shown.at(-1)[1].includes('SECRET_FROM_BACKEND'),
       'S05L_START_RU_LEGACY_MESSAGE_LEAK');
 // Even if a real allowlisted native cause is present alongside hostile
@@ -175,7 +188,7 @@ check(shown.length === beforeBad+1 && successCount === successBeforeBad &&
       'unconfirmed 200 accepted as stopped');
 // Raw legacy configd stderr on Stop must never be reflected.
 clickOne('started','en','/conf/config.xml:secret-backend-error',
-         'Zapret2 could not be stopped.');
+         'Zapret2 Stop was not confirmed.');
 check(!shown.at(-1)[1].includes('/conf/config.xml'),
       'Stop leaked backend diagnostic');
 console.log('S03E2_ACTUAL_STRATEGIES_HANDLER_INERT_RU_EN_PASS');
