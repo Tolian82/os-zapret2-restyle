@@ -91,6 +91,17 @@ class ForceIntentTests(unittest.TestCase):
                 store.advance("prepared", replacement)
             self.assertEqual(store.read(), initial)
 
+    def test_incomplete_force_never_projects_terminal_status(self):
+        from voice_live_inspect import examine_shared
+        record = {**original(), "stop_force": intent()}
+        def forbidden(*args, **kwargs):
+            self.fail("pending force must not probe as a terminal owner")
+        result = examine_shared(record, bundle_verify=forbidden,
+                                runtime_probe=forbidden)
+        self.assertEqual(result["state"], "interrupted")
+        self.assertEqual(result["condition"], "original-stop-force-incomplete")
+        self.assertFalse(result["can_activate"])
+
     def test_no_off_platform_private_writer(self):
         if sys.platform.startswith("freebsd"):
             self.skipTest("Separate disposable native gate")

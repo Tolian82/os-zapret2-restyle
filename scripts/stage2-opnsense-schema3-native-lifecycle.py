@@ -1292,11 +1292,34 @@ try {
                     foreign_rules() == foreign_before,
                     "S12_NATIVE_EDITABLE_CONFIG_DRIFT_NOT_ISOLATED:rc=" +
                     str(drift.returncode) + ":" + drift.stderr[-300:])
-            # Original service Stop under the SAME original FD9, without
-            # Config recompilation, force escalation or second actuator.
+            # Disposable interruption exactly after original monitor Stop.
+            # Reuse the installed supervisor helper, under original FD9;
+            # do not create a new service route or signal the child.
+            partial = command(
+                "/bin/sh", "-c",
+                'set -eu; exec 9</var/run/zapret2-lifecycle.lock; '
+                '/usr/bin/lockf -s -t 5 9; '
+                '"$1/python_runtime.sh" "$1/backend/shared_apply_operation.py" native-gate common-bound-auto-stop "$2"; '
+                'SCRIPT_DIR="$1"; . "$1/backend/common.sh"; . "$1/backend/supervisor.sh"; '
+                'SUPERVISOR_LOOP="$1/supervisor_loop.sh"; '
+                'supervisor_stop /var/run/zapret2-supervisor-daemon.pid /var/run/zapret2-supervisor-monitor.pid; '
+                '"$1/python_runtime.sh" "$1/backend/shared_apply_operation.py" native-gate common-bound-auto-stop-continuation "$2"',
+                "s12-native-interrupted-stop", str(SERVICE.parent), candidate_id, timeout=90)
+            require(partial.returncode == 0 and
+                    partial.stdout.splitlines() == ["native-common-stop-continuation=qualified"] and
+                    PID.is_file() and PID.read_text().strip() == str(new_pid) and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == drift_image and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S12_NATIVE_PARTIAL_STOP_FIXTURE_REFUSED:rc=" +
+                    str(partial.returncode) + ":" + partial.stderr[-400:])
+            status = command(str(SERVICE), "status", timeout=45)
+            require(status.returncode == 2 and "incomplete runtime state" in status.stdout,
+                    "S12_NATIVE_PARTIAL_STOP_STATUS_NOT_INCOMPLETE")
+            # Ordinary explicit Stop resumes the SAME old process/epoch;
+            # no private Start, forced signal or Config recompilation.
             stopped = command(str(SERVICE), "stop", "--configd-receipt", timeout=180)
             require(stopped.returncode == 0 and stopped.stdout.splitlines()[-2:] == [
-                        "zapret-api-lifecycle-before-v1:stop:RUNNING",
+                        "zapret-api-lifecycle-before-v1:stop:UNKNOWN",
                         "zapret-api-lifecycle-v1:stop:stopped"] and
                     check_process(False) is None and
                     JOURNAL.read_bytes() == final_wal and
@@ -1308,7 +1331,11 @@ try {
             require(stopped.stdout.splitlines().count(
                         "native-common-stop-continuation=qualified") == 1,
                     "S12_NATIVE_CONFIG_DRIFT_CONTINUATION_NOT_OBSERVED")
+            require(stopped.stdout.splitlines().count(
+                        "native-common-stop-resumed=qualified") == 1,
+                    "S12_NATIVE_ORIGINAL_PARTIAL_STOP_NOT_RESUMED")
             stopped_receipts(candidate_id, new_learning, new_debug_inode)
+            print("S12_NATIVE_ORIGINAL_PARTIAL_GRACEFUL_RESUME=PASS", flush=True)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
@@ -1316,6 +1343,7 @@ try {
                     "verified_original_queue_config_lock": True,
                     "verified_unchanged_config_before_test_edit": True,
                     "tested_editable_config_drift_stop": True,
+                    "tested_original_partial_graceful_resume": True,
                     "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,

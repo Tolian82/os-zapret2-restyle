@@ -1142,6 +1142,13 @@ shared_apply_stop_service()
     # The two-argument path preserves the old private direct-Stop API, but
     # the public runtime-failure dispatch NEVER permits it as a callback.
     _shared_stop_failed_pid=
+    _shared_stop_operator=0
+    if [ "$#" -eq 2 ] && [ "$2" = operator-stop ]; then
+        # Only explicit public Stop passes this internal selector. No
+        # restart, Apply, Lab, callback or automatic escalation.
+        _shared_stop_operator=1
+        set -- "$1"
+    fi
     if [ "$#" -eq 2 ]; then
         _shared_stop_failed_pid="$2"
         case "$_shared_stop_failed_pid" in ""|*[!0-9]*) return 69 ;; esac
@@ -1172,9 +1179,22 @@ shared_apply_stop_service()
     # This read-only positive gate never replaces original Stop; all native
     # process/IPFW/epoch checks below remain mandatory and in the same FD9.
     _shared_stop_bound=0
+    _shared_stop_resume=0
     if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
-        [ "$#" -eq 1 ] &&
-            preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id" || return 69
+        [ "$#" -eq 1 ] || return 69
+        if preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
+            :
+        elif [ "$_shared_stop_operator" = 1 ]; then
+            # An interrupted graceful Stop may have removed its monitor
+            # but not its original child. Only the separate complete
+            # original FD9 partial-owner gate can admit a retry.
+            _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 69
+            [ "$_shared_stop_resume_proof" = native-common-stop-continuation=qualified ] || return 69
+            _shared_stop_resume=1
+        else
+            return 69
+        fi
         _shared_stop_bound=1
     fi
     shared_apply_require_tools || return 69
@@ -1196,6 +1216,8 @@ shared_apply_stop_service()
         # Exact old PID no longer runs. The monitor may still be delivering
         # the callback, but a healthy/replaced engine invalidates it.
         [ "$_shared_stop_engine" = 0 ] || return 69
+    elif [ "$_shared_stop_resume" = 1 ]; then
+        [ "$_shared_stop_engine:$_shared_stop_monitor" = 1:0 ] || return 69
     else
         [ "$_shared_stop_engine" = "$_shared_stop_monitor" ] || return 69
     fi
@@ -1212,6 +1234,9 @@ shared_apply_stop_service()
     else
         _shared_stop_grep_status=$?
         [ "$_shared_stop_grep_status" -eq 1 ] || return 69
+    fi
+    if [ "$_shared_stop_resume" = 1 ]; then
+        [ "$_shared_stop_observer:${_apply_native_schema:-}" = 1:3 ] || return 69
     fi
     # A missing PID file is not evidence of an empty engine inventory.
     # The same exact-binary census already protects common Apply.
@@ -1235,7 +1260,11 @@ shared_apply_stop_service()
     # Normal Stop remains an explicitly requested engine transition, never
     # a minute-worker rotation or periodic packet pause.
     if [ "$_shared_stop_engine" = 1 ]; then
-        if [ "$_shared_stop_observer" = 1 ]; then
+        if [ "$_shared_stop_resume" = 1 ]; then
+            # Already qualified as the original immutable post-monitor
+            # child; the RUNNING witness requires a monitor by definition.
+            :
+        elif [ "$_shared_stop_observer" = 1 ]; then
             _shared_stop_epoch=$("$PYTHON_RUNTIME" \
                 "$BACKEND_DIR/auto_detect_minute.py" --pre-retire) || return 69
             # Only the exact sealed active schema may authorize stopping
@@ -1264,8 +1293,7 @@ shared_apply_stop_service()
     _shared_stop_continuation=
     # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
     # and BEFORE normal child TERM. This is read-only; --force stays closed.
-    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ] &&
-       launcher_is_running "$CHILD_PIDFILE"; then
+    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
         _shared_stop_continuation=$(preflight_shared_apply_journal \
             common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
         [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
@@ -1324,6 +1352,7 @@ shared_apply_stop_service()
     fi
     # Additive fixed diagnostic only after the entire original Stop verified.
     [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
+    [ "$_shared_stop_resume" = 0 ] || printf '%s\n' native-common-stop-resumed=qualified
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.
@@ -4800,7 +4829,11 @@ EOF_FIRST
                     _shared_owner=$(shared_apply_inspect_service) || return 69
                     case "$_shared_owner" in
                         committed\ *)
-                            shared_apply_stop_service "$_shared_owner" || return $?
+                            if [ "${1:-}" = stop ]; then
+                                shared_apply_stop_service "$_shared_owner" operator-stop || return $?
+                            else
+                                shared_apply_stop_service "$_shared_owner" || return $?
+                            fi
                             _service_common_rc=0
                             if [ "${1:-}" = restart ]; then
                                 shared_apply_boot_service "$_shared_owner"

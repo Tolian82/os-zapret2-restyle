@@ -293,6 +293,14 @@ def examine_shared(record: dict | None, *, work_root: Path = WORK,
     if record is None:
         return None
     phase = record["phase"]
+    if "stop_force" in record:
+        # An unfinished force intent is not a terminal owner even when
+        # a later process observation happens to see zero children.
+        return {
+            "state": "interrupted", "condition": "original-stop-force-incomplete",
+            "can_activate": False, "remedy": "verified-recovery-required",
+            "source": "native-common",
+        }
     if phase not in ("committed", "restored"):
         return {
             "state": "interrupted", "condition": "shared-apply-" + phase,

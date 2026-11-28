@@ -1507,8 +1507,7 @@ class SharedApplyOperation:
                 not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
                 type(operation_id) is not str or not OP_ID.fullmatch(operation_id)):
             raise SharedOperationError("original FD9 private force intent required")
-        from auto_detect_owner import (StopContinuationProof,
-                                       attest_learning_stop_continuation)
+        from auto_detect_owner import StopContinuationProof
         from voice_ipfw_adapter import require_lifecycle_lock
         require_lifecycle_lock()
         before = self.read()
@@ -1520,8 +1519,8 @@ class SharedApplyOperation:
 
         def witness():
             require_lifecycle_lock()
-            native_bound_auto_stop_gate(operation_id, continuation=True)
-            proof = attest_learning_stop_continuation(operation_id)
+            proof = native_bound_auto_stop_gate(operation_id, continuation=True,
+                                               allow_force_intent=True)
             if (type(proof) is not StopContinuationProof or
                     proof.operation_id != operation_id or
                     proof.candidate_sha256 != before["detail"]["candidate"] or
@@ -2189,7 +2188,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     if (type(record) is not dict or
             (record["phase"] != "committed" and not restored) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
-            "found" in record or "failure" in record):
+            "found" in record or "failure" in record or "stop_force" in record):
         raise SharedOperationError("bound GUI gate inert terminal owner required")
     detail, pin = committed_owner(record), committed_manifest(record)
     old_work = WORK / detail["id"]
@@ -2477,7 +2476,8 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
         raise SharedOperationError("bound-start-preflight:" + stage) from None
 
 
-def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False) -> None:
+def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
+                               allow_force_intent: bool = False) -> object | None:
     """Only the existing FD9 explicit Stop may retire a genuine schema2 owner.
 
     This is read-only admission, not a second Stop, ACK writer, or command.
@@ -2498,7 +2498,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False) -
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
-            type(continuation) is not bool):
+            type(continuation) is not bool or type(allow_force_intent) is not bool or
+            (allow_force_intent and not continuation)):
         raise SharedOperationError("original schema2 FD9 Stop required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
@@ -2509,6 +2510,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False) -
             record["manifest"].get("schema") != 2 or
             record.get("detail", {}).get("id") != operation):
         raise SharedOperationError("original schema2 committed Stop owner required")
+    if "stop_force" in record and not allow_force_intent:
+        raise SharedOperationError("original Stop force intent requires protected recovery")
     detail, pin = record["detail"], record["manifest"]
     old_work = WORK / operation
 
@@ -2533,6 +2536,12 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False) -
             if (proof.operation_id != operation or
                     proof.candidate_sha256 != detail["candidate"] or store.read() != record):
                 raise SharedOperationError("original partial Stop owner changed")
+            if "stop_force" in record:
+                intent = record["stop_force"]
+                if any(intent[key] != getattr(proof, key) for key in (
+                        "operation_id", "candidate_sha256", "pid", "started",
+                        "argv_sha256", "epoch_sha256")):
+                    raise SharedOperationError("original Stop force intent owner changed")
             return physical, "partial-stop", proof
         state = examine_shared(record)
         if (type(state) is not dict or state.get("source") != "native-common" or
@@ -2549,6 +2558,9 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False) -
     first = observe()
     if observe() != first:
         raise SharedOperationError("original schema2 Stop owner raced")
+    # The private writer consumes the SAME proof qualified with sealed
+    # release and IPFW, not a separate later process-only observation.
+    return first[2] if continuation else None
 
 
 def native_bound_prepare_gate(operation: str) -> None:
@@ -2568,7 +2580,7 @@ def native_bound_prepare_gate(operation: str) -> None:
     if (type(record) is not dict or
             (record.get("phase") != "committed" and not restored) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
-            "found" in record or "failure" in record or
+            "found" in record or "failure" in record or "stop_force" in record or
             operation in (record["detail"]["id"], record.get("previous", {}).get("id"))):
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
