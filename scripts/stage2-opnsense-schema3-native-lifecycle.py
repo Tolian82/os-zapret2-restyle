@@ -1196,7 +1196,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                     g04_runtime.owned_rules() == active_rules and
                     foreign_rules() == foreign_before,
                     "S11_NATIVE_PRIVATE_PHYSICAL_START_FINAL_STATE_CHANGED")
-            new_learning, _ = schema3_receipts(candidate_id, new_pid)
+            new_learning, new_debug_inode = schema3_receipts(candidate_id, new_pid)
             require(len(new_learning) == len(learning) and
                     old_ready.read_bytes() == old_ready_bytes and
                     {name: (PRODUCERS / name).stat().st_ino for name in idle_inodes} == idle_inodes and
@@ -1247,11 +1247,56 @@ print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
             print("S11_NATIVE_PRIVATE_PHYSICAL_START=PASS", flush=True)
             print("S11_NATIVE_EARLY_EXIT_RETRY_COMMITTED=PASS", flush=True)
             print("S11_NATIVE_CANONICAL_START_SUCCESS_RESULT=PASS", flush=True)
+            # S12-A only on the disposable native VM: a genuine stock
+            # OPNsense Config::save changes a preference while the old
+            # sealed dvtws2 owner stays RUNNING. No direct XML file writer.
+            native_edit = r'''require_once('script/load_phalcon.php');
+$c = \OPNsense\Core\Config::getInstance();
+$c->lock();
+try {
+  $m = new \OPNsense\Zapret\Zapret();
+  if ($m->setNodeByReference('general.autorestart', 'daily') !== true ||
+      count($m->performValidation(false)) !== 0 ||
+      !$m->serializeToConfig(false, true)) {
+    throw new \RuntimeException('S12 native editable preference rejected');
+  }
+  $c->save(['description'=>'S12 disposable original Config edit before Stop']);
+} finally {
+  $c->unlock();
+}'''
+            drift = command("/usr/local/bin/php", "-r", native_edit, timeout=45)
+            drift_image = CONFIG.read_bytes()
+            require(drift.returncode == 0 and drift_image != config_image and
+                    ET.fromstring(drift_image).findtext(
+                        "./OPNsense/Zapret/general/autorestart") == "daily" and
+                    check_process(True) == new_pid and
+                    JOURNAL.read_bytes() == final_wal and
+                    g04_runtime.owned_rules() == active_rules and
+                    foreign_rules() == foreign_before,
+                    "S12_NATIVE_EDITABLE_CONFIG_DRIFT_NOT_ISOLATED:rc=" +
+                    str(drift.returncode) + ":" + drift.stderr[-300:])
+            # Original service Stop under the SAME original FD9, without
+            # Config recompilation, force escalation or second actuator.
+            stopped = command(str(SERVICE), "stop", "--configd-receipt", timeout=180)
+            require(stopped.returncode == 0 and stopped.stdout.splitlines()[-2:] == [
+                        "zapret-api-lifecycle-before-v1:stop:RUNNING",
+                        "zapret-api-lifecycle-v1:stop:stopped"] and
+                    check_process(False) is None and
+                    JOURNAL.read_bytes() == final_wal and
+                    CONFIG.read_bytes() == drift_image and
+                    not g04_runtime.owned_rules() and
+                    foreign_rules() == foreign_before,
+                    "S12_NATIVE_EDITED_CONFIG_GUARDED_STOP_REFUSED:rc=" +
+                    str(stopped.returncode) + ":" + stopped.stderr[-400:])
+            stopped_receipts(candidate_id, new_learning, new_debug_inode)
+            print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
                     "verified_original_queue_config_lock": True,
-                    "verified_unchanged_config": True, "verified_foreign_ipfw": True,
+                    "verified_unchanged_config_before_test_edit": True,
+                    "tested_editable_config_drift_stop": True,
+                    "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,
                     "physical_start_tested": True, "early_exit_rollback_tested": True,

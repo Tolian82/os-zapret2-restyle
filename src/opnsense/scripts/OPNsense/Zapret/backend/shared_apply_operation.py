@@ -2384,9 +2384,10 @@ def native_bound_auto_stop_gate(operation: str) -> None:
     """Only the existing FD9 explicit Stop may retire a genuine schema2 owner.
 
     This is read-only admission, not a second Stop, ACK writer, or command.
-    The original Stop immediately rechecks native Config, full active tree,
-    exact running or stopped PID/birth, owned IPFW and epoch before altering
-    any process. Do not admit a pending Found/Config or inert schema1 owner.
+    The original Stop immediately rechecks the exact committed journal,
+    immutable sealed work, full active tree, running or stopped PID/birth,
+    scoped IPFW and epoch before altering any process. Newly edited Config
+    is not physical ownership. Pending Found and inert schema1 still refuse.
     """
     from auto_detect_owner import (
         attest_learning_running_generation, attest_learning_stopped_generation)

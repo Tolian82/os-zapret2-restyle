@@ -23,10 +23,15 @@ LOG="$ROOT/events"
 preflight_shared_apply_journal() { echo "guard:$1" >> "$LOG"; [ "$GUARD_OK" = 1 ]; }
 shared_apply_require_tools() { return 0; }
 shared_apply_bundle_service() { echo "seal:$1" >> "$LOG"; [ "$SEAL_OK" = 1 ]; }
+shared_apply_inspect_service() {
+    echo owner:inspect >> "$LOG"
+    [ "$OWNER_OK" = 1 ] || return 69
+    printf 'committed %s voice\n' "$ID"
+}
+# Any later read of a changed editable Config must fail these tests.
 shared_apply_native_config() {
-    echo "config:$1" >> "$LOG"
-    [ "$CONFIG_OK" = 1 ] || return 69
-    echo '{"result":"committed","enabled":"1"}'
+    echo unexpected-config-call >> "$LOG"
+    return 69
 }
 shared_apply_json_field() { echo committed; }
 shared_apply_workspace() { echo "$ROOT/work"; }
@@ -74,7 +79,7 @@ firewall_shared_runtime() {
     esac
 }
 reset() {
-    GUARD_OK=1; SEAL_OK=1; CONFIG_OK=1; TREE_OK=1
+    GUARD_OK=1; SEAL_OK=1; OWNER_OK=1; TREE_OK=1
     ENGINE_RUNNING=1; MONITOR_RUNNING=1
     STOP_OK=1; KERNEL_OK=1; INSTALL_OK=1; COMMIT_OK=1
     OLD_MONITOR_SURVIVED=0; STUCK_MONITOR=0; ORPHAN_ENGINE=0
@@ -94,15 +99,18 @@ check() {
     [ "$got" = "$*" ] || fail "steps: $got"
 }
 reset
-check 0 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- "
+check 0 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- "
 grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "stop receipt"
 [ "$ENGINE_RUNNING" = 0 ] && [ "$MONITOR_RUNNING" = 0 ] || fail "processes still alive"
+# The source mock rejects ANY mutable Config request; both RUNNING and
+# already-STOPPED prior sealed owners must remain stoppable without it.
+printf 'S12_STOP_INDEPENDENT_OF_EDITABLE_CONFIG=PASS\n'
 reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0
-check 0 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:$ACTIVE_DIR:- "
+check 0 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:$ACTIVE_DIR:- "
 # Native supervisor_stop_one may discard its PID file after a failed
 # signal. The original monitor identity must still block IPFW removal.
 reset; STUCK_MONITOR=1
-check 70 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop "
+check 70 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop "
 [ ! -s "$ROOT/receipt" ] || fail "surviving old monitor claimed Stop"
 # COMMIT destroys the reversible stage. Every post-COMMIT check must
 # fail closed rather than claim Stop if the active release or process/IPFW
@@ -118,34 +126,34 @@ for fault in tree child monitor orphan old-monitor kernel; do
         kernel) POST_KERNEL_DRIFT=1 ;;
     esac
     case "$fault" in
-        tree) expected="guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify " ;;
+        tree) expected="owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify " ;;
         child|monitor|old-monitor)
-            expected="guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify error:native common Stop: process survived IPFW commit "
+            expected="owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify error:native common Stop: process survived IPFW commit "
             ;;
-        orphan) expected="guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify " ;;
-        kernel) expected="guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- " ;;
+        orphan) expected="owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify " ;;
+        kernel) expected="owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- " ;;
     esac
     check 70 "$expected"
     [ ! -s "$ROOT/receipt" ] || fail "$fault post-COMMIT drift claimed Stop"
 done
 reset; GUARD_OK=0
-check 69 "guard:common-apply guard:common-bound-auto-stop "
+check 69 "owner:inspect guard:common-apply guard:common-bound-auto-stop "
 reset; SEAL_OK=0
-check 69 "guard:common-apply seal:verify "
-reset; CONFIG_OK=0
-check 69 "guard:common-apply seal:verify config:saved "
+check 69 "owner:inspect guard:common-apply seal:verify "
+reset; OWNER_OK=0
+check 69 "owner:inspect "
 reset; TREE_OK=0
-check 69 "guard:common-apply seal:verify config:saved tree-verify "
+check 69 "owner:inspect guard:common-apply seal:verify tree-verify "
 reset; ENGINE_RUNNING=1; MONITOR_RUNNING=0
-check 69 "guard:common-apply seal:verify config:saved tree-verify "
+check 69 "owner:inspect guard:common-apply seal:verify tree-verify "
 reset; KERNEL_OK=0
-check 69 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR "
+check 69 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR "
 reset; STOP_OK=0
-check 70 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop "
+check 70 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop "
 reset; INSTALL_OK=0
-check 70 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- "
+check 70 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- "
 reset; COMMIT_OK=0
-check 70 "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- "
+check 70 "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- "
 # The supervisor reports the PID it watched, even after that engine died.
 # Only that exact dead incarnation may retire an attested common IPFW owner.
 printf '542\n' > "$CHILD_PIDFILE"
@@ -157,7 +165,7 @@ code=$?
 set -e
 [ "$code" -eq 0 ] || fail "dead common engine callback could not retire exact owner: $code"
 [ "$ENGINE_RUNNING" = 0 ] && [ "$MONITOR_RUNNING" = 0 ] || fail "callback left native monitor running"
-[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply seal:verify config:saved tree-verify ipfw:verify:-:$ACTIVE_DIR supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- " ] ||
+[ "$(tr '\n' ' ' < "$LOG")" = "owner:inspect guard:common-apply seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop launcher-stop ipfw:install:$ACTIVE_DIR:- ipfw:commit:$ACTIVE_DIR:- tree-verify ipfw:verify:$ACTIVE_DIR:- " ] ||
     fail "callback did not use the verified common Stop transaction"
 reset; ENGINE_RUNNING=0; MONITOR_RUNNING=1
 if shared_apply_stop_service "committed $ID voice" 541 > /dev/null; then

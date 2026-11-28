@@ -1162,6 +1162,11 @@ shared_apply_stop_service()
     case "$_shared_stop_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_stop_id}" -eq 32 ] || return 69
     case "$_shared_stop_page" in voice|strategies) ;; *) return 69 ;; esac
+    # Only the exact committed journal owner may be stopped. A stale sealed
+    # work directory with otherwise identical compiled files is not authority.
+    # This is read-only under the original FD9, NOT a new Config writer.
+    _shared_stop_current=$(shared_apply_inspect_service) || return 69
+    [ "$_shared_stop_current" = "$1" ] || return 69
     # The public original explicit Stop cannot be fenced by common-apply
     # merely because its genuine active Auto owner has immutable schema2.
     # This read-only positive gate never replaces original Stop; all native
@@ -1172,10 +1177,10 @@ shared_apply_stop_service()
         return 69
     shared_apply_require_tools || return 69
     shared_apply_bundle_service verify "$_shared_stop_id" || return 69
-    _shared_stop_saved=$(shared_apply_native_config saved \
-        "$_shared_stop_id" "$_shared_stop_page") || return 69
-    _shared_stop_confirmed=$(printf "%s\n" "$_shared_stop_saved" |
-        shared_apply_json_field '.result | select(.=="committed")') || return 69
+    # S12-A: Stop the VERIFIED PREVIOUS owner, not the newly edited candidate.
+    # Immutable sealed work, journal, active tree, native process/epoch and
+    # scoped IPFW remain authoritative. A changed mutable native Config must
+    # not strand a proven own engine. No rebuild and no replacement Start.
     _shared_stop_dir=$(shared_apply_workspace "$_shared_stop_id") || return 69
     [ -d "$_shared_stop_dir/release" ] && [ ! -L "$_shared_stop_dir/release" ] || return 69
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
@@ -1250,6 +1255,9 @@ shared_apply_stop_service()
     if [ "$_shared_stop_monitor" = 1 ]; then
         _shared_stop_old_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 69
     fi
+    # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
+    _shared_stop_current=$(shared_apply_inspect_service) || return 69
+    [ "$_shared_stop_current" = "$1" ] || return 69
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
     launcher_stop "$CHILD_PIDFILE" 5 || return 70
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
