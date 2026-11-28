@@ -770,10 +770,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         stopped_journal = JOURNAL.read_bytes()
         stopped_start_projection(ident)
         candidate_id = stopped_saved_start_build_admission(ident, config_image)
-        result = subprocess.run([str(SERVICE), "start"], env=owner_service_environment(),
-                                capture_output=True, text=True, timeout=180, check=False)
-        require(result.returncode == 69 and not result.stdout.strip() and
-                result.stderr.splitlines().count("native-common-boot-guard=sealed-stopped-start") == 1,
+        # Keep the existing private bind/rollback acceptance independent
+        # of the NEW public Start tested below after force recovery.
+        result = command("/bin/sh", "-c",
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+            "s11-stopped-preimage", str(SERVICE.with_name("python_runtime.sh")),
+            str(SERVICE.parent / "backend/shared_apply_operation.py"), "native-gate",
+            "common-bound-start", ident, "strategies", timeout=90)
+        require(result.returncode == 0 and result.stdout.splitlines() == ["bound-start=stopped"],
                 "S11_STOPPED_START_PREIMAGE_REFUSED:rc=" + str(result.returncode) + ":" + result.stderr[-400:])
         check_process(False)
         stopped_receipts(ident, learning, debug_inode)
@@ -1488,7 +1492,69 @@ raise RuntimeError("force fault boundary not reached")
             print("S12_NATIVE_FORCE_FOREIGN_PID_REFUSAL_STALE_RECOVERY=PASS", flush=True)
             print("S12_NATIVE_FORCE_INTERRUPTED_TERMINAL=PASS", flush=True)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
-            return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
+            # The mutable Config still differs from the stopped original.
+            # Public Start must not take this as permission to rebuild it.
+            refused_start = command(str(SERVICE), "start", "--configd-receipt", timeout=90)
+            require(refused_start.returncode != 0 and not refused_start.stdout.strip() and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == drift_image and
+                    check_process(False) is None and not g04_runtime.owned_rules() and
+                    foreign_rules() == foreign_before,
+                    "S11_NATIVE_PUBLIC_START_CONFIG_DRIFT_ACCEPTED")
+            print("S11_NATIVE_PUBLIC_START_CONFIG_DRIFT_REFUSED=PASS", flush=True)
+            # Test-only native Config preference restore, not a new writer.
+            old_preference = ET.fromstring(config_image).findtext(
+                "./OPNsense/Zapret/general/autorestart")
+            require(old_preference in ("off", "hourly", "daily", "weekly", "monthly"),
+                    "S11_NATIVE_OLD_PREFERENCE_MISSING")
+            restored_edit = command("/usr/local/bin/php", "-r",
+                native_edit.replace("'daily'", "$argv[1]").replace(
+                    "S12 disposable original Config edit before Stop",
+                    "S11 disposable restore original preference before Start"),
+                old_preference, timeout=45)
+            saved_image = CONFIG.read_bytes()
+            require(restored_edit.returncode == 0 and
+                    ET.fromstring(saved_image).findtext(
+                        "./OPNsense/Zapret/general/autorestart") == old_preference and
+                    JOURNAL.read_bytes() == final_wal and check_process(False) is None,
+                    "S11_NATIVE_PUBLIC_START_CONFIG_RESTORE_REFUSED:" + restored_edit.stderr[-400:])
+            saved_meta = config_identity(CONFIG.lstat())
+            retired_dir = EPOCHS / candidate_id / "learning-retirement"
+            retired_history = {p.name: (p.stat().st_ino, p.read_bytes())
+                               for p in retired_dir.iterdir() if p.is_file()}
+            public_start = subprocess.run([str(SERVICE), "start", "--configd-receipt"],
+                                          env=owner_service_environment(), capture_output=True,
+                                          text=True, timeout=300, check=False)
+            public_wal = json.loads(JOURNAL.read_bytes())
+            public_id = public_wal["detail"]["id"]
+            require(public_start.returncode == 0 and public_start.stdout.splitlines() == [
+                        "native-common-boot=" + public_id,
+                        "zapret-api-lifecycle-before-v1:start:STOPPED",
+                        "zapret-api-lifecycle-v1:start:running"] and
+                    public_id != candidate_id and public_wal["phase"] == "committed" and
+                    public_wal["previous"] == json.loads(final_wal)["detail"] and
+                    public_wal["previous_manifest"] == json.loads(final_wal)["manifest"] and
+                    public_wal["detail"]["candidate"] == json.loads(final_wal)["detail"]["candidate"] and
+                    CONFIG.read_bytes() == saved_image and config_identity(CONFIG.lstat()) == saved_meta and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S11_NATIVE_PUBLIC_START_REFUSED:rc=" + str(public_start.returncode) + ":" +
+                    (public_start.stdout + public_start.stderr)[-900:])
+            public_pid = check_process(True)
+            require(public_pid not in (None, new_pid, first_pid) and
+                    {p.name: (p.stat().st_ino, p.read_bytes())
+                     for p in retired_dir.iterdir() if p.is_file()} == retired_history,
+                    "S11_NATIVE_PUBLIC_START_OWNER_OR_HISTORY_CHANGED")
+            schema3_receipts(public_id, public_pid)
+            repeat_wal = JOURNAL.read_bytes()
+            repeated_public = command(str(SERVICE), "start", "--configd-receipt", timeout=120)
+            require(repeated_public.returncode == 0 and repeated_public.stdout.splitlines()[-2:] == [
+                        "zapret-api-lifecycle-before-v1:start:RUNNING",
+                        "zapret-api-lifecycle-v1:start:running"] and
+                    JOURNAL.read_bytes() == repeat_wal and check_process(True) == public_pid and
+                    CONFIG.read_bytes() == saved_image and foreign_rules() == foreign_before,
+                    "S11_NATIVE_PUBLIC_START_NOOP_CHANGED_OWNER")
+            print("S11_NATIVE_PUBLIC_BOUND_START=PASS", flush=True)
+            print("S11_NATIVE_PUBLIC_BOUND_START_RUNNING_NOOP=PASS", flush=True)
+            return {"status": "PASS_S11_PUBLIC_BOUND_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
                     "verified_original_queue_config_lock": True,
@@ -1503,7 +1569,8 @@ raise RuntimeError("force fault boundary not reached")
                     "verified_duplicate_refusal": True,
                     "physical_start_tested": True, "early_exit_rollback_tested": True,
                     "restored_start_retry_tested": True,
-                    "public_start_tested": False}
+                    "public_start_tested": True, "public_generation": public_id,
+                    "public_pid": public_pid}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,

@@ -100,6 +100,69 @@ def main() -> None:
         require(out[0] != 0 and out[1] == '',
                 'FAILED_MUTATION_PRODUCED_FALSE_TERMINAL_' + repr(out))
     print('S11C_TERMINAL_AFTER_REQUIRES_REAL_SUCCESS=PASS')
+    public = extract(source, 'shared_apply_saved_start_public_service()\n{',
+                     '\n# One FD9 operation now stages')
+    old, new = "a" * 32, "b" * 32
+    import json
+    expected = json.dumps({"result":"saved-start-committed","id":new,
+        "lifecycle_result":{"schema":1,"action":"start","operation_id":new,
+        "code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,
+        "runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":new,
+        "verification":"verified","stderr_excerpt":None,"log_ref":None}}, separators=(",", ":"))
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "log"
+        for fault in ("ok", "before", "stage", "bind", "execute", "reply", "after", "status"):
+            log.write_text("")
+            harness = f"""
+OLD={old}; NEW={new}; FAULT={fault}; LOG='{log}'
+REPLY='{expected}'
+shared_apply_inspect_service() {{
+    if grep -qx execute "$LOG"; then echo "committed $NEW strategies"
+    else echo "committed $OLD strategies"; fi
+}}
+preflight_shared_apply_journal() {{
+    [ "$1" = common-bound-start ] && [ "$3" = strategies ] || return 69
+    if [ "$2" = "$OLD" ]; then
+        [ "$FAULT" != before ] || return 69
+        echo bound-start=stopped
+    else
+        [ "$FAULT" != after ] || return 69
+        echo bound-start=running
+    fi
+}}
+shared_apply_saved_start_stage_service() {{
+    echo stage >> "$LOG"
+    [ "$FAULT" != stage ] || return 69
+    echo "prepared-id=$NEW"
+}}
+shared_apply_saved_start_bind_service() {{
+    echo bind >> "$LOG"
+    [ "$1" = "$NEW" ] && [ "$FAULT" != bind ] || return 69
+    echo "bound-saved-start-bind=$NEW"
+}}
+shared_apply_saved_start_join_service() {{
+    echo execute >> "$LOG"
+    [ "$1" = "$NEW" ] && [ "$FAULT" != execute ] || return 70
+    if [ "$FAULT" = reply ]; then echo unexpected; else echo "$REPLY"; fi
+}}
+shared_apply_status_observe_service() {{
+    [ "$FAULT" != status ] || return 69
+    echo ready
+}}
+"""
+            rc, stdout, stderr = run_shell(public + "\n" + harness +
+                                          '\nshared_apply_saved_start_public_service "$OLD"\n')
+            calls = log.read_text().splitlines()
+            if fault == "ok":
+                require(rc == 0 and stdout == "native-common-boot=" + new + "\n" and
+                        calls == ["stage", "bind", "execute"], "PUBLIC_BOUND_START_SUCCESS")
+            else:
+                require(rc != 0 and not stdout, "PUBLIC_BOUND_START_FALSE_SUCCESS_" + fault)
+                if fault in ("before", "stage", "bind"):
+                    require("execute" not in calls, "PUBLIC_BOUND_START_EARLY_EXECUTE_" + fault)
+                require(calls.count("execute") <= 1, "PUBLIC_BOUND_START_RETRIED")
+    print('S11C_PUBLIC_BOUND_START_ROUTE=PASS')
 
 
 if __name__ == '__main__':

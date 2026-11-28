@@ -1530,7 +1530,11 @@ shared_apply_boot_service()
                     printf 'native-common-boot=%s\n' "$_shared_boot_id"
                     return 0 ;;
                 bound-start=stopped)
-                    echo 'native-common-boot-guard=sealed-stopped-start' >&2 ;;
+                    # The private saved Start coordinator accepts only a
+                    # linked Strategies Auto predecessor. No old Boot fallback.
+                    [ "$_shared_boot_page" = strategies ] || return 69
+                    shared_apply_saved_start_public_service "$_shared_boot_id"
+                    return $? ;;
             esac
             return 69
         fi
@@ -2761,6 +2765,57 @@ shared_apply_saved_start_bind_service()
         return 70
     }
     printf 'bound-saved-start-bind=%s\n' "$_s11_id"
+}
+# Public bound Start reuses the already accepted private bind/execute.
+# This is orchestration, not a second physical actuator or Config writer.
+shared_apply_saved_start_stage_service()
+{
+    [ "$#" -eq 0 ] && [ -x /usr/local/bin/php ] || return 69
+    /usr/local/bin/php "$SCRIPT_DIR/shared_apply_request.php" saved-unchanged
+}
+shared_apply_saved_start_join_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    (
+        _s11_join_p2a=/var/db/zapret2-auto-detect/worker.lock
+        [ -f "$_s11_join_p2a" ] && [ ! -L "$_s11_join_p2a" ] || exit 70
+        exec 3<>"$_s11_join_p2a" || exit 70
+        /usr/bin/lockf -s -t 0 3 || exit 70
+        shared_apply_native_config saved-start-locked-execute "$1" strategies --queue-fd=3
+    )
+}
+shared_apply_saved_start_public_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    _s11_public_old="$1"
+    case "$_s11_public_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_public_old}" -eq 32 ] || return 69
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 69
+    _s11_public_pre=$(preflight_shared_apply_journal common-bound-start "$_s11_public_old" strategies) || return 69
+    [ "$_s11_public_pre" = bound-start=stopped ] || return 69
+    _s11_public_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_s11_public_stage" in
+        prepared-id=*) _s11_public_new=${_s11_public_stage#prepared-id=} ;;
+        *) return 69 ;;
+    esac
+    case "$_s11_public_new" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_public_new}" -eq 32 ] && [ "$_s11_public_old" != "$_s11_public_new" ] || return 69
+    # The existing original prepare/render/source/seal/record path owns
+    # this candidate. Do not use shared-apply-run or acquire a second FD9.
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 69
+    _s11_public_bind=$(shared_apply_saved_start_bind_service "$_s11_public_new") || return $?
+    [ "$_s11_public_bind" = "bound-saved-start-bind=$_s11_public_new" ] || return 70
+    # Joined PHP retains original Config FD4 while the same native
+    # saved-Start executor activates and commits or restores. On any error,
+    # preserve the original journal; never invoke a second launch.
+    _s11_public_reply=$(shared_apply_saved_start_join_service "$_s11_public_new") || return 70
+    _s11_public_expected=$(printf '%s' '{"result":"saved-start-committed","id":"'"$_s11_public_new"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$_s11_public_new"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$_s11_public_new"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}')
+    [ "$_s11_public_reply" = "$_s11_public_expected" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_new strategies" ] || return 70
+    _s11_public_after=$(preflight_shared_apply_journal common-bound-start "$_s11_public_new" strategies) || return 70
+    [ "$_s11_public_after" = bound-start=running ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'native-common-boot=%s\n' "$_s11_public_new"
 }
 # One FD9 operation now stages a submitted native request AND builds its
 # entire detached shared runtime. No kernel, Config save, or engine changes.
