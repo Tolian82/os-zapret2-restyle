@@ -190,6 +190,49 @@ fi
 reset
 if shared_apply_stop_service "restored $ID voice" >/dev/null; then fail "unowned stop"; fi
 if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fail "path injection"; fi
+
+# Only a qualified bound original Auto continuation can receive a typed
+# engine timeout; an ordinary refusal must not start the post-timeout gate.
+(
+    printf '{}\n' > "$ACTIVE_DIR/auto-detect-generation.json"
+    apply_runtime_observer_preflight() { _apply_native_schema=3; return 0; }
+    stop_python_mock() {
+        [ "$2" = --pre-retire ] || return 69
+        printf '%s\n' auto-detect-retire=original-learning-running-attested
+    }
+    PYTHON_RUNTIME=stop_python_mock
+    BACKEND_DIR="$ROOT"
+    preflight_shared_apply_journal() {
+        echo "guard:$1" >> "$LOG"
+        case "$1" in
+            common-apply) return 69 ;;
+            common-bound-auto-stop) return 0 ;;
+            common-bound-auto-stop-continuation)
+                [ "$STOP_LAUNCH_ATTEMPTED" = 0 ] || [ "$AFTER_GUARD_OK" = 1 ] || return 69
+                printf '%s\n' native-common-stop-continuation=qualified ;;
+            *) return 69 ;;
+        esac
+    }
+    launcher_stop() {
+        echo launcher-stop >> "$LOG"
+        [ "$#" -eq 3 ] && [ "$3" = classify-timeout ] || fail "untyped bound Stop"
+        STOP_LAUNCH_ATTEMPTED=1
+        return "$STOP_LAUNCH_RC"
+    }
+    prefix="owner:inspect guard:common-apply guard:common-bound-auto-stop seal:verify tree-verify ipfw:verify:-:$ACTIVE_DIR owner:inspect supervisor-stop guard:common-bound-auto-stop-continuation launcher-stop "
+    reset; STOP_LAUNCH_ATTEMPTED=0; AFTER_GUARD_OK=1; STOP_LAUNCH_RC=2
+    check 70 "$prefix"'guard:common-bound-auto-stop-continuation error:native common Stop: qualified engine TERM timeout '
+    [ ! -s "$ROOT/receipt" ] && [ "$ENGINE_RUNNING" = 1 ] || fail "timeout falsely terminal"
+    reset; STOP_LAUNCH_ATTEMPTED=0; AFTER_GUARD_OK=0; STOP_LAUNCH_RC=2
+    check 70 "$prefix"'guard:common-bound-auto-stop-continuation '
+    [ ! -s "$ROOT/receipt" ] && [ "$ENGINE_RUNNING" = 1 ] || fail "raced timeout falsely terminal"
+    reset; STOP_LAUNCH_ATTEMPTED=0; AFTER_GUARD_OK=1; STOP_LAUNCH_RC=1
+    check 70 "$prefix"
+    [ ! -s "$ROOT/receipt" ] && [ "$ENGINE_RUNNING" = 1 ] || fail "ordinary refusal falsely terminal"
+    printf 'S12_BOUND_AUTO_TERM_TIMEOUT_ROUTE=PASS\n'
+)
+rm -f "$ACTIVE_DIR/auto-detect-generation.json"
+
 echo 'PASS: common native stop validates active release and owned kernel lifecycle'
 # Join-only first ACTIVATED Stop, never a public committed Stop.
 sed -n '/^shared_apply_first_running_base_stop_service()$/,/^}$/p' "$SOURCE" > "$ROOT/first-running-base-stop.sh"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real private child only: original graceful helper, never router processes."""
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import threading
@@ -11,20 +12,21 @@ SHELL = r'''
 . "$1/common.sh"
 . "$1/launcher.sh"
 . "$1/supervisor.sh"
-COMMON_PS_BIN=/bin/ps
+COMMON_PS_BIN="${S12_TEST_PS_BIN:-/bin/ps}"
 DVTWS_BIN="$3"
 SUPERVISOR_LOOP="$3"
 case "$4" in
     launcher) launcher_stop "$2" 1 ;;
+    launcher-typed) launcher_stop "$2" 1 classify-timeout ;;
     supervisor) supervisor_stop_one "$2" ;;
     *) exit 64 ;;
 esac
 '''
 
 
-def stop(pidfile, expected, kind):
+def stop(pidfile, expected, kind, env=None):
     return subprocess.run(["/bin/sh", "-c", SHELL, "s12", str(BACKEND),
-                           str(pidfile), expected, kind], capture_output=True,
+                           str(pidfile), expected, kind], env=env, capture_output=True,
                           text=True, timeout=15, check=False)
 
 
@@ -48,7 +50,8 @@ def exercise(kind, stubborn, foreign=False):
             pidfile.write_text(str(child.pid) + "\n")
             result = stop(pidfile, "/bin/false" if foreign else "/bin/sleep", kind)
             if stubborn or foreign:
-                assert result.returncode != 0, (kind, result)
+                wanted = 2 if kind == "launcher-typed" and stubborn and not foreign else 1
+                assert result.returncode == wanted, (kind, result)
                 expected_reason = ("owner-command-unverified" if foreign else
                                    "graceful Stop timed out")
                 assert expected_reason in result.stderr, (kind, result.stderr)
@@ -68,12 +71,84 @@ def exercise(kind, stubborn, foreign=False):
             reaper.join(5)
 
 
+# The actual TERM-ignoring child remains private. Only the test process
+# observation is fault-injected; the original helper still sends real TERM.
+# The third lstart query is the post-wait identity read.
+RACING_PS = r'''#!/bin/sh
+case "$*" in
+    *lstart=*)
+        count=0
+        if [ -f "$S12_TEST_COUNT" ]; then count=$(cat "$S12_TEST_COUNT"); fi
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$S12_TEST_COUNT"
+        if [ "$count" -ge 3 ]; then
+            case "$S12_TEST_FAULT" in
+                birth) printf '%s\n' 'changed birth'; exit 0 ;;
+                pidfile) printf '1\n' > "$S12_TEST_PIDFILE" ;;
+                symlink) rm -f "$S12_TEST_PIDFILE"; ln -s "$S12_TEST_OTHER" "$S12_TEST_PIDFILE" ;;
+                query) exit 1 ;;
+            esac
+        fi ;;
+esac
+exec /bin/ps "$@"
+'''
+
+
+def timeout_races():
+    for fault, reason in (
+        ("birth", "identity-changed-during-wait"),
+        ("pidfile", "owner-raced-after-term"),
+        ("symlink", "owner-raced-after-term"),
+        ("query", "identity-query-failed-after-term"),
+    ):
+        with tempfile.TemporaryDirectory(prefix="s12-timeout-") as directory:
+            root = Path(directory)
+            pidfile, other, ps, count = (root / n for n in ("pid", "other", "ps", "count"))
+            ps.write_text(RACING_PS)
+            ps.chmod(0o700)
+            child = subprocess.Popen(["/bin/sh", "-c", 'trap "" TERM; exec /bin/sleep 120'])
+            reaper = threading.Thread(target=child.wait, daemon=True)
+            reaper.start()
+            try:
+                for _ in range(100):
+                    probe = subprocess.run(["/bin/ps", "-p", str(child.pid), "-o", "command="],
+                                           capture_output=True, text=True, check=False)
+                    if probe.returncode == 0 and probe.stdout.strip().startswith("/bin/sleep "):
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("private timeout child not ready")
+                pidfile.write_text(str(child.pid) + "\n")
+                other.write_text(str(child.pid) + "\n")
+                env = dict(os.environ, S12_TEST_PS_BIN=str(ps), S12_TEST_COUNT=str(count),
+                           S12_TEST_FAULT=fault, S12_TEST_PIDFILE=str(pidfile),
+                           S12_TEST_OTHER=str(other))
+                result = stop(pidfile, "/bin/sleep", "launcher-typed", env)
+                assert result.returncode == 1 and reason in result.stderr, (fault, result)
+                assert "timed out" not in result.stderr, (fault, "false qualified timeout")
+                assert child.poll() is None, (fault, "unexpected termination")
+                assert int(count.read_text()) == 3, (fault, "wrong race boundary")
+                assert pidfile.exists() and other.read_text() == str(child.pid) + "\n"
+                if fault == "pidfile":
+                    assert pidfile.read_text() == "1\n"
+                if fault == "symlink":
+                    assert pidfile.is_symlink()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                reaper.join(5)
+    print("S12_TERM_TIMEOUT_RACE_REFUSALS=PASS", flush=True)
+
+
+
 def main():
-    for kind in ("launcher", "supervisor"):
+    for kind in ("launcher", "supervisor", "launcher-typed"):
         exercise(kind, False)
         exercise(kind, True)
         exercise(kind, False, foreign=True)
+    timeout_races()
     print("S12_GRACEFUL_ONLY_PRIVATE_PROCESS=PASS", flush=True)
+    print("S12_TERM_TIMEOUT_CLASSIFICATION=PASS", flush=True)
 
 
 if __name__ == "__main__":

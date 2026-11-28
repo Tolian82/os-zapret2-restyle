@@ -1270,7 +1270,24 @@ shared_apply_stop_service()
             common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
         [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
     fi
-    launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    if [ -n "$_shared_stop_continuation" ]; then
+        if launcher_stop "$CHILD_PIDFILE" 5 classify-timeout; then
+            :
+        else
+            _shared_stop_launcher_rc=$?
+            if [ "$_shared_stop_launcher_rc" -eq 2 ]; then
+                # Only the original immutable owner can qualify the observed
+                # timeout. No journal write, force signal, or terminal receipt.
+                _shared_stop_timeout=$(preflight_shared_apply_journal \
+                    common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+                [ "$_shared_stop_timeout" = native-common-stop-continuation=qualified ] || return 70
+                common_error "native common Stop: qualified engine TERM timeout"
+            fi
+            return 70
+        fi
+    else
+        launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&

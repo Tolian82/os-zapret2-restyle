@@ -58,7 +58,8 @@ common_process_matches()
 }
 
 # Graceful-only primitive shared by the original launcher and supervisor.
-# A timeout is failure, not authority for KILL or discarding a live PID.
+# rc0 = stopped, rc1 = refusal/unverified, rc2 = observed TERM timeout.
+# rc2 is INTERNAL evidence, not authority for KILL or discarding a live PID.
 common_graceful_stop_pidfile()
 (
     [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 1
@@ -87,16 +88,41 @@ common_graceful_stop_pidfile()
         [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-before-term; return 1; }
         common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-changed-before-term; return 1; }
         [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || { _gs_refuse identity-changed-before-term; return 1; }
-        if ! kill -TERM "$_gs_pid" 2>/dev/null; then
-            if kill -0 "$_gs_pid" 2>/dev/null; then _gs_refuse term-rejected; return 1; fi
+        _gs_term_sent=0
+        if kill -TERM "$_gs_pid" 2>/dev/null; then
+            _gs_term_sent=1
+        elif kill -0 "$_gs_pid" 2>/dev/null; then
+            _gs_refuse term-rejected; return 1
         fi
         _gs_wait=0
         while kill -0 "$_gs_pid" 2>/dev/null; do
             if [ "$_gs_wait" -ge "$_gs_limit" ]; then
+                # rc2 is an internal observation, NEVER a signal permit.
+                [ "$_gs_term_sent" = 1 ] && [ "$_gs_wait" -gt 0 ] || {
+                    _gs_refuse timeout-without-confirmed-term; return 1;
+                }
+                [ ! -L "$_gs_file" ] && [ -f "$_gs_file" ] &&
+                    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || {
+                    _gs_refuse pidfile-changed-during-wait; return 1;
+                }
+                common_process_matches "$_gs_pid" "$_gs_expected" || {
+                    _gs_refuse owner-changed-during-wait; return 1;
+                }
+                _gs_after=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || {
+                    _gs_refuse identity-query-failed-after-term; return 1;
+                }
+                [ "$_gs_after" = "$_gs_before" ] || {
+                    _gs_refuse identity-changed-during-wait; return 1;
+                }
+                [ ! -L "$_gs_file" ] && [ -f "$_gs_file" ] &&
+                    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] &&
+                    kill -0 "$_gs_pid" 2>/dev/null || {
+                    _gs_refuse owner-raced-after-term; return 1;
+                }
                 common_error "graceful Stop timed out; process evidence retained"
-                return 1
+                return 2
             fi
-            sleep 1
+            sleep 1 || { _gs_refuse wait-interrupted; return 1; }
             _gs_wait=$((_gs_wait + 1))
         done
     fi

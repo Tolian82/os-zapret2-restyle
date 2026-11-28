@@ -3,6 +3,11 @@ name: TZ6v4 schema3 real disposable OPNsense native lifecycle canary
 on:
   pull_request:
     paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+      - scripts/test-tz6v5-s12-graceful-stop.py
+      - scripts/test-shared-apply-stop.sh
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
       - scripts/test-auto-detect-owner.py
@@ -22,6 +27,12 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+      - scripts/test-tz6v5-s12-graceful-stop.py
+      - scripts/test-shared-apply-stop.sh
+      - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py

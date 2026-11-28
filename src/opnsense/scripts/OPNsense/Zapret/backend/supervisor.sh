@@ -26,7 +26,8 @@ supervisor_is_running()
 
 supervisor_stop_one()
 {
-    common_graceful_stop_pidfile "$1" "${SUPERVISOR_LOOP:-}" 5 "${2:-}"
+    # Monitor timeout remains a normal refusal; never an engine force permit.
+    common_graceful_stop_pidfile "$1" "${SUPERVISOR_LOOP:-}" 5 "${2:-}" || return 1
 }
 
 # daemon(8) changes its process title; use the kernel executable, not a
