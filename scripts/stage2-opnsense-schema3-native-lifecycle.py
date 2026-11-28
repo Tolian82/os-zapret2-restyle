@@ -798,6 +798,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False) -> dict:
                 "S11_NATIVE_SAVED_START_BIND_REFUSED:rc=" +
                 str(bound_reply.returncode) + ":" +
                 (bound_reply.stdout + bound_reply.stderr)[-850:])
+        # Exact-WAL byte CAS: the new inherited FD3/FD4 path MUST be a
+        # read-only prelaunch witness, even if a child internally succeeds.
+        locked_preflight_wal_bytes = JOURNAL.read_bytes()
+        php_lint = command("/usr/local/bin/php", "-l",
+                           str(SERVICE.parent / "shared_apply_config.php"),
+                           timeout=20)
+        require(php_lint.returncode == 0,
+                "S11_NATIVE_LOCKED_CONFIG_PHP_SYNTAX_INVALID")
         # Independent original FD9 native readback of BOTH immutable pins;
         # exact terminal stopped source projection, no new process or kernel
         # owner. A filename/rc alone is not a root authorization receipt.
@@ -848,6 +856,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
         require(absent_fd3.returncode == 69 and
                 not absent_fd3.stdout.strip() and
                 json.loads(JOURNAL.read_bytes()) == prepared and
+                JOURNAL.read_bytes() == locked_preflight_wal_bytes and
                 CONFIG.read_bytes() == config_image and
                 g04_runtime.owned_rules() == stopped_rules and not PID.exists(),
                 "S11_NATIVE_ABSENT_FD3_NOT_REFUSED:rc=" +
