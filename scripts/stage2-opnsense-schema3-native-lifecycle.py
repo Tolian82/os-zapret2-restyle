@@ -880,6 +880,8 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
         print("S11_NATIVE_SAVED_START_ORIGINAL_WAL_PREPARED=PASS", flush=True)
         print("S11_NATIVE_SAVED_START_ORIGINAL_ROOT_BOUND=PASS", flush=True)
         print("S11_NATIVE_SAVED_START_QUIESCENT_PROPOSAL=PASS", flush=True)
+        # The native FD3 owner verifies the original nested retired
+        # (ready_digest, idle) receipt without inventing another P2a reader.
         print("S11_NATIVE_SAVED_START_ORIGINAL_FD3_FD4=PASS", flush=True)
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,

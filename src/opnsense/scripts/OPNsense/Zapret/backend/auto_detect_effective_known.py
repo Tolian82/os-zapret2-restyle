@@ -1738,9 +1738,15 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
         print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         print("S11_FD3_FD4_TRACE=05", file=sys.stderr, flush=True)
-        retired, idle = _cold_locked_producer(before, queue_fd)
+        # Existing _cold_locked_producer returns (retired_receipt, idle),
+        # and a retired schema-2 receipt is itself (ready_digest, idle).
+        # Do not flatten its original P2a evidence or alter that verifier.
+        retired_receipt, idle = _cold_locked_producer(before, queue_fd)
         print("S11_FD3_FD4_TRACE=06", file=sys.stderr, flush=True)
-        if (type(retired) is not str or not DIGEST.fullmatch(retired) or
+        if (type(retired_receipt) is not tuple or len(retired_receipt) != 2 or
+                type(retired_receipt[0]) is not str or
+                not DIGEST.fullmatch(retired_receipt[0]) or
+                retired_receipt[1] != idle or
                 type(idle) is not tuple or len(idle) != 2):
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_RETIREMENT_INVALID")
         # Reuse the exact original predecessor full sealed tree verifier,
@@ -1756,7 +1762,7 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != before:
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_RACED")
-        return retired, idle, original, kernel, wan
+        return retired_receipt, idle, original, kernel, wan
 
     state = observe()
     if observe() != state:
