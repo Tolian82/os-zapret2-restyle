@@ -20,9 +20,12 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -337,13 +340,16 @@ import subprocess
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from shared_apply_operation import SharedApplyOperation, native_bound_saved_start_build_gate
+from shared_apply_operation import (SharedApplyOperation, native_bound_saved_start_build_gate,
+                                    committed_owner, restored_linked_start_owner)
 from voice_ipfw_adapter import require_lifecycle_lock
 
 require_lifecycle_lock()
 store = SharedApplyOperation(owner=0)
 old = store.read()
-if old['phase'] != 'committed' or old['detail']['id'] != sys.argv[2]:
+if (old['phase'] not in ('committed', 'restored') or
+        committed_owner(old)['id'] != sys.argv[2] or
+        (old['phase'] == 'restored' and not restored_linked_start_owner(old))):
     raise RuntimeError('S11_SAVED_BUILD_PREDECESSOR_CHANGED')
 reply = subprocess.run(
     ['/usr/local/bin/php', str(Path(sys.argv[1]).parent / 'shared_apply_request.php'),
@@ -973,7 +979,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             foreign_before = foreign_rules()
             # One original FD9 acquisition, then one original P2a acquisition.
             # PHP opens the actual native Config FD4. No retry of execute.
-            def private_execute():
+            def private_execute(operation: str):
                 args = (
                     "/bin/sh", "-c",
                     'exec 9</var/run/zapret2-lifecycle.lock; '
@@ -982,7 +988,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                     '/usr/bin/lockf -s -t 5 3 && exec "$@"',
                     "s11-real-private-start", "/usr/local/bin/php",
                     str(SERVICE.parent / "shared_apply_config.php"),
-                    "saved-start-locked-execute", candidate_id, "strategies",
+                    "saved-start-locked-execute", operation, "strategies",
                     "--queue-fd=3")
                 # A test timeout must not kill PHP while it owns Config FD4.
                 # Keep the existing disposable job deadline as the outer limit.
@@ -994,7 +1000,94 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                         child.communicate()
                         raise
                     return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
-            physical = private_execute()
+            # G2 S11-B negative: terminate ONLY the fresh real disposable
+            # engine during its original five-second launcher stability gate.
+            # No production instrumentation, fake executable or owner FW.
+            failed_generation = candidate_id
+            stop_watcher = threading.Event()
+            terminated_test_pid: list[int] = []
+            watcher_errors: list[str] = []
+
+            def terminate_only_new_disposable_engine():
+                deadline = time.monotonic() + 35
+                while not stop_watcher.is_set() and time.monotonic() < deadline:
+                    try:
+                        if PID.is_file() and not PID.is_symlink():
+                            raw = PID.read_text().strip()
+                            if raw.isascii() and raw.isdigit() and int(raw) > 1:
+                                fresh = int(raw)
+                                if fresh != first_pid:
+                                    census = command("/bin/ps", "-ww", "-p", str(fresh),
+                                                     "-o", "command=", timeout=5)
+                                    argv = census.stdout.strip().splitlines()
+                                    if (census.returncode == 0 and len(argv) == 1 and
+                                            (argv[0] == str(ENGINE) or
+                                             argv[0].startswith(str(ENGINE) + " ")) and
+                                            PID.read_text().strip() == raw):
+                                        # Only real PIDs from this disposable VM,
+                                        # after independent exact executable proof.
+                                        os.kill(fresh, signal.SIGTERM)
+                                        terminated_test_pid.append(fresh)
+                                        return
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                        watcher_errors.append(type(exc).__name__)
+                        return
+                    time.sleep(0.025)
+                watcher_errors.append("new-native-pid-not-observed")
+
+            watcher = threading.Thread(target=terminate_only_new_disposable_engine,
+                                       name="s11-disposable-early-exit", daemon=True)
+            watcher.start()
+            try:
+                failed = private_execute(failed_generation)
+            finally:
+                stop_watcher.set()
+                watcher.join(timeout=8)
+            after_failure = json.loads(JOURNAL.read_bytes())
+            require(not watcher.is_alive() and not watcher_errors and
+                    len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
+                    failed.returncode == 70 and not failed.stdout.strip() and
+                    after_failure == {**prepared, "phase": "restored"} and
+                    CONFIG.read_bytes() == config_image and
+                    config_identity(CONFIG.lstat()) == config_identity_before and
+                    old_ready.read_bytes() == old_ready_bytes and
+                    {name: (PRODUCERS / name).stat().st_ino
+                     for name in idle_inodes} == idle_inodes and
+                    not (EPOCHS / failed_generation).exists() and
+                    not any((PRODUCERS / ("learning-" + failed_generation + "-" +
+                             str(row["native_number"]) + ".txt")).exists()
+                            for row in learning) and
+                    g04_runtime.owned_rules() == stopped_rules and
+                    foreign_rules() == foreign_before,
+                    "S11_NATIVE_EARLY_EXIT_PRISTINE_ROLLBACK_REFUSED:rc=" +
+                    str(failed.returncode) + ":" + failed.stderr[-700:] +
+                    ":phase=" + after_failure.get("phase", "unknown") +
+                    ":watcher=" + repr(watcher_errors))
+            check_process(False)
+            print("S11_NATIVE_EARLY_EXIT_RESTORED=PASS", flush=True)
+            # A failed generation never becomes a reusable process owner.
+            # The ORIGINAL saved Config and old sealed predecessor now
+            # authorize a NEW detached generation via the same FD9 gates.
+            candidate_id = stopped_saved_start_build_admission(ident, config_image)
+            require(candidate_id not in (ident, failed_generation),
+                    "S11_NATIVE_RETRY_REUSED_FAILED_GENERATION")
+            rebound = command(str(SERVICE), "shared-apply-saved-start-bind",
+                              candidate_id, timeout=240)
+            prepared = json.loads(JOURNAL.read_bytes())
+            require(rebound.returncode == 0 and
+                    rebound.stdout.splitlines() ==
+                    ["bound-saved-start-bind=" + candidate_id] and
+                    prepared.get("phase") == "prepared" and
+                    prepared.get("previous") == old["detail"] and
+                    prepared.get("previous_manifest") == old["manifest"] and
+                    prepared["detail"]["id"] == candidate_id and
+                    prepared["manifest"]["schema"] == 2 and
+                    not PID.exists() and CONFIG.read_bytes() == config_image and
+                    g04_runtime.owned_rules() == stopped_rules,
+                    "S11_NATIVE_RESTORED_NEW_START_BIND_REFUSED:rc=" +
+                    str(rebound.returncode) + ":" + rebound.stderr[-700:])
+            print("S11_NATIVE_RESTORED_RETRY_PREPARED=PASS", flush=True)
+            physical = private_execute(candidate_id)
             require(physical.returncode == 0 and
                     physical.stdout.splitlines() == [json.dumps(
                         {"result": "saved-start-committed", "id": candidate_id},
@@ -1051,7 +1144,7 @@ print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
                     ["S11_NATIVE_LINKED_RUNNING_OWNER=PASS"],
                     "S11_NATIVE_LINKED_RUNNING_OWNER_REFUSED:" + independent.stderr[-500:])
             final_wal = JOURNAL.read_bytes()
-            repeated = private_execute()
+            repeated = private_execute(candidate_id)
             require(repeated.returncode == 70 and not repeated.stdout.strip() and
                     check_process(True) == new_pid and JOURNAL.read_bytes() == final_wal and
                     CONFIG.read_bytes() == config_image and
@@ -1059,6 +1152,7 @@ print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
                     g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
                     "S11_NATIVE_PRIVATE_PHYSICAL_START_DUPLICATE_CHANGED_OWNER")
             print("S11_NATIVE_PRIVATE_PHYSICAL_START=PASS", flush=True)
+            print("S11_NATIVE_EARLY_EXIT_RETRY_COMMITTED=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
@@ -1066,7 +1160,8 @@ print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
                     "verified_unchanged_config": True, "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,
-                    "physical_start_tested": True, "early_exit_rollback_tested": False,
+                    "physical_start_tested": True, "early_exit_rollback_tested": True,
+                    "restored_start_retry_tested": True,
                     "public_start_tested": False}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
