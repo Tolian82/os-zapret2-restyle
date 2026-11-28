@@ -466,12 +466,12 @@ final class SharedApplyConfigWorker
         $boundBegin = $mode === 'begin-bound-found-save-locked';
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
         $managedWrite = in_array($mode, ['write-managed-handoff-locked',
-            'write-first-disabled-handoff-locked', 'write-first-enabled-handoff-locked',
-            'attest-saved-start-locked'], true);
+            'write-first-disabled-handoff-locked', 'write-first-enabled-handoff-locked'], true);
         $joined = in_array($mode, ['recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
             'write-managed-handoff-locked', 'write-first-disabled-handoff-locked',
-            'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true);
+            'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
+            'attest-saved-start-locked'], true);
         if (($mode === 'classify-locked' ? $configDigest !== null :
                 (!is_string($configDigest) ||
                  !preg_match('/^[a-f0-9]{64}$/D', $configDigest))) ||
@@ -530,7 +530,8 @@ final class SharedApplyConfigWorker
                 $command[] = $baseDigest;
             }
             $descriptors = [0 => $managedWrite ? STDIN : ($begin ? ['pipe', 'r'] : ['file', '/dev/null', 'r']),
-                1 => ['pipe', 'w'], 2 => is_resource($trace) ? $trace : ['file', '/dev/null', 'a'],
+                1 => ['pipe', 'w'], 2 => is_resource($trace) ? $trace :
+                    ($mode === 'attest-saved-start-locked' ? STDERR : ['file', '/dev/null', 'a']),
                 4 => $handle, 9 => $fd9];
             if ($boundBegin) {
                 // Keep source FIFO separate from the existing ready/save stdin.

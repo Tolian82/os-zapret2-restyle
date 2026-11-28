@@ -1705,8 +1705,10 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
             config_fd != 4 or queue_fd != 3):
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_REQUIRED")
+    print("S11_FD3_FD4_TRACE=01", file=sys.stderr, flush=True)
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    print("S11_FD3_FD4_TRACE=02", file=sys.stderr, flush=True)
     store = SharedApplyOperation(owner=0)
     before = store.read()
     if (type(before) is not dict or
@@ -1724,6 +1726,7 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
         raise EffectiveKnownRefused("S11_NATIVE_PREPARED_ORIGINAL_OWNER_REQUIRED")
     old = WORK / before["previous"]["id"]
     new = WORK / operation
+    print("S11_FD3_FD4_TRACE=03", file=sys.stderr, flush=True)
 
     def observe():
         require_lifecycle_lock()
@@ -1732,16 +1735,22 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_WAL_RACED")
         verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
         verify_learning_start_successor(old, new, config_digest)
+        print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        print("S11_FD3_FD4_TRACE=05", file=sys.stderr, flush=True)
         retired, idle = _cold_locked_producer(before, queue_fd)
+        print("S11_FD3_FD4_TRACE=06", file=sys.stderr, flush=True)
         if (type(retired) is not str or not DIGEST.fullmatch(retired) or
                 type(idle) is not tuple or len(idle) != 2):
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_RETIREMENT_INVALID")
         # Reuse the exact original predecessor full sealed tree verifier,
         # not a new subset or an independently guessed installed hash.
         original = _full_prior_tree(old, COMMON_ACTIVE, 0)
+        print("S11_FD3_FD4_TRACE=07", file=sys.stderr, flush=True)
         kernel = _empty_kernel(old / "release")
+        print("S11_FD3_FD4_TRACE=08", file=sys.stderr, flush=True)
         wan = _native_wan_locked(config_fd)
+        print("S11_FD3_FD4_TRACE=09", file=sys.stderr, flush=True)
         if not isinstance(wan, str) or not wan:
             raise EffectiveKnownRefused("S11_NATIVE_WAN_CHANGED")
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
