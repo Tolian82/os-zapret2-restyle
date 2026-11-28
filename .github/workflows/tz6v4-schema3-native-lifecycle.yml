@@ -5,6 +5,9 @@ on:
     paths:
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-auto-detect-owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
@@ -22,6 +25,9 @@ on:
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-auto-detect-owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
   workflow_dispatch:

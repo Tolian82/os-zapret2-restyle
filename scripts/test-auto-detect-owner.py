@@ -897,7 +897,12 @@ class OwnerGenerationTests(unittest.TestCase):
         self.ps.stopped = False
         daemon = self.run / "daemon.pid"
         before = {p.name: p.read_bytes() for p in folder.iterdir()}
-        record = dict(self.record, manifest={"schema": 2})
+        # This fixture isolates the bound-owner selector, not the journal
+        # validator: retain the full original manifest pin shape.
+        record = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
         extra_monitor = False
         binary = EXE
         vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
