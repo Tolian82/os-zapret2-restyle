@@ -1114,11 +1114,24 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                       json.dumps(snapshot, sort_keys=True), flush=True)
             # This real early exit must report a genuine bounded D16 cause
             # only after independent RESTORED proof. No guessed dvtws2 rc.
+            def canonical_start_result(operation, rc, code, stage):
+                return {"schema": 1, "action": "start", "operation_id": operation,
+                        "code": code, "stage": stage, "exit_status": rc,
+                        "runtime_before": "STOPPED",
+                        "runtime_after": "RUNNING" if rc == 0 else "STOPPED",
+                        "active_generation": operation if rc == 0 else None,
+                        "verification": "verified", "stderr_excerpt": None,
+                        "log_ref": None}
+
             expected_failure = any(failed.stdout == json.dumps({
                 "result": "saved-start-restored-failure", "id": failed_generation,
-                "stage": "D16", "activation_exit_status": rc, "cause": cause},
+                "stage": "D16", "activation_exit_status": rc, "cause": cause,
+                "lifecycle_result": canonical_start_result(
+                    failed_generation, 70, code, "D16")},
                 separators=(",", ":")) + "\n"
-                for rc in (1, 70) for cause in ("no-live-pid", "stability-unverified"))
+                for rc in (1, 70) for cause, code in (
+                    ("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
+                    ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")))
             require(not watcher.is_alive() and not watcher_errors and
                     len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
                     failed.returncode == 70 and expected_failure and
@@ -1141,6 +1154,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             check_process(False)
             print("S11_NATIVE_EARLY_EXIT_RESTORED=PASS", flush=True)
             print("S11_NATIVE_EARLY_EXIT_CAUSE_RECEIPT=PASS", flush=True)
+            print("S11_NATIVE_CANONICAL_START_FAILURE_RESULT=PASS", flush=True)
             # A failed generation never becomes a reusable process owner.
             # The ORIGINAL saved Config and old sealed predecessor now
             # authorize a NEW detached generation via the same FD9 gates.
@@ -1166,7 +1180,10 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             physical = private_execute(candidate_id)
             require(physical.returncode == 0 and
                     physical.stdout.splitlines() == [json.dumps(
-                        {"result": "saved-start-committed", "id": candidate_id},
+                        {"result": "saved-start-committed", "id": candidate_id,
+                         "lifecycle_result": canonical_start_result(
+                             candidate_id, 0, "TERMINAL_RUNNING_CONFIRMED",
+                             "before-after-state")},
                         separators=(",", ":"))],
                     "S11_NATIVE_PRIVATE_PHYSICAL_START_REFUSED:rc=" +
                     str(physical.returncode) + ":" + physical.stderr[-1200:])
@@ -1229,6 +1246,7 @@ print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
                     "S11_NATIVE_PRIVATE_PHYSICAL_START_DUPLICATE_CHANGED_OWNER")
             print("S11_NATIVE_PRIVATE_PHYSICAL_START=PASS", flush=True)
             print("S11_NATIVE_EARLY_EXIT_RETRY_COMMITTED=PASS", flush=True)
+            print("S11_NATIVE_CANONICAL_START_SUCCESS_RESULT=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,

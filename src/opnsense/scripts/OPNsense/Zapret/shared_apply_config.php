@@ -452,6 +452,55 @@ final class SharedApplyConfigWorker
         }
     }
 
+    // Projection only, after original joined native and Config/plan readback.
+    // Never grants permission to launch, stop, restore or commit.
+    private static function savedStartLifecycleResult(array $reply, string $id, int $rc): array
+    {
+        if (!preg_match('/\A[a-f0-9]{32}\z/D', $id) || ($reply['id'] ?? null) !== $id) {
+            throw new \RuntimeException('Original saved Start result identity mismatch');
+        }
+        $running = $rc === 0 && $reply === ['result'=>'saved-start-committed', 'id'=>$id];
+        if ($running) {
+            $code = 'TERMINAL_RUNNING_CONFIRMED';
+            $stage = 'before-after-state';
+        } elseif ($rc === 70 &&
+            array_keys($reply) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
+            $reply['result'] === 'saved-start-restored-failure') {
+            $stage = $reply['stage'];
+            $cause = $reply['cause'];
+            if ($stage === 'D16' && in_array($reply['activation_exit_status'], [1, 70], true) &&
+                $cause === 'no-live-pid') {
+                $code = 'ENGINE_START_NO_LIVE_PID';
+            } elseif ($stage === 'D16' && in_array($reply['activation_exit_status'], [1, 70], true) &&
+                $cause === 'stability-unverified') {
+                $code = 'ENGINE_START_STABILITY_UNVERIFIED';
+            } elseif ($stage === 'D17' && $reply['activation_exit_status'] === 1 &&
+                $cause === 'rule-add-rejected') {
+                $code = 'IPFW_ATTACH_FAILED';
+            } else {
+                throw new \RuntimeException('Original saved Start result cause mismatch');
+            }
+        } else {
+            throw new \RuntimeException('Original saved Start result outcome mismatch');
+        }
+        // rc is this command's exit status; activation rc stays separate.
+        // Verified failure is NOT verified RUNNING; no live generation on STOPPED.
+        return [
+            'schema' => 1,
+            'action' => 'start',
+            'operation_id' => $id,
+            'code' => $code,
+            'stage' => $stage,
+            'exit_status' => $rc,
+            'runtime_before' => 'STOPPED',
+            'runtime_after' => $running ? 'RUNNING' : 'STOPPED',
+            'active_generation' => $running ? $id : null,
+            'verification' => 'verified',
+            'stderr_excerpt' => null,
+            'log_ref' => null,
+        ];
+    }
+
     private static function originalLockedFileEvidence(
         object $config, string $id, string $mode = 'classify-locked',
         ?string $configDigest = null, ?string $runtimeMode = null,
@@ -1273,6 +1322,12 @@ final class SharedApplyConfigWorker
                         throw new \RuntimeException('Original saved Start locked readback changed');
                     }
                     self::requireReadableConfig();
+                    if ($savedStartAttempted) {
+                        // Only the completed original FD9/FD3/FD4 physical
+                        // path may receive a canonical mutating result.
+                        $reply['lifecycle_result'] = self::savedStartLifecycleResult(
+                            $reply, $argv[2], $restoredFailure ? 70 : 0);
+                    }
                 } finally {
                     $config->unlock();
                 }

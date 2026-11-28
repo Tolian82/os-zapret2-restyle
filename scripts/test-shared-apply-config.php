@@ -18,6 +18,35 @@ $root=sys_get_temp_dir().'/native-shared-'.bin2hex(random_bytes(8));
 mkdir($root,0700);
 chmod($root,0700);
 $id=str_repeat('a',32);
+// Actual final Config worker projection, not a mock result producer.
+$projectStart = new \ReflectionMethod(Worker::class, 'savedStartLifecycleResult');
+$success = ['result'=>'saved-start-committed', 'id'=>$id];
+$expected = ['schema'=>1, 'action'=>'start', 'operation_id'=>$id,
+    'code'=>'TERMINAL_RUNNING_CONFIRMED', 'stage'=>'before-after-state', 'exit_status'=>0,
+    'runtime_before'=>'STOPPED', 'runtime_after'=>'RUNNING', 'active_generation'=>$id,
+    'verification'=>'verified', 'stderr_excerpt'=>null, 'log_ref'=>null];
+must($projectStart->invoke(null, $success, $id, 0) === $expected, 'success projection');
+foreach ([['D16',1,'no-live-pid','ENGINE_START_NO_LIVE_PID'],
+          ['D16',70,'no-live-pid','ENGINE_START_NO_LIVE_PID'],
+          ['D16',1,'stability-unverified','ENGINE_START_STABILITY_UNVERIFIED'],
+          ['D16',70,'stability-unverified','ENGINE_START_STABILITY_UNVERIFIED'],
+          ['D17',1,'rule-add-rejected','IPFW_ATTACH_FAILED']] as [$stage,$activationRc,$cause,$code]) {
+    $failure = ['result'=>'saved-start-restored-failure', 'id'=>$id, 'stage'=>$stage,
+        'activation_exit_status'=>$activationRc, 'cause'=>$cause];
+    $wanted = array_replace($expected, ['code'=>$code,'stage'=>$stage,'exit_status'=>70,
+        'runtime_after'=>'STOPPED','active_generation'=>null]);
+    must($projectStart->invoke(null, $failure, $id, 70) === $wanted, 'failure projection');
+    denies(fn()=>$projectStart->invoke(null, $failure, $id, 0));
+    denies(fn()=>$projectStart->invoke(null, $failure + ['raw'=>'secret'], $id, 70));
+    denies(fn()=>$projectStart->invoke(null, array_replace($failure,['activation_exit_status'=>'1']), $id, 70));
+    denies(fn()=>$projectStart->invoke(null, array_replace($failure,['cause'=>'unknown']), $id, 70));
+    denies(fn()=>$projectStart->invoke(null, $failure, str_repeat('b',32), 70));
+}
+denies(fn()=>$projectStart->invoke(null, $success, $id, 70));
+denies(fn()=>$projectStart->invoke(null, ['result'=>'saved-start-locked-attested','id'=>$id], $id, 0));
+denies(fn()=>$projectStart->invoke(null, ['result'=>'saved-start-committed','id'=>'x'], 'x', 0));
+echo "S11C_PRIVATE_CANONICAL_RESULT=PASS\n";
+
 $work=$root.'/'.$id;
 mkdir($work,0700);
 chmod($work,0700);
