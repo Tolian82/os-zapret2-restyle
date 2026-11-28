@@ -100,6 +100,10 @@ def self_test() -> None:
     require(b"ZAPRET2_TZ6V4_INJECT_RETIRE_CRASH" in patched and
             b"os._exit(86)" in patched,
             "CANARY_DISPOSABLE_OVERLAY_PROJECTION_INVALID")
+    # A local import inside execute() shadows the module-level clock
+    # even on a different branch and breaks this native failure watcher.
+    require("time" not in execute.__code__.co_cellvars,
+            "CANARY_NATIVE_EARLY_EXIT_CLOCK_SCOPE_SHADOWED")
     print("TZ6V4_SCHEMA3_NATIVE_SOURCE=PASS")
 
 
@@ -888,7 +892,6 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                                 "lockf" if executable == "lockf" else "other")
                         ancestry.append([int(parts[0]), int(parts[1]), kind,
                                          "zombie" if "Z" in parts[2] else "live"])
-            import time
             time.sleep(1)
             later = command("/usr/bin/fstat", "-n", "-v", "-m",
                             "/var/run/zapret2-lifecycle.lock", timeout=8)
