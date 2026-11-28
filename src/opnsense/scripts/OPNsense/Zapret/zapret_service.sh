@@ -4032,6 +4032,31 @@ service_dispatch()
             shift
             shared_apply_first_running_base_stop_service "$@"
             ;;
+        shared-apply-saved-start-physical)
+            # Private inherited FD9/FD3/FD4 only, never acquire another lock.
+            [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ] || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _s11_physical_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-saved-start-shell "$2" "$3" "$4" "$5") || return 69
+            [ "$_s11_physical_guard" = saved-start-shell=qualified ] || return 69
+            _s11_physical_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            # Same original actuator and launcher; native child must not
+            # inherit Config FD4. FD3/FD9 are closed by existing launcher.
+            if ! apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" 1 "$2" "$3" "$5" >/dev/null 4<&-; then
+                printf '%s\n' saved-start-physical=failed
+                return 70
+            fi
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_NEW_RUNNING" = 1 ] && [ "$APPLY_OLD_RUNNING" = 0 ] &&
+            [ "$APPLY_IPFW_INSTALLED" = 1 ] &&
+            [ "$APPLY_BACKUP" = "$_s11_physical_backup" ] &&
+            [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
+            printf '%s\n' saved-start-physical=activated
+            ;;
         shared-apply-first-enabled-physical)
             # This private action is not part of the normal service lock
             # router; it REQUIRES original inherited FD9 and Config FD4.

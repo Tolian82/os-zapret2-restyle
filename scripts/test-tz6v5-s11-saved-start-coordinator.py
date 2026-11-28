@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Original saved-Start coordinator against real modules and fsynced WAL.
+Only native process/kernel, root seal, Config/P2a authority and epoch I/O
+are doubled. No appliance state, real service or actual dvtws2 is touched.
+"""
+import contextlib
+import copy
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
+    'src/opnsense/scripts/OPNsense/Zapret/backend'))
+import auto_detect_effective_known as ek
+import auto_detect_original_lock_handoff as locks
+import auto_detect_origin_map as origin
+import auto_detect_post_drop as post
+import neutral_root_stage as roots
+import neutral_shared_apply_source_gate as source
+import neutral_schema3_previous_physical as physical
+import neutral_schema3_quiescent_preimage as q
+import neutral_schema3_saved_wan_preimage as wan
+import shared_apply_operation as op
+import shared_apply_seal as seal
+import voice_firewall_transaction as fw
+import voice_ipfw_adapter as ipfw
+import voice_live_inspect as live
+
+OLD, NEW, RETRY = 'a'*32, 'b'*32, 'c'*32
+DIG, OLD_ROOT, NEW_ROOT, TREE, NEW_TREE, SEED, READY = (x*64 for x in 'def1234')
+
+def detail(i):
+    return {'id':i,'page':'strategies','base':DIG,'candidate':DIG,'changed_fields':[]}
+
+def pin(i, root):
+    return {'schema':2,'generation':i,'root_sha256':root,
+            'seal_sha256':'5'*64,'candidate_sha256':DIG}
+
+class Coordinator(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack(); self.addCleanup(stack.close)
+        self.t = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        actual_uid = os.geteuid()
+        store_class = op.SharedApplyOperation
+        secure = op._secure
+        self.store = store_class(self.t/'journal', owner=0)
+        # On portable non-root runners translate the test WAL owner to the
+        # actual fixture owner, preserving real mode/inode checks.
+        stack.enter_context(patch.object(op, '_secure',
+            side_effect=lambda path, *, directory, owner: secure(path, directory=directory, owner=actual_uid)))
+        self.initial = {'schema':1,'phase':'prepared','detail':detail(NEW),
+            'previous':detail(OLD),'manifest':pin(NEW,NEW_ROOT),
+            'previous_manifest':pin(OLD,OLD_ROOT)}
+        self.store._persist_record(copy.deepcopy(self.initial))
+        config = self.t/'config.xml'; config.write_bytes(b'<config/>')
+        # Preserve the test runner's descriptor 4 if it is open.
+        try: saved_fd = os.dup(4)
+        except OSError: saved_fd = None
+        fd = os.open(config, os.O_RDWR)
+        if fd != 4: os.dup2(fd,4); os.close(fd)
+        def restore():
+            if saved_fd is None: os.close(4)
+            else: os.dup2(saved_fd,4); os.close(saved_fd)
+        stack.callback(restore)
+        active = self.t/'runtime-v2'; active.mkdir()
+        epochs = self.t/'epochs'; epochs.mkdir()
+        self.idle = ((1,2,0,'6'*64),(1,3,0,'6'*64))
+        self.preimage = q.QuiescentPreimage(NEW,NEW_ROOT,OLD,TREE,DIG,DIG,'lo0',
+            'committed-stopped','native-managed-kernel-empty','original-epoch-ack-retired',
+            retired_ready_sha256=READY,idle_producer=self.idle)
+        self.running = object()
+        self.staged = q.StagedBoundRuntimeReceipt(NEW,NEW_ROOT,DIG,NEW_TREE,TREE,self.running,
+            'native-managed-kernel-staged',DIG,SEED,READY,None)
+        self.final = physical.FinalBoundRuntimeReceipt(NEW,NEW_ROOT,DIG,NEW_TREE,self.running,
+            '7'*64,'native-managed-kernel-final',SEED,READY,None)
+        self.calls=[]
+        self.reply = subprocess.CompletedProcess([],0,b'saved-start-physical=activated\n',b'')
+        def launch(command, **kw):
+            self.assertEqual(self.store.read()['phase'],'activating')
+            self.assertEqual(command[-5:], ('shared-apply-saved-start-physical',NEW,DIG,'lo0','--inherited-queue'))
+            self.assertEqual(kw['pass_fds'],(9,4,3)); self.calls.append('launch')
+            return self.reply
+        def epoch(record, **kw):
+            self.assertEqual(self.store.read()['phase'],'epoch-finalizing')
+            self.assertEqual(kw['activated_receipt'],self.staged)
+            self.calls.append('epoch'); return {'pretraffic_sha256':SEED}
+        def cleanup(*a,**kw):
+            self.assertEqual(self.store.read()['phase'],'epoch-finalizing'); self.calls.append('ipfw')
+        for module,name,value in (
+            (op,'DEFAULT_ROOT',self.store.root), (op,'SharedApplyOperation',lambda **kw:self.store),
+            (seal,'WORK',self.t/'work'), (live,'COMMON_ACTIVE',active), (q,'EPOCH_ROOT',epochs),
+            (locks,'CONFIG_PATH',config), (locks,'assert_inherited_config_fd',lambda *a,**kw:None),
+            (roots,'verify_original_operation_pins',lambda **kw:None),
+            (origin,'verify_learning_start_successor',lambda *a:None),
+            (q,'_zero_processes',lambda *a:None), (q,'_cold_locked_producer',lambda *a:((READY,self.idle),self.idle)),
+            (q,'_empty_kernel',lambda *a:'native-managed-kernel-empty'),
+            (wan,'_native_wan_locked',lambda fd:'lo0'),
+            (physical,'_full_prior_tree',lambda *a:TREE), (ipfw,'require_lifecycle_lock',lambda:None),
+            (q,'_run_bound_restore_joined',launch),
+            (q,'attest_bound_quiescent_staged_under_fd9',lambda *a,**kw:self.staged),
+            (physical,'attest_bound_candidate_final_under_fd9',lambda *a,**kw:self.final),
+            (ipfw,'shared_release_manifest',lambda *a:{'rule_base':19000,'rule_max':19099}),
+            (ipfw,'FreeBSDIPFWAdapter',lambda *a,**kw:object()),
+            (fw,'cleanup_committed',cleanup), (post,'native_finish_linked_bound_learning_epoch_locked',epoch),
+        ): stack.enter_context(patch.object(module,name,value, create=name in (
+                "native_finish_linked_bound_learning_epoch_locked",
+                "_attest_restored_linked_start_retirement")))
+        stack.enter_context(patch.object(sys,'platform','freebsd15'))
+        stack.enter_context(patch.object(os,'geteuid',return_value=0))
+        self.config=config
+    def start(self):
+        return ek._native_execute_saved_start_locked(NEW,DIG,config_fd=4,queue_fd=3)
+    def test_success_real_wal(self):
+        self.assertEqual(self.start(),{**self.initial,'phase':'committed'})
+        self.assertEqual(self.calls,['launch','ipfw','epoch'])
+        self.assertEqual(self.store.read()['phase'],'committed')
+        self.assertEqual(self.config.read_bytes(),b'<config/>')
+        with self.assertRaises(ek.EffectiveKnownRefused): self.start()
+        self.assertEqual(self.calls,['launch','ipfw','epoch'])
+    def test_failed_start_restores_real_wal_and_retry_owner(self):
+        self.reply=subprocess.CompletedProcess([],70,b'saved-start-physical=failed\n',b'')
+        with self.assertRaises(ek.EffectiveKnownRefused): self.start()
+        restored=self.store.read()
+        self.assertEqual(restored,{**self.initial,'phase':'restored'})
+        self.assertTrue(op.restored_linked_start_owner(restored))
+        self.assertEqual(self.calls,['launch'])
+        successor=self.store.advance('prepared',detail(RETRY))
+        self.assertEqual(successor['previous'],detail(OLD))
+        self.assertEqual(successor['previous_manifest'],pin(OLD,OLD_ROOT))
+        self.assertNotIn('manifest',successor)
+    def test_ambiguous_receipt_preserves_activating(self):
+        self.reply=subprocess.CompletedProcess([],70,b'',b'')
+        with self.assertRaises(ek.EffectiveKnownRefused): self.start()
+        self.assertEqual(self.store.read()['phase'],'activating')
+        self.assertEqual(self.calls,['launch'])
+    def test_restored_preflight_accepts_only_old_stopped_owner(self):
+        restored={**self.initial,'phase':'restored'}
+        self.store._persist_record(restored)
+        proof=types.SimpleNamespace(operation_id=OLD,generation=OLD,
+                                    owner_candidate_sha256=DIG)
+        ready={'state':'stopped','source':'native-common','config_digest':DIG}
+        import auto_detect_owner as owner
+        with contextlib.ExitStack() as stack:
+            for module,name,value in (
+                (wan,'_native_call',lambda *a:b'{"result":"committed","snapshot":"'+DIG.encode()+b'","enabled":"1"}\n'),
+                (source,'_s10_native_bound_engine_readback',lambda:{'engine_version':'v1.0.7'}),
+                (source,'_read_pinned_effective',lambda **kw:({},True)),
+                (source,'_read',lambda *a:b'{"capture":{"wan":"lo0"}}'),
+                (wan,'_native_wan',lambda:'lo0'),
+                (live,'examine_shared',lambda record:ready),
+                (op,'_attest_restored_linked_start_retirement',lambda r:(proof,READY,self.idle)),
+                (owner,'attest_learning_stopped_generation',lambda: self.fail('ordinary stopped route reused')),
+                (q,'_retired_ready',lambda *a:self.fail('generic retired-ready route reused')),
+            ): stack.enter_context(patch.object(module,name,value, create=name in (
+                "native_finish_linked_bound_learning_epoch_locked",
+                "_attest_restored_linked_start_retirement")))
+            self.assertEqual(op.native_bound_start_preflight(OLD,'strategies'),'stopped')
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(NEW,'strategies')
+            (q.EPOCH_ROOT/NEW).mkdir()
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies')
+            (q.EPOCH_ROOT/NEW).rmdir()
+            ready['state']='ready'
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies')
+            self.assertEqual(self.store.read(),restored)
+    def test_foreign_candidate_pin_rejected(self):
+        restored={**self.initial,'phase':'restored'}
+        restored['manifest']={**restored['manifest'],'generation':OLD}
+        self.assertFalse(op.restored_linked_start_owner(restored))
+
+if __name__=='__main__': unittest.main()

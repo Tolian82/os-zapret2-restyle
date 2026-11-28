@@ -1978,6 +1978,75 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
     return {"state": "trial", "old": owner, "trial": trial["id"]}
 
 
+def restored_linked_start_owner(record: dict | None) -> bool:
+    """Recognize only the saved-unchanged linked Auto retry scope; no permit."""
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        # Reuse the original durable WAL schema and immutable binding checks.
+        _validate_record(record)
+        if set(record) != {"schema", "phase", "detail", "previous",
+                           "manifest", "previous_manifest"}:
+            return False
+        failed, prior = record["detail"], record["previous"]
+        return (record["manifest"]["schema"] == 2 and
+                record["previous_manifest"]["schema"] == 2 and
+                failed["page"] == prior["page"] == "strategies" and
+                failed["changed_fields"] == [] and
+                failed["base"] == failed["candidate"] == prior["candidate"] and
+                failed["id"] != prior["id"])
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+def _attest_restored_linked_start_retirement(record: dict) -> tuple:
+    """Read-only original retirement proof for the private RESTORED Start.
+
+    The generic --retired-ready command deliberately accepts only committed
+    or in-flight prepared/activating predecessors. Do not widen that CLI.
+    Reuse its actual retirement and all-PID inode proof under the existing
+    FD9 -> existing P2a lock, before any Config lock is acquired.
+    """
+    from auto_detect_owner import attest_learning_stopped_generation
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_learning_retirement import retired_learning_stopped
+    from auto_detect_fd import _probe_original_inode
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _retired_ready_digest, _verify_idle_producer)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if store.read() != record or not restored_linked_start_owner(record):
+        raise SharedOperationError("restored linked Start retirement owner changed")
+    prior = record["previous"]
+    queue, receipts = _original_epoch_queue()
+    with queue.exclusive(existing_only=True):
+        def attest():
+            require_lifecycle_lock()
+            if store.read() != record:
+                raise SharedOperationError("restored linked Start retirement raced")
+            return attest_learning_stopped_generation(restored_start_record=record)
+
+        def inspect(path, device, inode, *, owner, writer_gid):
+            return _probe_original_inode(path, device, inode, owner=owner,
+                writer_gid=writer_gid, attest_owner=lambda: attest().owner == owner)
+
+        proof = attest()
+        if (proof.operation_id != prior["id"] or proof.generation != prior["id"] or
+                proof.owner_candidate_sha256 != prior["candidate"]):
+            raise SharedOperationError("restored linked Start retirement proof mismatch")
+        ready = _retired_ready_digest(EPOCH_ROOT, prior["id"], 0)
+        idle = _verify_idle_producer(queue, receipts)
+        if (not retired_learning_stopped(receipts, queue, proof, WORK / prior["id"],
+                attest=attest, inspect=inspect, repair=False) or
+                attest() != proof or
+                _retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != ready or
+                _verify_idle_producer(queue, receipts) != idle or store.read() != record):
+            raise SharedOperationError("restored linked Start retirement incomplete or changed")
+        return proof, ready, idle
+
+
 def restored_retired_found_owner(record: dict | None) -> bool:
     """Read-only scope for the next stopped Found Apply, not a lifecycle permit.
 
@@ -2165,6 +2234,7 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
     from neutral_schema3_quiescent_preimage import (
         CHILD_PID, MONITOR_PID, DAEMON_PID, PRODUCER_ROOT,
         _empty_kernel, _observe_idle_producer, _retired_ready, _zero_processes,
+        EPOCH_ROOT, _present, _reject_cold_recovery_residue,
     )
     from neutral_schema3_saved_wan_preimage import _CONFIG, _PHP, _native_call, _native_wan
     from neutral_shared_apply_source_gate import _read, _read_pinned_effective, _s10_native_bound_engine_readback
@@ -2177,7 +2247,8 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
         record = store.read()
-        if (record is None or record["phase"] != "committed" or
+        restored = restored_linked_start_owner(record)
+        if (record is None or (record["phase"] != "committed" and not restored) or
                 "found" in record or "failure" in record):
             raise SharedOperationError("committed ordinary owner required")
         detail, pin = committed_owner(record), committed_manifest(record)
@@ -2203,6 +2274,22 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
             engine = _s10_native_bound_engine_readback()
             stage = "release"
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            if restored:
+                # A terminal RESTORED receipt is not sufficient on its own.
+                # The abandoned candidate must have no unfinished epoch or
+                # atomic install artifacts. Its sealed work remains immutable.
+                aborted = record["detail"]["id"]
+                name = COMMON_ACTIVE.name
+                locations = (
+                    EPOCH_ROOT / aborted,
+                    COMMON_ACTIVE.parent / f".{name}.stage.{aborted}",
+                    COMMON_ACTIVE.parent / f".{name}.old.{aborted}",
+                    COMMON_ACTIVE.with_name("runtime-v2-backups") /
+                    f"{name}-{aborted}",
+                )
+                _reject_cold_recovery_residue(COMMON_ACTIVE)
+                if any(_present(item) for item in locations):
+                    raise SharedOperationError("restored linked Start has candidate residue")
             effective, enabled = _read_pinned_effective(
                 detail=detail, binding=pin, parent=WORK,
                 sources=Path(__file__).resolve().parent, owner_uid=0,
@@ -2224,6 +2311,8 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
                     state.get("config_digest") != detail["candidate"]):
                 raise SharedOperationError("native runtime has no matching owner")
             if state["state"] == "ready":
+                if restored:
+                    raise SharedOperationError("restored linked Start requires STOPPED")
                 running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
                                           monitor_pidfile=MONITOR_PID)
                 executable = _running_executable_identity(
@@ -2243,8 +2332,12 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
                     if (proof.owner.pid, proof.owner.started) != (running.pid, running.started):
                         raise SharedOperationError("running Start epoch process changed")
                 else:
-                    proof = attest_learning_stopped_generation()
-                    _retired_ready(PRODUCER_ROOT, 0)
+                    if restored:
+                        proof, ready, idle = _attest_restored_linked_start_retirement(record)
+                        runtime += (ready, idle)
+                    else:
+                        proof = attest_learning_stopped_generation()
+                        _retired_ready(PRODUCER_ROOT, 0)
                 if (proof.operation_id != operation or proof.generation != operation or
                         proof.owner_candidate_sha256 != detail["candidate"]):
                     raise SharedOperationError("Start epoch belongs to another owner")
@@ -2510,11 +2603,13 @@ def native_bound_saved_start_build_gate(operation: str) -> None:
     record = store.read()
     pin = committed_manifest(record)
     prior = committed_owner(record)
-    if (type(record) is not dict or record.get("phase") != "committed" or
+    if (type(record) is not dict or
+            (record.get("phase") != "committed" and not restored_linked_start_owner(record)) or
             pin is None or pin["schema"] != 2 or type(prior) is not dict or
             prior["page"] != "strategies" or "failure" in record or
             "found" in record or "first_retry_archive" in record or
-            operation in (prior["id"], record.get("previous", {}).get("id"))):
+            operation in (prior["id"], record["detail"]["id"],
+                          record.get("previous", {}).get("id"))):
         raise SharedOperationError("saved Start build requires committed Auto predecessor")
     if native_bound_start_preflight(prior["id"], "strategies") != "stopped":
         raise SharedOperationError("saved Start build predecessor is not STOPPED")
@@ -2612,11 +2707,13 @@ def native_bound_saved_start_sealed_gate(operation: str) -> None:
     record = store.read()
     pin = committed_manifest(record)
     prior = committed_owner(record)
-    if (type(record) is not dict or record.get("phase") != "committed" or
+    if (type(record) is not dict or
+            (record.get("phase") != "committed" and not restored_linked_start_owner(record)) or
             "failure" in record or "found" in record or type(prior) is not dict or
             pin is None or pin["schema"] != 2 or
             prior["page"] != "strategies" or
-            operation in (prior["id"], record.get("previous", {}).get("id"))):
+            operation in (prior["id"], record["detail"]["id"],
+                          record.get("previous", {}).get("id"))):
         raise SharedOperationError("sealed Start successor lacks original stopped owner")
     old = WORK / prior["id"]
     new = WORK / operation
@@ -2670,11 +2767,14 @@ def native_bound_saved_start_record_prepared(operation: str) -> dict:
     predecessor = store.read()
     prior = committed_owner(predecessor)
     pin = committed_manifest(predecessor)
-    if (type(predecessor) is not dict or predecessor.get("phase") != "committed" or
+    if (type(predecessor) is not dict or
+            (predecessor.get("phase") != "committed" and
+             not restored_linked_start_owner(predecessor)) or
             type(prior) is not dict or pin is None or pin.get("schema") != 2 or
             prior["page"] != "strategies" or "found" in predecessor or
             "failure" in predecessor or operation in (
-                prior["id"], predecessor.get("previous", {}).get("id"))):
+                prior["id"], predecessor["detail"]["id"],
+                predecessor.get("previous", {}).get("id"))):
         raise SharedOperationError("saved Start PREPARED requires terminal Auto predecessor")
     work = WORK / operation
 

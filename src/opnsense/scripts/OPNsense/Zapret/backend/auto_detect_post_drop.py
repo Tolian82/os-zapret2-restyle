@@ -143,8 +143,9 @@ PROVENANCE_FIELDS = ("release_seal_sha256", "original_args_sha256",
                      "source_map_sha256", "witness_sha256")
 
 
-def match_zero_cut(record, sources, producer, seed_raw, provenance, *, historical=False):
-    """Return exact pretraffic bytes for ACTIVATED or explicitly historical RESTORED.
+def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
+                   historical=False, linked_start=False):
+    """Exact first-owner or in-flight failed linked Start pretraffic proof.
 
     `producer` MUST be obtained via the existing auto_detect_post_drop._capture
     while borrowing the original P2a descriptor. The caller must independently
@@ -152,16 +153,30 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *, historica
     This comparator never reads a mutable file or invents a running owner.
     """
     def refuse():
-        raise ValueError('first_learning_zero_cut_not_exact')
+        raise ValueError('linked_learning_zero_cut_not_exact' if linked_start else
+                         'first_learning_zero_cut_not_exact')
 
-    if (type(historical) is not bool or type(record) is not dict or
-            record.get('phase') != ('restored' if historical else 'activated') or
-            record.get('manifest', {}).get('schema') != 2 or
+    if (type(historical) is not bool or type(linked_start) is not bool or
+            type(record) is not dict or type(seed_raw) is not bytes or
+            record.get('manifest', {}).get('schema') != 2):
+        refuse()
+    if linked_start:
+        # Only the joined failure coordinator may use this exact scope. The
+        # caller independently checks both immutable pins, old STOPPED,
+        # unchanged Config, absence of writers and in-flight preimage.
+        if (historical or record.get('phase') != 'activating' or
+                set(record) != {'schema', 'phase', 'detail', 'previous', 'manifest', 'previous_manifest'} or
+                record['previous_manifest'].get('schema') != 2 or
+                record['detail']['page'] != 'strategies' or
+                record['detail']['changed_fields'] != [] or
+                record['previous']['id'] == record['detail']['id'] or
+                record['previous']['candidate'] != record['detail']['candidate']):
+            refuse()
+    elif (record.get('phase') != ('restored' if historical else 'activated') or
             any(k in record for k in ('previous', 'previous_manifest', 'found')) or
             any(type(record.get(k)) is not str or
                 not re.fullmatch(r'[0-9a-f]{64}', record[k])
                 for k in ('first_running_sha256', 'first_pretraffic_sha256')) or
-            type(seed_raw) is not bytes or
             hashlib.sha256(seed_raw).hexdigest() != record['first_pretraffic_sha256']):
         refuse()
     detail = record['detail']
@@ -169,7 +184,7 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *, historica
     candidate = detail['candidate']
     if (not re.fullmatch(r'[0-9a-f]{32}', generation) or
             not re.fullmatch(r'[0-9a-f]{64}', candidate) or
-            detail['base'] == candidate or
+            (detail['base'] == candidate) != linked_start or
             type(sources) is not tuple or not 1 <= len(sources) <= 255):
         refuse()
     import json
@@ -769,6 +784,299 @@ def native_finish_first_bound_learning_epoch_locked(record: dict, *, config_fd: 
                 receipts.verify_learning_stopped_epoch(proof, workspace=work) != data or
                 attest() != proof):
             raise PostDropRefused("first_bound_epoch_readback_changed")
+        return data
+
+
+def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
+                                          config_fd: int, queue_fd: int) -> None:
+    """Discard only the exact empty failed successor cohort after joined rollback.
+
+    The caller must have a genuine failed actuator receipt, not a lost or
+    ambiguous reply. No nonempty data, foreign inode, unknown FD, partial
+    creation, completed epoch or rename residue may qualify. The old producer
+    directory, base inodes and worker.lock are never moved or removed.
+    Interrupted cleanup remains ACTIVATING for review; no automatic retry.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_epoch_receipts import ROOT as EPOCH_ROOT, _directory, _read
+    from auto_detect_fd import FDState, _probe_attested_original_inode
+    from auto_detect_learning_retirement import _image
+    from auto_detect_origin_map import verify_learning_start_successor
+    from auto_detect_owner import _secure_bytes
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, _present, _zero_processes, _empty_kernel,
+        _reject_cold_recovery_residue, _verify_retired_history, DAEMON_PID)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import SharedApplyOperation, OP_ID, DIGEST
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(preimage) is not QuiescentPreimage or type(record) is not dict or
+            set(record) != {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            record["phase"] != "activating" or record["manifest"].get("schema") != 2 or
+            record["previous_manifest"].get("schema") != 2):
+        raise PostDropRefused("linked_zero_cleanup_scope_required")
+    detail, prior = record["detail"], record["previous"]
+    op, previous, candidate = detail["id"], prior["id"], detail["candidate"]
+    retired, idle = preimage.retired_ready_sha256, preimage.idle_producer
+    if (not OP_ID.fullmatch(op) or not OP_ID.fullmatch(previous) or op == previous or
+            not DIGEST.fullmatch(candidate) or detail["base"] != candidate or
+            prior["candidate"] != candidate or detail["page"] != "strategies" or
+            detail["changed_fields"] != [] or type(retired) is not str or not DIGEST.fullmatch(retired) or
+            type(idle) is not tuple or len(idle) != 2 or
+            any(type(row) is not tuple or len(row) != 4 for row in idle) or
+            preimage != QuiescentPreimage(op, record["manifest"]["root_sha256"], previous,
+                preimage.previous_release_sha256, candidate, candidate, preimage.verified_wan_device,
+                "committed-stopped", preimage.kernel_state, "original-epoch-ack-retired",
+                retired_ready_sha256=retired, idle_producer=idle)):
+        raise PostDropRefused("linked_zero_cleanup_preimage_required")
+    store = SharedApplyOperation(owner=0)
+    old, work = WORK / previous, WORK / op
+    folder = EPOCH_ROOT / op
+    seed = folder / "pretraffic.json"
+    name = COMMON_ACTIVE.name
+    artifacts = (COMMON_ACTIVE.parent / f".{name}.stage.{op}",
+                 COMMON_ACTIVE.parent / f".{name}.old.{op}",
+                 COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{op}")
+
+    def owner():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PostDropRefused("linked_zero_cleanup_owner_changed")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        return True
+
+    def scope():
+        owner()
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        verify_learning_start_successor(old, work, candidate)
+        # The saved-unchanged original renderer pinned byte-identical XML.
+        # Read only from the inherited Config FD without changing its offset.
+        xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
+        if (os.pread(config_fd, len(xml) + 1, 0) != xml or
+                os.fstat(config_fd).st_size != len(xml)):
+            raise PostDropRefused("linked_zero_cleanup_config_changed")
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if (any(_present(path) for path in artifacts) or
+                _full_prior_tree(old, COMMON_ACTIVE, 0) != preimage.previous_release_sha256 or
+                _empty_kernel(old / "release") != preimage.kernel_state or
+                _empty_kernel(work / "release") != preimage.kernel_state or
+                _native_wan_locked(config_fd) != preimage.verified_wan_device):
+            raise PostDropRefused("linked_zero_cleanup_stopped_image_changed")
+        return owner()
+
+    scope()
+    workspace, saved, sources = _learning_release_sources(work / "release")
+    if workspace != work or saved != candidate:
+        raise PostDropRefused("linked_zero_cleanup_source_changed")
+    _, names = _qualified_learning_sources(sources, ROOT)
+    engine = pwd.getpwnam(ENGINE_USER)
+    queue, receipts = _original_epoch_queue(names)
+
+    def file_pin(st):
+        return (st.st_dev, st.st_ino, st.st_nlink, st.st_size, st.st_mtime_ns,
+                st.st_ctime_ns, st.st_uid, st.st_gid, st.st_mode)
+
+    def dir_pin(st):
+        return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode)
+
+    with queue.inherited_exclusive(queue_fd):
+        def observe():
+            scope()
+            _verify_retired_history(record, queue, receipts, retired)
+            _directory(EPOCH_ROOT, 0)
+            _directory(folder, 0)
+            if set(os.listdir(folder)) != {"pretraffic.json"}:
+                raise PostDropRefused("linked_zero_cleanup_seed_only_required")
+            original = _capture(ROOT, root_uid=0, root_gid=0,
+                engine_uid=engine.pw_uid, engine_gid=engine.pw_gid,
+                learning_names=names, queue_fd=queue_fd)
+            paths = tuple(ROOT / n for n in ("inbox.txt", "debug.log", *names))
+            base = tuple(tuple(_image(p, receipts, queue)[0]) for p in paths[:2])
+            if base != idle or queue.segments():
+                raise PostDropRefused("linked_zero_cleanup_base_changed")
+            raw = _read(seed, 0)
+            match_zero_cut(record, sources, original, raw,
+                _zero_cut_provenance(work, sources, original), linked_start=True)
+            pins = tuple(file_pin(p.lstat()) for p in paths)
+            if (tuple(p[:3] for p in pins) != original.identities or
+                    any(p[3] != 0 for p in pins) or _read(seed, 0) != raw):
+                raise PostDropRefused("linked_zero_cleanup_inode_changed")
+            return (paths, pins, raw, file_pin(seed.lstat()),
+                    dir_pin(ROOT.lstat()), dir_pin(EPOCH_ROOT.lstat()), dir_pin(folder.lstat()))
+
+        before = observe()
+        paths, pins, raw, seed_pin, producer_pin, epoch_pin, folder_pin = before
+        for path, pin in zip(paths, pins):
+            if _probe_attested_original_inode(path, pin[0], pin[1],
+                    writer_gid=engine.pw_gid, attest_owner=owner) is not FDState.DRAINED:
+                raise PostDropRefused("linked_zero_cleanup_fd_not_drained")
+        if observe() != before:
+            raise PostDropRefused("linked_zero_cleanup_observation_changed")
+        # All content and writer proof precede the first mutation. Operate on
+        # fixed child names through verified directory descriptors; never
+        # follow links or unlink base, lock, old archive or unknown entries.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            def opened(path, expected):
+                fd = os.open(path, flags)
+                stack.callback(os.close, fd)
+                if dir_pin(os.fstat(fd)) != expected or dir_pin(path.lstat()) != expected:
+                    raise PostDropRefused("linked_zero_cleanup_directory_changed")
+                return fd
+            producer_fd = opened(ROOT, producer_pin)
+            epoch_fd = opened(EPOCH_ROOT, epoch_pin)
+            folder_fd = opened(folder, folder_pin)
+            for path, pin in zip(paths[2:], pins[2:]):
+                owner()
+                if file_pin(os.stat(path.name, dir_fd=producer_fd, follow_symlinks=False)) != pin:
+                    raise PostDropRefused("linked_zero_cleanup_inode_changed")
+                os.unlink(path.name, dir_fd=producer_fd)
+            os.fsync(producer_fd)
+            owner()
+            if (file_pin(os.stat(seed.name, dir_fd=folder_fd, follow_symlinks=False)) != seed_pin or
+                    _read(seed, 0) != raw or set(os.listdir(folder_fd)) != {seed.name}):
+                raise PostDropRefused("linked_zero_cleanup_seed_changed")
+            os.unlink(seed.name, dir_fd=folder_fd)
+            os.fsync(folder_fd)
+            if (os.listdir(folder_fd) or dir_pin(os.stat(op, dir_fd=epoch_fd,
+                    follow_symlinks=False)) != folder_pin):
+                raise PostDropRefused("linked_zero_cleanup_epoch_changed")
+            os.rmdir(op, dir_fd=epoch_fd)
+            os.fsync(epoch_fd)
+        scope()
+        _verify_retired_history(record, queue, receipts, retired)
+        if tuple(tuple(_image(p, receipts, queue)[0]) for p in paths[:2]) != idle:
+            raise PostDropRefused("linked_zero_cleanup_base_changed")
+
+
+def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd: int,
+                                                      config_digest: str, queue_fd: int,
+                                                      preimage, activated_receipt) -> dict:
+    """Finalize one saved-unchanged successor using its original in-flight proof.
+
+    Only the joined coordinator may call this after the existing staged and
+    saved checkpoints and IPFW commit. No new WAL, queue, or epoch writer.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import attest_learning_epoch_finalizing_generation
+    from auto_detect_origin_map import verify_learning_start_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, StagedBoundRuntimeReceipt, _verify_retired_history,
+        _verify_prior_idle_inode_identity)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import SharedApplyOperation, DIGEST, OP_ID
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import verify_prior_state
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(record) is not dict or set(record) != {
+                "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            record["phase"] != "epoch-finalizing" or
+            record["manifest"].get("schema") != 2 or
+            record["previous_manifest"].get("schema") != 2 or
+            type(preimage) is not QuiescentPreimage or
+            type(activated_receipt) is not StagedBoundRuntimeReceipt):
+        raise PostDropRefused("linked_bound_epoch_scope_required")
+    detail, prior, pin = record["detail"], record["previous"], record["manifest"]
+    running = activated_receipt.running
+    seed = activated_receipt.pretraffic_sha256
+    retired = preimage.retired_ready_sha256
+    idle = preimage.idle_producer
+    if (type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
+            detail["base"] != config_digest or detail["candidate"] != config_digest or
+            prior["candidate"] != config_digest or detail["page"] != "strategies" or
+            detail["changed_fields"] != [] or
+            not OP_ID.fullmatch(detail["id"]) or not OP_ID.fullmatch(prior["id"]) or
+            prior["id"] == detail["id"] or
+            type(seed) is not str or not DIGEST.fullmatch(seed) or
+            type(retired) is not str or not DIGEST.fullmatch(retired) or
+            type(idle) is not tuple or len(idle) != 2 or
+            any(type(row) is not tuple or len(row) != 4 for row in idle) or
+            preimage != QuiescentPreimage(detail["id"], pin["root_sha256"], prior["id"],
+                preimage.previous_release_sha256, config_digest, config_digest,
+                preimage.verified_wan_device, "committed-stopped", preimage.kernel_state,
+                "original-epoch-ack-retired", retired_ready_sha256=retired, idle_producer=idle) or
+            preimage.kernel_state not in ("native-kernel-absent", "native-managed-kernel-empty") or
+            type(preimage.verified_wan_device) is not str or not preimage.verified_wan_device or
+            type(preimage.previous_release_sha256) is not str or
+            not DIGEST.fullmatch(preimage.previous_release_sha256) or
+            running is None or activated_receipt.generation != detail["id"] or
+            activated_receipt.root_sha256 != pin["root_sha256"] or
+            activated_receipt.config_base_sha256 != config_digest or
+            activated_receipt.observed_config_sha256 != config_digest or
+            activated_receipt.backup_sha256 != preimage.previous_release_sha256 or
+            activated_receipt.kernel_state != "native-managed-kernel-staged" or
+            activated_receipt.retired_ready_sha256 != retired or
+            activated_receipt.idle_producer is not None):
+        raise PostDropRefused("linked_bound_epoch_inflight_proof_required")
+    store = SharedApplyOperation(owner=0)
+    work, old = WORK / detail["id"], WORK / prior["id"]
+    release = work / "release"
+    backup = COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{COMMON_ACTIVE.name}-{detail['id']}"
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PostDropRefused("linked_bound_epoch_owner_changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        verify_learning_start_successor(old, work, config_digest)
+        if (_full_prior_tree(work, COMMON_ACTIVE, 0) != activated_receipt.release_sha256 or
+                _full_prior_tree(old, backup, 0) != preimage.previous_release_sha256 or
+                _native_wan_locked(config_fd) != preimage.verified_wan_device):
+            raise PostDropRefused("linked_bound_epoch_release_changed")
+        proof = attest_learning_epoch_finalizing_generation(detail["id"])
+        current = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                  monitor_pidfile=MONITOR_PID)
+        if (current != running or proof.operation_id != detail["id"] or
+                proof.generation != detail["id"] or proof.owner_candidate_sha256 != config_digest or
+                (proof.owner.pid, proof.owner.started) != (current.pid, current.started)):
+            raise PostDropRefused("linked_bound_epoch_running_changed")
+        desired = shared_release_manifest(release)
+        if desired["rule_base"] != 19000 or desired["rule_max"] != 19099:
+            raise PostDropRefused("linked_bound_epoch_kernel_scope_invalid")
+        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), desired, desired)
+        if store.read() != record:
+            raise PostDropRefused("linked_bound_epoch_owner_changed")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        return proof
+
+    proof = attest()
+    workspace, candidate, sources = _learning_release_sources(COMMON_ACTIVE)
+    if (workspace != work or candidate != config_digest or sources != proof.learning):
+        raise PostDropRefused("linked_bound_epoch_source_changed")
+    _, names = _qualified_learning_sources(sources, ROOT)
+    queue, receipts = _original_epoch_queue(names)
+    with queue.inherited_exclusive(queue_fd):
+        def attest_with_history():
+            _verify_retired_history(record, queue, receipts, retired)
+            _verify_prior_idle_inode_identity(queue, idle)
+            return attest()
+
+        if attest_with_history() != proof:
+            raise PostDropRefused("linked_bound_epoch_history_changed")
+        os.fsync(config_fd)
+        data = receipts.finish_learning_running(proof, queue, workspace=work,
+            attest=attest_with_history, expected_pretraffic_sha256=seed)
+        if (data.get("pretraffic_sha256") != seed or
+                receipts.verify_learning_stopped_epoch(proof, workspace=work) != data or
+                attest_with_history() != proof):
+            raise PostDropRefused("linked_bound_epoch_readback_changed")
         return data
 
 

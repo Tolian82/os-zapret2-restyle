@@ -888,7 +888,8 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          allow_transition: bool = False,
                          learning_schema3: bool = False,
                          pending_found_record: dict | None = None,
-                         restored_record: dict | None = None
+                         restored_record: dict | None = None,
+                         restored_start_record: dict | None = None
                          ) -> GenerationProof | LearningGenerationProof:
     """Attest the SAME immutable original owner after its process has exited.
 
@@ -904,6 +905,8 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     record = SharedApplyOperation(journal, owner=owner_uid).read()
     if record is None:
         raise GenerationRefused("stopped_original_committed_owner_required")
+    if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
+        raise GenerationRefused("conflicting_stopped_historical_context")
     if pending_found_record is not None:
         # Private original Found scope only. The public stopped/retirement
         # attesters do not supply this parameter and gain no authority.
@@ -925,8 +928,20 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
         from shared_apply_operation import restored_retired_found_owner
         from neutral_root_stage import verify_original_operation_pins
         if (allow_transition or not learning_schema3 or record != restored_record or
+                restored_start_record is not None or
                 not restored_retired_found_owner(record)):
             raise GenerationRefused("stopped_restored_retired_owner_refused")
+        verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+        owner = committed_owner(record)
+    elif restored_start_record is not None:
+        # Separate historical schema3 read-only Start witness. Never widen
+        # the Found admission or public stopped/retire/Stop observers.
+        from shared_apply_operation import restored_linked_start_owner
+        from neutral_root_stage import verify_original_operation_pins
+        if (allow_transition or not learning_schema3 or
+                restored_record is not None or record != restored_start_record or
+                not restored_linked_start_owner(record)):
+            raise GenerationRefused("stopped_restored_linked_start_refused")
         verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
         owner = committed_owner(record)
     elif record["phase"] == "committed":
@@ -1077,7 +1092,8 @@ def attest_learning_stopped_generation(*,
                                        monitor_pidfile: Path = MONITOR_PID,
                                        epoch_root: Path = Path("/var/db/zapret2/auto-detect-epochs"),
                                        runner=subprocess.run,
-                                       restored_record: dict | None = None) -> LearningGenerationProof:
+                                       restored_record: dict | None = None,
+                                       restored_start_record: dict | None = None) -> LearningGenerationProof:
     """STEP 15b3c: optional read-only STOPPED schema3 historical owner.
 
     Existing lifecycle lock, original terminal Apply, sealed source/map,
@@ -1094,7 +1110,8 @@ def attest_learning_stopped_generation(*,
             journal=journal, work_root=work_root, active=active,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
             epoch_root=epoch_root, runner=runner, owner_uid=0,
-            learning_schema3=True, restored_record=restored_record)
+            learning_schema3=True, restored_record=restored_record,
+            restored_start_record=restored_start_record)
         if not isinstance(proof, LearningGenerationProof):
             raise GenerationRefused("stopped_learning_owner_not_schema3")
         return proof

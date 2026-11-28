@@ -1680,17 +1680,19 @@ def _managed_refusal_trace(error: BaseException) -> None:
         pass
 
 
-def native_attest_saved_start_locked(operation: str, config_digest: str,
-                                     *, config_fd: int, queue_fd: int) -> dict:
+def _native_saved_start_preimage_locked(operation: str, config_digest: str,
+                                        *, config_fd: int, queue_fd: int,
+                                        phase: str = "prepared") -> tuple:
     """Read-only S11-B original FD9 -> borrowed P2a FD3 -> Config FD4 gate.
 
+    Return the exact original PREPARED/ACTIVATING record and canonical QuiescentPreimage.
     Reuse the original retired-epoch queue reader and exact immutable pins.
     No new queue, Config writer, journal advance, launcher or kernel write.
     """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_quiescent_preimage import (
-        _cold_locked_producer, _zero_processes, _empty_kernel,
+        QuiescentPreimage, _cold_locked_producer, _zero_processes, _empty_kernel,
         CHILD_PID, MONITOR_PID, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from auto_detect_origin_map import verify_learning_start_successor
@@ -1703,7 +1705,9 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
-            config_fd != 4 or queue_fd != 3):
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            phase not in ("prepared", "activating")):
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_REQUIRED")
     print("S11_FD3_FD4_TRACE=01", file=sys.stderr, flush=True)
     require_lifecycle_lock()
@@ -1714,7 +1718,7 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
     if (type(before) is not dict or
             set(before) != {"schema", "phase", "detail", "previous",
                             "previous_manifest", "manifest"} or
-            before.get("phase") != "prepared" or
+            before.get("phase") != phase or
             before["detail"]["id"] != operation or
             before["detail"]["page"] != "strategies" or
             before["detail"]["base"] != config_digest or
@@ -1754,6 +1758,8 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
         original = _full_prior_tree(old, COMMON_ACTIVE, 0)
         print("S11_FD3_FD4_TRACE=07", file=sys.stderr, flush=True)
         kernel = _empty_kernel(old / "release")
+        if _empty_kernel(new / "release") != kernel:
+            raise EffectiveKnownRefused("S11_NATIVE_KERNEL_PREIMAGE_CHANGED")
         print("S11_FD3_FD4_TRACE=08", file=sys.stderr, flush=True)
         wan = _native_wan_locked(config_fd)
         print("S11_FD3_FD4_TRACE=09", file=sys.stderr, flush=True)
@@ -1767,11 +1773,264 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
     state = observe()
     if observe() != state:
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_PROOF_CHANGED")
+    retired_receipt, idle, original, kernel, wan = state
+    return before, QuiescentPreimage(
+        operation, before["manifest"]["root_sha256"], before["previous"]["id"],
+        original, config_digest, config_digest, wan, "committed-stopped", kernel,
+        "original-epoch-ack-retired", retired_ready_sha256=retired_receipt[0],
+        idle_producer=idle)
+
+
+def native_attest_saved_start_locked(operation: str, config_digest: str,
+                                     *, config_fd: int, queue_fd: int) -> dict:
+    """Preserve the existing nonauthorizing private preflight wire receipt."""
+    _native_saved_start_preimage_locked(operation, config_digest,
+                                        config_fd=config_fd, queue_fd=queue_fd)
     return {"result": "saved-start-locked-attested", "id": operation}
+
+
+def _native_begin_saved_start_locked(operation: str, config_digest: str,
+                                     *, config_fd: int, queue_fd: int) -> tuple:
+    """Internal handoff for the joined physical Start coordinator.
+
+    No public verb. Caller must keep original FD9/P2a/Config through launch,
+    rollback and finalization. Use the existing bound WAL transition only.
+    """
+    from shared_apply_operation import SharedApplyOperation
+
+    def observe():
+        return _native_saved_start_preimage_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd)
+
+    record, preimage = observe()
+    store = SharedApplyOperation(owner=0)
+    result = store._advance_bound_ordinary(
+        "activating", record, lambda: observe() == (record, preimage))
+    if result != {**record, "phase": "activating"} or store.read() != result:
+        raise EffectiveKnownRefused("S11_NATIVE_ACTIVATING_READBACK_CHANGED")
+    return result, preimage
+
+
+def _native_saved_start_pristine_locked(operation: str, config_digest: str, *,
+                                        config_fd: int, queue_fd: int,
+                                        phase: str = "activating"):
+    """Observe PREPARED/ACTIVATING only while the old STOPPED image is intact.
+
+    No physical permission. Reject any successor epoch or rename residue.
+    The original FD9/P2a/Config proof also requires the base-only producer.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _present, _reject_cold_recovery_residue, EPOCH_ROOT)
+    from voice_live_inspect import COMMON_ACTIVE
+
+    def observe():
+        result = _native_saved_start_preimage_locked(operation, config_digest,
+            config_fd=config_fd, queue_fd=queue_fd, phase=phase)
+        name = COMMON_ACTIVE.name
+        artifacts = (COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+                     COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+                     COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}",
+                     EPOCH_ROOT / operation)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if any(_present(path) for path in artifacts):
+            raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_RESIDUE")
+        return result
+
+    first = observe()
+    if observe() != first:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_CHANGED")
+    return first
+
+
+def native_guard_saved_start_shell_locked(operation: str, config_digest: str, wan: str,
+                                          *, config_fd: int, queue_fd: int) -> None:
+    """Private pre-actuator recheck under the original borrowed locks."""
+    _, preimage = _native_saved_start_pristine_locked(operation, config_digest,
+        config_fd=config_fd, queue_fd=queue_fd)
+    if type(wan) is not str or wan != preimage.verified_wan_device:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_WAN_CHANGED")
+
+
+def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
+                                                config_fd: int, queue_fd: int) -> dict:
+    """Terminal RESTORED only after an exact stopped-image readback.
+
+    The joined actuator already attempted original physical rollback. Only
+    a complete, drained zero-cut successor may be removed; partial or
+    nonempty data and uncertain replies retain ACTIVATING for review.
+    """
+    from shared_apply_operation import SharedApplyOperation
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
+    detail = record["detail"]
+    store = SharedApplyOperation(owner=0)
+    if _present(EPOCH_ROOT / detail["id"]):
+        from auto_detect_post_drop import native_discard_linked_zero_cut_locked
+        native_discard_linked_zero_cut_locked(record, preimage,
+            config_fd=config_fd, queue_fd=queue_fd)
+
+    def attest():
+        return _native_saved_start_pristine_locked(detail["id"], detail["base"],
+            config_fd=config_fd, queue_fd=queue_fd) == (record, preimage)
+
+    result = store._advance_bound_ordinary("restored", record, attest)
+    if result != {**record, "phase": "restored"} or store.read() != result:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_RESTORE_READBACK_CHANGED")
+    return result
+
+
+def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
+                                       config_fd: int, queue_fd: int) -> dict:
+    """Private joined in-flight coordinator, called by the native Config worker.
+
+    Execute the original service actuator once. On a joined explicit failure
+    only the fully pristine old image may be marked RESTORED. Lost receipts,
+    nonempty new data, or later failure retain the original nonterminal WAL.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _run_bound_restore_joined, StagedBoundRuntimeReceipt, SCRIPT)
+    from shared_apply_operation import SharedApplyOperation
+
+    prepared, original = _native_saved_start_pristine_locked(operation, config_digest,
+        config_fd=config_fd, queue_fd=queue_fd, phase="prepared")
+    record, preimage = _native_begin_saved_start_locked(operation, config_digest,
+        config_fd=config_fd, queue_fd=queue_fd)
+    if record != {**prepared, "phase": "activating"} or preimage != original:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_HANDOFF_CHANGED")
+    if _native_saved_start_pristine_locked(operation, config_digest,
+            config_fd=config_fd, queue_fd=queue_fd) != (record, preimage):
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_HANDOFF_CHANGED")
+    command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+               "shared-apply-saved-start-physical", operation, config_digest,
+               preimage.verified_wan_device, "--inherited-queue")
+    reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd, queue_fd),
+        budget=120, capture_output=True)
+    if reply.returncode == 70 and reply.stdout == b"saved-start-physical=failed\n":
+        _native_restore_pristine_saved_start_locked(record, preimage,
+            config_fd=config_fd, queue_fd=queue_fd)
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
+    if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")
+    store = SharedApplyOperation(owner=0)
+    result, receipt = store._record_native_bound_activated(record, preimage=preimage,
+        config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd)
+    if (result != {**record, "phase": "activated"} or store.read() != result or
+            type(receipt) is not StagedBoundRuntimeReceipt or receipt.running is None or
+            receipt.pretraffic_sha256 is None or
+            receipt.backup_sha256 != preimage.previous_release_sha256 or
+            receipt.kernel_state != "native-managed-kernel-staged"):
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_ACTIVATED_READBACK_CHANGED")
+    return _native_finish_saved_start_locked(result, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, preimage=preimage,
+        activated_receipt=receipt)
+
+
+def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
+                                      config_digest: str, queue_fd: int,
+                                      preimage, activated_receipt) -> dict:
+    """Joined coordinator's post-launch path, with no Config::save.
+
+    The actual saved image did not change. Keep the same FD4 and FD3 from
+    preflight, pass through the existing saved-image checkpoint, then commit
+    IPFW and the epoch before publishing terminal COMMITTED. No automatic
+    retry or rollback on an uncertain late outcome.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import native_finish_linked_bound_learning_epoch_locked
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage, StagedBoundRuntimeReceipt
+    from shared_apply_operation import SharedApplyOperation, DIGEST
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import cleanup_committed
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(record) is not dict or set(record) != {
+                "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            record["phase"] != "activated" or
+            record["manifest"].get("schema") != 2 or
+            record["previous_manifest"].get("schema") != 2 or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
+            type(preimage) is not QuiescentPreimage or
+            type(activated_receipt) is not StagedBoundRuntimeReceipt):
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_FINISH_SCOPE_REQUIRED")
+    detail = record["detail"]
+    if (detail["base"] != config_digest or detail["candidate"] != config_digest or
+            record["previous"]["candidate"] != config_digest or
+            detail["page"] != "strategies" or detail["changed_fields"] != [] or
+            preimage.old_state != "committed-stopped" or
+            preimage.retirement_state != "original-epoch-ack-retired" or
+            activated_receipt.running is None or activated_receipt.pretraffic_sha256 is None):
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_FINISH_IMAGE_REQUIRED")
+    store = SharedApplyOperation(owner=0)
+
+    def owner(expected):
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != expected:
+            raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_FINISH_OWNER_CHANGED")
+
+    owner(record)
+    desired = shared_release_manifest(WORK / detail["id"] / "release")
+    if desired["rule_base"] != 19000 or desired["rule_max"] != 19099:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_KERNEL_SCOPE_REQUIRED")
+    # This original writer independently reattests the entire staged state
+    # and fsyncs the unchanged native Config; it never saves Config itself.
+    current = store._record_native_bound_saved(record, preimage=preimage,
+        activated_receipt=activated_receipt, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd)
+    if current != {**record, "phase": "epoch-finalizing"}:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_EPOCH_PHASE_CHANGED")
+    owner(current)
+    empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+    cleanup_committed(FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True), empty, desired)
+    owner(current)
+    data = native_finish_linked_bound_learning_epoch_locked(current, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, preimage=preimage,
+        activated_receipt=activated_receipt)
+    if data.get("pretraffic_sha256") != activated_receipt.pretraffic_sha256:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_EPOCH_READBACK_CHANGED")
+    owner(current)
+    result = store._finish_native_bound_ordinary(current, config_fd=config_fd,
+        config_digest=config_digest, enabled=True, runtime_mode="1",
+        activated_receipt=activated_receipt, queue_fd=queue_fd)
+    if result != {**record, "phase": "committed"}:
+        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_COMMITTED_READBACK_CHANGED")
+    owner(result)
+    return result
+
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "execute-saved-start-locked":
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        import subprocess
+        try:
+            result = _native_execute_saved_start_locked(
+                argv[1], argv[2], config_fd=4, queue_fd=3)
+            if (type(result) is not dict or result.get("phase") != "committed" or
+                    result.get("detail", {}).get("id") != argv[1]):
+                raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_TERMINAL_REQUIRED")
+            print(json.dumps({"result": "saved-start-committed", "id": argv[1]},
+                             separators=(",", ":")))
+            return 0
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError):
+            print("ERROR: original saved Start failed or outcome uncertain", file=sys.stderr)
+            return 70
+    if argv and argv[0] == "guard-saved-start-shell":
+        if len(argv) != 5 or argv[4] != "--inherited-queue":
+            return 64
+        try:
+            native_guard_saved_start_shell_locked(argv[1], argv[2], argv[3],
+                config_fd=4, queue_fd=3)
+            print("saved-start-shell=qualified")
+            return 0
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+            print("ERROR: original saved Start physical guard refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "attest-saved-start-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":
             return 64

@@ -601,7 +601,8 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     }
 
 
-def execute(*, crash: bool = False, start_preflight: bool = False) -> dict:
+def execute(*, crash: bool = False, start_preflight: bool = False,
+            start_physical: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -688,7 +689,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False) -> dict:
         result = interrupted_original_retirement(
             ident, learning, debug_inode, CONFIG.read_bytes(), g04_runtime)
         return {"source_sha": head, **result}
-    if start_preflight:
+    if start_preflight or start_physical:
         # Exercise operator Start independently of the linked Apply/Boot RED
         # canary. This scope proves the old owner only, not a fresh launch.
         journal_image = JOURNAL.read_bytes()
@@ -949,6 +950,124 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
         # The native FD3 owner verifies the original nested retired
         # (ready_digest, idle) receipt without inventing another P2a reader.
         print("S11_NATIVE_SAVED_START_ORIGINAL_FD3_FD4=PASS", flush=True)
+        if start_physical:
+            # Exact existing STOPPED fixture, no fake engine or public bypass.
+            # Private execute is not a product Start admission; the final G2
+            # public Apply/Boot and S11 early-exit evidence remain separate.
+            old_ready = EPOCHS / ident / "learning-retirement" / "ready.json"
+            old_ready_bytes = old_ready.read_bytes()
+            idle_inodes = {name: (PRODUCERS / name).stat().st_ino
+                           for name in ("inbox.txt", "debug.log", "worker.lock")}
+            def foreign_rules():
+                reply = command("/sbin/ipfw", "list", timeout=20)
+                require(reply.returncode == 0 and reply.stdout.strip(),
+                        "S11_PHYSICAL_FOREIGN_RULE_CENSUS_FAILED")
+                rows = []
+                for line in reply.stdout.splitlines():
+                    fields = line.split()
+                    require(fields and fields[0].isdigit(),
+                            "S11_PHYSICAL_FOREIGN_RULE_CENSUS_INVALID")
+                    if not 19000 <= int(fields[0]) <= 19099:
+                        rows.append(line)
+                return rows
+            foreign_before = foreign_rules()
+            # One original FD9 acquisition, then one original P2a acquisition.
+            # PHP opens the actual native Config FD4. No retry of execute.
+            def private_execute():
+                args = (
+                    "/bin/sh", "-c",
+                    'exec 9</var/run/zapret2-lifecycle.lock; '
+                    '/usr/bin/lockf -s -t 5 9 || exit $?; '
+                    'exec 3<>/var/db/zapret2-auto-detect/worker.lock; '
+                    '/usr/bin/lockf -s -t 5 3 && exec "$@"',
+                    "s11-real-private-start", "/usr/local/bin/php",
+                    str(SERVICE.parent / "shared_apply_config.php"),
+                    "saved-start-locked-execute", candidate_id, "strategies",
+                    "--queue-fd=3")
+                # A test timeout must not kill PHP while it owns Config FD4.
+                # Keep the existing disposable job deadline as the outer limit.
+                with subprocess.Popen(args, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=210)
+                    except BaseException:
+                        child.communicate()
+                        raise
+                    return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+            physical = private_execute()
+            require(physical.returncode == 0 and
+                    physical.stdout.splitlines() == [json.dumps(
+                        {"result": "saved-start-committed", "id": candidate_id},
+                        separators=(",", ":"))],
+                    "S11_NATIVE_PRIVATE_PHYSICAL_START_REFUSED:rc=" +
+                    str(physical.returncode) + ":" + physical.stderr[-1200:])
+            new_pid = check_process(True)
+            require(new_pid is not None and new_pid != first_pid and
+                    committed_id() == candidate_id and
+                    json.loads(JOURNAL.read_bytes()) == {**prepared, "phase": "committed"} and
+                    CONFIG.read_bytes() == config_image and
+                    config_identity(CONFIG.lstat()) == config_identity_before and
+                    g04_runtime.owned_rules() == active_rules and
+                    foreign_rules() == foreign_before,
+                    "S11_NATIVE_PRIVATE_PHYSICAL_START_FINAL_STATE_CHANGED")
+            new_learning, _ = schema3_receipts(candidate_id, new_pid)
+            require(len(new_learning) == len(learning) and
+                    old_ready.read_bytes() == old_ready_bytes and
+                    {name: (PRODUCERS / name).stat().st_ino for name in idle_inodes} == idle_inodes and
+                    all(not Path(row["auto_inbox"]).exists() and
+                        (old_ready.parent / ("old-" + Path(row["auto_inbox"]).name)).is_file()
+                        for row in learning),
+                    "S11_NATIVE_PRIVATE_PHYSICAL_START_OLD_HISTORY_CHANGED")
+            # Independent exact native owner, not only rc/PID/receipt names.
+            live_probe = r'''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from voice_ipfw_adapter import require_lifecycle_lock
+from shared_apply_operation import SharedApplyOperation
+from neutral_root_stage import verify_original_operation_pins
+from auto_detect_origin_map import verify_learning_start_successor
+from auto_detect_owner import attest_learning_running_generation
+from shared_apply_seal import WORK
+require_lifecycle_lock()
+store = SharedApplyOperation(owner=0)
+wal = store.read()
+if wal['phase'] != 'committed' or wal['detail']['id'] != sys.argv[2]:
+    raise RuntimeError('S11_NEW_COMMITTED_OWNER_CHANGED')
+verify_original_operation_pins(record=wal, parent=WORK, owner_uid=0)
+verify_learning_start_successor(WORK / wal['previous']['id'], WORK / wal['detail']['id'], wal['detail']['candidate'])
+proof = attest_learning_running_generation()
+if (proof.generation, proof.operation_id, proof.owner.pid) != (sys.argv[2], sys.argv[2], int(sys.argv[3])) or store.read() != wal:
+    raise RuntimeError('S11_NEW_NATIVE_OWNER_CHANGED')
+print('S11_NATIVE_LINKED_RUNNING_OWNER=PASS')
+'''
+            independent = command(
+                "/bin/sh", "-c",
+                'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+                "s11-new-running-independent", str(SERVICE.with_name("python_runtime.sh")),
+                "-c", live_probe, str(SERVICE.parent / "backend"), candidate_id,
+                str(new_pid), timeout=90)
+            require(independent.returncode == 0 and independent.stdout.splitlines() ==
+                    ["S11_NATIVE_LINKED_RUNNING_OWNER=PASS"],
+                    "S11_NATIVE_LINKED_RUNNING_OWNER_REFUSED:" + independent.stderr[-500:])
+            final_wal = JOURNAL.read_bytes()
+            repeated = private_execute()
+            require(repeated.returncode == 70 and not repeated.stdout.strip() and
+                    check_process(True) == new_pid and JOURNAL.read_bytes() == final_wal and
+                    CONFIG.read_bytes() == config_image and
+                    config_identity(CONFIG.lstat()) == config_identity_before and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S11_NATIVE_PRIVATE_PHYSICAL_START_DUPLICATE_CHANGED_OWNER")
+            print("S11_NATIVE_PRIVATE_PHYSICAL_START=PASS", flush=True)
+            return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
+                    "previous_generation": ident, "generation": candidate_id,
+                    "previous_pid": first_pid, "new_pid": new_pid,
+                    "verified_original_queue_config_lock": True,
+                    "verified_unchanged_config": True, "verified_foreign_ipfw": True,
+                    "verified_original_retired_history": True,
+                    "verified_duplicate_refusal": True,
+                    "physical_start_tested": True, "early_exit_rollback_tested": False,
+                    "public_start_tested": False}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,
@@ -1152,12 +1271,13 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
         record = execute(crash=sys.argv[1:] == ["--native-crash"],
-                         start_preflight=sys.argv[1:] == ["--native-start-preflight"])
+                         start_preflight=sys.argv[1:] == ["--native-start-preflight"],
+                         start_physical=sys.argv[1:] == ["--native-start-physical"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)

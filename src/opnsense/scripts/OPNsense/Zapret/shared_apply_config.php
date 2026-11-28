@@ -467,11 +467,12 @@ final class SharedApplyConfigWorker
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
         $managedWrite = in_array($mode, ['write-managed-handoff-locked',
             'write-first-disabled-handoff-locked', 'write-first-enabled-handoff-locked'], true);
+        $savedStartExecute = $mode === 'execute-saved-start-locked';
         $joined = in_array($mode, ['recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
             'write-managed-handoff-locked', 'write-first-disabled-handoff-locked',
             'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
-            'attest-saved-start-locked'], true);
+            'attest-saved-start-locked', 'execute-saved-start-locked'], true);
         if (($mode === 'classify-locked' ? $configDigest !== null :
                 (!is_string($configDigest) ||
                  !preg_match('/^[a-f0-9]{64}$/D', $configDigest))) ||
@@ -484,7 +485,8 @@ final class SharedApplyConfigWorker
                     'confirm-found-save-locked',
                     'finish-ordinary-restore-locked', 'recover-managed-config-locked',
                     'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked', 'write-first-enabled-handoff-locked',
-                    'attest-saved-start-locked'], true)))) {
+                    'attest-saved-start-locked', 'execute-saved-start-locked'], true))) ||
+            ($savedStartExecute && !is_resource($queueStream))) {
             throw new \RuntimeException('Unqualified original cold native mode');
         }
         if ($boundBegin) {
@@ -531,7 +533,8 @@ final class SharedApplyConfigWorker
             }
             $descriptors = [0 => $managedWrite ? STDIN : ($begin ? ['pipe', 'r'] : ['file', '/dev/null', 'r']),
                 1 => ['pipe', 'w'], 2 => is_resource($trace) ? $trace :
-                    ($mode === 'attest-saved-start-locked' ? STDERR : ['file', '/dev/null', 'a']),
+                    (in_array($mode, ['attest-saved-start-locked', 'execute-saved-start-locked'], true)
+                        ? STDERR : ['file', '/dev/null', 'a']),
                 4 => $handle, 9 => $fd9];
             if ($boundBegin) {
                 // Keep source FIFO separate from the existing ready/save stdin.
@@ -553,7 +556,7 @@ final class SharedApplyConfigWorker
             try {
                 if ($joined) {
                     [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes,
-                        in_array($mode, ['archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true) ? 150.0 : 40.0);
+                        ($savedStartExecute || in_array($mode, ['archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
@@ -952,6 +955,8 @@ final class SharedApplyConfigWorker
             }
         }
         $action = $argv[1] ?? '';
+        $savedStart = in_array($action, ['saved-start-locked-preflight', 'saved-start-locked-execute'], true);
+        $savedStartAttempted = false;
         $foundActions = ['found-cold', 'found-recover-prepared', 'found-save', 'found-bound-save', 'found-bound-finish', 'found-bound-recover', 'found-recover',
             'found-runtime-activating', 'found-runtime-activated', 'found-runtime-config-saved',
             'found-runtime-epoch-finalizing', 'found-runtime-committed'];
@@ -963,7 +968,7 @@ final class SharedApplyConfigWorker
         $queueOther = (in_array($action, ['found-recover', 'found-bound-finish', 'found-bound-recover',
                 'ordinary-restore-finish', 'managed-save-recover',
                 'ordinary-first-recover', 'ordinary-first-archive', 'first-enabled-apply',
-                'saved-start-locked-preflight'], true) &&
+                'saved-start-locked-preflight', 'saved-start-locked-execute'], true) &&
             count($argv) === 5 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[4], $matches) === 1);
@@ -978,12 +983,13 @@ final class SharedApplyConfigWorker
         $expectedCount = ($queueSave || $queueRetry) ? 6 :
             ((in_array($action, ['found-save', 'found-bound-save'], true) ||
                 $queueOther) ? 5 : 4);
-        if (($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
+        if (($action === 'saved-start-locked-execute' && (!$queueOther || $queueFd !== 3)) ||
+            ($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
             !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply',
                 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'managed-save-recover',
-                'saved-start-locked-preflight', ...$foundActions], true) ||
+                'saved-start-locked-preflight', 'saved-start-locked-execute', ...$foundActions], true) ||
             !in_array($argv[3], $found || in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply'], true)
-                ? ['strategies'] : ($action === 'saved-start-locked-preflight'
+                ? ['strategies'] : ($savedStart
                     ? ['strategies'] : ['voice', 'strategies']), true)) {
             fwrite(STDERR, "usage: shared_apply_config.php preflight|save ID voice|strategies\n");
             return 64;
@@ -1018,7 +1024,7 @@ final class SharedApplyConfigWorker
             } elseif ($queueFd !== null) {
                 $queueStream = self::openOriginalFoundQueue($queueFd);
             }
-            if ($retry || $archive || $found || in_array($action, ['saved-start-locked-preflight', 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
+            if ($retry || $archive || $found || $savedStart || in_array($action, ['ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
                 'save', 'saved', 'managed-save', 'managed-save-recover', 'managed-apply',
                 'first-disabled-apply', 'first-enabled-apply'], true)) {
                 // Core may repair unreadable Config from a backup on load.
@@ -1214,7 +1220,7 @@ final class SharedApplyConfigWorker
                 echo json_encode($result, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
                 return 0;
             }
-            if ($action === 'saved-start-locked-preflight') {
+            if ($savedStart) {
                 if ($queueFd !== 3 || !is_resource($queueStream) ||
                     $plan['page'] !== 'strategies' ||
                     ($plan['changed_fields'] ?? null) !== []) {
@@ -1232,11 +1238,16 @@ final class SharedApplyConfigWorker
                         ($first['snapshot'] ?? null) !== $first['candidate']) {
                         throw new \RuntimeException('Original saved Start Config image changed');
                     }
+                    // Keep original Config locked until the joined native
+                    // coordinator returns after terminal WAL proof. No save.
+                    $savedStartAttempted = $action === 'saved-start-locked-execute';
+                    $mode = $savedStartAttempted ? 'execute-saved-start-locked' : 'attest-saved-start-locked';
+                    $expectedResult = $savedStartAttempted ? 'saved-start-committed' : 'saved-start-locked-attested';
                     $reply = self::originalLockedFileEvidence(
-                        $config, $argv[2], 'attest-saved-start-locked',
+                        $config, $argv[2], $mode,
                         $first['snapshot'], null, null, $queueStream);
                     $again = $factory();
-                    if ($reply !== ['result'=>'saved-start-locked-attested', 'id'=>$argv[2]] ||
+                    if ($reply !== ['result'=>$expectedResult, 'id'=>$argv[2]] ||
                         self::preflight($plan, $again->getNodes(), 'strategies', $again) !== $first ||
                         self::readPlan($argv[2], self::ROOT, 0) !== $plan) {
                         throw new \RuntimeException('Original saved Start locked readback changed');
@@ -1323,6 +1334,10 @@ final class SharedApplyConfigWorker
             fwrite(STDERR, "ERROR: native shared Config save uncertain; retain recovery evidence\n");
             return 70;
         } catch (\Throwable $error) {
+            if ($savedStartAttempted) {
+                fwrite(STDERR, "ERROR: original saved Start failed or outcome uncertain; inspect journal\n");
+                return 70;
+            }
             if (in_array($action, ['managed-apply', 'managed-save-recover', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover'], true)) {
                 self::managedPhpRefusalTrace($error);
             }
