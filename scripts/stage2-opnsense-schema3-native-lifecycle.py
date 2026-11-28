@@ -858,9 +858,44 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                          "lockf" if group == "lockf" else "other")
                 if len(parts[3]) <= 12 and all(c.isalnum() or c in "_-" for c in parts[3]):
                     safe_rows.append([label, int(parts[2]), parts[3]])
+            # A descriptive open-FD snapshot does not identify the flock
+            # holder. Track ONLY coarse process roles, bounded ancestry and
+            # whether these same descriptors survive a short read-only gap.
+            pids = sorted({row[1] for row in safe_rows[:16]})
+            ancestry = []
+            if pids:
+                detail = command("/bin/ps", "-ww", "-p",
+                                 ",".join(map(str, pids)), "-o", "pid=",
+                                 "-o", "ppid=", "-o", "stat=", "-o", "comm=",
+                                 timeout=8)
+                if detail.returncode == 0:
+                    for line in detail.stdout.splitlines():
+                        parts = line.split()
+                        if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
+                            continue
+                        executable = parts[3]
+                        kind = ("php" if "php" in executable else
+                                "python" if "python" in executable else
+                                "sh" if executable in ("sh", "bash") else
+                                "lockf" if executable == "lockf" else "other")
+                        ancestry.append([int(parts[0]), int(parts[1]), kind,
+                                         "zombie" if "Z" in parts[2] else "live"])
+            import time
+            time.sleep(1)
+            later = command("/usr/bin/fstat", "-n", "-v", "-m",
+                            "/var/run/zapret2-lifecycle.lock", timeout=8)
+            retained = []
+            if later.returncode == 0:
+                for line in later.stdout.splitlines()[1:]:
+                    pieces = line.split()
+                    if len(pieces) >= 4 and pieces[2].isdigit() and
+                            pieces[3] == "9":
+                        retained.append(int(pieces[2]))
             print("S11_NATIVE_FD9_REACQUIRE_BUSY=" +
                   json.dumps({"fstat_rc": busy.returncode,
                               "open_descriptors": safe_rows[:16],
+                              "process_ancestry": ancestry[:16],
+                              "retained_fd9_after_one_second": sorted(set(retained)),
                               "phase": json.loads(JOURNAL.read_bytes()).get("phase"),
                               "config_unchanged": CONFIG.read_bytes() == config_image,
                               "ipfw_unchanged": g04_runtime.owned_rules() == stopped_rules,
