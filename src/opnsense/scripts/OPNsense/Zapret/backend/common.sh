@@ -61,17 +61,25 @@ common_process_matches()
 # A timeout is failure, not authority for KILL or discarding a live PID.
 common_graceful_stop_pidfile()
 (
-    [ "$#" -eq 3 ] || return 1
+    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 1
     # Fixed bounded causes only; no raw process argv, PID or file path.
     _gs_refuse() { common_error "graceful Stop refused: $1"; }
     _gs_file="$1"; _gs_expected="$2"; _gs_limit="$3"
+    _gs_pinned="${4:-}"
     _gs_ps="${COMMON_PS_BIN:-/bin/ps}"
+    case "$_gs_pinned" in '') ;; *[!0-9]*) return 1 ;; *) [ "$_gs_pinned" -gt 1 ] || return 1 ;; esac
     case "$_gs_limit" in ''|*[!0-9]*) return 1 ;; esac
     [ "$_gs_limit" -le 30 ] 2>/dev/null || return 1
     [ ! -L "$_gs_file" ] || return 1
-    [ -e "$_gs_file" ] || return 0
+    if [ ! -e "$_gs_file" ]; then
+        if [ -n "$_gs_pinned" ] && kill -0 "$_gs_pinned" 2>/dev/null; then
+            _gs_refuse pinned-pidfile-disappeared; return 1
+        fi
+        return 0
+    fi
     [ -f "$_gs_file" ] || { _gs_refuse pidfile-not-regular; return 1; }
     _gs_pid=$(common_pidfile_read "$_gs_file") || { _gs_refuse pidfile-unreadable; return 1; }
+    [ -z "$_gs_pinned" ] || [ "$_gs_pid" = "$_gs_pinned" ] || { _gs_refuse pinned-pid-changed; return 1; }
     if kill -0 "$_gs_pid" 2>/dev/null; then
         common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-command-unverified; return 1; }
         _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || { _gs_refuse identity-query-failed; return 1; }
