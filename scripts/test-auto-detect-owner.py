@@ -891,6 +891,97 @@ class OwnerGenerationTests(unittest.TestCase):
                     json.dumps(self.record) + "\n")
         refuses()
 
+    def test_bound_partial_stop_original_epoch_not_a_running_or_stopped_proof(self):
+        proof, producer, folder = self._stopped_learning_fixture()
+        self._write(self.child, str(PID) + "\n")
+        self.ps.stopped = False
+        daemon = self.run / "daemon.pid"
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        record = dict(self.record, manifest={"schema": 2})
+        extra_monitor = False
+        binary = EXE
+        vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
+
+        def runner(argv, **kwargs):
+            if argv[0] == "/usr/bin/procstat":
+                return subprocess.CompletedProcess(argv, 0,
+                    f"PID COMM OSREL PATH\n{PID} dvtws2 1500000 {binary}\n", "")
+            answer = self.ps(argv, **kwargs)
+            if "-A" in argv and extra_monitor:
+                answer.stdout += f"{MONITOR_PID} /bin/sh {MONITOR}\n"
+            return answer
+
+        def witness(**scope):
+            return owner_mod._attest_stopped_core(
+                journal=self.journal, work_root=self.work_root, active=self.active,
+                child_pidfile=self.child, monitor_pidfile=self.monitor,
+                epoch_root=self.epochs, runner=runner, owner_uid=UID,
+                learning_schema3=True, daemon_pidfile=daemon,
+                argv_reader=lambda pid: vector, **scope)
+
+        with patch("auto_detect_storage.ROOT", producer), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning), \
+                patch.object(owner_mod.SharedApplyOperation, "read", return_value=record) as wal:
+            def continuation():
+                return witness(stop_continuation_operation=OP_ID)
+            result = continuation()
+            self.assertIs(type(result), owner_mod.StopContinuationProof)
+            self.assertEqual((result.pid, result.started, result.operation_id),
+                             (PID, START, OP_ID))
+            self.assertEqual(result.argv_sha256, proof.final_args_sha256)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                witness()  # never a STOPPED/ACK proof while child survives
+            with self.assertRaises((owner_mod.GenerationRefused, OSError)):
+                self.witness(learning_schema3=True)  # never RUNNING without monitor
+            self.ps.birth = "Sat Nov 14 07:00:00 2026"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self.ps.birth = START
+            vector.append("--foreign")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            vector.pop()
+            binary = "/bin/false"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            binary = EXE
+            self.ps.extra = True
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self.ps.extra = False
+            extra_monitor = True
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            extra_monitor = False
+            daemon.symlink_to(self.run / "missing")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            daemon.unlink()
+            self._write(self.child, "9999\n")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            self._write(self.child, str(PID) + "\n")
+            for wrong in (dict(record, phase="prepared"), dict(record, manifest={"schema": 1}),
+                          dict(record, found={}), dict(record, failure={})):
+                wal.return_value = wrong
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    continuation()
+            wal.return_value = record
+            for scope in ({"stop_continuation_operation": "f" * 32},
+                          {"stop_continuation_operation": OP_ID, "allow_transition": True},
+                          {"stop_continuation_operation": OP_ID, "restored_record": record}):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    witness(**scope)
+            self.assertEqual(continuation(), result)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+            epoch = folder / "epoch.json"
+            damaged = json.loads(epoch.read_bytes())
+            damaged["owner_pid"] = 9999
+            self._write(epoch, json.dumps(damaged, sort_keys=True, separators=(",", ":")) + "\n")
+            with self.assertRaises((ReceiptRefused, owner_mod.GenerationRefused)):
+                continuation()
+
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")

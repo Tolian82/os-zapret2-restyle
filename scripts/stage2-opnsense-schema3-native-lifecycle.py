@@ -736,6 +736,19 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                     (ACTIVE / "dvtws.args").read_bytes() == installed_args and
                     g04_runtime.owned_rules() == active_rules,
                     "S11_RUNNING_START_CHANGED_OWNER")
+        # The partial-stop gate must NOT claim the healthy RUNNING owner.
+        continuation_running = command(
+            "/bin/sh", "-c",
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+            "s12-continuation-running", str(SERVICE.with_name("python_runtime.sh")),
+            str(SERVICE.parent / "backend/shared_apply_operation.py"), "native-gate",
+            "common-bound-auto-stop-continuation", ident, timeout=90)
+        require(continuation_running.returncode == 69 and
+                not continuation_running.stdout.strip() and
+                check_process(True) == first_pid and JOURNAL.read_bytes() == journal_image and
+                CONFIG.read_bytes() == config_image and g04_runtime.owned_rules() == active_rules,
+                "S12_NATIVE_CONTINUATION_ACCEPTED_RUNNING_OR_CHANGED_OWNER")
+        print("S12_NATIVE_CONTINUATION_REFUSES_SUPERVISED_OWNER=PASS", flush=True)
         # Same real original service Stop under original FD9: before RUNNING,
         # terminal STOPPED. This is NOT a new Stop executor or restart test.
         stop_receipt = subprocess.run([str(SERVICE), "stop", "--configd-receipt"],
@@ -747,6 +760,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S11_NATIVE_FD9_RUNNING_TO_STOPPED_UNVERIFIED:rc=" +
                 str(stop_receipt.returncode) + ":" + stop_receipt.stderr[-400:])
         check_process(False)
+        require(stop_receipt.stdout.splitlines().count(
+                    "native-common-stop-continuation=qualified") == 1,
+                "S12_NATIVE_POST_MONITOR_CONTINUATION_NOT_OBSERVED")
+        print("S12_NATIVE_POST_MONITOR_CONTINUATION=PASS", flush=True)
         print("S11_NATIVE_ORIGINAL_FD9_BEFORE_AFTER_STATE=PASS", flush=True)
         stopped_receipts(ident, learning, debug_inode)
         stopped_rules = g04_runtime.owned_rules()
@@ -1288,6 +1305,9 @@ try {
                     foreign_rules() == foreign_before,
                     "S12_NATIVE_EDITED_CONFIG_GUARDED_STOP_REFUSED:rc=" +
                     str(stopped.returncode) + ":" + stopped.stderr[-400:])
+            require(stopped.stdout.splitlines().count(
+                        "native-common-stop-continuation=qualified") == 1,
+                    "S12_NATIVE_CONFIG_DRIFT_CONTINUATION_NOT_OBSERVED")
             stopped_receipts(candidate_id, new_learning, new_debug_inode)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,

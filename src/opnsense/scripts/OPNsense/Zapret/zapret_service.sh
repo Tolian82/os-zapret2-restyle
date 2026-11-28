@@ -1171,10 +1171,12 @@ shared_apply_stop_service()
     # merely because its genuine active Auto owner has immutable schema2.
     # This read-only positive gate never replaces original Stop; all native
     # process/IPFW/epoch checks below remain mandatory and in the same FD9.
-    preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
-        { [ "$#" -eq 1 ] &&
-          preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; } ||
-        return 69
+    _shared_stop_bound=0
+    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        [ "$#" -eq 1 ] &&
+            preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id" || return 69
+        _shared_stop_bound=1
+    fi
     shared_apply_require_tools || return 69
     shared_apply_bundle_service verify "$_shared_stop_id" || return 69
     # S12-A: Stop the VERIFIED PREVIOUS owner, not the newly edited candidate.
@@ -1259,6 +1261,15 @@ shared_apply_stop_service()
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
+    _shared_stop_continuation=
+    # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
+    # and BEFORE normal child TERM. This is read-only; --force stays closed.
+    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ] &&
+       launcher_is_running "$CHILD_PIDFILE"; then
+        _shared_stop_continuation=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+        [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
+    fi
     launcher_stop "$CHILD_PIDFILE" 5 || return 70
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
@@ -1294,6 +1305,8 @@ shared_apply_stop_service()
     if [ "$_shared_stop_observer" = 1 ]; then
         shared_apply_retire_stopped_original_service || return 70
     fi
+    # Additive fixed diagnostic only after the entire original Stop verified.
+    [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.

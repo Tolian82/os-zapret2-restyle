@@ -78,6 +78,17 @@ class LearningGenerationProof:
     learning: tuple[tuple[int, str, str], ...]
 
 
+@dataclass(frozen=True)
+class StopContinuationProof:
+    """Distinct partial-Stop evidence; never a worker, ACK or signal token."""
+    operation_id: str
+    candidate_sha256: str
+    pid: int
+    started: str
+    argv_sha256: str
+    epoch_sha256: str
+
+
 def _secure_bytes(path: Path, limit: int, owner_uid: int) -> bytes:
     before = path.lstat()
     if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
@@ -882,6 +893,62 @@ def attest_reviewed_native_generation(operation_id: str, *,
         raise GenerationRefused("original_reviewed_generation_not_attested") from exc
 
 
+def _verify_stop_continuation_process(proof: LearningGenerationProof, *,
+                                      child_pidfile: Path, monitor_pidfile: Path,
+                                      daemon_pidfile: Path, sealed_argv: bytes,
+                                      owner_uid: int, runner, argv_reader=None) -> None:
+    """Read-only check of the ORIGINAL child after the normal monitor Stop.
+
+    Not an ordinary RUNNING/STOPPED witness and never a signal/ACK grant.
+    The caller must first verify the existing immutable epoch, bound journal,
+    full active release and native IPFW. An absent monitor alone proves nothing.
+    """
+    if type(proof) is not LearningGenerationProof:
+        raise GenerationRefused("stop_continuation_learning_epoch_required")
+    if argv_reader is None:
+        argv_reader = _freebsd_argv
+    token = proof.owner
+    expected = [CHILD_EXEC] + sealed_argv.decode("utf-8").split() + [
+        "--sockarg=0x200", "--user=nobody"]
+    if (token.executable != CHILD_EXEC or token.pid <= 1 or
+            hashlib.sha256(sealed_argv).hexdigest() != proof.final_args_sha256):
+        raise GenerationRefused("stop_continuation_epoch_argv_changed")
+    if any(p.exists() or p.is_symlink() for p in (monitor_pidfile, daemon_pidfile)):
+        raise GenerationRefused("stop_continuation_supervisor_not_gone")
+    if (_pid(child_pidfile, owner_uid) != token.pid or
+            not _owner_snapshot(token, runner) or argv_reader(token.pid) != expected):
+        raise GenerationRefused("stop_continuation_child_identity_changed")
+    # Kernel executable path, not only the potentially truncated ps title.
+    binary = _run(runner, ["/usr/bin/procstat", "-b", str(token.pid)]).splitlines()
+    if (len(binary) != 2 or binary[0].split() != ["PID", "COMM", "OSREL", "PATH"]):
+        raise GenerationRefused("stop_continuation_binary_query_untrusted")
+    row = binary[1].split()
+    if len(row) != 4 or row[0] != str(token.pid) or row[3] != CHILD_EXEC:
+        raise GenerationRefused("stop_continuation_binary_changed")
+    engines, monitors = [], []
+    census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
+    for line in census.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].isdigit():
+            raise GenerationRefused("stop_continuation_census_invalid")
+        pid = int(fields[0])
+        if len(fields) < 2:
+            if pid in (0, 1):
+                continue
+            raise GenerationRefused("stop_continuation_census_invalid")
+        if fields[1] == CHILD_EXEC:
+            engines.append(pid)
+        if (fields[1] == MONITOR_EXEC or
+                (len(fields) >= 3 and fields[1] == "/bin/sh" and fields[2] == MONITOR_EXEC)):
+            monitors.append(pid)
+    if engines != [token.pid] or monitors:
+        raise GenerationRefused("stop_continuation_foreign_or_supervised_process")
+    if (any(p.exists() or p.is_symlink() for p in (monitor_pidfile, daemon_pidfile)) or
+            _pid(child_pidfile, owner_uid) != token.pid or
+            not _owner_snapshot(token, runner) or argv_reader(token.pid) != expected):
+        raise GenerationRefused("stop_continuation_child_raced")
+
+
 def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          child_pidfile: Path, monitor_pidfile: Path,
                          epoch_root: Path, runner, owner_uid: int,
@@ -889,8 +956,11 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          learning_schema3: bool = False,
                          pending_found_record: dict | None = None,
                          restored_record: dict | None = None,
-                         restored_start_record: dict | None = None
-                         ) -> GenerationProof | LearningGenerationProof:
+                         restored_start_record: dict | None = None,
+                         stop_continuation_operation: str | None = None,
+                         daemon_pidfile: Path = Path("/var/run/zapret2-supervisor-daemon.pid"),
+                         argv_reader=None,
+                         ) -> GenerationProof | LearningGenerationProof | StopContinuationProof:
     """Attest the SAME immutable original owner after its process has exited.
 
     This is a strict FD9-only *stopped* counterpart to the running P2c
@@ -905,6 +975,17 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     record = SharedApplyOperation(journal, owner=owner_uid).read()
     if record is None:
         raise GenerationRefused("stopped_original_committed_owner_required")
+    if stop_continuation_operation is not None:
+        # Only the explicit bound schema3 continuation, never historical
+        # Found/Start, pending transaction, ordinary retirement or worker.
+        if (not learning_schema3 or allow_transition or pending_found_record is not None or
+                restored_record is not None or restored_start_record is not None or
+                type(stop_continuation_operation) is not str or
+                not HEX32.fullmatch(stop_continuation_operation) or
+                record["phase"] != "committed" or "found" in record or "failure" in record or
+                record.get("manifest", {}).get("schema") != 2 or
+                record["detail"]["id"] != stop_continuation_operation):
+            raise GenerationRefused("stop_continuation_bound_committed_owner_required")
     if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
         raise GenerationRefused("conflicting_stopped_historical_context")
     if pending_found_record is not None:
@@ -1000,7 +1081,7 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
             hashlib.sha256(argv).hexdigest(),
             hashlib.sha256(mapping_raw).hexdigest(), learning)
         # Original immutable receipts only; never open mutable old N.
-        receipts.verify_learning_stopped_epoch(proof, workspace=work)
+        epoch = receipts.verify_learning_stopped_epoch(proof, workspace=work)
     else:
         proof = GenerationProof(
             OwnerToken(saved["owner_pid"], saved["owner_start"], CHILD_EXEC),
@@ -1035,7 +1116,16 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                 return False
         return True
 
-    if not no_engine_or_monitor():
+    def physical_check() -> bool:
+        if stop_continuation_operation is None:
+            return no_engine_or_monitor()
+        _verify_stop_continuation_process(
+            proof, child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
+            daemon_pidfile=daemon_pidfile, sealed_argv=argv, owner_uid=owner_uid,
+            runner=runner, argv_reader=argv_reader)
+        return True
+
+    if not physical_check():
         raise GenerationRefused("old_engine_or_monitor_still_alive")
     if (SharedApplyOperation(journal, owner=owner_uid).read() != record or
             _secure_bytes(active / "dvtws.args", MAX_ARGS, owner_uid) != argv or
@@ -1049,8 +1139,33 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                             MAX_ARGS, owner_uid) != original or
               _secure_bytes(work / "release" / ORIGIN_FILE,
                             MAX_MAP, owner_uid) != source_bytes)) or
-            not no_engine_or_monitor()):
+            not physical_check()):
         raise GenerationRefused("stopped_original_owner_changed")
+    if stop_continuation_operation is not None:
+        # Keep partial Stop evidence structurally disjoint from P2/ACK
+        # proof types; re-read the original epoch before handing it back.
+        if receipts.verify_learning_stopped_epoch(proof, workspace=work) != epoch:
+            raise GenerationRefused("stop_continuation_epoch_raced")
+        return StopContinuationProof(
+            proof.operation_id, proof.owner_candidate_sha256, proof.owner.pid,
+            proof.owner.started, proof.final_args_sha256,
+            hashlib.sha256(json.dumps(epoch, sort_keys=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest())
+    return proof
+
+
+def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
+    """Read-only partial Stop witness under the original FD9, no new owner."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    proof = _attest_stopped_core(
+        journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+        active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+        epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
+        runner=subprocess.run, owner_uid=0, learning_schema3=True,
+        stop_continuation_operation=operation)
+    if type(proof) is not StopContinuationProof:
+        raise GenerationRefused("stop_continuation_wrong_proof")
     return proof
 
 
