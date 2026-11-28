@@ -1057,15 +1057,29 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             terminated_test_pid: list[int] = []
             watcher_errors: list[str] = []
 
-            def terminate_only_new_disposable_engine():
-                deadline = time.monotonic() + 35
+            observed_restart_wal: list[dict] = []
+
+            def terminate_only_new_disposable_engine(excluded_pid, max_wait=35, prior=None):
+                deadline = time.monotonic() + max_wait
                 while not stop_watcher.is_set() and time.monotonic() < deadline:
                     try:
                         if PID.is_file() and not PID.is_symlink():
                             raw = PID.read_text().strip()
                             if raw.isascii() and raw.isdigit() and int(raw) > 1:
                                 fresh = int(raw)
-                                if fresh != first_pid:
+                                if fresh != excluded_pid:
+                                    # For public Restart, require the original new
+                                    # linked activating WAL before touching its child.
+                                    # The accepted private Start fixture is unchanged.
+                                    record = None
+                                    if prior is not None:
+                                        record = json.loads(JOURNAL.read_bytes())
+                                        if (record.get("phase") != "activating" or
+                                                record.get("previous") != prior["detail"] or
+                                                record.get("previous_manifest") != prior["manifest"] or
+                                                record.get("detail", {}).get("id") == prior["detail"]["id"]):
+                                            time.sleep(0.025)
+                                            continue
                                     census = command("/bin/ps", "-ww", "-p", str(fresh),
                                                      "-o", "command=", timeout=5)
                                     argv = census.stdout.strip().splitlines()
@@ -1075,6 +1089,10 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                                             PID.read_text().strip() == raw):
                                         # Only real PIDs from this disposable VM,
                                         # after independent exact executable proof.
+                                        if record is not None:
+                                            if json.loads(JOURNAL.read_bytes()) != record:
+                                                continue
+                                            observed_restart_wal.append(record)
                                         os.kill(fresh, signal.SIGTERM)
                                         terminated_test_pid.append(fresh)
                                         return
@@ -1085,6 +1103,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                 watcher_errors.append("new-native-pid-not-observed")
 
             watcher = threading.Thread(target=terminate_only_new_disposable_engine,
+                                       args=(first_pid,),
                                        name="s11-disposable-early-exit", daemon=True)
             watcher.start()
             try:
@@ -1602,7 +1621,7 @@ raise RuntimeError("force fault boundary not reached")
                     (restarted.stdout + restarted.stderr)[-900:])
             restart_pid = check_process(True)
             require(restart_pid not in (None, public_pid), "S12_NATIVE_RESTART_PID_NOT_REPLACED")
-            schema3_receipts(restart_id, restart_pid)
+            restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
             public_retired = EPOCHS / public_id / "learning-retirement"
             retirement_intent = public_retired / "intent.json"
             retirement_ready = json.loads((public_retired / "ready.json").read_text())
@@ -1617,7 +1636,81 @@ raise RuntimeError("force fault boundary not reached")
                      for p in retired_dir.iterdir() if p.is_file()} == retired_history,
                     "S12_NATIVE_RESTART_ORIGINAL_RETIREMENT_CHANGED")
             print("S12_NATIVE_PUBLIC_BOUND_RESTART=PASS", flush=True)
-            return {"status": "PASS_S12_PUBLIC_BOUND_RESTART", "source_sha": head,
+            # Public negative: genuine Stop, then terminate only the next
+            # fresh attested disposable child during original launch readiness.
+            # Preserve the existing original FD9/FD3/FD4 path, no test hook.
+            public_history = {p.name: (p.stat().st_ino, p.read_bytes())
+                              for p in public_retired.iterdir() if p.is_file()}
+            restart_active = {name: (ACTIVE / name).read_bytes()
+                              for name in ("voice-plan.json", "dvtws.args",
+                                           "auto-detect-generation.json")}
+            stop_watcher.clear()
+            terminated_test_pid.clear()
+            watcher_errors.clear()
+            watcher = threading.Thread(target=terminate_only_new_disposable_engine,
+                                       args=(restart_pid, 180, restart_wal),
+                                       name="s12-public-restart-early-exit", daemon=True)
+            watcher.start()
+            try:
+                args = [str(SERVICE), "restart", "--configd-receipt"]
+                with subprocess.Popen(args, env=start_env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) as child:
+                    try:
+                        stdout, stderr = child.communicate(timeout=420)
+                    except BaseException:
+                        # Never interrupt the original Config/FD9 owner.
+                        child.communicate()
+                        raise
+                    failed_restart = subprocess.CompletedProcess(
+                        args, child.returncode, stdout, stderr)
+            finally:
+                stop_watcher.set()
+                watcher.join(timeout=8)
+            failed_wal = json.loads(JOURNAL.read_bytes())
+            failure_lines = failed_restart.stdout.splitlines()
+            require(not watcher.is_alive() and not watcher_errors and
+                    len(terminated_test_pid) == len(observed_restart_wal) == 1 and
+                    terminated_test_pid[0] != restart_pid and
+                    failed_restart.returncode == 70 and
+                    failure_lines.count("native-common-stopped=" + restart_id) == 1 and
+                    not any(line.startswith(("native-common-boot=",
+                                             "zapret-api-lifecycle-before-v1:restart:",
+                                             "zapret-api-lifecycle-v1:restart:running"))
+                            for line in failure_lines) and
+                    failed_wal == {**observed_restart_wal[0], "phase": "restored"},
+                    "S12_NATIVE_PUBLIC_RESTART_FAILED_START_NOT_RESTORED:rc=" +
+                    str(failed_restart.returncode) + ":phase=" +
+                    str(failed_wal.get("phase")) + ":watcher=" + repr(watcher_errors) +
+                    ":observed=" + str(len(observed_restart_wal)) +
+                    ":" + failed_restart.stderr[-700:])
+            aborted = failed_wal["detail"]["id"]
+            require(aborted not in (restart_id, public_id, candidate_id) and
+                    failed_wal["previous"] == restart_wal["detail"] and
+                    failed_wal["previous_manifest"] == restart_wal["manifest"] and
+                    failed_wal["detail"]["candidate"] == restart_wal["detail"]["candidate"] and
+                    CONFIG.read_bytes() == saved_image and
+                    config_identity(CONFIG.lstat()) == saved_meta and
+                    {name: (ACTIVE / name).read_bytes()
+                     for name in restart_active} == restart_active and
+                    not (EPOCHS / aborted).exists() and
+                    not any((PRODUCERS / ("learning-" + aborted + "-" +
+                             str(row["native_number"]) + ".txt")).exists()
+                            for row in restart_learning) and
+                    not any(p.exists() or p.is_symlink() for p in (
+                        ACTIVE.parent / ("." + ACTIVE.name + ".stage." + aborted),
+                        ACTIVE.parent / ("." + ACTIVE.name + ".old." + aborted),
+                        ACTIVE.parent / "runtime-v2-backups" / (ACTIVE.name + "-" + aborted))) and
+                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before and
+                    {p.name: (p.stat().st_ino, p.read_bytes())
+                     for p in public_retired.iterdir() if p.is_file()} == public_history and
+                    {p.name: (p.stat().st_ino, p.read_bytes())
+                     for p in retired_dir.iterdir() if p.is_file()} == retired_history,
+                    "S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESIDUE")
+            check_process(False)
+            stopped_receipts(restart_id, restart_learning, restart_debug_inode)
+            print("S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESTORED=PASS", flush=True)
+            print("S12_NATIVE_PUBLIC_RESTART_NO_FALSE_SUCCESS=PASS", flush=True)
+            return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
                     "verified_original_queue_config_lock": True,
@@ -1634,7 +1727,10 @@ raise RuntimeError("force fault boundary not reached")
                     "restored_start_retry_tested": True,
                     "public_start_tested": True, "public_generation": public_id,
                     "public_pid": public_pid, "restart_generation": restart_id,
-                    "restart_pid": restart_pid, "stopped_restart_refused": True}
+                    "restart_pid": restart_pid, "stopped_restart_refused": True,
+                    "public_restart_failed_start_restored": True,
+                    "public_restart_aborted_generation": aborted,
+                    "public_restart_failed_pid": terminated_test_pid[0]}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,
