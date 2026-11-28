@@ -1188,10 +1188,19 @@ shared_apply_stop_service()
             # An interrupted graceful Stop may have removed its monitor
             # but not its original child. Only the separate complete
             # original FD9 partial-owner gate can admit a retry.
-            _shared_stop_resume_proof=$(preflight_shared_apply_journal \
-                common-bound-auto-stop-continuation "$_shared_stop_id") || return 69
-            [ "$_shared_stop_resume_proof" = native-common-stop-continuation=qualified ] || return 69
-            _shared_stop_resume=1
+            if _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-continuation=qualified ] || return 69
+                _shared_stop_resume=1
+            else
+                # Child and supervisor already exited. Only the complete
+                # previous scoped kernel image + immutable epoch can
+                # authorize finishing the original Stop, without signals.
+                _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                    common-bound-auto-stop-finalization "$_shared_stop_id") || return 69
+                [ "$_shared_stop_resume_proof" = native-common-stop-finalization=qualified ] || return 69
+                _shared_stop_resume=2
+            fi
         else
             return 69
         fi
@@ -1218,6 +1227,8 @@ shared_apply_stop_service()
         [ "$_shared_stop_engine" = 0 ] || return 69
     elif [ "$_shared_stop_resume" = 1 ]; then
         [ "$_shared_stop_engine:$_shared_stop_monitor" = 1:0 ] || return 69
+    elif [ "$_shared_stop_resume" = 2 ]; then
+        [ "$_shared_stop_engine:$_shared_stop_monitor" = 0:0 ] || return 69
     else
         [ "$_shared_stop_engine" = "$_shared_stop_monitor" ] || return 69
     fi
@@ -1235,14 +1246,15 @@ shared_apply_stop_service()
         _shared_stop_grep_status=$?
         [ "$_shared_stop_grep_status" -eq 1 ] || return 69
     fi
-    if [ "$_shared_stop_resume" = 1 ]; then
+    if [ "$_shared_stop_resume" != 0 ]; then
         [ "$_shared_stop_observer:${_apply_native_schema:-}" = 1:3 ] || return 69
     fi
     # A missing PID file is not evidence of an empty engine inventory.
     # The same exact-binary census already protects common Apply.
     _apply_engine="$_shared_stop_engine"
     apply_runtime_attest_engine_inventory || return 69
-    if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ]; then
+    if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ] &&
+       [ "$_shared_stop_resume" != 2 ]; then
         # An already stopped common runtime is idempotent only with an
         # empty, independently verified plugin-owned kernel range.
         firewall_shared_runtime verify "$ACTIVE_DIR" - || return 69
@@ -1289,8 +1301,9 @@ shared_apply_stop_service()
     # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
-    supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
     _shared_stop_continuation=
+    if [ "$_shared_stop_resume" != 2 ]; then
+    supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
     # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
     # and BEFORE normal child TERM. This is read-only; --force stays closed.
     if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
@@ -1316,6 +1329,7 @@ shared_apply_stop_service()
     else
         launcher_stop "$CHILD_PIDFILE" 5 || return 70
     fi
+    fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&
@@ -1326,6 +1340,13 @@ shared_apply_stop_service()
     # survived the PID-based stop (or appeared as an orphan).
     _apply_engine=0
     apply_runtime_attest_engine_inventory || return 70
+    if [ "$_shared_stop_resume" = 2 ]; then
+        # Re-attest the exited owner immediately before the existing
+        # firewall actuator. No signal or PID file removal on this route.
+        _shared_stop_finalization=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-finalization "$_shared_stop_id") || return 70
+        [ "$_shared_stop_finalization" = native-common-stop-finalization=qualified ] || return 70
+    fi
     # Common IPFW transaction installs an empty rule set, then commits
     # removal only for objects attested to this precise common release.
     # Failure retains committed ownership; no blind rule/table sweep.
@@ -1352,7 +1373,10 @@ shared_apply_stop_service()
     fi
     # Additive fixed diagnostic only after the entire original Stop verified.
     [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
-    [ "$_shared_stop_resume" = 0 ] || printf '%s\n' native-common-stop-resumed=qualified
+    case "$_shared_stop_resume" in
+        1) printf '%s\n' native-common-stop-resumed=qualified ;;
+        2) printf '%s\n' native-common-stop-finalization=qualified ;;
+    esac
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.

@@ -89,6 +89,17 @@ class StopContinuationProof:
     epoch_sha256: str
 
 
+@dataclass(frozen=True)
+class StopFinalizationProof:
+    """Exact exited old owner; not a live signal token or P2/ACK proof."""
+    operation_id: str
+    candidate_sha256: str
+    pid: int
+    started: str
+    argv_sha256: str
+    epoch_sha256: str
+
+
 def _secure_bytes(path: Path, limit: int, owner_uid: int) -> bytes:
     before = path.lstat()
     if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
@@ -958,9 +969,10 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          restored_record: dict | None = None,
                          restored_start_record: dict | None = None,
                          stop_continuation_operation: str | None = None,
+                         stop_finalization_operation: str | None = None,
                          daemon_pidfile: Path = Path("/var/run/zapret2-supervisor-daemon.pid"),
                          argv_reader=None,
-                         ) -> GenerationProof | LearningGenerationProof | StopContinuationProof:
+                         ) -> GenerationProof | LearningGenerationProof | StopContinuationProof | StopFinalizationProof:
     """Attest the SAME immutable original owner after its process has exited.
 
     This is a strict FD9-only *stopped* counterpart to the running P2c
@@ -975,16 +987,21 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     record = SharedApplyOperation(journal, owner=owner_uid).read()
     if record is None:
         raise GenerationRefused("stopped_original_committed_owner_required")
-    if stop_continuation_operation is not None:
-        # Only the explicit bound schema3 continuation, never historical
+    if stop_continuation_operation is not None and stop_finalization_operation is not None:
+        raise GenerationRefused("conflicting_original_stop_scope")
+    stop_operation = (stop_continuation_operation if stop_continuation_operation is not None
+                      else stop_finalization_operation)
+    if stop_operation is not None:
+        # Only the explicit bound schema3 Stop, never historical
         # Found/Start, pending transaction, ordinary retirement or worker.
         if (not learning_schema3 or allow_transition or pending_found_record is not None or
                 restored_record is not None or restored_start_record is not None or
-                type(stop_continuation_operation) is not str or
-                not HEX32.fullmatch(stop_continuation_operation) or
+                type(stop_operation) is not str or
+                not HEX32.fullmatch(stop_operation) or
                 record["phase"] != "committed" or "found" in record or "failure" in record or
                 record.get("manifest", {}).get("schema") != 2 or
-                record["detail"]["id"] != stop_continuation_operation):
+                record["detail"]["id"] != stop_operation or
+                (stop_finalization_operation is not None and "stop_force" in record)):
             raise GenerationRefused("stop_continuation_bound_committed_owner_required")
     if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
         raise GenerationRefused("conflicting_stopped_historical_context")
@@ -1094,6 +1111,9 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
         if (child_pidfile.exists() or child_pidfile.is_symlink() or
                 monitor_pidfile.exists() or monitor_pidfile.is_symlink()):
             return False
+        if stop_finalization_operation is not None and (
+                daemon_pidfile.exists() or daemon_pidfile.is_symlink()):
+            return False
         census = _run(runner, ["/bin/ps", "-A", "-ww",
                               "-o", "pid=", "-o", "command="])
         for line in census.splitlines():
@@ -1101,6 +1121,10 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
             if not fields or not fields[0].isdigit():
                 raise GenerationRefused("invalid_stopped_process_census")
             pid = int(fields[0])
+            # A reused original PID is ambiguity, even if its executable
+            # is now foreign. The finalizer must not adopt or signal it.
+            if stop_finalization_operation is not None and pid == proof.owner.pid:
+                return False
             # Native FreeBSD ps -A includes kernel PID 0 and init PID 1.
             # Neither can be an original launcher PID (>1). A missing
             # command for ANY ordinary PID remains untrusted, not stopped.
@@ -1141,12 +1165,14 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                             MAX_MAP, owner_uid) != source_bytes)) or
             not physical_check()):
         raise GenerationRefused("stopped_original_owner_changed")
-    if stop_continuation_operation is not None:
-        # Keep partial Stop evidence structurally disjoint from P2/ACK
-        # proof types; re-read the original epoch before handing it back.
+    if stop_operation is not None:
+        # Separate live and exited Stop evidence from one another and from
+        # ordinary P2/ACK proofs. Recheck the original immutable epoch.
         if receipts.verify_learning_stopped_epoch(proof, workspace=work) != epoch:
             raise GenerationRefused("stop_continuation_epoch_raced")
-        return StopContinuationProof(
+        witness_type = (StopFinalizationProof if stop_finalization_operation is not None
+                        else StopContinuationProof)
+        return witness_type(
             proof.operation_id, proof.owner_candidate_sha256, proof.owner.pid,
             proof.owner.started, proof.final_args_sha256,
             hashlib.sha256(json.dumps(epoch, sort_keys=True,
@@ -1166,6 +1192,23 @@ def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
         stop_continuation_operation=operation)
     if type(proof) is not StopContinuationProof:
         raise GenerationRefused("stop_continuation_wrong_proof")
+    return proof
+
+
+def attest_learning_stop_finalization(operation: str) -> StopFinalizationProof:
+    """Read-only exited original owner for explicit Stop, under original FD9."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
+        raise GenerationRefused("native_root_stop_finalization_required")
+    require_lifecycle_lock()
+    proof = _attest_stopped_core(
+        journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+        active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+        epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
+        runner=subprocess.run, owner_uid=0, learning_schema3=True,
+        stop_finalization_operation=operation)
+    if type(proof) is not StopFinalizationProof:
+        raise GenerationRefused("stop_finalization_wrong_proof")
     return proof
 
 

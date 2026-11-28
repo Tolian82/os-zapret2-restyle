@@ -2477,6 +2477,7 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
 
 
 def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
+                               finalization: bool = False,
                                allow_force_intent: bool = False) -> object | None:
     """Only the existing FD9 explicit Stop may retire a genuine schema2 owner.
 
@@ -2488,7 +2489,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
     """
     from auto_detect_owner import (
         attest_learning_running_generation, attest_learning_stopped_generation,
-        attest_learning_stop_continuation)
+        attest_learning_stop_continuation, attest_learning_stop_finalization)
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_previous_physical import _full_prior_tree
     from shared_apply_seal import WORK
@@ -2498,7 +2499,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
-            type(continuation) is not bool or type(allow_force_intent) is not bool or
+            type(continuation) is not bool or type(finalization) is not bool or
+            type(allow_force_intent) is not bool or (continuation and finalization) or
             (allow_force_intent and not continuation)):
         raise SharedOperationError("original schema2 FD9 Stop required")
     require_lifecycle_lock()
@@ -2526,6 +2528,20 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                 root["service"]["target_mode"] != "auto"):
             raise SharedOperationError("original schema2 Auto root required")
         physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+        if finalization:
+            # No journaled cleanup checkpoint yet: only the COMPLETE
+            # previous kernel image qualifies. Partial/empty external
+            # edits must not masquerade as our interrupted removal.
+            manifest = shared_release_manifest(old_work / "release")
+            if not manifest["rules"]:
+                raise SharedOperationError("original Stop finalization requires owned rules")
+            adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
+            verify_prior_state(adapter, manifest, manifest)
+            proof = attest_learning_stop_finalization(operation)
+            if (proof.operation_id != operation or
+                    proof.candidate_sha256 != detail["candidate"] or store.read() != record):
+                raise SharedOperationError("original exited Stop owner changed")
+            return physical, "exited-stop", proof
         if continuation:
             # The original monitor Stop has completed but the old child
             # is still live. Do NOT report a normal RUNNING/STOPPED owner.
@@ -2560,7 +2576,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         raise SharedOperationError("original schema2 Stop owner raced")
     # The private writer consumes the SAME proof qualified with sealed
     # release and IPFW, not a separate later process-only observation.
-    return first[2] if continuation else None
+    return first[2] if continuation or finalization else None
 
 
 def native_bound_prepare_gate(operation: str) -> None:
@@ -3110,6 +3126,9 @@ def main(argv: list[str]) -> int:
     bound_stop_continuation_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop-continuation"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_stop_finalization_request = (
+        len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop-finalization"] and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_start_request = (
         len(argv) == 5 and argv[1:3] == ["native-gate", "common-bound-start"] and
         bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("strategies", "voice"))
@@ -3170,7 +3189,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or
-            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request):
+            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3219,6 +3238,9 @@ def main(argv: list[str]) -> int:
         elif bound_stop_continuation_request:
             native_bound_auto_stop_gate(argv[3], continuation=True)
             print("native-common-stop-continuation=qualified")
+        elif bound_stop_finalization_request:
+            native_bound_auto_stop_gate(argv[3], finalization=True)
+            print("native-common-stop-finalization=qualified")
         elif bound_start_request:
             print("bound-start=" + native_bound_start_preflight(argv[3], argv[4]))
         elif bound_prepare_request:

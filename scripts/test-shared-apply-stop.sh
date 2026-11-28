@@ -207,8 +207,13 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
         case "$1" in
             common-apply) return 69 ;;
             common-bound-auto-stop) [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:1 ] ;;
+            common-bound-auto-stop-finalization)
+                [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] &&
+                    [ "${FINALIZATION_OK:-0}" = 1 ] && [ "$KERNEL_OK" = 1 ] || return 69
+                FINALIZATION_CALLS=$((${FINALIZATION_CALLS:-0} + 1))
+                printf '%s\n' native-common-stop-finalization=qualified ;;
             common-bound-auto-stop-continuation)
-                [ "${CONTINUATION_OK:-1}" = 1 ] || return 69
+                [ "$ENGINE_RUNNING" = 1 ] && [ "${CONTINUATION_OK:-1}" = 1 ] || return 69
                 [ "$STOP_LAUNCH_ATTEMPTED" = 0 ] || [ "$AFTER_GUARD_OK" = 1 ] || return 69
                 printf '%s\n' native-common-stop-continuation=qualified ;;
             *) return 69 ;;
@@ -254,6 +259,25 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
     [ "$(grep -c '^guard:common-bound-auto-stop-continuation$' "$LOG")" = 2 ] || fail "resume not reattested"
     grep -Fqx retire "$LOG" || fail "resume skipped original retirement"
     printf 'S12_ORIGINAL_PARTIAL_GRACEFUL_RESUME_ROUTE=PASS\n'
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; FINALIZATION_OK=1
+    if shared_apply_stop_service "committed $ID voice" > "$ROOT/receipt"; then
+        fail "automatic caller finalized exited Stop"
+    fi
+    ! grep -Eq '^(launcher-stop|supervisor-stop|ipfw:install)' "$LOG" || fail "automatic finalization mutated"
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; FINALIZATION_OK=1; KERNEL_OK=0
+    if shared_apply_stop_service "committed $ID voice" operator-stop > "$ROOT/receipt"; then
+        fail "foreign/missing kernel accepted"
+    fi
+    ! grep -Eq '^(launcher-stop|supervisor-stop|ipfw:install)' "$LOG" || fail "unknown owner mutated"
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; FINALIZATION_OK=1
+    shared_apply_stop_service "committed $ID voice" operator-stop > "$ROOT/receipt" || fail "exited Stop retry"
+    ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "exited Stop sent signals"
+    [ "$(grep -c '^guard:common-bound-auto-stop-finalization$' "$LOG")" = 2 ] || fail "exited owner not reattested"
+    grep -Fqx "ipfw:install:$ACTIVE_DIR:-" "$LOG" || fail "exited Stop skipped original IPFW"
+    grep -Fqx retire "$LOG" || fail "exited Stop skipped original retirement"
+    grep -Fqx native-common-stop-finalization=qualified "$ROOT/receipt" || fail "exited Stop receipt missing"
+    grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "exited Stop terminal missing"
+    printf 'S12_ORIGINAL_EXITED_STOP_FINALIZATION_ROUTE=PASS\n'
 )
 rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 

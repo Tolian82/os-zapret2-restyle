@@ -987,6 +987,47 @@ class OwnerGenerationTests(unittest.TestCase):
                 continuation()
 
 
+    def test_bound_exited_stop_finalization_is_distinct_and_refuses_pid_reuse(self):
+        proof, producer, folder = self._stopped_learning_fixture()
+        daemon = self.run / "daemon.pid"
+        record = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        with patch.object(owner_mod.SharedApplyOperation, "read", return_value=record) as wal:
+            def finalization(**scope):
+                return self._stopped_learning_witness(
+                    producer, proof.learning, daemon_pidfile=daemon,
+                    stop_finalization_operation=OP_ID, **scope)
+            result = finalization()
+            self.assertIs(type(result), owner_mod.StopFinalizationProof)
+            self.assertEqual((result.operation_id, result.pid, result.started),
+                             (OP_ID, PID, START))
+            self.assertEqual(result.argv_sha256, proof.final_args_sha256)
+            self.assertEqual(finalization(), result)
+            self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+            for rows in (f"{PID} /bin/sleep 20\n",
+                         f"777 {EXE}\n", f"777 /bin/sh {MONITOR}\n"):
+                self.ps.stopped_rows = rows
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+            self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+            for path in (self.child, self.monitor, daemon):
+                path.symlink_to(self.run / "missing")
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+                path.unlink()
+            for wrong in (dict(record, phase="prepared"), dict(record, stop_force={}),
+                          dict(record, manifest={"schema": 1})):
+                wal.return_value = wrong
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    finalization()
+            wal.return_value = record
+            with self.assertRaises(owner_mod.GenerationRefused):
+                finalization(stop_continuation_operation=OP_ID)
+            self.assertEqual(finalization(), result)
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")

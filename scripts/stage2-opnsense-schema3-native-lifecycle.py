@@ -1315,8 +1315,44 @@ try {
             status = command(str(SERVICE), "status", timeout=45)
             require(status.returncode == 2 and "incomplete runtime state" in status.stdout,
                     "S12_NATIVE_PARTIAL_STOP_STATUS_NOT_INCOMPLETE")
-            # Ordinary explicit Stop resumes the SAME old process/epoch;
-            # no private Start, forced signal or Config recompilation.
+            # The exited-owner admission must refuse the still-live child.
+            dead_gate = (
+                str(SERVICE.parent / "python_runtime.sh"),
+                str(SERVICE.parent / "backend/shared_apply_operation.py"),
+                "native-gate", "common-bound-auto-stop-finalization", candidate_id)
+            def exited_gate():
+                return command(
+                    "/bin/sh", "-c",
+                    'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+                    "s12-exited-gate", *dead_gate, timeout=90)
+            refused = exited_gate()
+            require(refused.returncode == 69 and not refused.stdout.strip() and
+                    PID.read_text().strip() == str(new_pid) and
+                    JOURNAL.read_bytes() == final_wal and g04_runtime.owned_rules() == active_rules,
+                    "S12_NATIVE_EXITED_GATE_ACCEPTED_LIVE_CHILD")
+            # Disposable interruption after the ORIGINAL graceful child
+            # Stop, before the original IPFW actuator. Use existing helper.
+            exited = command(
+                "/bin/sh", "-c",
+                'set -eu; exec 9</var/run/zapret2-lifecycle.lock; '
+                '/usr/bin/lockf -s -t 5 9; '
+                '"$1/python_runtime.sh" "$1/backend/shared_apply_operation.py" native-gate common-bound-auto-stop-continuation "$2"; '
+                'SCRIPT_DIR="$1"; . "$1/backend/common.sh"; . "$1/backend/launcher.sh"; '
+                'DVTWS_BIN="$3"; launcher_stop /var/run/dvtws2.pid 5',
+                "s12-native-exited-stop", str(SERVICE.parent), candidate_id, str(ENGINE), timeout=90)
+            require(exited.returncode == 0 and not PID.exists() and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == drift_image and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S12_NATIVE_EXITED_STOP_FIXTURE_REFUSED:rc=" + str(exited.returncode) + ":" + exited.stderr[-400:])
+            admitted = exited_gate()
+            require(admitted.returncode == 0 and admitted.stdout.splitlines() ==
+                    ["native-common-stop-finalization=qualified"],
+                    "S12_NATIVE_EXITED_OWNER_GATE_REFUSED:" + admitted.stderr[-400:])
+            status = command(str(SERVICE), "status", timeout=45)
+            require(status.returncode == 2 and "incomplete runtime state" in status.stdout,
+                    "S12_NATIVE_EXITED_PARTIAL_STATUS_NOT_INCOMPLETE")
+            # Explicit Stop now completes only the old scoped IPFW and
+            # retirement. No replacement Start, signal or Config rebuild.
             stopped = command(str(SERVICE), "stop", "--configd-receipt", timeout=180)
             require(stopped.returncode == 0 and stopped.stdout.splitlines()[-2:] == [
                         "zapret-api-lifecycle-before-v1:stop:UNKNOWN",
@@ -1329,13 +1365,10 @@ try {
                     "S12_NATIVE_EDITED_CONFIG_GUARDED_STOP_REFUSED:rc=" +
                     str(stopped.returncode) + ":" + stopped.stderr[-400:])
             require(stopped.stdout.splitlines().count(
-                        "native-common-stop-continuation=qualified") == 1,
-                    "S12_NATIVE_CONFIG_DRIFT_CONTINUATION_NOT_OBSERVED")
-            require(stopped.stdout.splitlines().count(
-                        "native-common-stop-resumed=qualified") == 1,
-                    "S12_NATIVE_ORIGINAL_PARTIAL_STOP_NOT_RESUMED")
+                        "native-common-stop-finalization=qualified") == 1,
+                    "S12_NATIVE_ORIGINAL_EXITED_STOP_NOT_FINALIZED")
             stopped_receipts(candidate_id, new_learning, new_debug_inode)
-            print("S12_NATIVE_ORIGINAL_PARTIAL_GRACEFUL_RESUME=PASS", flush=True)
+            print("S12_NATIVE_ORIGINAL_EXITED_STOP_FINALIZATION=PASS", flush=True)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
@@ -1343,7 +1376,7 @@ try {
                     "verified_original_queue_config_lock": True,
                     "verified_unchanged_config_before_test_edit": True,
                     "tested_editable_config_drift_stop": True,
-                    "tested_original_partial_graceful_resume": True,
+                    "tested_original_exited_stop_finalization": True,
                     "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,
