@@ -47,7 +47,7 @@ class ForceIntentTests(unittest.TestCase):
         for name, value in [
             ("pid", True), ("pid", 1), ("pid", -1), ("pid", 10**9),
             ("operation_id", "b" * 32), ("candidate_sha256", "d" * 64),
-            ("started", "bad\\nprocess"), ("started", "x" * 81),
+            ("started", "bad" + chr(10) + "process"), ("started", "x" * 81),
             ("argv_sha256", "a" * 63), ("epoch_sha256", "not-sha"),
             ("stage", "signal-authorized"), ("observed_at", "bad")
         ]:

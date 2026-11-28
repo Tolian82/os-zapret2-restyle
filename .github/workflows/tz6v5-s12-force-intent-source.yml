@@ -1,0 +1,39 @@
+name: S12 force-intent source gate (draft only)
+
+on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/test-tz6v5-s12-force-intent.py
+      - .github/workflows/tz6v5-s12-force-intent-source.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s12-force-intent-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Source-only inert intent and journal regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Python source and exact-head preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          git diff --check HEAD^ HEAD
+          python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+          python3 -m py_compile scripts/test-tz6v5-s12-force-intent.py
+          python3 -m pip install idna
+          python3 scripts/test-tz6v5-s12-force-intent.py -v
+          python3 scripts/test-shared-apply-operation.py
