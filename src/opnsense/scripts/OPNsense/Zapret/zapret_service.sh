@@ -2,11 +2,15 @@
 
 # S11-C: public option grammar BEFORE backend imports, FD9, Config, PID or IPFW.
 # This validates syntax only. No second lifecycle owner or physical path.
-# --force is deliberately refused until S12's guarded Stop/force proof.
+# Only bound Auto explicit Stop has a guarded force path; Start/Restart remain closed.
 zapret_cli_usage()
 {
     case "${1:-}" in
-        start|stop|restart)
+        stop)
+            printf 'Usage: zapret_service.sh stop [--force|--help]\n'
+            printf '       --force: verified original bound Auto owner only\n'
+            ;;
+        start|restart)
             printf 'Usage: zapret_service.sh %s [--help]\n' "$1"
             ;;
         reload)
@@ -36,7 +40,13 @@ case "${1:-}" in
             exit 0
         fi
         case "$1" in
-            start|stop|restart)
+            stop)
+                case "$#:${2:-}" in
+                    1:|2:--configd-receipt|2:--force) ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+            start|restart)
                 case "$#:${2:-}" in
                     1:|2:--configd-receipt) ;;
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
@@ -1143,7 +1153,13 @@ shared_apply_stop_service()
     # the public runtime-failure dispatch NEVER permits it as a callback.
     _shared_stop_failed_pid=
     _shared_stop_operator=0
-    if [ "$#" -eq 2 ] && [ "$2" = operator-stop ]; then
+    _shared_stop_force=0
+    _shared_stop_force_result=
+    if [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
+        _shared_stop_operator=1
+        _shared_stop_force=1
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = operator-stop ]; then
         # Only explicit public Stop passes this internal selector. No
         # restart, Apply, Lab, callback or automatic escalation.
         _shared_stop_operator=1
@@ -1180,7 +1196,8 @@ shared_apply_stop_service()
     # process/IPFW/epoch checks below remain mandatory and in the same FD9.
     _shared_stop_bound=0
     _shared_stop_resume=0
-    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+    if [ "$_shared_stop_force" = 1 ] ||
+       ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         [ "$#" -eq 1 ] || return 69
         if preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
             :
@@ -1188,7 +1205,17 @@ shared_apply_stop_service()
             # An interrupted graceful Stop may have removed its monitor
             # but not its original child. Only the separate complete
             # original FD9 partial-owner gate can admit a retry.
-            if _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+            if [ "$_shared_stop_force" = 1 ] &&
+               _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                   common-bound-auto-stop-force-live "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-force=live ] || return 69
+                _shared_stop_resume=1
+            elif [ "$_shared_stop_force" = 1 ] &&
+                 _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                     common-bound-auto-stop-force-dead "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-force=dead ] || return 69
+                _shared_stop_resume=4
+            elif _shared_stop_resume_proof=$(preflight_shared_apply_journal \
                 common-bound-auto-stop-continuation "$_shared_stop_id" 2>/dev/null); then
                 [ "$_shared_stop_resume_proof" = native-common-stop-continuation=qualified ] || return 69
                 _shared_stop_resume=1
@@ -1233,7 +1260,8 @@ shared_apply_stop_service()
         [ "$_shared_stop_engine" = 0 ] || return 69
     elif [ "$_shared_stop_resume" = 1 ]; then
         [ "$_shared_stop_engine:$_shared_stop_monitor" = 1:0 ] || return 69
-    elif [ "$_shared_stop_resume" = 2 ] || [ "$_shared_stop_resume" = 3 ]; then
+    elif [ "$_shared_stop_resume" = 2 ] || [ "$_shared_stop_resume" = 3 ] ||
+         [ "$_shared_stop_resume" = 4 ]; then
         [ "$_shared_stop_engine:$_shared_stop_monitor" = 0:0 ] || return 69
     else
         [ "$_shared_stop_engine" = "$_shared_stop_monitor" ] || return 69
@@ -1252,7 +1280,7 @@ shared_apply_stop_service()
         _shared_stop_grep_status=$?
         [ "$_shared_stop_grep_status" -eq 1 ] || return 69
     fi
-    if [ "$_shared_stop_resume" != 0 ]; then
+    if [ "$_shared_stop_resume" != 0 ] || [ "$_shared_stop_force" = 1 ]; then
         [ "$_shared_stop_observer:${_apply_native_schema:-}" = 1:3 ] || return 69
     fi
     # A missing PID file is not evidence of an empty engine inventory.
@@ -1260,7 +1288,8 @@ shared_apply_stop_service()
     _apply_engine="$_shared_stop_engine"
     apply_runtime_attest_engine_inventory || return 69
     if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ] &&
-       [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
+       [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ] &&
+       [ "$_shared_stop_resume" != 4 ]; then
         # An already stopped common runtime is idempotent only with an
         # empty, independently verified plugin-owned kernel range.
         firewall_shared_runtime verify "$ACTIVE_DIR" - || return 69
@@ -1311,10 +1340,24 @@ shared_apply_stop_service()
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
     _shared_stop_continuation=
-    if [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
+    if [ "$_shared_stop_resume" = 4 ]; then
+        _shared_stop_force_result=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-force-complete "$_shared_stop_id") || return 70
+        [ "$_shared_stop_force_result" = native-common-stop-force=recovered ] || return 70
+    elif [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
+    # Explicit force delegates the original launcher TERM and, only on
+    # its typed timeout with the same complete owner, the protected signal.
+    if [ "$_shared_stop_force" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
+        _shared_stop_force_result=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-force-execute "$_shared_stop_id") || return 70
+        case "$_shared_stop_force_result" in
+            native-common-stop-force=graceful|native-common-stop-force=killed|native-common-stop-force=recovered) ;;
+            *) return 70 ;;
+        esac
+    else
     # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
-    # and BEFORE normal child TERM. This is read-only; --force stays closed.
+    # and BEFORE normal child TERM.
     if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
         _shared_stop_continuation=$(preflight_shared_apply_journal \
             common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
@@ -1337,6 +1380,7 @@ shared_apply_stop_service()
         fi
     else
         launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    fi
     fi
     fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
@@ -1364,7 +1408,9 @@ shared_apply_stop_service()
         # The same original journal pins the exact exited owner BEFORE
         # the first deletion. Retry uses the existing install/commit
         # backend, with only the independently verified remaining suffix.
-        if [ "$_shared_stop_resume" != 3 ]; then
+        if [ "$_shared_stop_resume" != 3 ] &&
+           [ "$_shared_stop_force_result" != native-common-stop-force=killed ] &&
+           [ "$_shared_stop_force_result" != native-common-stop-force=recovered ]; then
             _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
                 common-bound-auto-stop-cleanup-begin "$_shared_stop_id") || return 70
             [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=begin ] || return 70
@@ -1408,6 +1454,7 @@ shared_apply_stop_service()
         2) printf '%s\n' native-common-stop-finalization=qualified ;;
         3) printf '%s\n' native-common-stop-cleanup-resumed=qualified ;;
     esac
+    [ -z "$_shared_stop_force_result" ] || printf '%s\n' "$_shared_stop_force_result"
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.
@@ -4576,7 +4623,11 @@ EOF_FIRST
     # Start/Stop/Restart dispatcher, not an independent lifecycle implementation.
     # The private parameter is stripped before any normal guarded operation.
     _service_receipt_action=
-    if [ "$#" -eq 2 ] && [ "$2" = "--configd-receipt" ]; then
+    _service_force_stop=0
+    if [ "$#" -eq 2 ] && [ "$1" = stop ] && [ "$2" = --force ]; then
+        _service_force_stop=1
+        set -- stop
+    elif [ "$#" -eq 2 ] && [ "$2" = "--configd-receipt" ]; then
         case "$1" in
             start|stop|restart)
                 _service_receipt_action="$1"
@@ -4744,6 +4795,7 @@ EOF_FIRST
         # fail before any Config or IPFW mutation.
         if [ "${1:-}" = stop ] &&
            ! "${PYTHON_RUNTIME}" --check >/dev/null 2>&1; then
+            [ "$_service_force_stop" = 0 ] || return 69
             stop_legacy_without_python_service
             _service_pythonless_rc=$?
             if [ -n "$_service_receipt_action" ]; then
@@ -4874,6 +4926,16 @@ EOF_FIRST
                 preflight_shared_apply_journal || return 69
                 ;;
             stop|restart)
+                if [ "$_service_force_stop" = 1 ]; then
+                    # No legacy, unbound, pending-package or callback fallback.
+                    [ ! -e "$PKG_UPDATE_RECORD" ] && [ ! -L "$PKG_UPDATE_RECORD" ] || return 69
+                    shared_apply_has_record_service || return 69
+                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    case "$_shared_owner" in
+                        committed\ *) shared_apply_stop_service "$_shared_owner" operator-force; return $? ;;
+                        *) return 69 ;;
+                    esac
+                fi
                 if [ "${1:-}" = restart ]; then
                     extra_resources_block_pending_start_service || return 69
                 fi

@@ -3,7 +3,7 @@
 # Launcher public API
 #
 #   launcher_start_once BIN ARGS_FILE PIDFILE LOG_FILE STABILITY_SECONDS
-#   launcher_stop PIDFILE [TIMEOUT [classify-timeout]] (private rc2 opt-in)
+#   launcher_stop PIDFILE [TIMEOUT [classify-timeout [PINNED_PID BIRTH]]]
 #   launcher_is_running PIDFILE
 #
 # DVTWS_BIN must contain the expected absolute dvtws2 path.
@@ -56,14 +56,18 @@ launcher_prepare_argv()
 launcher_stop()
 {
     case "$#:${3:-}" in
-        1:|2:|3:classify-timeout) ;;
+        1:|2:|3:classify-timeout|5:classify-timeout) ;;
         *) return 1 ;;
     esac
-    if common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}"; then
-        return 0
+    _launcher_stop_rc=0
+    if [ "$#" -eq 5 ]; then
+        common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}" "$4" "$5" ||
+            _launcher_stop_rc=$?
     else
-        _launcher_stop_rc=$?
+        common_graceful_stop_pidfile "$1" "${DVTWS_BIN:-}" "${2:-5}" ||
+            _launcher_stop_rc=$?
     fi
+    [ "$_launcher_stop_rc" -ne 0 ] || return 0
     common_error "engine graceful Stop unconfirmed"
     if [ "${3:-}" = classify-timeout ] && [ "$_launcher_stop_rc" -eq 2 ]; then
         return 2

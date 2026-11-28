@@ -126,6 +126,84 @@ class ForceIntentTests(unittest.TestCase):
             self.assertEqual(store.read(), initial)
             self.assertEqual({p.name for p in store.root.iterdir()}, {"operation.json"})
 
+    def test_force_requires_typed_timeout_and_exact_same_owner(self):
+        from unittest.mock import patch, Mock
+        from types import SimpleNamespace
+        import signal
+        import shared_apply_operation as mod
+        from auto_detect_owner import StopContinuationProof
+        first = StopContinuationProof("a" * 32, "c" * 64, 23456,
+                                      intent()["started"], "f" * 64, "1" * 64)
+        changed = StopContinuationProof(first.operation_id, first.candidate_sha256,
+                                       first.pid + 1, first.started,
+                                       first.argv_sha256, first.epoch_sha256)
+        for rc, sequence, should_kill in (
+                (1, [first], False), (0, [first], False),
+                (2, [first, changed], False),
+                (2, [first, first, changed], False),
+                (2, [first, first, first], True)):
+            with self.subTest(rc=rc, sequence=sequence):
+                before = original()
+                written = {**before, "stop_force": intent()}
+                store = Mock()
+                store.read.return_value = before
+                def persist(*args):
+                    store.read.return_value = written
+                    return written
+                store.record_bound_auto_force_intent.side_effect = persist
+                with patch.object(mod.sys, "platform", "freebsd"), \
+                     patch.object(mod.os, "geteuid", return_value=0), \
+                     patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                     patch.object(mod, "SharedApplyOperation", return_value=store), \
+                     patch.object(mod, "native_bound_auto_stop_gate", side_effect=sequence), \
+                     patch("subprocess.run", return_value=SimpleNamespace(returncode=rc, stdout=b"")), \
+                     patch.object(mod.os, "kill", side_effect=[None, ProcessLookupError()]) as kill, \
+                     patch.object(mod, "_force_dead_to_cleanup") as complete:
+                    if should_kill:
+                        self.assertEqual(mod.native_bound_stop_force(first.operation_id, "execute"), "killed")
+                        kill.assert_any_call(first.pid, signal.SIGKILL)
+                        complete.assert_called_once_with(first.operation_id, store)
+                    elif rc == 0:
+                        self.assertEqual(mod.native_bound_stop_force(first.operation_id, "execute"), "graceful")
+                        kill.assert_not_called()
+                    else:
+                        with self.assertRaises(SharedOperationError):
+                            mod.native_bound_stop_force(first.operation_id, "execute")
+                        kill.assert_not_called()
+                        complete.assert_not_called()
+
+    def test_force_dead_checkpoint_atomic_transition_and_reuse_refusal(self):
+        from unittest.mock import patch
+        import shared_apply_operation as mod
+        from auto_detect_owner import StopFinalizationProof
+        first = StopFinalizationProof("a" * 32, "c" * 64, 23456,
+                                      intent()["started"], "f" * 64, "1" * 64)
+        for reused in (True, False):
+            with self.subTest(reused=reused), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                store = SharedApplyOperation(root / "journal")
+                initial = {**original(), "stop_force": intent()}
+                store._persist_record(initial)
+                child = root / "pid"
+                child.write_text(str(first.pid) + "\n")
+                with patch("auto_detect_owner.CHILD_PID", child), \
+                     patch("auto_detect_owner._pid", return_value=first.pid), \
+                     patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                     patch.object(mod, "native_bound_auto_stop_gate", return_value=first), \
+                     patch.object(mod.os, "kill", side_effect=None if reused else ProcessLookupError()) as kill:
+                    if reused:
+                        with self.assertRaisesRegex(SharedOperationError, "PID reused"):
+                            mod._force_dead_to_cleanup(first.operation_id, store)
+                        self.assertEqual(store.read(), initial)
+                        self.assertTrue(child.is_file())
+                    else:
+                        mod._force_dead_to_cleanup(first.operation_id, store)
+                        self.assertFalse(child.exists())
+                        self.assertEqual(store.read(), {**original(), "stop_cleanup":
+                            dict(intent(), stage="cleanup", seal_sha256="e" * 64)})
+                    kill.assert_called_once_with(first.pid, 0)
+                    self.assertEqual({p.name for p in store.root.iterdir()}, {"operation.json"})
+
     def test_no_off_platform_private_writer(self):
         if sys.platform.startswith("freebsd"):
             self.skipTest("Separate disposable native gate")

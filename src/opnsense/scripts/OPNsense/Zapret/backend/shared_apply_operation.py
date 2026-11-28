@@ -1509,13 +1509,11 @@ class SharedApplyOperation:
             raise SharedOperationError("original IPFW attach journal raced")
         return self._persist_record({**before, "failure": event})
 
-    def record_bound_auto_force_intent(self, operation_id: str) -> dict:
-        """S12-B2b PRIVATE preparation: no CLI route and absolutely no signal.
+    def record_bound_auto_force_intent(self, operation_id: str, expected=None) -> dict:
+        """Original Stop timeout handler only; persists, never signals.
 
-        Only the future original Stop timeout handler may call this under its
-        inherited FD9. A valid immutable partial-Stop witness is not by itself
-        a kill authorization. The physical signal, terminal proof and retry
-        recovery MUST be qualified separately before --force becomes public.
+        The expected witness was captured before the original launcher TERM
+        and compared after its typed bounded timeout in the same caller.
         """
         if (self.root != DEFAULT_ROOT or self.owner != 0 or
                 not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -1524,6 +1522,8 @@ class SharedApplyOperation:
         from auto_detect_owner import StopContinuationProof
         from voice_ipfw_adapter import require_lifecycle_lock
         require_lifecycle_lock()
+        if type(expected) is not StopContinuationProof:
+            raise SharedOperationError("original force intent missing typed timeout owner")
         before = self.read()
         if (type(before) is not dict or before["phase"] != "committed" or
                 "found" in before or "failure" in before or
@@ -1543,7 +1543,7 @@ class SharedApplyOperation:
             return proof
 
         first = witness()
-        if witness() != first:
+        if first != expected or witness() != first:
             raise SharedOperationError("original force intent raced")
         intent = {
             "schema": 1, "stage": STOP_FORCE_INTENT_STAGE,
@@ -2517,7 +2517,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             type(continuation) is not bool or type(finalization) is not bool or
             type(allow_force_intent) is not bool or type(cleanup) is not bool or
             (continuation and finalization) or (cleanup and not finalization) or
-            (allow_force_intent and not continuation)):
+            (allow_force_intent and (cleanup or not (continuation or finalization)))):
         raise SharedOperationError("original schema2 FD9 Stop required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
@@ -2528,7 +2528,8 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             record["manifest"].get("schema") != 2 or
             record.get("detail", {}).get("id") != operation):
         raise SharedOperationError("original schema2 committed Stop owner required")
-    if "stop_force" in record and not allow_force_intent:
+    if ("stop_force" in record and not allow_force_intent) or (
+            finalization and allow_force_intent and "stop_force" not in record):
         raise SharedOperationError("original Stop force intent requires protected recovery")
     if ("stop_cleanup" in record) != cleanup:
         raise SharedOperationError("original Stop cleanup requires protected recovery")
@@ -2560,14 +2561,16 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             else:
                 verify_prior_state(adapter, manifest, manifest)
                 kernel = None
-            proof = attest_learning_stop_finalization(operation)
+            proof = (attest_learning_stop_finalization(operation, force=True)
+                     if allow_force_intent else attest_learning_stop_finalization(operation))
             if (proof.operation_id != operation or
                     proof.candidate_sha256 != detail["candidate"] or store.read() != record):
                 raise SharedOperationError("original exited Stop owner changed")
-            if cleanup and any(record["stop_cleanup"][key] != getattr(proof, key)
-                               for key in ("operation_id", "candidate_sha256", "pid",
-                                           "started", "argv_sha256", "epoch_sha256")):
-                raise SharedOperationError("original Stop cleanup owner changed")
+            intent_key = "stop_cleanup" if cleanup else "stop_force" if allow_force_intent else None
+            if intent_key and any(record[intent_key][key] != getattr(proof, key)
+                                  for key in ("operation_id", "candidate_sha256", "pid",
+                                              "started", "argv_sha256", "epoch_sha256")):
+                raise SharedOperationError("original Stop cleanup/force owner changed")
             return physical, ("cleanup", kernel), proof
         if continuation:
             # The original monitor Stop has completed but the old child
@@ -2604,6 +2607,130 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
     # The private writer consumes the SAME proof qualified with sealed
     # release and IPFW, not a separate later process-only observation.
     return first[2] if continuation or finalization else None
+
+
+def _force_dead_to_cleanup(operation: str, store: SharedApplyOperation) -> None:
+    """Existing journal CAS: exact force death -> existing cleanup intent."""
+    from auto_detect_owner import CHILD_PID, _pid
+    from voice_ipfw_adapter import require_lifecycle_lock
+    before = store.read()
+    if type(before) is not dict or "stop_force" not in before:
+        raise SharedOperationError("original force intent missing")
+    proof = native_bound_auto_stop_gate(operation, finalization=True, allow_force_intent=True)
+    # daemon(8) may already have removed the file. Only a regular exact
+    # protected stale file is eligible, after two death/ownership proofs.
+    if CHILD_PID.exists() or CHILD_PID.is_symlink():
+        def identity():
+            meta = CHILD_PID.lstat()
+            return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_uid,
+                    meta.st_gid, meta.st_nlink, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+        meta = identity()
+        if _pid(CHILD_PID, 0) != proof.pid:
+            raise SharedOperationError("original force stale PID file changed")
+        if (native_bound_auto_stop_gate(operation, finalization=True,
+                                        allow_force_intent=True) != proof or
+                identity() != meta or _pid(CHILD_PID, 0) != proof.pid):
+            raise SharedOperationError("original force stale PID file raced")
+        try:
+            os.kill(proof.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise SharedOperationError("original force PID reused")
+        CHILD_PID.unlink()
+    if (native_bound_auto_stop_gate(operation, finalization=True, allow_force_intent=True) != proof or
+            store.read() != before or CHILD_PID.exists() or CHILD_PID.is_symlink()):
+        raise SharedOperationError("original force death changed")
+    require_lifecycle_lock()
+    value = dict(before["stop_force"], stage="cleanup",
+                 seal_sha256=before["manifest"]["seal_sha256"])
+    after = {key: val for key, val in before.items() if key != "stop_force"}
+    store._persist_record({**after, "stop_cleanup": value})
+
+
+def native_bound_stop_force(operation: str, action: str) -> str:
+    """Private original Stop actuator extension, only after monitor Stop.
+
+    No caller-supplied PID, timeout receipt or shell command can authorize
+    KILL. The original launcher is invoked here and its typed timeout must
+    match the same complete witness on both sides. Replay requires a fresh
+    graceful attempt while the exact old child is alive.
+    """
+    import signal
+    import subprocess
+    import time
+    from auto_detect_owner import StopContinuationProof, CHILD_EXEC, CHILD_PID
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            action not in ("live", "dead", "execute", "complete")):
+        raise SharedOperationError("original FD9 explicit force required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("detail", {}).get("id") != operation or
+            "stop_cleanup" in before):
+        raise SharedOperationError("original force owner refused")
+    if action == "dead":
+        native_bound_auto_stop_gate(operation, finalization=True, allow_force_intent=True)
+        return "dead"
+    if action == "complete":
+        _force_dead_to_cleanup(operation, store)
+        return "recovered"
+    first = native_bound_auto_stop_gate(operation, continuation=True, allow_force_intent=True)
+    if type(first) is not StopContinuationProof or store.read() != before:
+        raise SharedOperationError("original force live owner changed")
+    if action == "live":
+        return "live"
+    # Delegate ordinary TERM and bounded wait to the ORIGINAL launcher.
+    # Fixed installed paths, PID and birth from the immutable witness.
+    # Do not inherit process-query overrides or user-selected programs.
+    script_dir = "/usr/local/opnsense/scripts/OPNsense/Zapret"
+    try:
+        reply = subprocess.run(
+            ["/bin/sh", "-c",
+             'SCRIPT_DIR="$1"; DVTWS_BIN="$2"; '
+             'COMMON_PS_BIN="$1/process_query.sh"; '
+             '. "$1/backend/common.sh"; . "$1/backend/launcher.sh"; '
+             'launcher_stop "$3" 5 classify-timeout "$4" "$5"',
+             "original-force-graceful", script_dir, CHILD_EXEC, str(CHILD_PID),
+             str(first.pid), first.started],
+            env={"PATH": "/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin",
+                 "LC_ALL": "C", "ZAPRET_NATIVE_PS_BIN": "/bin/ps",
+                 "ZAPRET_PROCESS_QUERY_SYSTEM": "FreeBSD"},
+            capture_output=True, timeout=30, check=False, pass_fds=(9,))
+    except subprocess.SubprocessError as exc:
+        raise SharedOperationError("original force graceful transport unverified") from exc
+    if reply.stdout or store.read() != before:
+        raise SharedOperationError("original force graceful transport or owner changed")
+    if reply.returncode == 0:
+        if "stop_force" in before:
+            _force_dead_to_cleanup(operation, store)
+            return "recovered"
+        return "graceful"
+    if reply.returncode != 2:
+        raise SharedOperationError("original force graceful Stop unverified")
+    if native_bound_auto_stop_gate(operation, continuation=True, allow_force_intent=True) != first:
+        raise SharedOperationError("original force TERM timeout owner changed")
+    intent = store.record_bound_auto_force_intent(operation, first)
+    require_lifecycle_lock()
+    # The last complete native witness is in this same process, directly
+    # before the single positive-PID signal. No broad process matcher.
+    if (store.read() != intent or
+            native_bound_auto_stop_gate(operation, continuation=True, allow_force_intent=True) != first):
+        raise SharedOperationError("original force pre-signal owner changed")
+    os.kill(first.pid, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.kill(first.pid, 0)
+        except ProcessLookupError:
+            break
+        if time.monotonic() >= deadline:
+            raise SharedOperationError("original force death unverified")
+        time.sleep(0.1)
+    _force_dead_to_cleanup(operation, store)
+    return "killed"
 
 
 def native_bound_stop_cleanup(operation: str, action: str) -> None:
@@ -3224,6 +3351,11 @@ def main(argv: list[str]) -> int:
     bound_stop_finalization_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop-finalization"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_force_request = (
+        len(argv) == 4 and argv[1] == "native-gate" and argv[2] in (
+            "common-bound-auto-stop-force-live", "common-bound-auto-stop-force-dead",
+            "common-bound-auto-stop-force-execute", "common-bound-auto-stop-force-complete") and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_cleanup_request = (
         len(argv) == 4 and argv[1] == "native-gate" and argv[2] in (
             "common-bound-auto-stop-cleanup-begin", "common-bound-auto-stop-cleanup-inspect",
@@ -3289,7 +3421,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or
-            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request):
+            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3341,6 +3473,9 @@ def main(argv: list[str]) -> int:
         elif bound_stop_finalization_request:
             native_bound_auto_stop_gate(argv[3], finalization=True)
             print("native-common-stop-finalization=qualified")
+        elif bound_force_request:
+            action = argv[2].rsplit("-", 1)[1]
+            print("native-common-stop-force=" + native_bound_stop_force(argv[3], action))
         elif bound_cleanup_request:
             action = argv[2].rsplit("-", 1)[1]
             native_bound_stop_cleanup(argv[3], action)

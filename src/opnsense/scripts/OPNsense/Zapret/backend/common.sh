@@ -62,11 +62,15 @@ common_process_matches()
 # rc2 is INTERNAL evidence, not authority for KILL or discarding a live PID.
 common_graceful_stop_pidfile()
 (
-    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 1
+    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 1
     # Fixed bounded causes only; no raw process argv, PID or file path.
     _gs_refuse() { common_error "graceful Stop refused: $1"; }
     _gs_file="$1"; _gs_expected="$2"; _gs_limit="$3"
     _gs_pinned="${4:-}"
+    _gs_birth="${5:-}"
+    if [ "$#" -eq 5 ]; then
+        [ -n "$_gs_pinned" ] && [ -n "$_gs_birth" ] || return 1
+    fi
     _gs_ps="${COMMON_PS_BIN:-/bin/ps}"
     case "$_gs_pinned" in '') ;; *[!0-9]*) return 1 ;; *) [ "$_gs_pinned" -gt 1 ] || return 1 ;; esac
     case "$_gs_limit" in ''|*[!0-9]*) return 1 ;; esac
@@ -85,6 +89,13 @@ common_graceful_stop_pidfile()
         common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-command-unverified; return 1; }
         _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || { _gs_refuse identity-query-failed; return 1; }
         [ -n "$_gs_before" ] || { _gs_refuse identity-empty; return 1; }
+        if [ -n "$_gs_birth" ]; then
+            _gs_observed_birth=$(printf '%s\n' "$_gs_before" |
+                awk 'NF >= 6 {print $1, $2, $3, $4, $5}')
+            [ "$_gs_observed_birth" = "$_gs_birth" ] || {
+                _gs_refuse pinned-birth-changed; return 1;
+            }
+        fi
         [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-before-term; return 1; }
         common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-changed-before-term; return 1; }
         [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || { _gs_refuse identity-changed-before-term; return 1; }

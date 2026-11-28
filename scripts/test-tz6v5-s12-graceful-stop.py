@@ -18,15 +18,16 @@ SUPERVISOR_LOOP="$3"
 case "$4" in
     launcher) launcher_stop "$2" 1 ;;
     launcher-typed) launcher_stop "$2" 1 classify-timeout ;;
+    launcher-pinned) launcher_stop "$2" 1 classify-timeout "$5" "$6" ;;
     supervisor) supervisor_stop_one "$2" ;;
     *) exit 64 ;;
 esac
 '''
 
 
-def stop(pidfile, expected, kind, env=None):
+def stop(pidfile, expected, kind, env=None, pin=()):
     return subprocess.run(["/bin/sh", "-c", SHELL, "s12", str(BACKEND),
-                           str(pidfile), expected, kind], env=env, capture_output=True,
+                           str(pidfile), expected, kind, *pin], env=env, capture_output=True,
                           text=True, timeout=15, check=False)
 
 
@@ -141,7 +142,36 @@ def timeout_races():
 
 
 
+def pinned_birth():
+    with tempfile.TemporaryDirectory(prefix="s12-birth-") as directory:
+        pidfile = Path(directory) / "pid"
+        child = subprocess.Popen(["/bin/sleep", "120"])
+        reaper = threading.Thread(target=child.wait, daemon=True)
+        reaper.start()
+        try:
+            pidfile.write_text(str(child.pid) + "\n")
+            birth = subprocess.run(["/bin/ps", "-p", str(child.pid), "-o", "lstart="],
+                                   capture_output=True, text=True, check=True,
+                                   env=dict(os.environ, LC_ALL="C")).stdout
+            birth = " ".join(birth.split())
+            refused = stop(pidfile, "/bin/sleep", "launcher-pinned",
+                           pin=(str(child.pid), "Sat Nov 28 00:00:00 1900"))
+            assert refused.returncode == 1 and "pinned-birth-changed" in refused.stderr, refused
+            assert child.poll() is None and pidfile.exists()
+            accepted = stop(pidfile, "/bin/sleep", "launcher-pinned",
+                            pin=(str(child.pid), birth))
+            assert accepted.returncode == 0, accepted
+            reaper.join(3)
+            assert child.returncode == -15 and not pidfile.exists()
+        finally:
+            if child.poll() is None:
+                child.kill()
+            reaper.join(5)
+    print("S12_PINNED_TERM_BIRTH=PASS", flush=True)
+
+
 def main():
+    pinned_birth()
     for kind in ("launcher", "supervisor", "launcher-typed"):
         exercise(kind, False)
         exercise(kind, True)

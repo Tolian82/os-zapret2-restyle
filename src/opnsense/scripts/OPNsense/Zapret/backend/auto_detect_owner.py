@@ -970,6 +970,7 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          restored_start_record: dict | None = None,
                          stop_continuation_operation: str | None = None,
                          stop_finalization_operation: str | None = None,
+                         force_finalization: bool = False,
                          daemon_pidfile: Path = Path("/var/run/zapret2-supervisor-daemon.pid"),
                          argv_reader=None,
                          ) -> GenerationProof | LearningGenerationProof | StopContinuationProof | StopFinalizationProof:
@@ -987,7 +988,9 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     record = SharedApplyOperation(journal, owner=owner_uid).read()
     if record is None:
         raise GenerationRefused("stopped_original_committed_owner_required")
-    if stop_continuation_operation is not None and stop_finalization_operation is not None:
+    if (type(force_finalization) is not bool or
+            (force_finalization and stop_finalization_operation is None) or
+            (stop_continuation_operation is not None and stop_finalization_operation is not None)):
         raise GenerationRefused("conflicting_original_stop_scope")
     stop_operation = (stop_continuation_operation if stop_continuation_operation is not None
                       else stop_finalization_operation)
@@ -1001,7 +1004,8 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                 record["phase"] != "committed" or "found" in record or "failure" in record or
                 record.get("manifest", {}).get("schema") != 2 or
                 record["detail"]["id"] != stop_operation or
-                (stop_finalization_operation is not None and "stop_force" in record)):
+                (stop_finalization_operation is not None and
+                 ("stop_force" in record) != force_finalization)):
             raise GenerationRefused("stop_continuation_bound_committed_owner_required")
     if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
         raise GenerationRefused("conflicting_stopped_historical_context")
@@ -1108,9 +1112,21 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
         receipts._epoch(proof)
 
     def no_engine_or_monitor() -> bool:
-        if (child_pidfile.exists() or child_pidfile.is_symlink() or
-                monitor_pidfile.exists() or monitor_pidfile.is_symlink()):
+        if monitor_pidfile.exists() or monitor_pidfile.is_symlink():
             return False
+        if child_pidfile.exists() or child_pidfile.is_symlink():
+            if not force_finalization or _pid(child_pidfile, owner_uid) != proof.owner.pid:
+                return False
+        if force_finalization:
+            # Unlike ordinary retirement, the durable force intent may
+            # account for the exact stale child file after a crash. ESRCH
+            # is mandatory; an unqueryable or reused PID is not death.
+            try:
+                os.kill(proof.owner.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                return False
         if stop_finalization_operation is not None and (
                 daemon_pidfile.exists() or daemon_pidfile.is_symlink()):
             return False
@@ -1195,7 +1211,7 @@ def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
     return proof
 
 
-def attest_learning_stop_finalization(operation: str) -> StopFinalizationProof:
+def attest_learning_stop_finalization(operation: str, *, force: bool = False) -> StopFinalizationProof:
     """Read-only exited original owner for explicit Stop, under original FD9."""
     from voice_ipfw_adapter import require_lifecycle_lock
     if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
@@ -1206,7 +1222,7 @@ def attest_learning_stop_finalization(operation: str) -> StopFinalizationProof:
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
         epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
         runner=subprocess.run, owner_uid=0, learning_schema3=True,
-        stop_finalization_operation=operation)
+        stop_finalization_operation=operation, force_finalization=force)
     if type(proof) is not StopFinalizationProof:
         raise GenerationRefused("stop_finalization_wrong_proof")
     return proof
