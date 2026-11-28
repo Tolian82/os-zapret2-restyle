@@ -835,12 +835,13 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
 '''
         dual = command(
             "/bin/sh", "-c",
-            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 0 9 && exec "$@"',
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
             "s11-dual-root-independent", str(SERVICE.with_name("python_runtime.sh")),
             "-c", dual_probe, str(SERVICE.parent / "backend"), candidate_id,
             timeout=90)
         if dual.returncode == 75:
-            # A competing/stale FD9 owner is a RED, never a recheck retry.
+            # A competing/stale FD9 owner after the bounded five-second
+            # acquisition is RED. Never retry or reexecute the witness.
             # Use original repository's native kernel fstat command on the
             # hard-coded lifecycle inode. Report only sanitized process class,
             # numeric PID and descriptor, not paths or arbitrary argv.
@@ -903,6 +904,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                              sort_keys=True), flush=True)
         require(dual.returncode == 0 and
                 dual.stdout.splitlines() == ["S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS"] and
+                JOURNAL.read_bytes() == locked_preflight_wal_bytes and
                 CONFIG.read_bytes() == config_image and
                 g04_runtime.owned_rules() == stopped_rules and not PID.exists(),
                 "S11_NATIVE_BOUND_DUAL_ROOT_READBACK_REFUSED:rc=" +
@@ -912,7 +914,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
         # or infer authorization from the already persisted PREPARED root.
         absent_fd3 = command(
             "/bin/sh", "-c",
-            'exec 3<&-; exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 0 9 && exec "$@"',
+            'exec 3<&-; exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
             "s11-absent-borrowed-p2a", "/usr/local/bin/php",
             str(SERVICE.parent / "shared_apply_config.php"),
             "saved-start-locked-preflight", candidate_id, "strategies",
@@ -931,7 +933,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
         # or silently treat this as an authorized physical Start.
         duplicate = command(
             "/bin/sh", "-c",
-            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 0 9 && exec "$@"',
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
             "s11-duplicate-prepared", str(SERVICE.with_name("python_runtime.sh")),
             str(SERVICE.parent / "backend/shared_apply_operation.py"),
             "native-gate", "common-bound-saved-start-record", candidate_id,
