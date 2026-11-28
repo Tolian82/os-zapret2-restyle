@@ -9,6 +9,7 @@ sys.dont_write_bytecode = True  # MUST precede original S04/FD9 inspector import
 from component_inventory_opnsense import collect
 from status_projection import project, timestamp_utc, unavailable
 from status_error_original import read_qualified_failure
+from lifecycle_result import project_status, LifecycleResultRefused
 
 
 def main(argv: list[str]) -> int:
@@ -37,6 +38,12 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, RuntimeError, TypeError, KeyError,
             AttributeError):
         report = unavailable(at)
+    # S11-C additive typed result: a Status observation, not a new owner.
+    try:
+        report["lifecycle_result"] = project_status(report)
+    except LifecycleResultRefused:
+        report = unavailable(at)
+        report["lifecycle_result"] = project_status(report)
     print(json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True))
     return report["status_exit_code"]
 

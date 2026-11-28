@@ -12,6 +12,7 @@ sys.dont_write_bytecode = True
 
 from component_inventory_opnsense import collect
 from status_projection import project, timestamp_utc
+from lifecycle_result import project_reload_check, LifecycleResultRefused
 
 
 def project_preflight(report: dict) -> dict:
@@ -60,6 +61,14 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
         # Never serialize exception data from kernel, Config or engine args.
         result = refused_unavailable()
+    if json_mode:
+        # Additive result preserves the original preflight shape/exit code.
+        # A verified STOPPED inventory is NOT a delivered Reload.
+        try:
+            result["lifecycle_result"] = project_reload_check(result)
+        except LifecycleResultRefused:
+            result = refused_unavailable()
+            result["lifecycle_result"] = project_reload_check(result)
     print(json.dumps(result, sort_keys=True, ensure_ascii=True,
                      separators=(",", ":")) if json_mode else
           "reload-check=" + result["decision"])
