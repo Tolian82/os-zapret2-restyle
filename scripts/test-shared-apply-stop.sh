@@ -207,6 +207,19 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
         case "$1" in
             common-apply) return 69 ;;
             common-bound-auto-stop) [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:1 ] ;;
+            common-bound-auto-stop-force-live)
+                [ "${PENDING_FORCE:-0}:$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:1:0 ] || return 69
+                printf '%s\n' native-common-stop-force=live ;;
+            common-bound-auto-stop-force-dead)
+                [ "${PENDING_FORCE:-0}:$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:0:0 ] || return 69
+                printf '%s\n' native-common-stop-force=dead ;;
+            common-bound-auto-stop-force-execute)
+                [ "${FORCE_RESULT:-refuse}" = killed ] || return 69
+                ENGINE_RUNNING=0
+                printf '%s\n' native-common-stop-force=killed ;;
+            common-bound-auto-stop-force-complete)
+                [ "${PENDING_FORCE:-0}:$ENGINE_RUNNING:$MONITOR_RUNNING" = 1:0:0 ] || return 69
+                printf '%s\n' native-common-stop-force=recovered ;;
             common-bound-auto-stop-cleanup-begin)
                 [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] && [ "$KERNEL_OK" = 1 ] || return 69
                 printf '%s\n' native-common-stop-cleanup=begin ;;
@@ -222,13 +235,14 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
                 [ "${FINISH_OK:-1}" = 1 ] || return 69
                 printf '%s\n' native-common-stop-cleanup=finish ;;
             common-bound-auto-stop-finalization)
-                [ "${PENDING_CLEANUP:-0}" = 0 ] || return 69
+                [ "${PENDING_CLEANUP:-0}:${PENDING_FORCE:-0}" = 0:0 ] || return 69
                 [ "$ENGINE_RUNNING:$MONITOR_RUNNING" = 0:0 ] &&
                     [ "${FINALIZATION_OK:-0}" = 1 ] && [ "$KERNEL_OK" = 1 ] || return 69
                 FINALIZATION_CALLS=$((${FINALIZATION_CALLS:-0} + 1))
                 printf '%s\n' native-common-stop-finalization=qualified ;;
             common-bound-auto-stop-continuation)
-                [ "$ENGINE_RUNNING" = 1 ] && [ "${CONTINUATION_OK:-1}" = 1 ] || return 69
+                [ "$ENGINE_RUNNING:${PENDING_FORCE:-0}" = 1:0 ] &&
+                    [ "${CONTINUATION_OK:-1}" = 1 ] || return 69
                 [ "$STOP_LAUNCH_ATTEMPTED" = 0 ] || [ "$AFTER_GUARD_OK" = 1 ] || return 69
                 printf '%s\n' native-common-stop-continuation=qualified ;;
             *) return 69 ;;
@@ -311,6 +325,26 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
     grep -Fqx native-common-stop-cleanup-resumed=qualified "$ROOT/receipt" || fail "missing cleanup resume receipt"
     grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "missing terminal cleanup receipt"
     printf 'S12_ORIGINAL_STOP_CLEANUP_REPLAY_ROUTE=PASS\n'
+    reset; ENGINE_RUNNING=1; MONITOR_RUNNING=0; PENDING_CLEANUP=0; PENDING_FORCE=1
+    if shared_apply_stop_service "committed $ID voice" operator-stop > "$ROOT/receipt"; then
+        fail "ordinary Stop adopted pending force"
+    fi
+    ! grep -Eq '^(launcher-stop|supervisor-stop|guard:common-bound-auto-stop-force-execute)' "$LOG" || fail "ordinary Stop signalled"
+    reset; ENGINE_RUNNING=1; MONITOR_RUNNING=0; PENDING_FORCE=1; FORCE_RESULT=refuse
+    if shared_apply_stop_service "committed $ID voice" operator-force > "$ROOT/receipt"; then
+        fail "unverified force reported success"
+    fi
+    [ ! -s "$ROOT/receipt" ] || fail "unverified force receipt"
+    ! grep -q '^guard:common-bound-auto-stop-cleanup-resume$' "$LOG" || fail "unverified force cleaned firewall"
+    reset; ENGINE_RUNNING=0; MONITOR_RUNNING=0; PENDING_FORCE=1; FORCE_RESULT=refuse
+    shared_apply_stop_service "committed $ID voice" operator-force > "$ROOT/receipt" || fail "dead force retry"
+    ! grep -Eq '^(launcher-stop|supervisor-stop|guard:common-bound-auto-stop-force-execute)$' "$LOG" || fail "dead force retry signalled"
+    ! grep -q '^guard:common-bound-auto-stop-cleanup-begin$' "$LOG" || fail "dead force retry replaced checkpoint"
+    grep -Fqx 'guard:common-bound-auto-stop-force-complete' "$LOG" || fail "dead force did not convert intent"
+    grep -Fqx 'guard:common-bound-auto-stop-cleanup-resume' "$LOG" || fail "dead force did not resume cleanup"
+    grep -Fqx native-common-stop-force=recovered "$ROOT/receipt" || fail "missing dead force receipt"
+    grep -Fqx "native-common-stopped=$ID" "$ROOT/receipt" || fail "missing terminal force receipt"
+    printf 'S12_ORIGINAL_FORCE_RECOVERY_ROUTE=PASS\n'
 )
 rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 

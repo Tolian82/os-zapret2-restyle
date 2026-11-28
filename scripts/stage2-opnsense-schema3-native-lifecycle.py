@@ -1345,17 +1345,148 @@ try {
                     "S12_NATIVE_ORDINARY_TIMEOUT_NOT_REFUSED:rc=" +
                     str(ordinary_timeout.returncode) + ":" + ordinary_timeout.stderr[-500:])
             print("S12_NATIVE_ORDINARY_TERM_TIMEOUT_NO_FORCE=PASS", flush=True)
-            stopped = command(str(SERVICE), "stop", "--force", timeout=180)
+            # Faults belong to the disposable harness ONLY. Use installed
+            # original code under original FD9. No production env hook,
+            # fabricated intent, alternate launcher or alternate KILL.
+            fault = r'''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import shared_apply_operation as op
+from voice_ipfw_adapter import require_lifecycle_lock
+require_lifecycle_lock()
+mode = sys.argv[3]
+if mode == "after-intent":
+    original = op.SharedApplyOperation.record_bound_auto_force_intent
+    def interrupt(self, operation, expected=None):
+        result = original(self, operation, expected)
+        if "stop_force" not in result:
+            raise RuntimeError("force intent not persisted")
+        os._exit(86)
+    op.SharedApplyOperation.record_bound_auto_force_intent = interrupt
+elif mode == "after-death":
+    def interrupt(operation, store):
+        # Called only AFTER production targeted KILL and bounded ESRCH wait.
+        proof = op.native_bound_auto_stop_gate(
+            operation, finalization=True, allow_force_intent=True)
+        if proof.pid != int(sys.argv[4]):
+            raise RuntimeError("wrong dead owner")
+        os._exit(87)
+    op._force_dead_to_cleanup = interrupt
+else:
+    raise RuntimeError("unknown disposable fault boundary")
+op.native_bound_stop_force(sys.argv[2], "execute")
+raise RuntimeError("force fault boundary not reached")
+'''
+            def force_fault(mode):
+                return command(
+                    "/bin/sh", "-c",
+                    'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+                    "s12-force-crash", str(SERVICE.with_name("python_runtime.sh")),
+                    "-c", fault, str(SERVICE.parent / "backend"), candidate_id,
+                    mode, str(new_pid), timeout=120)
+
+            def invariant_pending(wal):
+                require(JOURNAL.read_bytes() == wal and CONFIG.read_bytes() == drift_image and
+                        g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                        "S12_NATIVE_PENDING_FORCE_MUTATED_ORIGINAL")
+                state = command(str(SERVICE), "status", timeout=45)
+                require(state.returncode == 2 and "incomplete runtime state" in state.stdout,
+                        "S12_NATIVE_PENDING_FORCE_STATUS_NOT_INCOMPLETE")
+
+            crashed = force_fault("after-intent")
+            pending_wal = JOURNAL.read_bytes()
+            pending = json.loads(pending_wal)
+            require(crashed.returncode == 86 and not crashed.stdout.strip() and
+                    "stop_force" in pending and "stop_cleanup" not in pending and
+                    pending["stop_force"]["operation_id"] == candidate_id and
+                    pending["stop_force"]["pid"] == new_pid and
+                    {k: v for k, v in pending.items() if k != "stop_force"} == json.loads(final_wal) and
+                    PID.read_text().strip() == str(new_pid),
+                    "S12_NATIVE_FORCE_INTENT_CRASH_REFUSED:rc=" +
+                    str(crashed.returncode) + ":" + crashed.stderr[-500:])
+            os.kill(new_pid, 0)
+            invariant_pending(pending_wal)
+            # An unheld lock, a non-force Stop, Start and Restart cannot
+            # acquire a pending force owner. None may change WAL or kernel.
+            without_lock = command(str(SERVICE.with_name("python_runtime.sh")),
+                str(SERVICE.parent / "backend/shared_apply_operation.py"),
+                "native-gate", "common-bound-auto-stop-force-execute", candidate_id, timeout=45)
+            require(without_lock.returncode == 69 and not without_lock.stdout.strip(),
+                    "S12_NATIVE_FORCE_WITHOUT_FD9_ACCEPTED")
+            for action in ("stop", "start", "restart"):
+                blocked = command(str(SERVICE), action, "--configd-receipt", timeout=90)
+                require(blocked.returncode != 0 and
+                        not any(line.startswith("zapret-api-lifecycle-v1:" + action + ":") and
+                                line.endswith((":running", ":stopped"))
+                                for line in blocked.stdout.splitlines()) and
+                        PID.read_text().strip() == str(new_pid),
+                        "S12_NATIVE_PENDING_FORCE_ACCEPTED_" + action.upper())
+                os.kill(new_pid, 0)
+                invariant_pending(pending_wal)
+            print("S12_NATIVE_FORCE_INTENT_CRASH_LIVE_REFUSALS=PASS", flush=True)
+
+            # Retry the exact original force actuator. It repeats real TERM,
+            # preserves the first durable intent, then really kills the
+            # frozen original child. Interrupt before force->cleanup CAS.
+            killed = force_fault("after-death")
+            require(killed.returncode == 87 and not killed.stdout.strip(),
+                    "S12_NATIVE_FORCE_DEATH_CRASH_REFUSED:rc=" +
+                    str(killed.returncode) + ":" + killed.stderr[-500:])
+            try:
+                os.kill(new_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise Refused("S12_NATIVE_FORCE_CRASH_CHILD_SURVIVED")
+            invariant_pending(pending_wal)
+            print("S12_NATIVE_FORCE_DEATH_CRASH=PASS", flush=True)
+
+            # daemon(8) normally removes its child PID file. Deliberately
+            # exercise both a foreign PID-file refusal and exact stale
+            # PID-file recovery in this disposable fixture. The foreign
+            # process is a private test-owned sleep, never router software.
+            if PID.exists() or PID.is_symlink():
+                require(PID.is_file() and not PID.is_symlink() and
+                        PID.read_text().strip() == str(new_pid),
+                        "S12_NATIVE_FORCE_UNEXPECTED_CHILD_PID_FILE")
+            foreign = subprocess.Popen(["/bin/sleep", "120"])
+            try:
+                # Use exclusive create if the native daemon removed its file.
+                # Test writes only, no production recovery policy bypass.
+                if not PID.exists():
+                    fd = os.open(PID, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    os.close(fd)
+                PID.write_text(str(foreign.pid) + "\n")
+                wrong_pid_bytes = PID.read_bytes()
+                refused_force = command(str(SERVICE), "stop", "--force", timeout=90)
+                require(refused_force.returncode != 0 and
+                        not any(line.startswith("native-common-stopped=")
+                                for line in refused_force.stdout.splitlines()) and
+                        foreign.poll() is None and PID.read_bytes() == wrong_pid_bytes,
+                        "S12_NATIVE_FORCE_FOREIGN_PID_FILE_ACCEPTED")
+                invariant_pending(pending_wal)
+                # Recreate only the exact stale root-owned original PID
+                # evidence. Recovery must prove ESRCH before unlinking it.
+                PID.write_text(str(new_pid) + "\n")
+                PID.chmod(0o600)
+                stopped = command(str(SERVICE), "stop", "--force", timeout=180)
+                require(foreign.poll() is None and not PID.exists() and not PID.is_symlink(),
+                        "S12_NATIVE_FORCE_STALE_PID_RECOVERY_CHANGED_FOREIGN")
+            finally:
+                if foreign.poll() is None:
+                    foreign.terminate()
+                foreign.wait(timeout=10)
             require(stopped.returncode == 0 and stopped.stdout.splitlines().count(
-                        "native-common-stop-force=killed") == 1 and
+                        "native-common-stop-force=recovered") == 1 and
                     stopped.stdout.splitlines()[-1:] == ["native-common-stopped=" + candidate_id] and
                     check_process(False) is None and JOURNAL.read_bytes() == final_wal and
                     CONFIG.read_bytes() == drift_image and not g04_runtime.owned_rules() and
                     foreign_rules() == foreign_before,
-                    "S12_NATIVE_EXPLICIT_FORCE_REFUSED:rc=" +
+                    "S12_NATIVE_EXPLICIT_FORCE_RECOVERY_REFUSED:rc=" +
                     str(stopped.returncode) + ":" + stopped.stderr[-600:])
             stopped_receipts(candidate_id, new_learning, new_debug_inode)
-            print("S12_NATIVE_EXPLICIT_FORCE_TERMINAL=PASS", flush=True)
+            print("S12_NATIVE_FORCE_FOREIGN_PID_REFUSAL_STALE_RECOVERY=PASS", flush=True)
+            print("S12_NATIVE_FORCE_INTERRUPTED_TERMINAL=PASS", flush=True)
             print("S12_NATIVE_EDITED_CONFIG_ORIGINAL_FD9_STOP=PASS", flush=True)
             return {"status": "PASS_S11_PRIVATE_PHYSICAL_START", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
@@ -1363,7 +1494,10 @@ try {
                     "verified_original_queue_config_lock": True,
                     "verified_unchanged_config_before_test_edit": True,
                     "tested_editable_config_drift_stop": True,
-                    "tested_original_explicit_force": True,
+                    "tested_original_force_intent_live_crash": True,
+                    "tested_original_force_death_crash": True,
+                    "tested_original_force_foreign_pid_file_refusal": True,
+                    "tested_original_force_exact_stale_pid_recovery": True,
                     "verified_foreign_ipfw": True,
                     "verified_original_retired_history": True,
                     "verified_duplicate_refusal": True,
