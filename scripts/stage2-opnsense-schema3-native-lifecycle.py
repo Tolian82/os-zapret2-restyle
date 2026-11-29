@@ -775,6 +775,17 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         result = interrupted_original_retirement(
             ident, learning, debug_inode, CONFIG.read_bytes(), g04_runtime)
         return {"source_sha": head, **result}
+    # S13: genuine bound RUNNING Lab before the private S11/S12 suite's
+    # early return. Do not infer native Lab GO from a successful S12 receipt.
+    if start_physical:
+        prior_lab_id, prior_lab_pid = ident, first_pid
+        prior_lab_learning, prior_lab_debug = learning, debug_inode
+        bound_lab = module("test-tz6v5-s13-bound-lab-native.py")
+        ident, first_pid = bound_lab.verify_bound_running_lab(
+            prior_lab_id, prior_lab_pid)
+        stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
+        learning, debug_inode = schema3_receipts(ident, first_pid)
+
     if start_preflight or start_physical:
         # Exercise operator Start independently of the linked Apply/Boot RED
         # canary. This scope proves the old owner only, not a fresh launch.
@@ -2386,17 +2397,6 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             saved_root.findtext("general/waninterface") == "lo0" and
             saved_root.findtext("hostlist/mode") == "auto",
             "CANARY_RUNNING_SCHEMA3_ORIGINAL_MODEL_NOT_RESTORED")
-
-    # S13: real HTTP Standard Lab on the same installed bound RUNNING
-    # Strategies Auto owner. Never repair, retry or hide a failed stage90.
-    if start_physical:
-        prior_lab_id, prior_lab_pid = ident, first_pid
-        prior_lab_learning, prior_lab_debug = learning, debug_inode
-        bound_lab = module("test-tz6v5-s13-bound-lab-native.py")
-        ident, first_pid = bound_lab.verify_bound_running_lab(
-            prior_lab_id, prior_lab_pid)
-        stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
-        learning, debug_inode = schema3_receipts(ident, first_pid)
 
     # Operator-authorized Stop only, no SIGSTOP/SIGCONT, no second daemon.
     service_action("stop")

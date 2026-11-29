@@ -154,6 +154,12 @@ def self_test():
              "NON_NATIVE_RUN_NOT_REFUSED")
     else:
         raise Refused("NON_NATIVE_RUN_ACCEPTED")
+    stage = (HERE / "stage2-opnsense-schema3-native-lifecycle.py").read_text()
+    marker = 'bound_lab = module("test-tz6v5-s13-bound-lab-native.py")'
+    boundary = "    if start_preflight or start_physical:"
+    need(stage.count(marker) == 1 and boundary in stage and
+         0 <= stage.index(marker) < stage.index(boundary),
+         "NATIVE_LAB_PROBE_AFTER_EARLY_RETURN")
     print("S13_BOUND_LAB_NATIVE_PRECHECK=PASS")
 
 
