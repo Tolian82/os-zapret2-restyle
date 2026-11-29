@@ -1748,7 +1748,42 @@ raise RuntimeError("force fault boundary not reached")
                     "S11_NATIVE_HEALTHY_FORCE_START_CHANGED_OWNER")
             print("S11_NATIVE_HEALTHY_FORCE_START_NOOP=PASS", flush=True)
 
+            # The existing pretraffic seed reclaims only fully ACKed
+            # completed epochs outside the last four, with a rollback pin
+            # for the original predecessor. Record the actual immutable
+            # archives before every new seed; never require eternal history.
+            def completed_history_snapshot():
+                result = {}
+                for folder in EPOCHS.iterdir():
+                    archive = folder / "learning-retirement"
+                    if not (archive / "ready.json").is_file():
+                        continue
+                    require(re.fullmatch(r"[a-f0-9]{32}", folder.name) is not None and
+                            not folder.is_symlink() and not archive.is_symlink() and
+                            all(p.is_file() and not p.is_symlink() for p in archive.iterdir()),
+                            "S11_NATIVE_FORCE_START_HISTORY_UNTRUSTED")
+                    result[folder.name] = (folder.stat().st_mtime_ns,
+                        {p.name: (p.stat().st_ino, p.read_bytes()) for p in archive.iterdir()})
+                return result
+
+            def verify_completed_history(before, previous):
+                after = completed_history_snapshot()
+                require(previous in after, "S11_NATIVE_FORCE_START_PINNED_PRIOR_HISTORY_MISSING")
+                eligible = dict(before)
+                if previous not in eligible:
+                    eligible[previous] = after[previous]
+                newest = sorted(eligible, key=lambda name: (eligible[name][0], name))[-4:]
+                expected = set(newest) | {previous}
+                require(set(after) == expected and
+                        all(after[name] == eligible[name] for name in expected) and
+                        all(not (EPOCHS / name).exists() and not (EPOCHS / name).is_symlink()
+                            for name in set(eligible) - expected),
+                        "S11_NATIVE_FORCE_START_HISTORY_RETENTION_MISMATCH:" +
+                        repr((sorted(eligible), sorted(expected), sorted(after))))
+                return after
+
             def force_start_replacement(label, predecessor, old_pid, expect_stop, prior_learning, prior_debug):
+                history_before = completed_history_snapshot()
                 result = subprocess.run([str(SERVICE), "start", "--force"], env=start_env,
                                         capture_output=True, text=True, timeout=420, check=False)
                 record = json.loads(JOURNAL.read_bytes())
@@ -1777,6 +1812,7 @@ raise RuntimeError("force fault boundary not reached")
                             (retired / ("old-" + Path(row["auto_inbox"]).name)).is_file()
                             for row in prior_learning),
                         "S11_NATIVE_FORCE_START_RETIREMENT_NOT_TERMINAL")
+                verify_completed_history(history_before, predecessor["detail"]["id"])
                 print("S11_NATIVE_FORCE_START_" + label + "=PASS", flush=True)
                 return operation, pid, record
 
@@ -1808,11 +1844,11 @@ raise RuntimeError("force fault boundary not reached")
                 "STOPPED", restart_wal, restart_pid, False, restart_learning, restart_debug_inode)
             restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
             stopped_start_pid = restart_pid
+            print("S11_NATIVE_FORCE_START_COMPLETED_HISTORY_RETENTION=PASS", flush=True)
             # Public negative: genuine Stop, then terminate only the next
             # fresh attested disposable child during original launch readiness.
             # Preserve the existing original FD9/FD3/FD4 path, no test hook.
-            public_history = {p.name: (p.stat().st_ino, p.read_bytes())
-                              for p in public_retired.iterdir() if p.is_file()}
+            rollback_history = completed_history_snapshot()
             restart_active = {name: (ACTIVE / name).read_bytes()
                               for name in ("voice-plan.json", "dvtws.args",
                                            "auto-detect-generation.json")}
@@ -1872,14 +1908,12 @@ raise RuntimeError("force fault boundary not reached")
                         ACTIVE.parent / ("." + ACTIVE.name + ".stage." + aborted),
                         ACTIVE.parent / ("." + ACTIVE.name + ".old." + aborted),
                         ACTIVE.parent / "runtime-v2-backups" / (ACTIVE.name + "-" + aborted))) and
-                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before and
-                    {p.name: (p.stat().st_ino, p.read_bytes())
-                     for p in public_retired.iterdir() if p.is_file()} == public_history and
-                    {p.name: (p.stat().st_ino, p.read_bytes())
-                     for p in retired_dir.iterdir() if p.is_file()} == retired_history,
+                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
                     "S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESIDUE")
             check_process(False)
             stopped_receipts(restart_id, restart_learning, restart_debug_inode)
+            verify_completed_history(rollback_history, restart_id)
+            print("S12_NATIVE_PUBLIC_RESTART_ROLLBACK_HISTORY_RETENTION=PASS", flush=True)
             print("S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESTORED=PASS", flush=True)
             print("S12_NATIVE_PUBLIC_RESTART_NO_FALSE_SUCCESS=PASS", flush=True)
             return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
@@ -1908,6 +1942,8 @@ raise RuntimeError("force fault boundary not reached")
                     "force_start_suspended_pid": suspended_start_pid,
                     "force_start_partial_pid": partial_start_pid,
                     "force_start_stopped_pid": stopped_start_pid,
+                    "force_start_completed_history_retention": True,
+                    "public_restart_rollback_history_retention": True,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
                     "public_restart_failed_pid": terminated_test_pid[0]}
