@@ -39,7 +39,7 @@ def case(owner, tcp="443", quic="443", host="youtube", auto_extra=""):
         "--hostlist-auto=" + learning[1][2],
         "--hostlist-auto-debug=/usr/local/etc/zapret2/debug.log",
         auto_extra,
-    ))).replace("\n\n", "\n") + "\n"
+    ))).rstrip("\n") + "\n"
     return contents.encode(), learning
 
 
