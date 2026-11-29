@@ -15,7 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  portable:
+    name: Focused STOPPED P1/CAS regressions before any native VM
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exercise exactly the source paths required by native C3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3.13 -m py_compile scripts/test-p2e-original-shared-build.py
+          python3.13 scripts/test-p2e-original-shared-build.py \
+            OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas \
+            OriginalSharedGeneration.test_tz6v4_stopped_owner_refuses_foreign_managed_preimage \
+            OriginalSharedGeneration.test_tz6v4_acked_projection \
+            OriginalSharedGeneration.test_tz6v4_checkpointed_projection
+
   native:
+    needs: portable
     name: One disposable OPNsense 26.7 STOPPED original P1 FD9/Config boundary
     runs-on: ubuntu-latest
     timeout-minutes: 18

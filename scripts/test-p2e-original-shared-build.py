@@ -1764,6 +1764,14 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     physical.write_bytes(baseline)
                 self.assertTrue(run(stopped=case in
                                     ("stopped-cas", "stopped-cas-drift")))
+                if native_c3 and case in ("stopped-cas", "stopped-cas-drift"):
+                    # Read-only structured debugging: never print hostnames.
+                    print("S13_C3_NATIVE_STOPPED_CAS_READBACK=" + json.dumps({
+                        "user_destination_nonempty":
+                            bool(writer.targets["user"].stat().st_size),
+                        "user_source_nonempty": bool(user.stat().st_size),
+                        "next_ack_present": (root / "00000001" / "ack.json").is_file(),
+                    }, sort_keys=True), flush=True)
                 self.assertEqual(writer.targets["user"].read_bytes(),
                                  b"example.org\n")
                 self.assertEqual((managed / "hostlist-user.txt").read_bytes(),
