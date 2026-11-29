@@ -708,14 +708,35 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         active_rules = g04_runtime.owned_rules()
         require(json.loads(journal_image).get("manifest", {}).get("schema") == 2,
                 "S11_START_PREFLIGHT_BOUND_AUTO_REQUIRED")
-        # The current CLI explicitly REFUSES --force until S12. It must
-        # neither bypass original FD9 nor alter the already live owner.
+        # Explicit force Start is now admitted for a verified bound Auto
+        # owner. A healthy RUNNING owner MUST remain a no-op, not a Restart.
+        kernel_before = command("/sbin/ipfw", "list", timeout=20)
+        require(kernel_before.returncode == 0 and kernel_before.stdout.strip(),
+                "S11_FIRST_FORCE_START_IPFW_CENSUS_FAILED")
+        config_before = CONFIG.lstat()
         force = subprocess.run([str(SERVICE), "start", "--force"],
                                env=owner_service_environment(), capture_output=True,
-                               text=True, timeout=20, check=False)
-        require(force.returncode == 64 and not force.stdout.strip() and
-                check_process(True) == first_pid and JOURNAL.read_bytes() == journal_image,
-                "S11_UNQUALIFIED_FORCE_MUTATED_OWNER")
+                               text=True, timeout=90, check=False)
+        kernel_after = command("/sbin/ipfw", "list", timeout=20)
+        config_after = CONFIG.lstat()
+        require(check_process(True) == first_pid and JOURNAL.read_bytes() == journal_image and
+                CONFIG.read_bytes() == config_image and
+                (config_after.st_dev, config_after.st_ino, config_after.st_mode,
+                 config_after.st_uid, config_after.st_gid, config_after.st_nlink,
+                 config_after.st_mtime_ns, config_after.st_ctime_ns) ==
+                (config_before.st_dev, config_before.st_ino, config_before.st_mode,
+                 config_before.st_uid, config_before.st_gid, config_before.st_nlink,
+                 config_before.st_mtime_ns, config_before.st_ctime_ns) and
+                (ACTIVE / "dvtws.args").read_bytes() == installed_args and
+                kernel_after.returncode == 0 and kernel_after.stdout == kernel_before.stdout and
+                g04_runtime.owned_rules() == active_rules and
+                schema3_receipts(ident, first_pid) == (learning, debug_inode),
+                "S11_FIRST_FORCE_START_MUTATED_OWNER")
+        require(force.returncode == 0 and
+                force.stdout.splitlines() == ["native-common-boot=" + ident],
+                "S11_FIRST_FORCE_START_NOOP_REFUSED:rc=" + str(force.returncode) +
+                ":" + (force.stdout + force.stderr)[-600:])
+        print("S11_NATIVE_FIRST_FORCE_START_NOOP=PASS", flush=True)
         for arguments in ((), ("--configd-receipt",)):
             result = subprocess.run([str(SERVICE), "start", *arguments],
                                     env=owner_service_environment(), capture_output=True,
