@@ -7,6 +7,7 @@ calls orchestrator_build_release() with existing canonical shell/Python modules.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -724,8 +725,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
 
     def test_tz6v4_independent_native_minute_cycles(self):
         """One real native file may grow while every other N stays empty."""
-        if sys.platform.startswith("freebsd"):
-            self.skipTest("Disposable Config FD is Linux source evidence only")
+        if sys.platform.startswith("freebsd") and not (
+                os.geteuid() == 0 and os.environ.get("GITHUB_ACTIONS") == "true"
+                and os.environ.get("ZAPRET2_S13_C3_NATIVE") == "1"):
+            self.skipTest("Real FD9/Config native opt-in is required")
         self.exercise_independent_cycles = True
         self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch()
 
@@ -858,9 +861,25 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         debug = queue.root / "debug.log"
         debug.write_bytes(native_debug(proof.learning[0][0],
                                        "video.example.com", str(youtube)))
-        config = self.root / "independent-config.xml"
-        config.write_bytes(b"<opnsense/>\n")
-        config.chmod(0o600)
+        # Native C3 runs against the ORIGINAL locked Config pathname and FD9.
+        # The isolated queue/P1 is disposable, but no Config Save is allowed.
+        native_c3 = (sys.platform.startswith("freebsd") and
+                     os.geteuid() == 0 and
+                     os.environ.get("GITHUB_ACTIONS") == "true" and
+                     os.environ.get("ZAPRET2_S13_C3_NATIVE") == "1")
+        if native_c3:
+            from auto_detect_original_lock_handoff import CONFIG_PATH
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+            config = CONFIG_PATH
+            config_st = config.stat()
+            original_config = (
+                config_st.st_dev, config_st.st_ino, config_st.st_size,
+                config_st.st_mtime_ns, hashlib.sha256(config.read_bytes()).hexdigest())
+        else:
+            config = self.root / "independent-config.xml"
+            config.write_bytes(b"<opnsense/>\n")
+            config.chmod(0o600)
         config_fd = os.open(config, os.O_RDWR | os.O_NOFOLLOW)
         fcntl.flock(config_fd, fcntl.LOCK_EX)
 
@@ -1909,7 +1928,16 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     self.assertEqual(anchor["cycle"], 1)
                     self.assertTrue((root / "00000000" / "ack.json").exists())
         finally:
-            os.close(config_fd)
+            try:
+                if native_c3:
+                    after_st = config.stat()
+                    self.assertEqual((
+                        after_st.st_dev, after_st.st_ino, after_st.st_size,
+                        after_st.st_mtime_ns,
+                        hashlib.sha256(config.read_bytes()).hexdigest()),
+                        original_config, "Native Config inode/bytes changed")
+            finally:
+                os.close(config_fd)
 
     def test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch(self):
         """Real shared generator + sealed active schema3 + protected inodes.
@@ -1999,7 +2027,13 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
             # FD9 presence check in this explicitly source-only fixture;
             # the actual FreeBSD producer inodes, P2a lock and bundle seal
             # remain physically enforced by production code.
-            with queue.exclusive(), patch("voice_ipfw_adapter.require_lifecycle_lock"):
+            # Only the explicitly selected FreeBSD C3 path uses the REAL FD9.
+            # All other portable tests keep their declared synthetic owner.
+            with queue.exclusive(), (
+                    nullcontext() if (
+                        sys.platform.startswith("freebsd") and
+                        os.environ.get("ZAPRET2_S13_C3_NATIVE") == "1")
+                    else patch("voice_ipfw_adapter.require_lifecycle_lock")):
                 epoch = EpochReceipts(self.root / "epochs",
                                       owner_uid=os.geteuid(),
                                       writer_gid=writer_gid)
@@ -6514,7 +6548,27 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
 
 
 if __name__ == "__main__":
+    native_c3 = "--native-stopped-c3" in sys.argv
+    if native_c3:
+        if (sys.argv[1:] != ["--native-stopped-c3"] or
+                not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                os.environ.get("GITHUB_ACTIONS") != "true" or
+                os.environ.get("ZAPRET2_S13_C3_NATIVE") != "1"):
+            print("S13_C3_NATIVE_REFUSED=FREEBSD_ROOT_AND_CI_ONLY", flush=True)
+            raise SystemExit(69)
+        from voice_ipfw_adapter import require_lifecycle_lock
+        require_lifecycle_lock()
+        sys.argv = [sys.argv[0]] + [
+            "OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas",
+            "OriginalSharedGeneration.test_tz6v4_stopped_owner_refuses_foreign_managed_preimage",
+            "OriginalSharedGeneration.test_tz6v4_acked_projection",
+            "OriginalSharedGeneration.test_tz6v4_checkpointed_projection",
+        ]
     result = unittest.main(verbosity=2, exit=False).result
     if result.wasSuccessful():
         print(MARKER + "=PASS_ORIGINAL_BUILD_NONACTIVATING", flush=True)
+        if native_c3:
+            print("S13_C3_NATIVE_FD9_CONFIG_P1_STOPPED=PASS", flush=True)
+            print("S13_C3_SCOPE=REAL_FREEBSD_FD9_CONFIG_AND_P1_INODES;INJECTED_OWNER_NO_ENGINE",
+                  flush=True)
     raise SystemExit(0 if result.wasSuccessful() else 1)
