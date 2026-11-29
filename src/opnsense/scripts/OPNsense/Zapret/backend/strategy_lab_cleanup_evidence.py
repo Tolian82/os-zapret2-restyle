@@ -108,29 +108,36 @@ PCB_OID = 'net.inet.divert.pcblist'
 LAB_PORTS = frozenset(range(9989, 9993))
 
 
-def _pcb_envelope(data):
-    if not isinstance(data, bytes) or not 2 * XIG.size <= len(data) <= MAX_OUTPUT:
+def _pcb_envelope(data, diagnostic=None):
+    def reject(reason, *counts):
+        if diagnostic is not None:
+            diagnostic(reason, *counts)
         return None
+
+    if not isinstance(data, bytes) or not 2 * XIG.size <= len(data) <= MAX_OUTPUT:
+        return reject('pcb-size')
     head = XIG.unpack_from(data)
     tail = XIG.unpack_from(data, len(data) - XIG.size)
     if (head[0] != XIG.size or tail[0] != XIG.size or
             head[1] != tail[1] or head[3] != tail[3] or
             any(head[2:3] + head[5:] + tail[2:3] + tail[5:])):
-        return None
+        return reject('pcb-header-tail', head[1], tail[1])
     offset = XIG.size
     count = 0
     size = None
     while offset < len(data) - XIG.size:
         length = struct.unpack_from('<Q', data, offset)[0]
         if length <= XIG.size or length % 8 or offset + length > len(data) - XIG.size:
-            return None
+            return reject('pcb-record-size', count)
         if size is not None and length != size:
-            return None
+            return reject('pcb-record-mixed-size', count)
         size = length
         offset += length
         count += 1
-    if offset != len(data) - XIG.size or count != head[1]:
-        return None
+    if offset != len(data) - XIG.size:
+        return reject('pcb-record-boundary', count)
+    if count != head[1]:
+        return reject('pcb-count-mismatch', head[1], count)
     # The global socket-generation count may change for unrelated TCP/UDP;
     # divert generation/count must remain stable across both kernel reads.
     return count, head[3]
@@ -171,34 +178,67 @@ def _netstat_ports(text):
     return ports
 
 
-def socket_evidence(runner=subprocess.run):
+def socket_evidence(runner=subprocess.run, *, diagnostic=None):
+    def reject(reason, *counts):
+        if diagnostic is not None:
+            diagnostic(reason, *counts)
+        return Evidence.UNKNOWN
+
+    def envelope(data, prefix):
+        return _pcb_envelope(data, None if diagnostic is None else
+                             lambda reason, *counts: diagnostic(prefix + reason, *counts))
+
     first = _pcb_read(runner)
     if first is None:
-        return Evidence.UNKNOWN
+        return reject('first-read')
     if first.returncode != 0:
         if (first.returncode != 1 or first.stdout or first.stderr.strip() !=
                 b"sysctl: unknown oid 'net.inet.divert.pcblist'"):
-            return Evidence.UNKNOWN
+            return reject('first-rc', first.returncode)
         module = _read(runner, ['/sbin/kldstat', '-q', '-m', 'ipdivert'])
         return (Evidence.ABSENT if module is not None and module.returncode == 1
-                and not module.stdout.strip() and not module.stderr.strip() else Evidence.UNKNOWN)
+                and not module.stdout.strip() and not module.stderr.strip()
+                else reject('module-not-proven-absent'))
     if first.stderr:
-        return Evidence.UNKNOWN
-    before = _pcb_envelope(first.stdout)
+        return reject('first-stderr')
+    before = envelope(first.stdout, 'first-')
     if before is None:
         return Evidence.UNKNOWN
     if before[0] == 0:
         return Evidence.ABSENT
     listing = _read(runner, ['/usr/bin/netstat', '-anW', '-f', 'inet', '-p', 'divert'])
-    if listing is None or listing.returncode != 0 or listing.stderr:
-        return Evidence.UNKNOWN
+    if listing is None:
+        return reject('netstat-read')
+    if listing.returncode != 0:
+        return reject('netstat-rc', listing.returncode)
+    if listing.stderr:
+        return reject('netstat-stderr')
     ports = _netstat_ports(listing.stdout)
-    if ports is None or len(ports) != before[0]:
-        return Evidence.UNKNOWN
+    if ports is None:
+        lines = listing.stdout.splitlines()
+        return reject('netstat-format', len(lines),
+                      len(lines[1].split()) if len(lines) > 1 else 0)
+    if len(ports) != before[0]:
+        return reject('netstat-count', before[0], len(ports))
     last = _pcb_read(runner)
-    if last is None or last.returncode != 0 or last.stderr or _pcb_envelope(last.stdout) != before:
+    if last is None:
+        return reject('last-read')
+    if last.returncode != 0:
+        return reject('last-rc', last.returncode)
+    if last.stderr:
+        return reject('last-stderr')
+    after = envelope(last.stdout, 'last-')
+    if after is None:
         return Evidence.UNKNOWN
+    if after != before:
+        return reject('pcb-changed', before[0], after[0])
     return Evidence.PRESENT if LAB_PORTS.intersection(ports) else Evidence.ABSENT
+
+
+def _socket_ci_diagnostic(reason, *counts):
+    # Fixed code + bounded integers only. No PCB bytes, addresses or ports.
+    print('S13_LAB_SOCKET_DIAGNOSTIC=' + reason +
+          ''.join(':' + str(n) for n in counts), file=sys.stderr)
 
 
 def main():
@@ -208,7 +248,13 @@ def main():
         require_lifecycle_lock()
         if platform.machine() != 'amd64' or not platform.release().startswith('15.'):
             return 69
-        findings = (ipfw_evidence(), process_evidence(), socket_evidence())
+        # Diagnostics are enabled only in the existing disposable CI scope.
+        diagnostic = (_socket_ci_diagnostic if
+                      os.environ.get('GITHUB_ACTIONS') == 'true' and
+                      os.environ.get('ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE') == '1'
+                      else None)
+        findings = (ipfw_evidence(), process_evidence(),
+                    socket_evidence(diagnostic=diagnostic))
         require_lifecycle_lock()
     except Exception:
         print('S13_LAB_CLEANUP_EVIDENCE=unknown', file=sys.stderr)

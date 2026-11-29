@@ -115,6 +115,38 @@ class SocketTests(unittest.TestCase):
         self.assertIs(socket_evidence(fixture((0,pcb(2),b''),(0,listing(989),''))), E.UNKNOWN)
     def test_changed_generation_after_text(self):
         self.assertIs(socket_evidence(fixture((0,pcb(1),b''),(0,listing(989),''),(0,pcb(1,gen=6),b''))), E.UNKNOWN)
+    def test_unknown_diagnostic_preserves_strict_classification(self):
+        cases = (
+            ((74,b'',b'error'), ('first-rc',74)),
+            ((0,pcb(2,actual=1),b''), ('first-pcb-count-mismatch',2,1)),
+            ((0,pcb(tail_gen=6),b''), ('first-pcb-header-tail',0,0)),
+            ((0,b'',b''), ('first-pcb-size',)),
+        )
+        for response, expected in cases:
+            with self.subTest(expected=expected):
+                seen=[]
+                self.assertIs(socket_evidence(fixture(response),
+                    diagnostic=lambda *args: seen.append(args)), E.UNKNOWN)
+                self.assertEqual(seen,[expected])
+        for responses, expected in (
+            (((0,pcb(1),b''),(0,'','')), ('netstat-format',0,0)),
+            (((0,pcb(2),b''),(0,listing(989),'')), ('netstat-count',2,1)),
+            (((0,pcb(1),b''),(0,listing(989),''),(0,pcb(1,gen=6),b'')),
+                ('pcb-changed',1,1)),
+            (((0,pcb(1),b''),(0,listing(989),''),(0,pcb(2,actual=1),b'')),
+                ('last-pcb-count-mismatch',2,1)),
+        ):
+            with self.subTest(expected=expected):
+                seen=[]
+                self.assertIs(socket_evidence(fixture(*responses),
+                    diagnostic=lambda *args: seen.append(args)), E.UNKNOWN)
+                self.assertEqual(seen,[expected])
+        for port, expected in ((989,E.ABSENT),(9989,E.PRESENT)):
+            seen=[]
+            self.assertIs(socket_evidence(fixture((0,pcb(1),b''),(0,listing(port),''),
+                (0,pcb(1),b'')), diagnostic=lambda *args: seen.append(args)), expected)
+            self.assertEqual(seen,[])
+
     def test_sysctl_timeout(self):
         self.assertIs(socket_evidence(fixture(subprocess.TimeoutExpired('sysctl',5))), E.UNKNOWN)
 

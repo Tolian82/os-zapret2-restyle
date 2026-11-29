@@ -702,6 +702,10 @@ def c3_observer_diagnostic(stderr):
     allowed = re.compile(
         r"(?:S13_LAB_CLEANUP_EVIDENCE=(?:unknown|(?:absent|present|unknown):"
         r"(?:absent|present|unknown):(?:absent|present|unknown))|"
+        r"S13_LAB_SOCKET_DIAGNOSTIC=(?:(?:first|last)-pcb-(?:size|header-tail|record-size|"
+        r"record-mixed-size|record-boundary|count-mismatch)|(?:first|last)-(?:read|rc|stderr)|"
+        r"module-not-proven-absent|netstat-(?:read|rc|stderr|format|count)|pcb-changed)"
+        r"(?::-?[0-9]{1,10}){0,2}|"
         r"S11_EPOCH_DIAGNOSTIC=[0-2]:[A-Za-z][A-Za-z0-9_]{0,79}:[A-Za-z0-9_]{1,80}|"
         r"shared_apply_operation\.SharedOperationError: bound-start-preflight:"
         r"(?:owner|config|engine|release|wan|firewall|runtime|epoch)|"
@@ -723,12 +727,15 @@ def c3_observer_diagnostic_self_test():
         "shared_apply_operation.SharedOperationError: bound-start-preflight:epoch",
         "S11_EPOCH_DIAGNOSTIC=0:GenerationRefused:REDACTED",
         "strategy_lab_durable.DurableError: cold-semantic-evidence",
+        "S13_LAB_SOCKET_DIAGNOSTIC=first-pcb-count-mismatch:2:1",
+        "S13_LAB_SOCKET_DIAGNOSTIC=netstat-format:0:0",
         "ValueError: /secret/config.xml",
         "S13_LAB_CLEANUP_EVIDENCE=absent:absent:present extra-secret",
+        "S13_LAB_SOCKET_DIAGNOSTIC=netstat-format:/secret",
         "unrelated private data",
     ]
     need(c3_observer_diagnostic("\n".join(samples)) ==
-         samples[:4] + ["ValueError:REDACTED"], "C3_DIAGNOSTIC_FILTER")
+         samples[:6] + ["ValueError:REDACTED"], "C3_DIAGNOSTIC_FILTER")
     print("S13_C3_OBSERVER_DIAGNOSTIC_SOURCE=PASS", flush=True)
 
 
