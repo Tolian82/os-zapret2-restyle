@@ -104,6 +104,8 @@ jobs:
           python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
           php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
           php scripts/test-shared-apply-config.php
+          python3.13 scripts/test-auto-restart-policy.py
+          python3.13 scripts/test-tz6v5-s13-auto-restart-bound.py
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
           python3.13 scripts/test-tz6v5-s11-typed-physical-failure.py
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php

@@ -2126,6 +2126,73 @@ raise RuntimeError("force fault boundary not reached")
     require(ET.fromstring(CONFIG.read_bytes()).findtext(
                 "./OPNsense/Zapret/general/autorestart") == "daily",
             "CANARY_RUNNING_SCHEMA3_EDITED_CONFIG_NOT_SAVED")
+    # S13: use the genuine daily preference committed by the existing
+    # real edited Strategies Apply above. Never patch Config to fake the
+    # schedule. The cron action must reuse operator's original FD9 bound
+    # Restart and create exactly one new linked owner.
+    def scheduled_tick(interval: str) -> subprocess.CompletedProcess:
+        require(interval in ("daily", "hourly"), "S13_NATIVE_INTERVAL_UNTRUSTED")
+        return subprocess.run([str(SERVICE), "auto-restart-tick", interval],
+                              env=owner_service_environment(), capture_output=True,
+                              text=True, timeout=420, check=False)
+
+    daily_config = CONFIG.read_bytes()
+    scheduled_wal = JOURNAL.read_bytes()
+    scheduled_rules = g04_runtime.owned_rules()
+    not_due = scheduled_tick("hourly")
+    require(not_due.returncode == 0 and
+            not_due.stdout.splitlines() == ["auto-restart=not-due"] and
+            not_due.stderr == "" and
+            CONFIG.read_bytes() == daily_config and
+            JOURNAL.read_bytes() == scheduled_wal and
+            check_process(True) == first_pid and
+            g04_runtime.owned_rules() == scheduled_rules,
+            "S13_NATIVE_AUTO_RESTART_NOT_DUE_CHANGED_OWNER")
+    print("S13_NATIVE_AUTO_RESTART_NOT_DUE_NOOP=PASS", flush=True)
+
+    previous_scheduled_id, previous_scheduled_pid = ident, first_pid
+    previous_scheduled_learning, previous_scheduled_debug = learning, debug_inode
+    scheduled = scheduled_tick("daily")
+    ident, first_pid = committed_id(), check_process(True)
+    schedule_lines = scheduled.stdout.splitlines()
+    require(scheduled.returncode == 0 and first_pid is not None and
+            previous_scheduled_id != ident and previous_scheduled_pid != first_pid and
+            schedule_lines.count("native-common-stopped=" + previous_scheduled_id) == 1 and
+            schedule_lines.count("native-common-boot=" + ident) == 1 and
+            schedule_lines.count("auto-restart=completed") == 1 and
+            schedule_lines[-1] == "auto-restart=completed" and
+            CONFIG.read_bytes() == daily_config,
+            "S13_NATIVE_AUTO_RESTART_BOUND_RESTART_REFUSED:rc=" +
+            str(scheduled.returncode) + ":" + scheduled.stderr[-500:])
+    stopped_receipts(previous_scheduled_id, previous_scheduled_learning,
+                     previous_scheduled_debug)
+    learning, debug_inode = schema3_receipts(ident, first_pid)
+    print("S13_NATIVE_AUTO_RESTART_BOUND_RESTART=PASS", flush=True)
+
+    # Even a DUE tick must not boot a deliberately STOPPED owner.
+    service_action("stop")
+    check_process(False)
+    stopped_receipts(ident, learning, debug_inode)
+    stopped_scheduled_wal = JOURNAL.read_bytes()
+    stopped_tick = scheduled_tick("daily")
+    require(stopped_tick.returncode == 0 and
+            stopped_tick.stdout.splitlines() == ["auto-restart=stopped"] and
+            JOURNAL.read_bytes() == stopped_scheduled_wal and
+            CONFIG.read_bytes() == daily_config and
+            not g04_runtime.owned_rules() and check_process(False) is None,
+            "S13_NATIVE_AUTO_RESTART_STOPPED_AUTOSTARTED")
+    print("S13_NATIVE_AUTO_RESTART_STOPPED_NOOP=PASS", flush=True)
+
+    # Only an explicit operator Start may leave the accepted STOPPED state.
+    stopped_id = ident
+    service_action("start")
+    ident, first_pid = committed_id(), check_process(True)
+    require(first_pid is not None and stopped_id != ident and
+            CONFIG.read_bytes() == daily_config,
+            "S13_NATIVE_OPERATOR_START_AFTER_STOPPED_REFUSED")
+    learning, debug_inode = schema3_receipts(ident, first_pid)
+    print("S13_NATIVE_OPERATOR_START_AFTER_SCHEDULED_STOPPED=PASS", flush=True)
+
     # Return the original user preference before the ordinary lifecycle
     # Stop/Boot/Restart test, and attest the third safe transition.
     ident, first_pid = running_auto_apply(

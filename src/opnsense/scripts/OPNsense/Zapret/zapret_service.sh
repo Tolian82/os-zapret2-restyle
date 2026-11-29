@@ -2610,10 +2610,23 @@ shared_apply_auto_restart_tick_service()
     # WAN-first BEFORE the scheduled stop: never tear down a working
     # service only to discover that its selected WAN cannot be started.
     wan_first_service require || return $?
-    shared_apply_stop_service "$_auto_restart_owner" || return 70
-    # This is the user-authorized normal restart, with original FD9 and
-    # same rollback-aware common boot. No custom process/IPFW manipulation.
-    shared_apply_boot_service "$_auto_restart_owner" || return 70
+    # S13: schedule is an owner-authorized ordinary Restart, NEVER --force.
+    # A bound Strategies Auto owner must use the very same accepted
+    # physical Stop -> saved Start + joined epoch/rollback as operator
+    # Restart under this original FD9. Do not re-enter the public CLI.
+    # Voice migration remains separate: retain its existing native
+    # Stop/Boot branch until its complete bound counterpart is accepted.
+    case "$_auto_restart_owner" in
+        committed\ *\ strategies)
+            shared_apply_restart_bound_service "$_auto_restart_owner" || return 70
+            ;;
+        committed\ *\ voice)
+            shared_apply_stop_service "$_auto_restart_owner" || return 70
+            shared_apply_boot_service "$_auto_restart_owner" || return 70
+            ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf '%s\n' auto-restart=completed
 }
 
