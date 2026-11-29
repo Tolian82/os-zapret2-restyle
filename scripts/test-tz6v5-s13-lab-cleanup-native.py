@@ -103,6 +103,29 @@ def exercise():
          process_evidence() is Evidence.ABSENT and
          socket_evidence() is Evidence.ABSENT, "CLEAN_PREIMAGE_REQUIRED")
 
+    def cleanup_gate(expected):
+        # The exact production Stage90 cleanup function is sourced verbatim,
+        # but no experimental cleanup actuator/candidate is installed in
+        # this isolated proof. The final native observer remains real.
+        # The inherited original FD9 is passed to the child; never lock again.
+        program = """
+set -eu
+SCRIPT_DIR=/usr/local/opnsense/scripts/OPNsense/Zapret
+STRATEGY_LAB_DURABLE_OWNER=1
+JOB_ID=''
+. "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
+strategy_lab_cleanup_temporary_runtime
+"""
+        check = subprocess.run(["/bin/sh", "-c", program], pass_fds=(9,),
+                               capture_output=True, text=True, timeout=20,
+                               env={**os.environ, "LC_ALL": "C"})
+        code = 0 if all(x is Evidence.ABSENT for x in expected) else 1
+        marker = "S13_LAB_CLEANUP_EVIDENCE=" + ":".join(x.value for x in expected)
+        need(check.returncode == code and check.stdout == "" and
+             check.stderr.splitlines() == [marker],
+             "ORIGINAL_STAGE90_CLEANUP_GATE_DID_NOT_REFUSE")
+        require_lifecycle_lock()
+
     def observation(expected):
         require_lifecycle_lock()
         found = (ipfw_evidence(), process_evidence(), socket_evidence())
@@ -134,6 +157,7 @@ def exercise():
         need(found == expected, "UNEXPECTED_RESOURCE_CLASSIFICATION")
         need(main() == (0 if all(x is Evidence.ABSENT for x in expected) else 69),
              "WRONG_OBSERVER_EXIT")
+        cleanup_gate(expected)
         require_lifecycle_lock()
 
     absent, present = Evidence.ABSENT, Evidence.PRESENT
@@ -207,6 +231,7 @@ def exercise():
     need(CONFIG.read_bytes() == cfg and WAL.read_bytes() == wal,
          "CONFIG_OR_WAL_CHANGED")
     print("S13_NATIVE_LAB_CENSUS_PRIVATE_RULE=PASS", flush=True)
+    print("S13_NATIVE_LAB_CLEANUP_GATE_REFUSAL=PASS", flush=True)
     print("S13_NATIVE_LAB_CENSUS_FULL=PASS", flush=True)
 
 

@@ -784,6 +784,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             "S13_NATIVE_LAB_CENSUS_ALL_DIVERT_PORTS=PASS",
             "S13_NATIVE_LAB_CENSUS_PRIVATE_PROCESS=PASS",
             "S13_NATIVE_LAB_CENSUS_PRIVATE_RULE=PASS",
+            "S13_NATIVE_LAB_CLEANUP_GATE_REFUSAL=PASS",
             "S13_NATIVE_LAB_CENSUS_FULL=PASS",
         ]
         require(census.returncode == 0 and
