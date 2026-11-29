@@ -6,6 +6,8 @@ on:
     paths:
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
       - scripts/test-strategy-lab-durable.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py
+      - scripts/test-shared-apply-seal.py
   workflow_dispatch:
 
 permissions:
@@ -35,3 +37,5 @@ jobs:
           git diff --check HEAD^ HEAD
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py scripts/test-strategy-lab-durable.py
           python3 scripts/test-strategy-lab-durable.py -v
+          python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py scripts/test-shared-apply-seal.py
+          python3 scripts/test-shared-apply-seal.py

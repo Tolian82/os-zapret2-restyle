@@ -199,6 +199,56 @@ def verify_seal(work: Path, *, owner: int | None = None) -> dict:
     return expected
 
 
+def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
+                                 owner: int) -> str:
+    """Compare a full tree to an ordered, already-qualified P1 ACK chain.
+
+    Import-only integrity primitive. It does NOT validate ACK authority,
+    supply a native owner, authorize Start, or handle a partial plan/rollover.
+    The caller must separately prove complete original cycle-zero history
+    under the original FD9/P2a/Config/target locks. Do not pass GUI input.
+    Only the two existing managed HOSTLIST files may differ from the seal.
+    """
+    if type(plans) is not tuple or len(plans) > 512:
+        raise SharedBundleError("invalid ACK projection history")
+    seal = verify_seal(work, owner=owner)
+    release = work / "release"
+    allowed = {name: "managed/hostlist-" + name + ".txt"
+               for name in ("youtube", "user")}
+    originals = {}
+    current = {}
+    for plan in plans:
+        if type(plan) is not dict or type(plan.get("live", {})) is not dict:
+            raise SharedBundleError("invalid ACK projection plan")
+        live = plan.get("live", {})
+        if set(live) - set(allowed):
+            raise SharedBundleError("foreign ACK projection target")
+        for name, row in live.items():
+            path = allowed[name]
+            if (type(row) is not dict or row.get("path") != str(active / path) or
+                    any(type(row.get(key)) is not str or
+                        re.fullmatch(r"[0-9a-f]{64}", row[key]) is None
+                        for key in ("before", "after")) or
+                    row["before"] == row["after"]):
+                raise SharedBundleError("invalid ACK projection postimage")
+            if path not in originals:
+                originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+                current[path] = originals[path]
+            if row["before"] != current[path]:
+                raise SharedBundleError("ACK projection chain discontinuity")
+            current[path] = row["after"]
+    replacements = tuple((path, originals[path], current[path])
+                         for path in sorted(originals))
+    expected = _release_hash(release, owner, replacements=replacements)
+    first = _release_hash(active, owner)
+    if first != expected or _release_hash(active, owner) != first:
+        raise SharedBundleError("active tree differs from ACK projection")
+    if (verify_seal(work, owner=owner) != seal or
+            _release_hash(release, owner, replacements=replacements) != expected):
+        raise SharedBundleError("ACK projection sealed source changed")
+    return expected
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[1] not in ("seal", "verify") or \
        not ID.fullmatch(argv[2]):
