@@ -65,7 +65,12 @@ def ipfw_evidence(runner=subprocess.run):
             return Evidence.UNKNOWN
         numbers.append(int(match[1]))
     # A successful but truncated/empty list is not a complete kernel census.
-    if numbers.count(65535) != 1 or numbers[-1] != 65535:
+    # Installed OPNsense 26.7 / FreeBSD 15.1 returned two terminal
+    # default-rule rows numbered 65535. This is still a complete census
+    # only when ALL 65535 rows form the final contiguous suffix. Reject
+    # more than two, gaps, malformed lines or missing terminal defaults.
+    default_count = numbers.count(65535)
+    if default_count not in (1, 2) or numbers[-default_count:] != [65535] * default_count:
         return Evidence.UNKNOWN
     return Evidence.PRESENT if any(19100 <= n <= 19131 for n in numbers) else Evidence.ABSENT
 

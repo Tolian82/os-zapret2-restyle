@@ -21,6 +21,27 @@ class Tests(unittest.TestCase):
         self.assertIs(ipfw_evidence(fixture((0, '', ''))), E.UNKNOWN)
     def test_ipfw_truncated(self):
         self.assertIs(ipfw_evidence(fixture((0, '19000 allow ip from any to any\n', ''))), E.UNKNOWN)
+    def test_ipfw_two_native_terminal_defaults(self):
+        result = '65535 allow ip from any to any\n65535 allow ip6 from any to any\n'
+        self.assertIs(ipfw_evidence(fixture((0, result, ''))), E.ABSENT)
+
+    def test_ipfw_two_native_terminals_with_lab_rule(self):
+        for number in range(19100, 19132):
+            result = (f'{number} divert 9989 ip from any to any\n'
+                      '65535 allow ip from any to any\n'
+                      '65535 allow ip6 from any to any\n')
+            self.assertIs(ipfw_evidence(fixture((0, result, ''))), E.PRESENT)
+
+    def test_ipfw_three_terminal_defaults_refused(self):
+        result = '65535 allow ip from any to any\n' * 3
+        self.assertIs(ipfw_evidence(fixture((0, result, ''))), E.UNKNOWN)
+
+    def test_ipfw_interspersed_terminal_default_refused(self):
+        result = ('65535 allow ip from any to any\n'
+                  '19000 allow ip from any to any\n'
+                  '65535 allow ip6 from any to any\n')
+        self.assertIs(ipfw_evidence(fixture((0, result, ''))), E.UNKNOWN)
+
     def test_ipfw_foreign(self):
         self.assertIs(ipfw_evidence(fixture((0, '19000 divert 9999 ip from any to any\n19140 allow ip from any to any\n65534 allow ip from any to any\n65535 deny ip from any to any\n', ''))), E.ABSENT)
     def test_ipfw_every_lab_rule(self):
