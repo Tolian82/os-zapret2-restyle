@@ -7,6 +7,7 @@ with the existing FD9 inherited from the original lifecycle lock.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import platform
@@ -15,7 +16,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 SERVICE = Path("/usr/local/opnsense/scripts/OPNsense/Zapret")
 BACKEND = SERVICE / "backend"
@@ -49,7 +49,8 @@ def exercise():
     sys.path.insert(0, str(BACKEND))
     from voice_ipfw_adapter import require_lifecycle_lock
     from strategy_lab_cleanup_evidence import (
-        Evidence, ipfw_evidence, process_evidence, socket_evidence, main)
+        Evidence, ipfw_evidence, process_evidence, socket_evidence, main,
+        _pcb_read, _pcb_envelope, _read, _netstat_ports)
     require_lifecycle_lock()
 
     # Exact real installed observer, never a simulated subprocess response.
@@ -62,6 +63,31 @@ def exercise():
     def observation(expected):
         require_lifecycle_lock()
         found = (ipfw_evidence(), process_evidence(), socket_evidence())
+        if found != expected:
+            # Bounded structural diagnostics, no port numbers, addresses,
+            # rule text, process argv or raw netstat output.
+            pcb = _pcb_read(subprocess.run)
+            envelope = (_pcb_envelope(pcb.stdout) if pcb is not None
+                        and pcb.returncode == 0 and not pcb.stderr else None)
+            report = _read(subprocess.run, [
+                "/usr/bin/netstat", "-anW", "-f", "inet", "-p", "divert"])
+            lines = report.stdout.splitlines() if report is not None else []
+            diag = {
+                "expected": [x.value for x in expected],
+                "observed": [x.value for x in found],
+                "pcb_rc": pcb.returncode if pcb is not None else -1,
+                "pcb_bytes": len(pcb.stdout) if pcb is not None else -1,
+                "pcb_count": envelope[0] if envelope is not None else -1,
+                "listing_rc": report.returncode if report is not None else -1,
+                "listing_lines": len(lines),
+                "header0_ok": bool(lines and lines[0] ==
+                    "Active Internet connections (including servers)"),
+                "header1_columns": len(lines[1].split()) if len(lines) > 1 else -1,
+                "listing_parsed": _netstat_ports(report.stdout) is not None
+                    if report is not None else False,
+            }
+            print("S13_NATIVE_LAB_CENSUS_DIAGNOSTIC=" +
+                  json.dumps(diag, sort_keys=True), file=sys.stderr)
         need(found == expected, "UNEXPECTED_RESOURCE_CLASSIFICATION")
         need(main() == (0 if all(x is Evidence.ABSENT for x in expected) else 69),
              "WRONG_OBSERVER_EXIT")

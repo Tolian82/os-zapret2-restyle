@@ -768,6 +768,32 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         bound_lab.verify_bound_stopped_lab(stopped_id)
         check_process(False)
         stopped_receipts(ident, learning, debug_inode)
+        # Same guest, independently verified STOPPED preimage. Hold the
+        # original FD9 while the disposable fixture binds real divert PCBs,
+        # creates a harmless count rule and tests actual cleanup observer.
+        # NEVER invoke a second Start/Stop or repair a failed observer.
+        census = command(
+            "/bin/sh", "-c",
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+            "s13-native-census",
+            str(SERVICE.with_name("python_runtime.sh")),
+            str(HERE / "test-tz6v5-s13-lab-cleanup-native.py"), "--native",
+            timeout=120)
+        expected_census = [
+            "S13_NATIVE_LAB_CENSUS_FOREIGN_SOCKET_IGNORED=PASS",
+            "S13_NATIVE_LAB_CENSUS_ALL_DIVERT_PORTS=PASS",
+            "S13_NATIVE_LAB_CENSUS_PRIVATE_PROCESS=PASS",
+            "S13_NATIVE_LAB_CENSUS_PRIVATE_RULE=PASS",
+            "S13_NATIVE_LAB_CENSUS_FULL=PASS",
+        ]
+        require(census.returncode == 0 and
+                census.stdout.splitlines() == expected_census,
+                "S13_NATIVE_LAB_CENSUS_REFUSED:rc=" +
+                str(census.returncode) + ":" + census.stderr[-900:])
+        for marker in expected_census:
+            print(marker, flush=True)
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
 
         service_action("start")
         ident, first_pid = committed_id(), check_process(True)
