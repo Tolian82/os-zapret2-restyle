@@ -36,11 +36,11 @@ def event(number: int, host: str, native: Path) -> bytes:
     require(type(number) is int and 1 <= number <= 255 and
             re.fullmatch(r"[a-z0-9.-]{4,100}", host) is not None and
             native.parent == PRODUCERS and
-            re.fullmatch(r"learning-[0-9a-f]{32}-[1-9][0-9]{0,2}\\.txt",
+            re.fullmatch(r"learning-[0-9a-f]{32}-[1-9][0-9]{0,2}\.txt",
                          native.name) is not None,
             "S13_C3_UNQUALIFIED_DISPOSABLE_NATIVE_EVENT")
     return (f"12:00 : {host} : profile {number} (learn) "
-            f": client 198.51.100.1 : proto tls : adding to {native}\\n").encode("ascii")
+            f": client 198.51.100.1 : proto tls : adding to {native}\n").encode("ascii")
 
 
 def identity(path: Path) -> tuple:
@@ -134,10 +134,10 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             not debug.is_symlink() and debug.stat().st_ino == debug_inode,
             "S13_C3_REAL_USER_FOUND_DEBUG_MISSING")
     manual_before, owned_before = managed.read_bytes(), found.read_bytes()
-    marker = (ROOT + "\\n").encode("ascii")
+    marker = (ROOT + "\n").encode("ascii")
     require(marker not in manual_before.splitlines(keepends=True) and
             marker not in owned_before.splitlines(keepends=True) and
-            b"\\r" not in manual_before + owned_before,
+            b"\r" not in manual_before + owned_before,
             "S13_C3_DOMAIN_ALREADY_KNOWN")
     config_before, journal_before = identity(CONFIG), JOURNAL.read_bytes()
     argv_before = (ACTIVE / "dvtws.args").read_bytes()
@@ -152,7 +152,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
 
     # A one-use test append is deliberately visible in both real producer
     # inodes. Never touch Config/managed/Found or any original WAL directly.
-    append_once(native, (HOST + "\\n").encode("ascii"))
+    append_once(native, (HOST + "\n").encode("ascii"))
     append_once(debug, event(number, HOST, native))
     require(canary.check_process(True) == engine_pid and
             identity(CONFIG) == config_before and
@@ -186,9 +186,9 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     require(marker in found.read_bytes().splitlines(keepends=True) and
             marker in managed.read_bytes().splitlines(keepends=True) and
             set(found.read_bytes().splitlines()) ==
-                set(owned_before.splitlines()) | {marker.rstrip(b"\\n")} and
+                set(owned_before.splitlines()) | {marker.rstrip(b"\n")} and
             set(managed.read_bytes().splitlines()) ==
-                set(manual_before.splitlines()) | {marker.rstrip(b"\\n")},
+                set(manual_before.splitlines()) | {marker.rstrip(b"\n")},
             "S13_C3_REAL_STOPPED_P1_FOUND_CAS_MISSING")
     ack_after = ack_files(generation)
     new_acks = sorted(set(ack_after) - set(ack_before))
