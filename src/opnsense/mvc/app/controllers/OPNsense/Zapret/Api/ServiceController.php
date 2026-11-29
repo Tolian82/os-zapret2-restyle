@@ -78,6 +78,27 @@ class ServiceController extends ApiMutableServiceControllerBase
      * transport success, an empty output, and arbitrary upstream stdout are
      * NEVER evidence of a completed Start, Stop or Restart.
      */
+    /**
+     * Only native PHP typed D16/D17 RESTORED/STOPPED followed by original
+     * FD9 re-attestation may produce one of these bounded fixed markers.
+     * Restart's only other stdout is its one verified old Stop receipt.
+     */
+    private static function physicalStartFailureCause(string $action, string $raw): ?string
+    {
+        if (!in_array($action, ['start', 'restart'], true) || strlen($raw) > 256) {
+            return null;
+        }
+        $stop = $action === 'restart' ? 'native-common-stopped=[a-f0-9]{32}\n' : '';
+        $marker = preg_quote('zapret-api-lifecycle-v1:' . $action . ':refused:', '/');
+        $matches = [];
+        if (preg_match('/\A' . $stop . $marker .
+                '(engine-start-no-live-pid|engine-start-stability-unverified|ipfw-attach-failed)\n?\z/D',
+                $raw, $matches) !== 1) {
+            return null;
+        }
+        return $matches[1];
+    }
+
     private function verifiedLifecycleAction(string $action): array
     {
         if (!$this->request->isPost()) {
@@ -126,6 +147,24 @@ class ServiceController extends ApiMutableServiceControllerBase
                     : ($isStop
                         ? 'Zapret2 Stop refused: original lifecycle lock is busy.'
                         : 'Zapret2 Restart refused: original lifecycle lock is busy.'),
+                gettext('Service operation failed')
+            );
+        }
+        // S11-C: fixed physical Start failures only after a verified rollback.
+        // Restart failure means terminal STOPPED, never restored RUNNING.
+        $physicalCause = self::physicalStartFailureCause($action, $raw);
+        if (!$isStop && $physicalCause !== null) {
+            $texts = [
+                'engine-start-no-live-pid' =>
+                    'engine process exited before readiness. Configuration preserved; service stopped.',
+                'engine-start-stability-unverified' =>
+                    'engine stability was not verified. Configuration preserved; service stopped.',
+                'ipfw-attach-failed' =>
+                    'IPFW rejected the rule. Configuration preserved; service stopped.',
+            ];
+            throw new UserException(
+                ($isStart ? 'Zapret2 Start failed: ' : 'Zapret2 Restart failed: ') .
+                    $texts[$physicalCause],
                 gettext('Service operation failed')
             );
         }

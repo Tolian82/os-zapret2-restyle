@@ -1888,6 +1888,10 @@ raise RuntimeError("force fault boundary not reached")
                     terminated_test_pid[0] != restart_pid and
                     failed_restart.returncode == 70 and
                     failure_lines.count("native-common-stopped=" + restart_id) == 1 and
+                    failure_lines[-1:] in (
+                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"],
+                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-stability-unverified"],
+                        ["zapret-api-lifecycle-v1:restart:refused:ipfw-attach-failed"]) and
                     not any(line.startswith(("native-common-boot=",
                                              "zapret-api-lifecycle-before-v1:restart:",
                                              "zapret-api-lifecycle-v1:restart:running"))
@@ -1958,6 +1962,7 @@ raise RuntimeError("force fault boundary not reached")
             print("S12_NATIVE_PUBLIC_RESTART_ROLLBACK_HISTORY_RETENTION=PASS", flush=True)
             print("S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESTORED=PASS", flush=True)
             print("S12_NATIVE_PUBLIC_RESTART_NO_FALSE_SUCCESS=PASS", flush=True)
+            print("S11C_NATIVE_RESTART_TYPED_PHYSICAL_FAILURE=PASS", flush=True)
             return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
@@ -1987,6 +1992,7 @@ raise RuntimeError("force fault boundary not reached")
                     "force_start_completed_history_retention": True,
                     "public_restart_rollback_history_retention": True,
                     "public_restart_test_only_fresh_sigkill": True,
+                    "public_restart_typed_physical_failure": True,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
                     "public_restart_failed_pid": terminated_test_pid[0]}

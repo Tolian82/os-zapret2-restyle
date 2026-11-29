@@ -2776,6 +2776,32 @@ shared_apply_saved_start_join_service()
         shared_apply_native_config saved-start-locked-execute "$1" strategies --queue-fd=3
     )
 }
+# S11-C: only the five canonical PHP typed outcome shapes are evidence.
+# No stderr/configd parsing, guessing of codes, or second physical action.
+shared_apply_saved_start_failure_code_service()
+{
+    [ "$#" -eq 2 ] || return 69
+    _s11_failure_reply="$1"
+    _s11_failure_id="$2"
+    case "$_s11_failure_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_failure_id}" -eq 32 ] &&
+    [ "${#_s11_failure_reply}" -le 1024 ] || return 69
+    for _s11_failure_case in \
+        'D16 1 no-live-pid ENGINE_START_NO_LIVE_PID engine-start-no-live-pid' \
+        'D16 70 no-live-pid ENGINE_START_NO_LIVE_PID engine-start-no-live-pid' \
+        'D16 1 stability-unverified ENGINE_START_STABILITY_UNVERIFIED engine-start-stability-unverified' \
+        'D16 70 stability-unverified ENGINE_START_STABILITY_UNVERIFIED engine-start-stability-unverified' \
+        'D17 1 rule-add-rejected IPFW_ATTACH_FAILED ipfw-attach-failed'; do
+        set -- $_s11_failure_case
+        _s11_failure_expected=$(printf '{"result":"saved-start-restored-failure","id":"%s","stage":"%s","activation_exit_status":%s,"cause":"%s","lifecycle_result":{"schema":1,"action":"start","operation_id":"%s","code":"%s","stage":"%s","exit_status":70,"runtime_before":"STOPPED","runtime_after":"STOPPED","active_generation":null,"verification":"verified","stderr_excerpt":null,"log_ref":null}}' \
+            "$_s11_failure_id" "$1" "$2" "$3" "$_s11_failure_id" "$4" "$1")
+        if [ "$_s11_failure_reply" = "$_s11_failure_expected" ]; then
+            printf '%s\n' "$5"
+            return 0
+        fi
+    done
+    return 69
+}
 shared_apply_saved_start_public_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -2800,7 +2826,30 @@ shared_apply_saved_start_public_service()
     # Joined PHP retains original Config FD4 while the same native
     # saved-Start executor activates and commits or restores. On any error,
     # preserve the original journal; never invoke a second launch.
-    _s11_public_reply=$(shared_apply_saved_start_join_service "$_s11_public_new") || return 70
+    _s11_public_join_rc=0
+    _s11_public_reply=$(shared_apply_saved_start_join_service "$_s11_public_new") ||
+        _s11_public_join_rc=$?
+    if [ "$_s11_public_join_rc" -ne 0 ]; then
+        # PHP's original FD4 join may qualify exactly one RESTORED/STOPPED
+        # cause. Unknown, pending, malformed or mismatched replies have
+        # no public cause and are always rc70.
+        if [ "$_s11_public_join_rc" -eq 70 ]; then
+            _s11_public_cause=$(shared_apply_saved_start_failure_code_service \
+                "$_s11_public_reply" "$_s11_public_new") || return 70
+            [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 70
+            _s11_public_restored=$(preflight_shared_apply_journal common-bound-start \
+                "$_s11_public_old" strategies) || return 70
+            [ "$_s11_public_restored" = bound-start=stopped ] || return 70
+            [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+            case "${_service_receipt_action:-}" in
+                start|restart)
+                    printf 'zapret-api-lifecycle-v1:%s:refused:%s\n' \
+                        "$_service_receipt_action" "$_s11_public_cause" ;;
+                *) printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
+            esac
+        fi
+        return 70
+    fi
     _s11_public_expected=$(printf '%s' '{"result":"saved-start-committed","id":"'"$_s11_public_new"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$_s11_public_new"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$_s11_public_new"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}')
     [ "$_s11_public_reply" = "$_s11_public_expected" ] || return 70
     [ "$(shared_apply_inspect_service)" = "committed $_s11_public_new strategies" ] || return 70
