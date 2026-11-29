@@ -3196,6 +3196,7 @@ def _recover_original_learning_partial_locked(
         attest, inspect, psl: PublicSuffixList | None,
         config_fd: int | None = None,
         config_path: Path | None = None,
+        _preview_only: bool = False,
 ) -> dict:
     """Resume ONE already-published original WAL preimage, never a new P1.
 
@@ -3224,6 +3225,15 @@ def _recover_original_learning_partial_locked(
                 for name in KNOWN_HOSTLISTS) or
             not callable(attest) or attest() != proof):
         raise V2OriginalConfigRefused("learning_partial_original_locks_required")
+    if type(_preview_only) is not bool:
+        raise V2OriginalConfigRefused("learning_partial_preview_mode_invalid")
+    if _preview_only:
+        # Other historical prepare adapters may publish receipts. Only
+        # the independent cycle prefix attester is read-only here.
+        from auto_detect_original_history import _held
+        if intent.get("kind") != "original-learning-cycle-prepared":
+            raise V2OriginalConfigRefused("learning_partial_preview_cycle_required")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
     plan, raw_plan = qualified_destination_plan(
         slot, intent, writer.receipts.uid, targets=writer.targets)
     if (plan.get("schema") != 3 or "live" not in plan or
@@ -3282,6 +3292,7 @@ def _recover_original_learning_partial_locked(
     # installed Found. Reconstruct the BEFORE snapshot from the sealed
     # per-target plan only. If edits/reordering make it ambiguous, REFUSE.
     original = {}
+    found_states = {}
     all_names = (*KNOWN_HOSTLISTS, "auto")
     for name in all_names:
         path = writer.targets[name]
@@ -3307,6 +3318,11 @@ def _recover_original_learning_partial_locked(
         else:
             raise V2OriginalConfigRefused(
                 "learning_partial_foreign_found_edit")
+        if _preview_only:
+            if hashlib.sha256(_edit(before, write["add"], write["remove"])).hexdigest() != write["after"]:
+                raise V2OriginalConfigRefused("learning_partial_found_plan_diverged")
+            if write["before"] != write["after"]:
+                found_states[name] = current_sha == write["after"]
         original[name] = before.decode("utf-8")
     if read_owned(owned_root, owner_uid=writer.receipts.uid) is None:
         raise V2OriginalConfigRefused("learning_partial_owned_ledger_absent")
@@ -3363,6 +3379,24 @@ def _recover_original_learning_partial_locked(
     recheck = original_source_recheck()
     if recheck != prefix or attest() != proof:
         raise V2OriginalConfigRefused("learning_partial_source_raced")
+    if _preview_only:
+        installed, remaining = [], []
+        for name, done in sorted(found_states.items()):
+            if done:
+                if remaining:
+                    raise V2OriginalConfigRefused("learning_partial_found_order_changed")
+                installed.append(name)
+            else:
+                remaining.append(name)
+        if (qualified_destination_plan(slot, intent, writer.receipts.uid,
+                                       targets=writer.targets) != (plan, raw_plan) or
+                raw_plan != _canonical(plan) or
+                (slot / "destination" / "checkpoint.json").exists() or
+                (slot / "destination" / "checkpoint.json").is_symlink()):
+            raise V2OriginalConfigRefused("learning_partial_preview_plan_changed")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        return dict(plan=plan, plan_sha256=hashlib.sha256(raw_plan).hexdigest(),
+                    installed_found=tuple(installed), remaining_found=tuple(remaining))
     # The EXISTING original CAS writer checks physical per-target inode
     # identity again and writes Found before managed then one checkpoint.
     completion = writer._locked_commit(
@@ -4602,6 +4636,86 @@ def preview_original_acked_learning_tree_locked(
     if snapshot() != first:
         raise V2OriginalConfigRefused("learning_projection_history_changed")
     return digest
+
+
+def preview_original_partial_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None):
+    """Read-only, pre-checkpoint original cycle-zero P1 recovery evidence.
+
+    No new plan, native cleanup, checkpoint, ACK, or physical Start grant.
+    Checkpointed-but-unACKed and rollover histories are separate cases.
+    """
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _project_partial_learning_tree
+    from auto_detect_destination_commit import _file_identity
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from auto_detect_owner import attest_learning_stopped_generation
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_partial_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True)
+        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+            raise V2OriginalConfigRefused("learning_partial_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        if (intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_partial_intent_owner_changed")
+        if set(p.name for p in slot.iterdir()) != {"intent.json", "native", "destination"}:
+            raise V2OriginalConfigRefused("learning_partial_foreign_slot_state")
+        qualified = _recover_original_learning_partial_locked(
+            writer, proof, workspace, slot, intent, owned_root=owned_root,
+            manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+            attest=attest, inspect=inspect, psl=psl, config_fd=config_fd,
+            config_path=config_path, _preview_only=True)
+        projected = _project_partial_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], qualified["plan"],
+            owner=writer.receipts.uid)
+        if projected["installed_live"] and qualified["remaining_found"]:
+            raise V2OriginalConfigRefused("learning_partial_live_before_found")
+        # Pin all original destination bytes and identities, including
+        # untouched Found targets and managed files, across both passes.
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        pins = {}
+        for path in paths:
+            data, st = _target(path, writer.receipts.uid)
+            pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != fd or queue.segments():
+            raise V2OriginalConfigRefused("learning_partial_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_partial_stopped_owner_changed")
+        return tip, qualified, projected, pins
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_partial_projection_changed")
+    tip, qualified, projected, _ = first
+    return dict(projected, sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                plan_sha256=qualified["plan_sha256"],
+                installed_found=qualified["installed_found"],
+                remaining_found=qualified["remaining_found"])
 
 
 def process_original_learning_cycle(

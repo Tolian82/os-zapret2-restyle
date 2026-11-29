@@ -1187,9 +1187,12 @@ class CursorChain:
         return folder, seed, encoded
 
     def learning_tip(self, proof, workspace, *, allow_unfinished_debug_cut=False,
-                     reclaim_unsealed=True, _projection_targets=None):
+                     reclaim_unsealed=True, _projection_targets=None,
+                     _projection_open=False):
         projection = _projection_targets is not None
-        if projection and (reclaim_unsealed or allow_unfinished_debug_cut):
+        if (type(_projection_open) is not bool or
+                (_projection_open and not projection) or
+                (projection and (reclaim_unsealed or allow_unfinished_debug_cut))):
             raise CursorChainRefused("learning_projection_readonly_required")
         folder, seed, epoch_raw = self.learning_epoch(proof, workspace)
         if projection and any(_entry(folder / name) for name in (NEXT, OLD)):
@@ -1262,7 +1265,7 @@ class CursorChain:
                 raise CursorChainRefused("learning_cycle_cursor_predecessor_changed")
             ack_file = slot / "ack.json"
             if not ack_file.exists() and not ack_file.is_symlink():
-                if projection:
+                if projection and not _projection_open:
                     raise CursorChainRefused("learning_projection_open_intent")
                 if name != max(entries):
                     raise CursorChainRefused("learning_cycle_successor_before_ack")

@@ -733,6 +733,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "acked-projection"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_tz6v4_partial_projection(self):
+        self.native_cycle_case = "partial-projection"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_native_cycle_partial_found_managed(self):
         self.native_cycle_case = "partial"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -802,7 +806,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        if getattr(self, "native_cycle_case", "") == "acked-projection":
+        if getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection"):
             shutil.copytree(self.release, active)
             manual = {name: (managed / ("hostlist-" + name + ".txt")).read_text()
                       for name in ("youtube", "user")}
@@ -943,6 +947,91 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                 self.assertEqual(youtube.read_bytes(), b"")
                 self.assertEqual(queue.segments(), [])
                 self.assertFalse(run())
+                if case == "partial-projection":
+                    from auto_detect_cursor_chain import CursorChainRefused
+                    from auto_detect_destination_commit import _replace, DestinationRefused
+                    from shared_apply_seal import _release_hash
+                    self.assertTrue((root / "00000000" / "ack.json").is_file())
+                    user.write_bytes(b"mail.example.net\n")
+                    with debug.open("ab") as out:
+                        out.write(native_debug(proof.learning[1][0],
+                                               "mail.example.net", str(user)))
+                    slot = root / "00000001"
+
+                    def crash_at(target):
+                        def interrupt(path, *args, **kwargs):
+                            _replace(path, *args, **kwargs)
+                            if path == target:
+                                raise DestinationRefused("injected_after_original_cas")
+                        with patch("auto_detect_destination_commit._replace", interrupt):
+                            with self.assertRaises((V2OriginalConfigRefused, DestinationRefused)):
+                                run(stopped=True)
+
+                    def inventory():
+                        return {str(p): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                                for base in (root, active, self.work, owned_dir, queue.root)
+                                for p in base.rglob("*") if p.is_file()}
+
+                    def observe(**kwargs):
+                        args = dict(config_fd=config_fd, config_path=config,
+                                    owned_root=owned_dir, manual_hostlists=manual,
+                                    global_exclude="", attest=lambda: proof,
+                                    inspect=drained, psl=self._tz6v4_psl_for_fixtures())
+                        args.update(kwargs)
+                        before = inventory()
+                        try:
+                            with writer.exclusive_targets(), patch.object(
+                                    writer, "_locked_commit", side_effect=AssertionError("preview wrote")):
+                                return model.preview_original_partial_learning_tree_locked(
+                                    writer, proof, self.work, **args)
+                        finally:
+                            self.assertEqual(inventory(), before)
+
+                    crash_at(writer.targets["user"])
+                    self.assertFalse((slot / "destination/checkpoint.json").exists())
+                    self.assertFalse((slot / "ack.json").exists())
+                    evidence = observe()
+                    self.assertEqual(evidence["sequence"], 1)
+                    self.assertEqual(evidence["installed_found"], ("user",))
+                    self.assertEqual(evidence["remaining_found"], ())
+                    self.assertEqual(evidence["installed_live"], ())
+                    self.assertEqual(evidence["remaining_live"], ("user",))
+                    self.assertFalse(evidence["commit_authorized"])
+                    self.assertFalse(evidence["ack_authorized"])
+                    self.assertEqual(evidence["tree_sha256"], _release_hash(active, os.geteuid()))
+                    with self.assertRaises(V2OriginalConfigRefused):
+                        observe(manual_hostlists=dict(manual, user="foreign.example\n"))
+                    old_debug = debug.read_bytes()
+                    try:
+                        debug.write_bytes(b"foreign diagnostic\n")
+                        with self.assertRaises((V2OriginalConfigRefused, CursorChainRefused)):
+                            observe()
+                    finally:
+                        debug.write_bytes(old_debug)
+                    managed_user = managed / "hostlist-user.txt"
+                    crash_at(managed_user)
+                    after = observe()
+                    self.assertEqual(after["installed_live"], ("user",))
+                    self.assertEqual(after["remaining_live"], ())
+                    self.assertEqual(after["plan_sha256"], evidence["plan_sha256"])
+                    self.assertEqual(after["previous_ack_sha256"], evidence["previous_ack_sha256"])
+                    with patch.object(model, "_complete_original_learning_cycle_locked",
+                                      side_effect=OSError("injected_before_ack")):
+                        with self.assertRaises(OSError):
+                            run(stopped=True)
+                    self.assertTrue((slot / "destination/checkpoint.json").is_file())
+                    self.assertFalse((slot / "ack.json").exists())
+                    with self.assertRaises(V2OriginalConfigRefused):
+                        observe()  # Checkpoint replay requires its own proof.
+                    self.assertTrue(run(stopped=True))
+                    self.assertTrue((slot / "ack.json").is_file())
+                    with writer.exclusive_targets():
+                        final = model.preview_original_acked_learning_tree_locked(
+                            writer, proof, self.work, config_fd=config_fd,
+                            config_path=config, attest=lambda: proof)
+                    self.assertEqual(final, after["tree_sha256"])
+                    self.assertFalse(run(stopped=True))
+                    return
                 if case == "acked-projection":
                     from auto_detect_cursor_chain import CursorChainRefused, NEXT, OLD
                     from auto_detect_destination_commit import DestinationRefused
