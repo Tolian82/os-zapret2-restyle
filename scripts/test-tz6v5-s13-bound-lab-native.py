@@ -232,7 +232,7 @@ def semantic_diagnostic(initial, final):
 def read_lab_snapshot(job, filename):
     """Read only the existing disposable-guest job evidence; never log bytes."""
     if not isinstance(job, str) or JOB.fullmatch(job) is None or filename not in (
-            "lifecycle-snapshot.json", "lifecycle-final.json"):
+            "lifecycle-snapshot.json", "lifecycle-final.json", "timing-telemetry.json"):
         return None
     try:
         directory = LAB_JOBS / job
@@ -253,6 +253,87 @@ def read_lab_snapshot(job, filename):
         return value if type(value) is dict else None
     except (OSError, ValueError, UnicodeError):
         return None
+
+
+def stage20_diagnostic(terminal, telemetry):
+    """Classify existing Stage20 receipt and timing; never emit message text."""
+    stages = terminal.get("stages") if type(terminal) is dict else None
+    rows = [r for r in stages if type(r) is dict and r.get("number") == "20"] if type(stages) is list else []
+    wrapper_rc = status_rc = None
+    if len(rows) == 1 and rows[0].get("status") == "FAIL":
+        message = rows[0].get("message")
+        if type(message) is str and len(message) <= 220:
+            for key, suffixes in (
+                ("stop-wrapper-rc", (
+                    "original Stop command wrapper failed; STOPPED not confirmed.",
+                    "команда Stop завершилась отказом; STOPPED не подтверждено.")),
+                ("status-check-rc", (
+                    "the service was not verified STOPPED.",
+                    "остановленное состояние службы не подтверждено.")),
+            ):
+                match = re.fullmatch(r"FAIL — " + key + r"=([0-9]{1,3}): (.+)", message)
+                if match and int(match[1]) <= 255 and match[2] in suffixes:
+                    if key == "stop-wrapper-rc":
+                        wrapper_rc = int(match[1])
+                    else:
+                        status_rc = int(match[1])
+    duration = outcome = None
+    if type(telemetry) is dict and type(telemetry.get("schema")) is int and telemetry["schema"] == 1:
+        events = telemetry.get("events")
+        if type(events) is list:
+            found = [x for x in events if type(x) is dict and x.get("phase") == "stage_adapter"
+                     and x.get("stage") == "20"]
+            if len(found) == 1:
+                event = found[0]
+                details = event.get("details")
+                ms = event.get("duration_ms")
+                if (type(details) is dict and details.get("action") == "20"
+                        and type(ms) is int and 0 <= ms <= 3600000
+                        and event.get("outcome") in ("pass", "error", "timeout", "cancel")):
+                    duration, outcome = ms, event["outcome"]
+    return {"stop_wrapper_rc": wrapper_rc, "status_check_rc": status_rc,
+            "adapter_duration_ms": duration, "adapter_outcome": outcome}
+
+
+def stopped_epoch_diagnostic(previous_id):
+    """One original read-only Start preflight, not a Start or recovery."""
+    native_preflight()
+    need(type(previous_id) is str and GEN.fullmatch(previous_id) is not None,
+         "EPOCH_DIAGNOSTIC_UNTRUSTED_OWNER")
+    try:
+        result = subprocess.run(
+            ["/bin/sh", "-c",
+             'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+             "s13-stopped-epoch-readback",
+             str(SERVICE.with_name("python_runtime.sh")),
+             str(SERVICE.parent / "backend/shared_apply_operation.py"),
+             "native-gate", "common-bound-start", previous_id, "strategies"],
+            capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"readback": "unavailable", "rc": None, "epoch_codes": []}
+    codes = []
+    for line in result.stderr.splitlines():
+        match = re.fullmatch(r"S11_EPOCH_DIAGNOSTIC=([0-2]):([A-Za-z][A-Za-z0-9_]{0,49}):([A-Za-z0-9_]{1,80})", line)
+        if match:
+            codes.append([int(match[1]), match[2], match[3]])
+    return {"readback": "stopped" if result.returncode == 0 and
+            result.stdout.splitlines() == ["bound-start=stopped"] else "refused",
+            "rc": result.returncode, "epoch_codes": sorted(codes)[:3]}
+
+
+def stage20_diagnostic_self_test():
+    sample = {"stages": [{"number": "20", "status": "FAIL",
+        "message": "FAIL — stop-wrapper-rc=124: original Stop command wrapper failed; STOPPED not confirmed."}]}
+    telemetry = {"schema": 1, "events": [{"phase": "stage_adapter", "stage": "20",
+        "details": {"action": "20"}, "duration_ms": 10105, "outcome": "error"}]}
+    assert stage20_diagnostic(sample, telemetry) == {
+        "stop_wrapper_rc": 124, "status_check_rc": None,
+        "adapter_duration_ms": 10105, "adapter_outcome": "error"}
+    sample["stages"][0]["message"] = "FAIL — status-check-rc=2: остановленное состояние службы не подтверждено."
+    assert stage20_diagnostic(sample, telemetry)["status_check_rc"] == 2
+    sample["stages"][0]["message"] = "FAIL — stop-wrapper-rc=124: private.example"
+    telemetry["events"].append(telemetry["events"][0])
+    assert all(value is None for value in stage20_diagnostic(sample, telemetry).values())
 
 
 def semantic_diagnostic_self_test():
@@ -505,6 +586,13 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
     cleanup = read_restore_diagnostic(job)
     print("S13_NATIVE_BOUND_LAB_RESTORE_DIAGNOSTIC=" + json.dumps(
         cleanup, sort_keys=True), flush=True)
+    if s03.safe_stage(terminal, "20") == "FAIL":
+        print("S13_NATIVE_LAB_STAGE20_DIAGNOSTIC=" + json.dumps(
+            stage20_diagnostic(terminal, read_lab_snapshot(job, "timing-telemetry.json")),
+            sort_keys=True), flush=True)
+        if status.returncode == 1 and new_id == previous_id and "epoch" in cleanup["preflight_stages"]:
+            print("S13_NATIVE_LAB_STOPPED_EPOCH_DIAGNOSTIC=" + json.dumps(
+                stopped_epoch_diagnostic(previous_id), sort_keys=True), flush=True)
     need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "RUNNING_CLEANUP_UNVERIFIED")
     need(s03.acceptance(terminal) and s03.verified_physical_report(witnesses) and
          isinstance(new_id, str) and GEN.fullmatch(new_id) is not None and
@@ -518,6 +606,7 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
 
 def self_test():
     semantic_diagnostic_self_test()
+    stage20_diagnostic_self_test()
     stopped_acceptance_self_test()
     restore_diagnostic_self_test()
     need(GEN.fullmatch("f" * 32) is not None and
