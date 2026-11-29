@@ -697,6 +697,41 @@ def verify_native_cold_stopped_observer(initial, folder):
     print("S13_C2_NATIVE_STOPPED_OBSERVER=PASS", flush=True)
 
 
+def c3_observer_diagnostic(stderr):
+    """Only fixed native refusal codes; never echo argv, paths or Config."""
+    allowed = re.compile(
+        r"(?:S13_LAB_CLEANUP_EVIDENCE=(?:unknown|(?:absent|present|unknown):"
+        r"(?:absent|present|unknown):(?:absent|present|unknown))|"
+        r"S11_EPOCH_DIAGNOSTIC=[0-2]:[A-Za-z][A-Za-z0-9_]{0,79}:[A-Za-z0-9_]{1,80}|"
+        r"shared_apply_operation\.SharedOperationError: bound-start-preflight:"
+        r"(?:owner|config|engine|release|wan|firewall|runtime|epoch)|"
+        r"strategy_lab_durable\.DurableError: (?:cold-lab-residue|cold-semantic-evidence|"
+        r"cold-bound-owner-required|cold-bound-auto-required|cold-bound-state-refused|"
+        r"cold-bound-state-drift|cold-journal-drift|foreign-pending-transaction))")
+    codes = []
+    for line in stderr.splitlines()[-80:]:
+        if allowed.fullmatch(line):
+            codes.append(line)
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,100}(?:Error|Refused|Exception): .*", line):
+            codes.append(line.split(":", 1)[0] + ":REDACTED")
+    return codes
+
+
+def c3_observer_diagnostic_self_test():
+    samples = [
+        "S13_LAB_CLEANUP_EVIDENCE=absent:absent:unknown",
+        "shared_apply_operation.SharedOperationError: bound-start-preflight:epoch",
+        "S11_EPOCH_DIAGNOSTIC=0:GenerationRefused:REDACTED",
+        "strategy_lab_durable.DurableError: cold-semantic-evidence",
+        "ValueError: /secret/config.xml",
+        "S13_LAB_CLEANUP_EVIDENCE=absent:absent:present extra-secret",
+        "unrelated private data",
+    ]
+    need(c3_observer_diagnostic("\n".join(samples)) ==
+         samples[:4] + ["ValueError:REDACTED"], "C3_DIAGNOSTIC_FILTER")
+    print("S13_C3_OBSERVER_DIAGNOSTIC_SOURCE=PASS", flush=True)
+
+
 def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=False):
     """Real same-boot observer only: no fake kernel identity or cold Start."""
     native_preflight()
@@ -728,6 +763,10 @@ def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=Fa
         "from strategy_lab_durable import native_cold_bound_evidence; "
         "print(json.dumps(native_cold_bound_evidence(sys.argv[2])))",
         str(backend), state], capture_output=True, text=True, timeout=90, check=False)
+    if observed.returncode != 0 or "S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent" not in observed.stderr:
+        print("S13_C3_NATIVE_OBSERVER_DIAGNOSTIC=" + json.dumps(
+            {"state": state, "rc": observed.returncode,
+             "codes": c3_observer_diagnostic(observed.stderr)}, sort_keys=True), flush=True)
     need(observed.returncode == 0 and
          "S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent" in observed.stderr,
          "C3_NATIVE_BOUND_OBSERVER_REFUSED:" + state + ":rc=" + str(observed.returncode))
@@ -935,6 +974,7 @@ def stop_budget_self_test():
 
 
 def self_test():
+    c3_observer_diagnostic_self_test()
     stop_budget_self_test()
     stage90_rendezvous_self_test()
     semantic_diagnostic_self_test()
