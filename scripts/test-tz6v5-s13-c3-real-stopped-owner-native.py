@@ -188,6 +188,61 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                           env=canary.owner_service_environment(),
                           capture_output=True, text=True, timeout=180,
                           check=False)
+    if stop.returncode != 0:
+        # On failure, disclose only fixed typed guard values and bounded
+        # structural booleans/counts. Never disclose user domains, Config
+        # bytes, engine argv or arbitrary untrusted shell/PHP stderr.
+        allowed_receipts = {
+            "native-common-stop-continuation=qualified",
+            "zapret-api-lifecycle-before-v1:stop:RUNNING",
+            "zapret-api-lifecycle-v1:stop:stopped",
+        }
+        typed_guards = []
+        for line in stop.stderr.splitlines():
+            if re.fullmatch(
+                    r"auto-detect-retire-(?:guard|original-guard|refused)="
+                    r"[A-Za-z0-9_-]{1,90}", line):
+                typed_guards.append(line)
+        slots = []
+        folder = EPOCHS / generation / "cursor-chain-v2"
+        if folder.is_dir() and not folder.is_symlink():
+            for slot in sorted(folder.iterdir()):
+                if not (slot.is_dir() and not slot.is_symlink() and
+                        len(slot.name) == 8 and slot.name.isdecimal()):
+                    continue
+                progress = slot / "progress"
+                slots.append({
+                    "intent": (slot / "intent.json").is_file(),
+                    "checkpoint": (slot / "destination/checkpoint.json").is_file(),
+                    "ack": (slot / "ack.json").is_file(),
+                    "progress_count": len(list(progress.glob("*.json")))
+                        if progress.is_dir() and not progress.is_symlink() else 0,
+                })
+                if len(slots) == 4:
+                    break
+        retired = EPOCHS / generation / "learning-retirement"
+        diagnostic = {
+            "stop_rc": stop.returncode,
+            "typed_retire_guards": typed_guards[:8],
+            "stderr_lines": len(stop.stderr.splitlines()),
+            "fixed_stop_receipts": [
+                line for line in stop.stdout.splitlines()
+                if line in allowed_receipts][:8],
+            "config_identical": identity(CONFIG) == config_before,
+            "journal_identical": JOURNAL.read_bytes() == journal_before,
+            "foreign_ipfw_identical": foreign_rules() == rules_before,
+            "engine_pidfile_present": canary.PID.is_file(),
+            "original_native_present": native.is_file(),
+            "original_native_bytes": native.stat().st_size if native.is_file() else None,
+            "original_debug_bytes": debug.stat().st_size if debug.is_file() else None,
+            "found_modified": found.read_bytes() != owned_before,
+            "managed_modified": managed.read_bytes() != manual_before,
+            "ack_slot_states": slots,
+            "retirement_intent_present": (retired / "intent.json").is_file(),
+            "retirement_ready_present": (retired / "ready.json").is_file(),
+        }
+        print("S13_C3_NATIVE_STOP_REFUSAL_DIAGNOSTIC=" +
+              json.dumps(diagnostic, sort_keys=True), flush=True)
     require(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
                 "zapret-api-lifecycle-before-v1:stop:RUNNING",
                 "zapret-api-lifecycle-v1:stop:stopped"] and
