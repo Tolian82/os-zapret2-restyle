@@ -375,7 +375,7 @@ print('S11_NATIVE_RETIREMENT_BORROWED_P2A=PASS')
 print('S11_NATIVE_DETACHED_START_PROJECTION=PASS')
 '''
     result = command("/bin/sh", "-c",
-                     'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 0 9 && exec "$@"',
+                     'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || { rc=$?; printf "S11_CANARY_FD9_ACQUISITION_REFUSED=%s\\n" "$rc" >&2; exit "$rc"; }; exec "$@"',
                      "s11-start-projection", str(SERVICE.with_name("python_runtime.sh")),
                      "-c", probe, str(SERVICE.parent / "backend"), generation)
     require(result.returncode == 0 and result.stdout.splitlines() == [
@@ -422,7 +422,7 @@ print('qualified-id=' + operation)
 '''
     check = command(
         "/bin/sh", "-c",
-        'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 0 9 && exec "$@"',
+        'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || { rc=$?; printf "S11_CANARY_FD9_ACQUISITION_REFUSED=%s\\n" "$rc" >&2; exit "$rc"; }; exec "$@"',
         "s11-saved-build-admission", str(SERVICE.with_name("python_runtime.sh")),
         "-c", probe, str(SERVICE.parent / "backend"), generation, timeout=120)
     lines = check.stdout.splitlines()
