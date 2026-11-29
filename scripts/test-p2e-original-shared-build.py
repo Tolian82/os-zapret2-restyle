@@ -842,6 +842,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         active = self.root / "independent-runtime"
         managed = active / "managed"
         if (getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
+                                                        "stopped-cas", "stopped-cas-drift",
                                                         "checkpoint-projection", "finished-progress-projection",
                                                         "partial-progress-projection") or
                 getattr(self, "native_cycle_case", "").startswith("rebind-stage-")):
@@ -1495,7 +1496,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         try:
                             with writer.exclusive_targets(), patch.object(
                                     writer, "_locked_commit", side_effect=AssertionError(
-                                        "original checkpoint preview wrote")):
+                                        "original checkpoint preview wrote")), (
+                                    patch("auto_detect_owner.attest_learning_stopped_generation",
+                                          return_value=proof)
+                                    if native_c3 else nullcontext()):
                                 return model.preview_original_checkpointed_learning_tree_locked(
                                     writer, proof, self.work, config_fd=config_fd,
                                     config_path=config, owned_root=owned_dir,
@@ -1514,7 +1518,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     for key in ("commit_authorized", "ack_authorized",
                                 "cleanup_authorized", "start_authorized"):
                         self.assertIs(evidence[key], False)
-                    with writer.exclusive_targets():
+                    with writer.exclusive_targets(), (
+                            patch("auto_detect_owner.attest_learning_stopped_generation",
+                                  return_value=proof)
+                            if native_c3 else nullcontext()):
                         with self.assertRaises(V2OriginalConfigRefused):
                             model.preview_original_partial_learning_tree_locked(
                                 writer, proof, self.work, config_fd=config_fd,
