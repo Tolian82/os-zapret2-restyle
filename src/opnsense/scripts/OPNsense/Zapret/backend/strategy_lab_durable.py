@@ -158,7 +158,7 @@ def native_cold_stopped_evidence() -> dict:
     return final
 
 
-def native_cold_bound_evidence(state: str) -> tuple[str, dict]:
+def native_cold_bound_evidence(state: str, *, retirement_only: bool = False) -> tuple[str, dict]:
     """C3A: exact committed bound Strategies Auto owner; no repair actuator."""
     from shared_apply_operation import (SharedApplyOperation, committed_owner,
                                         committed_manifest, native_bound_start_preflight)
@@ -173,7 +173,10 @@ def native_cold_bound_evidence(state: str) -> tuple[str, dict]:
     require(type(owner) is dict and owner.get('page') == 'strategies' and
             type(pin) is dict and pin.get('schema') == 2, 'cold-bound-auto-required')
     require(state in ('STOPPED', 'RUNNING') and
-            native_bound_start_preflight(owner['id'], 'strategies') == state.lower(),
+            (not retirement_only or state == 'STOPPED'), 'cold-bound-state-refused')
+    result = native_bound_start_preflight(owner['id'], 'strategies',
+                                         _retirement_only=retirement_only)
+    require(result == ('retirement-only' if retirement_only else state.lower()),
             'cold-bound-state-refused')
     final = _native_cold_semantics()
     _valid_snapshot(final)
@@ -182,6 +185,18 @@ def native_cold_bound_evidence(state: str) -> tuple[str, dict]:
     require_lifecycle_lock()
     require(store.read() == record, 'cold-journal-drift')
     return owner['id'], final
+
+
+def native_cold_terminal_repair() -> None:
+    """Resume only the original already-sealed retirement intent; no P1 cycle."""
+    _native_cold_scope()
+    script = '/usr/local/opnsense/scripts/OPNsense/Zapret'
+    result = subprocess.run([script + '/python_runtime.sh',
+        script + '/backend/auto_detect_minute.py', '--retire-terminal-only'],
+        capture_output=True, timeout=120, check=False, pass_fds=(9,))
+    require(result.returncode == 0 and result.stdout == b'auto-detect-retire=idle\n' and
+            not result.stderr, 'cold-terminal-retirement-refused')
+    _native_cold_scope()
 
 
 def _cold_direct_successor(initial: dict, final: dict) -> bool:
@@ -597,6 +612,37 @@ class DurableStore:
                 self._check_intents(kind, job, initial, raw, folder) == intents,
                 'cold-context-drift')
 
+    def repair_cold_retirement(self, context_reader, preimage_reader,
+                               repair, retired_reader) -> bool:
+        """C3B1: resume original terminal archive without authorizing Start.
+
+        An already durable Stop intent, identical common owner and new boot
+        are mandatory. The original archive executor separately checks its
+        terminal intent under P2a; it may not enter the Config/P1 path.
+        """
+        found = self._cold_running_context(context_reader)
+        if found is None:
+            return False
+        kind, job, initial, raw, context, folder, intents = found
+        require(intents == {'stop'}, 'cold-retirement-intents')
+        require(initial['common_journal_sha256'] == context['common_journal_sha256'],
+                'cold-journal-drift')
+        final_path = folder / 'lifecycle-final.json'
+        require(not final_path.exists() and not final_path.is_symlink(), 'cold-final-already-present')
+        owner, stopped = preimage_reader()
+        _valid_snapshot(stopped)
+        require(owner == initial['bound_auto']['owner_id'] and
+                stopped['source'] == 'zapret_service' and stopped['state'] == 'STOPPED' and
+                stopped['effective_config_hash'] == initial['effective_config_hash'] and
+                stopped['runtime_args_hash'] == initial['runtime_args_hash'],
+                'cold-running-predecessor-drift')
+        self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
+        repair()
+        require(retired_reader() == (owner, stopped), 'cold-retired-preimage-drift')
+        self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
+        require(not final_path.exists() and not final_path.is_symlink(), 'cold-final-already-present')
+        return True
+
     def authorize_cold_running(self, context_reader, stopped_reader) -> str | None:
         """C3A: one original Start intent after proven completed Stop.
 
@@ -685,6 +731,14 @@ def _cli(argv: list[str]) -> int:
             return 0 if not pending else 69
         if action == 'capture-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(native_capture_context()))
+            return 0
+        if action == 'repair-cold-retirement' and len(argv) == 2:
+            if not store.repair_cold_retirement(native_capture_context,
+                    lambda: native_cold_bound_evidence('STOPPED', retirement_only=True),
+                    native_cold_terminal_repair,
+                    lambda: native_cold_bound_evidence('STOPPED')):
+                return 3
+            print('lab-durable=cold-retirement-verified')
             return 0
         if action == 'authorize-cold-running' and len(argv) == 2:
             owner = store.authorize_cold_running(native_capture_context,

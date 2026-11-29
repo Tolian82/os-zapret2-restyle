@@ -771,6 +771,34 @@ def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=Fa
              "STRATEGY_LAB_DURABLE_UNVERIFIED" in rejected.stderr and files() == before,
              "C3_NATIVE_SAME_BOOT_RECEIPT_NOT_REFUSED")
         print("S13_C3_NATIVE_SAME_BOOT_REFUSALS=PASS", flush=True)
+        rejected = subprocess.run(prefix + [runtime, str(backend / "strategy_lab_durable.py"),
+            "repair-cold-retirement"], capture_output=True, text=True, timeout=60, check=False)
+        need(rejected.returncode == 69 and not rejected.stdout and
+             "STRATEGY_LAB_DURABLE_UNVERIFIED" in rejected.stderr and files() == before and
+             CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal,
+             "C3B_NATIVE_SAME_BOOT_RETIREMENT_NOT_REFUSED")
+        print("S13_C3B_NATIVE_SAME_BOOT_REFUSAL=PASS", flush=True)
+        # Observe the actual stopped predecessor with the separate archive
+        # preimage gate. Do not forge a boot ID or invoke the archive repair.
+        archive = subprocess.run(prefix + [runtime, "-c",
+            "import json,sys; sys.path.insert(0, sys.argv[1]); "
+            "from strategy_lab_durable import native_cold_bound_evidence; "
+            "print(json.dumps(native_cold_bound_evidence('STOPPED', retirement_only=True)))",
+            str(backend)], capture_output=True, text=True, timeout=90, check=False)
+        if archive.returncode != 0:
+            print("S13_C3B_NATIVE_OBSERVER_DIAGNOSTIC=" + json.dumps(
+                {"rc": archive.returncode, "codes": c3_observer_diagnostic(archive.stderr)},
+                sort_keys=True), flush=True)
+        need(archive.returncode == 0 and
+             "S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent" in archive.stderr,
+             "C3B_NATIVE_ARCHIVE_PREIMAGE_REFUSED")
+        archive_owner, archive_final = json.loads(archive.stdout)
+        need(archive_owner == owner and stopped_snapshot_valid(archive_final) and
+             archive_final["runtime_args_hash"] == expected["runtime_args_hash"] and
+             archive_final["effective_config_hash"] == expected["effective_config_hash"] and
+             files() == before and CONFIG.read_bytes() == before_config and
+             JOURNAL.read_bytes() == before_wal, "C3B_NATIVE_ARCHIVE_PREIMAGE_DRIFT")
+        print("S13_C3B_NATIVE_ARCHIVE_PREIMAGE=PASS", flush=True)
     observed = subprocess.run(prefix + [runtime, "-c",
         "import json,sys; sys.path.insert(0, sys.argv[1]); "
         "from strategy_lab_durable import native_cold_bound_evidence; "

@@ -2327,7 +2327,8 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     return pin["schema"]
 
 
-def native_bound_start_preflight(operation: str, page: str, *, force: bool = False) -> str:
+def native_bound_start_preflight(operation: str, page: str, *, force: bool = False,
+                                 _retirement_only: bool = False) -> str:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -2374,6 +2375,10 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         learning = pin["schema"] == 2
         if force and (not learning or page != "strategies" or restored):
             raise SharedOperationError("force Start requires committed Auto owner")
+        # Private read-only C3B1 proof, not a Start admission. The caller
+        # separately proves a new boot, exact durable Stop intent and archive.
+        if _retirement_only and (force or not learning or page != "strategies" or restored):
+            raise SharedOperationError("retirement-only bound committed owner required")
 
         def observe():
             nonlocal stage
@@ -2462,6 +2467,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             else:
                 raise SharedOperationError("native runtime is incomplete")
             stage = "epoch"
+            if _retirement_only and runtime[0] != "stopped":
+                raise SharedOperationError("retirement-only requires absent physical owner")
             if learning:
                 if runtime[0] == "running":
                     proof = attest_learning_running_generation()
@@ -2473,7 +2480,10 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                         runtime += (ready, idle)
                     else:
                         proof = attest_learning_stopped_generation()
-                        _retired_ready(PRODUCER_ROOT, 0)
+                        if _retirement_only:
+                            _reject_cold_recovery_residue(COMMON_ACTIVE)
+                        else:
+                            _retired_ready(PRODUCER_ROOT, 0)
                 if (proof.operation_id != operation or proof.generation != operation or
                         proof.owner_candidate_sha256 != detail["candidate"]):
                     raise SharedOperationError("Start epoch belongs to another owner")
@@ -2508,7 +2518,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         if observe() != before:
             stage = "owner"
             raise SharedOperationError("Start preimage changed")
-        return before[0][0]
+        return "retirement-only" if _retirement_only else before[0][0]
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
         # Disposable native CI-only diagnostic of the already-fail-closed

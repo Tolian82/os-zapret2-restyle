@@ -194,6 +194,68 @@ class DurableTests(unittest.TestCase):
         stopped = snap('STOPPED')
         return first, current, stopped, folder
 
+    def test_cold_terminal_retirement_preserves_intent_and_leaves_start_separate(self):
+        for kind in ('automated', 'circular'):
+            with self.subTest(kind=kind):
+                self.store = DurableStore(self.home/(kind+'-retire'), uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture(kind)
+                self.store.authorize(kind, 'job.ABCD', 'stop')
+                before = {p.name:p.read_bytes() for p in folder.iterdir()}
+                calls = []
+                observed = lambda: ('1'*32, stopped)
+                self.assertTrue(self.store.repair_cold_retirement(lambda: current,
+                    observed, lambda: calls.append('repair'), observed))
+                self.assertEqual(calls, ['repair'])
+                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+                self.assertEqual(self.store.pending(), [(kind, 'job.ABCD')])
+                self.assertEqual(self.store.authorize_cold_running(lambda: current, observed), '1'*32)
+                with self.assertRaises(DurableError):
+                    self.store.repair_cold_retirement(lambda: current, self.fail, self.fail, self.fail)
+
+    def test_cold_terminal_retirement_admission_refusals(self):
+        for name in ('same-boot','no-stop','start-attempted','journal-drift','foreign-owner',
+                     'config-drift','args-drift','running','partial-final','context-drift'):
+            with self.subTest(name=name):
+                self.store = DurableStore(self.home/name, uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture()
+                if name != 'no-stop': self.store.authorize('automated', 'job.ABCD', 'stop')
+                if name == 'start-attempted': self.store.authorize('automated', 'job.ABCD', 'start')
+                if name == 'same-boot': current['kernel_boot_id'] = first['kernel_boot_id']
+                if name == 'journal-drift': current['common_journal_sha256'] = 'b'*64
+                if name == 'config-drift': stopped['effective_config_hash'] = 'c'*64
+                if name == 'args-drift': stopped['runtime_args_hash'] = 'c'*64
+                if name == 'running': stopped = snap('RUNNING')
+                if name == 'partial-final': self.write(folder/'lifecycle-final.json', stopped)
+                owner = '9'*32 if name == 'foreign-owner' else '1'*32
+                observations = iter((current, {**current, 'common_journal_sha256':'c'*64}))
+                reader = (lambda: next(observations)) if name == 'context-drift' else lambda: current
+                before = {p.name:p.read_bytes() for p in folder.iterdir()}
+                with self.assertRaises(DurableError):
+                    self.store.repair_cold_retirement(reader, lambda: (owner, stopped), self.fail, self.fail)
+                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+
+    def test_cold_terminal_retirement_failure_and_readback_drift(self):
+        for name in ('repair-refusal', 'retired-drift', 'context-drift'):
+            with self.subTest(name=name):
+                self.store = DurableStore(self.home/name, uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture()
+                self.store.authorize('automated', 'job.ABCD', 'stop')
+                before = {p.name:p.read_bytes() for p in folder.iterdir()}
+                def repair():
+                    if name == 'repair-refusal': raise DurableError('archive-refused')
+                    if name == 'context-drift': current['common_journal_sha256'] = 'b'*64
+                observed = lambda: ('1'*32, stopped)
+                # Return a distinct object to model readback change, not mutation of initial input.
+                retired = lambda: ('1'*32, {**stopped, 'runtime_args_hash':'c'*64}) if name == 'retired-drift' else observed()
+                reader = lambda: current.copy()
+                with self.assertRaises(DurableError):
+                    self.store.repair_cold_retirement(reader, observed, repair, retired)
+                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+                self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
+
+    def test_cold_terminal_retirement_no_pending_is_noop(self):
+        self.assertFalse(self.store.repair_cold_retirement(self.fail, self.fail, self.fail, self.fail))
+
     def test_cold_running_single_start_then_complete_both_namespaces(self):
         for kind in ('automated','circular'):
             with self.subTest(kind=kind):

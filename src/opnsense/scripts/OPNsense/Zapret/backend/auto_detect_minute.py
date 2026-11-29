@@ -312,7 +312,7 @@ def original_lock_guard(exc: BaseException) -> str | None:
     return reason if reason in _SAFE_ORIGINAL_LOCK_GUARDS else "unknown"
 
 
-def native_retire_once() -> int:
+def native_retire_once(*, terminal_only: bool = False) -> int:
     """One old-owner post-Stop Config/P1/ACK, never a cron restart gate.
 
     Caller must have removed the single old engine and original monitor.
@@ -350,6 +350,14 @@ def native_retire_once() -> int:
                     raise MinuteRefused("retirement_original_learning_gid_unqualified")
                 queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
                 receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
+                if terminal_only:
+                    # Cold archive-only path may not initialize a missing
+                    # original P2a lock or an epoch.
+                    info = (QUEUE_ROOT / "worker.lock").lstat()
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                            info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or
+                            info.st_nlink != 1):
+                        raise MinuteRefused("retirement_original_existing_lock_required")
                 with queue.exclusive():
                     folder = receipts._generation(
                         stopped_proof.generation, create=False)
@@ -371,6 +379,8 @@ def native_retire_once() -> int:
                             raise MinuteRefused("retirement_original_learning_incomplete")
                         print("auto-detect-retire=idle")
                         return 0
+                    if terminal_only:
+                        raise MinuteRefused("retirement_original_terminal_intent_required")
                 processed = run_native_original_v2_cycle_once(
                     learning=True, stopped_learning=True)
                 if (type(processed) is not bool or
@@ -393,6 +403,8 @@ def native_retire_once() -> int:
                         raise MinuteRefused("retirement_original_learning_incomplete")
                 print("auto-detect-retire=idle")
                 return 0
+        if terminal_only:
+            raise MinuteRefused("retirement_original_terminal_schema3_required")
         proof = attest_stopped_generation()
         if not isinstance(proof, GenerationProof):
             raise MinuteRefused('missing_old_generation_proof')
@@ -534,6 +546,8 @@ if __name__ == '__main__':
         raise SystemExit(native_retire_preflight())
     if args == ['--retire-once']:
         raise SystemExit(native_retire_once())
+    if args == ['--retire-terminal-only']:
+        raise SystemExit(native_retire_once(terminal_only=True))
     if args == ['--retired-ready']:
         raise SystemExit(native_retired_ready())
     if args == ['--retired-ready', '--inherited-queue']:
