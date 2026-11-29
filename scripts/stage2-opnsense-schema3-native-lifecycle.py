@@ -855,6 +855,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         expected_census = [
             "S13_NATIVE_LAB_CENSUS_FOREIGN_SOCKET_IGNORED=PASS",
             "S13_NATIVE_LAB_CENSUS_ALL_DIVERT_PORTS=PASS",
+            "S13_NATIVE_LAB_CENSUS_UNBOUND_ALLOCATIONS=PASS",
             "S13_NATIVE_LAB_CENSUS_PRIVATE_PROCESS=PASS",
             "S13_NATIVE_LAB_CENSUS_PRIVATE_RULE=PASS",
             "S13_NATIVE_LAB_CLEANUP_GATE_REFUSAL=PASS",
