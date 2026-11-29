@@ -50,11 +50,24 @@ strategy_lab_fetch_semantic_evidence()
     if [ "${_strategy_lab_evidence_status}" -eq 64 ]; then rm -f "${_strategy_lab_evidence_tmp}"; return 2; fi
     [ "${_strategy_lab_evidence_status}" -eq 0 ] || { rm -f "${_strategy_lab_evidence_tmp}"; return 1; }
     "${STRATEGY_LAB_JQ}" -e '
+        def hex32: (type=="string" and test("^[a-f0-9]{32}$"));
+        def hex64: (type=="string" and test("^[a-f0-9]{64}$"));
         .schema==1 and .source=="zapret_service" and
         (.state=="RUNNING" or .state=="STOPPED" or .state=="INCOMPLETE") and
         (.child_running|type)=="boolean" and (.supervisor_running|type)=="boolean" and
         (.runtime_args_hash|type)=="string" and (.effective_config_hash|type)=="string" and
-        (.normal_firewall_hash|type)=="string"
+        (.normal_firewall_hash|type)=="string" and
+        (.bound_auto == null or (
+            (.bound_auto|type)=="object" and .bound_auto.schema==1 and
+            (.bound_auto.owner_id|hex32) and
+            (.bound_auto.candidate_sha256|hex64) and
+            (.bound_auto.previous_id == null or (.bound_auto.previous_id|hex32)) and
+            (.bound_auto.canonical_args_sha256|hex64) and
+            (.bound_auto.original_args_sha256|hex64) and
+            (.bound_auto.learning_roles_sha256|hex64) and
+            (.bound_auto.learning_count|type)=="number" and
+            .bound_auto.learning_count >= 1 and .bound_auto.learning_count <= 64
+        ))
     ' "${_strategy_lab_evidence_tmp}" >/dev/null || { rm -f "${_strategy_lab_evidence_tmp}"; return 1; }
     mv -f "${_strategy_lab_evidence_tmp}" "${_strategy_lab_evidence_output}"
     chmod 0644 "${_strategy_lab_evidence_output}"
@@ -212,9 +225,29 @@ strategy_lab_verify_semantic_restoration()
     strategy_lab_fetch_semantic_evidence "${_strategy_lab_final}" || return 1
     strategy_lab_semantic_snapshot_valid "${_strategy_lab_final}" "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" || return 1
     _strategy_lab_strategy_unchanged=false; _strategy_lab_runtime_clean=true
+    # Raw argv hashes stay forensic and byte-exact. ONLY schema3 running
+    # successors attested by original P2c may differ in per-generation
+    # --hostlist-auto inbox filenames. Require the direct old->new WAL
+    # predecessor, same pinned candidate, original generator, source roles
+    # and the entire byte-preserving normalized argument vector.
+    # All unbound/Voice/Legacy/STOPPED paths keep original strict equality.
     if "${STRATEGY_LAB_JQ}" -e --slurpfile initial "${_strategy_lab_initial}" '
-        .effective_config_hash==$initial[0].effective_config_hash and .runtime_args_hash==$initial[0].runtime_args_hash and
-        .normal_firewall_hash==$initial[0].normal_firewall_hash' "${_strategy_lab_final}" >/dev/null; then _strategy_lab_strategy_unchanged=true; fi
+        .effective_config_hash==$initial[0].effective_config_hash and
+        .normal_firewall_hash==$initial[0].normal_firewall_hash and
+        (.runtime_args_hash==$initial[0].runtime_args_hash or
+            (.state=="RUNNING" and $initial[0].state=="RUNNING" and
+             (.bound_auto|type)=="object" and
+             ($initial[0].bound_auto|type)=="object" and
+             .bound_auto.schema==1 and $initial[0].bound_auto.schema==1 and
+             .bound_auto.owner_id != $initial[0].bound_auto.owner_id and
+             .bound_auto.previous_id == $initial[0].bound_auto.owner_id and
+             .bound_auto.candidate_sha256 == $initial[0].bound_auto.candidate_sha256 and
+             .bound_auto.canonical_args_sha256 == $initial[0].bound_auto.canonical_args_sha256 and
+             .bound_auto.original_args_sha256 == $initial[0].bound_auto.original_args_sha256 and
+             .bound_auto.learning_roles_sha256 == $initial[0].bound_auto.learning_roles_sha256 and
+             .bound_auto.learning_count == $initial[0].bound_auto.learning_count and
+             .bound_auto.learning_count > 0))
+    ' "${_strategy_lab_final}" >/dev/null; then _strategy_lab_strategy_unchanged=true; fi
     [ "${_strategy_lab_strategy_unchanged}" = true ] || { strategy_lab_write_restoration_result false zapret_service "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" false true || true; return 1; }
     strategy_lab_write_restoration_result true zapret_service "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" true "${_strategy_lab_runtime_clean}"
 }

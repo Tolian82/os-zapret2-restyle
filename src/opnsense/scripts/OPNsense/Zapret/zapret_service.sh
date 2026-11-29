@@ -361,6 +361,15 @@ strategy_lab_semantic_evidence()
     _strategy_lab_semantic_config_hash=$(strategy_lab_semantic_hash_file \
         "${CONFIG}") || return 1
     _strategy_lab_semantic_firewall_hash=$(strategy_lab_semantic_firewall_hash) || return 1
+    # Preserve the original forensic raw argv hash. The optional schema3
+    # witness is a *separate*, fully read-only original-FD9/P2c proof,
+    # not a global relaxation of the Stage90 semantic comparison.
+    _strategy_lab_semantic_bound_auto=null
+    if [ "${_strategy_lab_semantic_state}" = RUNNING ]; then
+        _strategy_lab_semantic_bound_auto=$("${PYTHON_RUNTIME}" \
+            "${BACKEND_DIR}/strategy_lab_semantic_witness.py" 2>/dev/null) || return 1
+        [ -n "${_strategy_lab_semantic_bound_auto}" ] || return 1
+    fi
 
     printf '{"schema":1,"source":"zapret_service","state":"%s",' \
         "${_strategy_lab_semantic_state}"
@@ -368,8 +377,8 @@ strategy_lab_semantic_evidence()
         "${_strategy_lab_semantic_child}" "${_strategy_lab_semantic_supervisor}"
     printf '"runtime_args_hash":"%s","effective_config_hash":"%s",' \
         "${_strategy_lab_semantic_args_hash}" "${_strategy_lab_semantic_config_hash}"
-    printf '"normal_firewall_hash":"%s"}\n' \
-        "${_strategy_lab_semantic_firewall_hash}"
+    printf '"normal_firewall_hash":"%s","bound_auto":%s}\n' \
+        "${_strategy_lab_semantic_firewall_hash}" "${_strategy_lab_semantic_bound_auto}"
 }
 
 strategy_lab_internal_dispatch()
