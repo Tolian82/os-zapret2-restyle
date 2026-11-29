@@ -1141,12 +1141,14 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             with writer.exclusive_targets(), patch.object(
                                     writer, "_locked_commit", side_effect=AssertionError(
                                         "read-only rebind observer attempted a CAS")):
+                                arguments = dict(config_fd=config_fd,
+                                                 config_path=config, owned_root=owned_dir,
+                                                 manual_hostlists=manual, global_exclude="",
+                                                 attest=lambda: proof, inspect=drained,
+                                                 psl=self._tz6v4_psl_for_fixtures())
+                                arguments.update(kwargs)
                                 return model.preview_original_inflight_learning_rebind_locked(
-                                    writer, proof, self.work, config_fd=config_fd,
-                                    config_path=config, owned_root=owned_dir,
-                                    manual_hostlists=manual, global_exclude="",
-                                    attest=lambda: proof, inspect=drained,
-                                    psl=self._tz6v4_psl_for_fixtures(), **kwargs)
+                                    writer, proof, self.work, **arguments)
                         finally:
                             self.assertEqual(inventory(), before)
 
