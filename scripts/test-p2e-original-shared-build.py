@@ -729,6 +729,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.exercise_independent_cycles = True
         self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch()
 
+    def test_tz6v4_acked_projection(self):
+        self.native_cycle_case = "acked-projection"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_native_cycle_partial_found_managed(self):
         self.native_cycle_case = "partial"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -798,8 +802,13 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        managed.mkdir(mode=0o700, parents=True)
-        manual = {"youtube": "youtube.com\n", "user": ""}
+        if getattr(self, "native_cycle_case", "") == "acked-projection":
+            shutil.copytree(self.release, active)
+            manual = {name: (managed / ("hostlist-" + name + ".txt")).read_text()
+                      for name in ("youtube", "user")}
+        else:
+            managed.mkdir(mode=0o700, parents=True)
+            manual = {"youtube": "youtube.com\n", "user": ""}
         for name in manual:
             path = managed / ("hostlist-" + name + ".txt")
             path.write_text(manual[name])
@@ -934,6 +943,86 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                 self.assertEqual(youtube.read_bytes(), b"")
                 self.assertEqual(queue.segments(), [])
                 self.assertFalse(run())
+                if case == "acked-projection":
+                    from auto_detect_cursor_chain import CursorChainRefused, NEXT, OLD
+                    from auto_detect_destination_commit import DestinationRefused
+                    from shared_apply_seal import _release_hash, verify_seal
+
+                    def observe():
+                        return model.preview_original_acked_learning_tree_locked(
+                            writer, proof, self.work, config_fd=config_fd,
+                            config_path=config, attest=lambda: proof)
+
+                    def project():
+                        with writer.exclusive_targets():
+                            return observe()
+
+                    with self.assertRaises(V2OriginalConfigRefused):
+                        observe()  # No original GUI/target lock.
+                    self.assertEqual(project(), _release_hash(active, os.geteuid()))
+                    user.write_bytes(b"mail.example.net\n")
+                    with debug.open("ab") as out:
+                        out.write(native_debug(proof.learning[1][0],
+                                               "mail.example.net", str(user)))
+                    self.assertTrue(run())
+                    self.assertTrue((root / "00000001" / "ack.json").is_file())
+                    self.assertIn(b"example.net\n", (managed / "hostlist-user.txt").read_bytes())
+                    self.assertFalse(run())
+                    digest = project()
+                    self.assertEqual(digest, _release_hash(active, os.geteuid()))
+                    self.assertNotEqual(digest, verify_seal(self.work)["sha256"]["release"])
+
+                    def inventory():
+                        return {str(p): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                                for base in (root, active, self.work)
+                                for p in base.rglob("*") if p.is_file()}
+
+                    def refuses():
+                        before = inventory()
+                        with self.assertRaises((CursorChainRefused, DestinationRefused,
+                                                SharedBundleError, V2OriginalConfigRefused)):
+                            project()
+                        self.assertEqual(inventory(), before)
+
+                    slot = root / "00000000"
+                    for name in ("ack.json", "destination/checkpoint.json",
+                                 "destination/plan.json"):
+                        path = slot / name
+                        original = path.read_bytes()
+                        try:
+                            row = json.loads(original)
+                            row["ack_authorized"] = True
+                            path.write_bytes((json.dumps(row, sort_keys=True,
+                                separators=(",", ":")) + "\n").encode())
+                            refuses()
+                        finally:
+                            path.write_bytes(original)
+                    pending_ack = root / "00000001" / "ack.json"
+                    held_ack = self.root / "held-ack.json"
+                    pending_ack.rename(held_ack)
+                    try:
+                        refuses()
+                    finally:
+                        held_ack.rename(pending_ack)
+                    for name in (NEXT, OLD):
+                        staged = root.parent / name
+                        staged.mkdir(mode=0o700)
+                        try:
+                            refuses()
+                            self.assertTrue(staged.is_dir())
+                        finally:
+                            staged.rmdir()
+                    immutable = active / "dvtws.args"
+                    original = immutable.read_bytes()
+                    try:
+                        immutable.write_bytes(original + b"\n")
+                        refuses()
+                    finally:
+                        immutable.write_bytes(original)
+                    before = inventory()
+                    self.assertEqual(project(), digest)
+                    self.assertEqual(inventory(), before)
+                    return
                 if case == "foreign-positive":
                     # The first non-native "adding to" must not be treated
                     # as a diagnostic-only source ACK; preserve every byte.

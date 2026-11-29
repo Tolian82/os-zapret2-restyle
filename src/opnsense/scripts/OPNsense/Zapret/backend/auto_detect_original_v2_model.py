@@ -4565,6 +4565,45 @@ def _complete_original_learning_cycle_locked(
     return ack
 
 
+def preview_original_acked_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, attest):
+    """Read-only full cycle-zero P1 proof under existing FD9/P2a/Config/GUI.
+
+    No Start, ACK, P1 completion, rollover recovery, or new lock is authorized.
+    A partial cursor/plan belongs to a separate recovery path.
+    """
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _project_acked_learning_tree
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets)
+        if (tip["cycle"] != 0 or tip["slot"] is not None or
+                tip["intent"] is not None or tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments() or
+                queue.locked_fd != fd):
+            raise V2OriginalConfigRefused("learning_projection_incomplete_history")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+        return tip
+
+    first = snapshot()
+    digest = _project_acked_learning_tree(
+        workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_projection_history_changed")
+    return digest
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,

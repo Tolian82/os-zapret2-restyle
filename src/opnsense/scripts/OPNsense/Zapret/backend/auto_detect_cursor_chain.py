@@ -1187,8 +1187,13 @@ class CursorChain:
         return folder, seed, encoded
 
     def learning_tip(self, proof, workspace, *, allow_unfinished_debug_cut=False,
-                     reclaim_unsealed=True):
+                     reclaim_unsealed=True, _projection_targets=None):
+        projection = _projection_targets is not None
+        if projection and (reclaim_unsealed or allow_unfinished_debug_cut):
+            raise CursorChainRefused("learning_projection_readonly_required")
         folder, seed, epoch_raw = self.learning_epoch(proof, workspace)
+        if projection and any(_entry(folder / name) for name in (NEXT, OLD)):
+            raise CursorChainRefused("learning_projection_rollover_incomplete")
         root = folder / CHAIN
         state = {}
         for n, label, path in proof.learning:
@@ -1203,11 +1208,15 @@ class CursorChain:
         result = dict(root=root, sequence=0, cycle=0, state=state, debug=debug,
                       previous_ack_sha256=_digest(epoch_raw), slot=None,
                       intent=None, epoch_sha256=_digest(epoch_raw))
+        if projection:
+            result["acked_plans"] = ()
         if not root.exists() and not root.is_symlink():
             return result
         _directory(root, self.receipts.uid)
         entries = set(os.listdir(root))
         if ANCHOR in entries:
+            if projection:
+                raise CursorChainRefused("learning_projection_history_rolled_over")
             anchor, state = _learning_checked_anchor(root, proof, epoch_raw, self.receipts.uid)
             result.update(cycle=anchor["cycle"], state=state, debug=anchor["debug"],
                           previous_ack_sha256=anchor["previous_ack_sha256"])
@@ -1253,12 +1262,19 @@ class CursorChain:
                 raise CursorChainRefused("learning_cycle_cursor_predecessor_changed")
             ack_file = slot / "ack.json"
             if not ack_file.exists() and not ack_file.is_symlink():
+                if projection:
+                    raise CursorChainRefused("learning_projection_open_intent")
                 if name != max(entries):
                     raise CursorChainRefused("learning_cycle_successor_before_ack")
                 result.update(sequence=sequence, slot=slot, intent=intent)
                 return result
             ack, ack_raw = _load(ack_file, self.receipts.uid)
-            cp, cp_raw = learning_cycle_checkpoint(slot, intent, self.receipts.uid)
+            if projection:
+                cp, cp_raw, plan = learning_cycle_checkpoint(
+                    slot, intent, self.receipts.uid, targets=_projection_targets,
+                    _include_plan=True)
+            else:
+                cp, cp_raw = learning_cycle_checkpoint(slot, intent, self.receipts.uid)
             progress = _learning_native_records(slot / "progress", intent,
                                                  self.receipts.uid, progress=True)
             expected = dict(schema=3, kind="original-learning-cursor-acked",
@@ -1270,6 +1286,8 @@ class CursorChain:
                             debug=intent["debug"]["end"], ack_authorized=False)
             if ack != expected or ack_raw != _canonical(ack):
                 raise CursorChainRefused("learning_cycle_ack_not_original_checkpoint")
+            if projection:
+                result["acked_plans"] += (plan,)
             result.update(sequence=sequence + 1, state=progress,
                           debug=ack["debug"], previous_ack_sha256=_digest(ack_raw),
                           slot=None, intent=None)
@@ -2496,7 +2514,7 @@ def learning_cycle_source_fields(folder, intent, uid):
                 source_intent_sha256=_digest(_canonical(intent)))
 
 
-def learning_cycle_checkpoint(slot, intent, uid, *, targets=None):
+def learning_cycle_checkpoint(slot, intent, uid, *, targets=None, _include_plan=False):
     plan, raw = qualified_destination_plan(slot, intent, uid, targets=targets)
     source = learning_cycle_source_fields(slot, intent, uid)
     cp, cp_raw = _load(slot / "destination" / "checkpoint.json", uid)
@@ -2507,4 +2525,6 @@ def learning_cycle_checkpoint(slot, intent, uid, *, targets=None):
                     committed_cursor_sha256=source["debug_end_sha256"], ack_authorized=False)
     if cp != expected or cp_raw != _canonical(cp):
         raise CursorChainRefused("learning_cycle_checkpoint_not_original")
+    if _include_plan:
+        return cp, cp_raw, plan
     return cp, cp_raw
