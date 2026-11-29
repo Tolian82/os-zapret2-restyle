@@ -834,10 +834,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        if getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
-                                                       "checkpoint-projection", "finished-progress-projection",
-                                                       "partial-progress-projection") or
-                getattr(self, "native_cycle_case", "").startswith("rebind-stage-"):
+        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
+                                                        "checkpoint-projection", "finished-progress-projection",
+                                                        "partial-progress-projection") or
+                getattr(self, "native_cycle_case", "").startswith("rebind-stage-")):
             shutil.copytree(self.release, active)
             manual = {name: (managed / ("hostlist-" + name + ".txt")).read_text()
                       for name in ("youtube", "user")}
