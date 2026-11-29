@@ -887,6 +887,15 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             prior_lab_id, prior_lab_pid)
         stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
         learning, debug_inode = schema3_receipts(ident, first_pid)
+        # Separate deliberate Stage90 refusal with a real stranded socket.
+        # Existing disposable-only atomic overlay installer is reused for
+        # a rendezvous, never for the original cleanup/Start/Stop gates.
+        prior_lab_id, prior_lab_pid = ident, first_pid
+        prior_lab_learning, prior_lab_debug = learning, debug_inode
+        ident, first_pid = bound_lab.verify_negative_running_lab(
+            prior_lab_id, prior_lab_pid, _install_disposable_retirement_overlay)
+        stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
+        learning, debug_inode = schema3_receipts(ident, first_pid)
 
     if start_preflight or start_physical:
         # Exercise operator Start independently of the linked Apply/Boot RED
