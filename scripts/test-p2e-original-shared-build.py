@@ -729,6 +729,22 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.exercise_independent_cycles = True
         self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch()
 
+    def test_tz6v4_inflight_action_projection(self):
+        self.native_cycle_case = "rebind-stage-action"
+        self.test_tz6v4_independent_native_minute_cycles()
+
+    def test_tz6v4_inflight_hardlink_projection(self):
+        self.native_cycle_case = "rebind-stage-link"
+        self.test_tz6v4_independent_native_minute_cycles()
+
+    def test_tz6v4_inflight_detached_projection(self):
+        self.native_cycle_case = "rebind-stage-swap"
+        self.test_tz6v4_independent_native_minute_cycles()
+
+    def test_tz6v4_inflight_delete_intent_projection(self):
+        self.native_cycle_case = "rebind-stage-delete"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_partial_progress_projection(self):
         self.native_cycle_case = "partial-progress-projection"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -820,7 +836,8 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         managed = active / "managed"
         if getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
                                                        "checkpoint-projection", "finished-progress-projection",
-                                                       "partial-progress-projection"):
+                                                       "partial-progress-projection") or
+                getattr(self, "native_cycle_case", "").startswith("rebind-stage-"):
             shutil.copytree(self.release, active)
             manual = {name: (managed / ("hostlist-" + name + ".txt")).read_text()
                       for name in ("youtube", "user")}
@@ -1044,6 +1061,137 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             writer, proof, self.work, config_fd=config_fd,
                             config_path=config, attest=lambda: proof)
                     self.assertEqual(final, after["tree_sha256"])
+                    self.assertFalse(run(stopped=True))
+                    return
+                if case.startswith("rebind-stage-"):
+                    import auto_detect_epoch_receipts as receipts_module
+                    from auto_detect_destination_commit import DestinationRefused
+                    from auto_detect_cursor_chain import CursorChainRefused
+                    from shared_apply_seal import _release_hash
+                    first_n = proof.learning[0][0]
+                    youtube.write_bytes(b"fresh.example.net\n")
+                    with debug.open("ab") as out:
+                        out.write(native_debug(first_n, "fresh.example.net",
+                                               str(youtube)))
+                    slot = root / "00000001"
+                    stage = case.removeprefix("rebind-stage-")
+                    action_file = slot / f"rebind-{first_n:03d}.json"
+                    original_once = receipts_module._write_once
+                    original_replace = os.replace
+                    original_rotate = queue._rotate_original_source
+
+                    def stop_after_action(folder, name, *args):
+                        result = original_once(folder, name, *args)
+                        if folder == slot and name == action_file.name:
+                            raise OSError("injected_after_original_rebind_receipt")
+                        return result
+
+                    def stop_before_replace(src, dest):
+                        if Path(dest) == youtube and Path(src).name.startswith(".new-inbox-"):
+                            raise OSError("injected_after_hardlink_before_replace")
+                        return original_replace(src, dest)
+
+                    def stop_after_replace(*args, **kwargs):
+                        result = original_rotate(*args, **kwargs)
+                        raise OSError("injected_after_original_native_replace")
+
+                    def stop_after_delete(folder, name, *args):
+                        result = original_once(folder, name, *args)
+                        if folder == slot and name == f"delete-{first_n:03d}.json":
+                            raise OSError("injected_after_original_delete_intent")
+                        return result
+
+                    if stage == "action":
+                        interception = patch.object(receipts_module, "_write_once",
+                                                    stop_after_action)
+                    elif stage == "link":
+                        interception = patch("auto_detect_queue.os.replace",
+                                             stop_before_replace)
+                    elif stage == "swap":
+                        interception = patch.object(queue, "_rotate_original_source",
+                                                    stop_after_replace)
+                    elif stage == "delete":
+                        interception = patch.object(receipts_module, "_write_once",
+                                                    stop_after_delete)
+                    else:
+                        self.fail("unknown original rebind injection")
+                    with interception:
+                        with self.assertRaises(OSError):
+                            run(stopped=True)
+                    self.assertTrue(action_file.is_file())
+                    self.assertFalse((slot / "ack.json").exists())
+                    self.assertFalse(list((slot / "progress").iterdir()))
+                    action = json.loads(action_file.read_bytes())
+                    pending = queue.pending / action["pending_name"]
+                    expected = {
+                        "action": "action-prepared",
+                        "link": "linked-unreplaced",
+                        "swap": "replaced-retained",
+                        "delete": "delete-intent",
+                    }[stage]
+
+                    def inventory():
+                        return {str(p): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                                for folder in (root, active, self.work, owned_dir, queue.root)
+                                for p in folder.rglob("*") if p.is_file()}
+
+                    def observe(**kwargs):
+                        before = inventory()
+                        try:
+                            with writer.exclusive_targets(), patch.object(
+                                    writer, "_locked_commit", side_effect=AssertionError(
+                                        "read-only rebind observer attempted a CAS")):
+                                return model.preview_original_inflight_learning_rebind_locked(
+                                    writer, proof, self.work, config_fd=config_fd,
+                                    config_path=config, owned_root=owned_dir,
+                                    manual_hostlists=manual, global_exclude="",
+                                    attest=lambda: proof, inspect=drained,
+                                    psl=self._tz6v4_psl_for_fixtures(), **kwargs)
+                        finally:
+                            self.assertEqual(inventory(), before)
+
+                    with self.assertRaises(V2OriginalConfigRefused):
+                        model.preview_original_inflight_learning_rebind_locked(
+                            writer, proof, self.work, config_fd=config_fd,
+                            config_path=config, owned_root=owned_dir,
+                            manual_hostlists=manual, global_exclude="",
+                            attest=lambda: proof, inspect=drained,
+                            psl=self._tz6v4_psl_for_fixtures())
+                    evidence = observe()
+                    self.assertEqual(evidence["phase"], expected)
+                    self.assertEqual(evidence["tree_sha256"], _release_hash(active, os.geteuid()))
+                    self.assertEqual(evidence["native_number"], first_n)
+                    self.assertEqual(evidence["old_inode_retained"], stage != "action")
+                    for key in ("commit_authorized", "ack_authorized",
+                                "cleanup_authorized", "start_authorized"):
+                        self.assertFalse(evidence[key])
+                    with self.assertRaises(V2OriginalConfigRefused):
+                        observe(manual_hostlists=dict(manual, youtube="foreign.example\n"))
+                    original_action = action_file.read_bytes()
+                    try:
+                        action_file.write_bytes(b"{}\n")
+                        with self.assertRaises((V2OriginalConfigRefused,
+                                                DestinationRefused, CursorChainRefused)):
+                            observe()
+                    finally:
+                        action_file.write_bytes(original_action)
+                    extra = queue.pending / "foreign.txt"
+                    extra.write_bytes(b"foreign.example.net\n")
+                    extra.chmod(0o660)
+                    os.chown(extra, os.geteuid(), queue.writer_gid)
+                    try:
+                        with self.assertRaises(V2OriginalConfigRefused):
+                            observe()
+                    finally:
+                        extra.unlink()
+                    self.assertEqual(observe(), evidence)
+                    self.assertTrue(run(stopped=True))
+                    self.assertTrue((slot / "ack.json").is_file())
+                    with writer.exclusive_targets():
+                        done = model.preview_original_acked_learning_tree_locked(
+                            writer, proof, self.work, config_fd=config_fd,
+                            config_path=config, attest=lambda: proof)
+                    self.assertEqual(done, evidence["tree_sha256"])
                     self.assertFalse(run(stopped=True))
                     return
                 if case == "partial-progress-projection":

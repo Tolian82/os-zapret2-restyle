@@ -5072,6 +5072,255 @@ def preview_original_partial_learning_cleanup_locked(
         attest=attest, inspect=inspect, _partial=True)
 
 
+def preview_original_inflight_learning_rebind_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None):
+    """Read-only first-N rebind proof with the exact old inode still present.
+
+    A prepared action, pre-replace hardlink, detached old inode, or bound
+    delete intent is evidence only. Neither checkpoint nor this observation
+    grants P1 reexecution, cleanup, physical ACK or Start. A deleted old
+    inode without progress, other N operations and rollover remain OPEN.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import (
+        _learning_native_records, _learning_prefix, _load,
+        learning_cycle_checkpoint,
+    )
+    from auto_detect_destination_commit import _file_identity, HOST
+    from auto_detect_epoch_receipts import _canonical
+    from shared_apply_seal import _project_partial_learning_tree
+
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS) or
+            not isinstance(manual_hostlists, dict) or
+            set(manual_hostlists) != set(KNOWN_HOSTLISTS) or
+            type(global_exclude) is not str):
+        raise V2OriginalConfigRefused("learning_inflight_original_targets_required")
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from auto_detect_owner import attest_learning_stopped_generation
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_inflight_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True)
+        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"]):
+            raise V2OriginalConfigRefused("learning_inflight_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        uid = writer.receipts.uid
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_inflight_source_owner_changed")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, uid, targets=writer.targets, _include_plan=True)
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_inflight_live_plan_required")
+        source = _learning_native_records(slot / "native", intent, uid)
+        if not source:
+            raise V2OriginalConfigRefused("learning_inflight_no_native_source")
+        first_n = next(iter(source))
+        action_file = slot / f"rebind-{first_n:03d}.json"
+        action, action_raw = _load(action_file, uid)
+        if (action_raw != _canonical(action) or type(action) is not dict):
+            raise V2OriginalConfigRefused("learning_inflight_action_not_canonical")
+        stream = source[first_n]["streams"]
+        if len(stream) != 1 or "retained_prefix" in source[first_n]:
+            raise V2OriginalConfigRefused("learning_inflight_old_stream_unqualified")
+        end = stream[0]["end"]
+        required = {"schema", "native_number", "path",
+                    "source_intent_sha256", "checkpoint_sha256",
+                    "device", "inode", "size", "sha256", "remove",
+                    "replacement_size", "replacement_sha256", "pending_name"}
+        removal = action.get("remove")
+        intent_hash = hashlib.sha256(_canonical(intent)).hexdigest()
+        cp_hash = hashlib.sha256(cp_raw).hexdigest()
+        if (set(action) != required or action.get("schema") != 3 or
+                action.get("native_number") != first_n or
+                action.get("path") != source[first_n]["path"] or
+                action.get("source_intent_sha256") != intent_hash or
+                action.get("checkpoint_sha256") != cp_hash or
+                (action.get("device"), action.get("inode")) !=
+                (end["device"], end["inode"]) or
+                action.get("size") != stream[0]["snapshot_size"] or
+                action.get("sha256") != stream[0]["snapshot_sha256"] or
+                type(action.get("size")) is not int or
+                action["size"] < end["offset"] or
+                type(action.get("replacement_size")) is not int or
+                not 0 <= action["replacement_size"] < action["size"] or
+                type(action.get("replacement_sha256")) is not str or
+                not re.fullmatch(r"[0-9a-f]{64}", action["replacement_sha256"]) or
+                type(removal) is not list or not 1 <= len(removal) <= 32 or
+                removal != sorted(set(removal)) or
+                any(type(host) is not str or not HOST.fullmatch(host)
+                    for host in removal)):
+            raise V2OriginalConfigRefused("learning_inflight_action_not_original")
+        expected_id = hashlib.sha256(_canonical(dict(
+            source=intent_hash, native=first_n,
+            size=action["size"], sha256=action["sha256"]))).hexdigest()[:32]
+        if action["pending_name"] != (
+                f"native-{proof.generation}-{first_n}-{expected_id}.txt"):
+            raise V2OriginalConfigRefused("learning_inflight_pending_not_bound")
+        pending_path = queue.pending / action["pending_name"]
+        pending_exists = pending_path.exists() or pending_path.is_symlink()
+        selected = queue.segments()
+        if set(selected) != ({pending_path} if pending_exists else set()):
+            raise V2OriginalConfigRefused("learning_inflight_foreign_pending")
+        path = Path(source[first_n]["path"])
+        live_st, live_data, live_pin = _native_rebind_stable_snapshot(
+            path, uid, queue.writer_gid, allowed_links=(1, 2))
+        old_st, old_data, old_pin = live_st, live_data, live_pin
+        if pending_exists:
+            old_st, old_data, old_pin = _native_rebind_stable_snapshot(
+                pending_path, uid, queue.writer_gid, allowed_links=(1, 2))
+        if ((old_st.st_dev, old_st.st_ino) !=
+                (action["device"], action["inode"]) or
+                len(old_data) != action["size"] or
+                hashlib.sha256(old_data).hexdigest() != action["sha256"]):
+            raise V2OriginalConfigRefused("learning_inflight_old_preimage_changed")
+        _learning_prefix(end, old_st, old_data)
+        eligible = _learning_safe_native_hosts(
+            writer, proof, source[first_n], old_data, owned_root=owned_root,
+            manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+            psl=psl)
+        if removal != sorted(eligible)[:32]:
+            raise V2OriginalConfigRefused("learning_inflight_p1_cleanup_changed")
+        replacement = b"".join(line for line in old_data.splitlines(keepends=True)
+                               if line[:-1].decode("ascii") not in set(removal))
+        if (len(replacement) != action["replacement_size"] or
+                hashlib.sha256(replacement).hexdigest() !=
+                action["replacement_sha256"]):
+            raise V2OriginalConfigRefused("learning_inflight_replacement_changed")
+        deletion_file = slot / f"delete-{first_n:03d}.json"
+        has_deletion = deletion_file.exists() or deletion_file.is_symlink()
+        if (live_st.st_dev, live_st.st_ino) == (
+                action["device"], action["inode"]):
+            if (has_deletion or live_data != old_data or
+                    (pending_exists and
+                     (live_st.st_nlink != 2 or old_st.st_nlink != 2)) or
+                    (not pending_exists and live_st.st_nlink != 1)):
+                raise V2OriginalConfigRefused("learning_inflight_pre_replace_changed")
+            phase = "linked-unreplaced" if pending_exists else "action-prepared"
+        else:
+            if (not pending_exists or live_st.st_nlink != 1 or
+                    old_st.st_nlink != 1 or
+                    len(live_data) != action["replacement_size"] or
+                    hashlib.sha256(live_data).hexdigest() !=
+                    action["replacement_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_detached_old_absent")
+            phase = "delete-intent" if has_deletion else "replaced-retained"
+        expected_entries = {"intent.json", "native", "destination",
+                            "progress", action_file.name}
+        if has_deletion:
+            old = dict(path=str(pending_path), device=action["device"],
+                       inode=action["inode"], offset=action["size"],
+                       prefix_sha256=action["sha256"])
+            expected = dict(schema=3, source_intent_sha256=intent_hash,
+                            checkpoint_sha256=cp_hash, cursor=old)
+            deletion, raw = _load(deletion_file, uid)
+            if deletion != expected or raw != _canonical(expected):
+                raise V2OriginalConfigRefused("learning_inflight_delete_not_original")
+            expected_entries.add(deletion_file.name)
+        from auto_detect_epoch_receipts import _directory
+        _directory(slot / "progress", uid)
+        if os.listdir(slot / "progress") or set(os.listdir(slot)) != expected_entries:
+            raise V2OriginalConfigRefused("learning_inflight_progress_or_foreign_receipt")
+        native_pins = [(str(path), live_pin, hashlib.sha256(live_data).hexdigest())]
+        if pending_exists:
+            native_pins.append((str(pending_path), old_pin,
+                                hashlib.sha256(old_data).hexdigest()))
+        for n, row in source.items():
+            if n == first_n:
+                continue
+            if (len(row["streams"]) != 1 or
+                    "retained_prefix" in row):
+                raise V2OriginalConfigRefused("learning_inflight_other_old_stream")
+            st, data, pin = _native_rebind_stable_snapshot(
+                Path(row["path"]), uid, queue.writer_gid, allowed_links=(1,))
+            cut = row["streams"][0]["end"]
+            _learning_prefix(cut, st, data)
+            if (len(data) != row["streams"][0]["snapshot_size"] or
+                    hashlib.sha256(data).hexdigest() !=
+                    row["streams"][0]["snapshot_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_other_N_changed")
+            native_pins.append((row["path"], pin, hashlib.sha256(data).hexdigest()))
+            if inspect(Path(row["path"]), st.st_dev, st.st_ino,
+                       owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_inflight_other_N_busy")
+        dc = intent["debug"]["end"]
+        debug_path = Path(dc["path"])
+        st, data, pin = _native_rebind_stable_snapshot(
+            debug_path, uid, queue.writer_gid, allowed_links=(1,))
+        _learning_prefix(dc, st, data)
+        native_pins.append((str(debug_path), pin, hashlib.sha256(data).hexdigest()))
+        for checked, stat_result in ((path, live_st),
+                                     (pending_path, old_st) if pending_exists
+                                     else (path, live_st),
+                                     (debug_path, st)):
+            if inspect(checked, stat_result.st_dev, stat_result.st_ino,
+                       owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_inflight_native_busy")
+        for name, item in plan["writes"].items():
+            content, _ = _target(writer.targets[name], uid)
+            if hashlib.sha256(content).hexdigest() != item["after"]:
+                raise V2OriginalConfigRefused("learning_inflight_found_postimage_changed")
+        projected = _project_partial_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+            owner=uid, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_inflight_managed_not_complete")
+        from auto_detect_destination_commit import _file_identity
+        target_pins = []
+        for target in list(writer.targets.values()) + [
+                COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+                for name in KNOWN_HOSTLISTS]:
+            content, target_st = _target(target, uid)
+            target_pins.append((str(target), _file_identity(target_st),
+                                hashlib.sha256(content).hexdigest()))
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != fd or set(queue.segments()) != (
+                {pending_path} if pending_exists else set()):
+            raise V2OriginalConfigRefused("learning_inflight_queue_raced")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_inflight_stopped_owner_raced")
+        return (tip, cp, cp_raw, action, phase, projected,
+                tuple(native_pins), tuple(target_pins))
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_inflight_physical_race")
+    tip, cp, cp_raw, action, phase, projected, _, _ = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                native_number=action["native_number"], phase=phase,
+                old_inode_retained=phase != "action-prepared",
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
