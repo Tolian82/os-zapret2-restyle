@@ -5219,6 +5219,20 @@ def preview_original_inflight_learning_rebind_locked(
                     hashlib.sha256(replacement).hexdigest() !=
                     action["replacement_sha256"]):
                 raise V2OriginalConfigRefused("learning_inflight_replacement_changed")
+        else:
+            # The old bytes were physically deleted by the ORIGINAL queue.
+            # Reattest every removed host against the CURRENT original P1
+            # routing, manual and exclusion sources. _learning_safe_native_hosts
+            # independently refuses when manual+owned no longer compose the
+            # actual managed HOSTLISTs; never accept Config drift as a proof.
+            proposed = b"".join((host + "\n").encode("ascii") for host in removal)
+            eligible_now = _learning_safe_native_hosts(
+                writer, proof, source[first_n], proposed,
+                owned_root=owned_root, manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, psl=psl)
+            if set(removal) - eligible_now:
+                raise V2OriginalConfigRefused(
+                    "learning_inflight_post_unlink_policy_changed")
         # An unlinked old inode cannot be reread. Require its original
         # source snapshot, immutable rebind record and canonical delete
         # intent, but DO NOT infer an independent physical ACK permission.
