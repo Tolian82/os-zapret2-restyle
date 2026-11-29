@@ -1114,7 +1114,13 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                                             if json.loads(JOURNAL.read_bytes()) != record:
                                                 continue
                                             observed_restart_wal.append(record)
-                                        os.kill(fresh, signal.SIGTERM)
+                                        # Private early exit still uses TERM. The
+                                        # public disposable Restart failure
+                                        # uses KILL only after its new linked
+                                        # WAL, exact argv and stable PID proof,
+                                        # minimizing writes during pristine rollback.
+                                        os.kill(fresh, signal.SIGKILL if prior is not None
+                                                else signal.SIGTERM)
                                         terminated_test_pid.append(fresh)
                                         return
                     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -1876,7 +1882,8 @@ raise RuntimeError("force fault boundary not reached")
                 watcher.join(timeout=8)
             failed_wal = json.loads(JOURNAL.read_bytes())
             failure_lines = failed_restart.stdout.splitlines()
-            require(not watcher.is_alive() and not watcher_errors and
+            rollback_good = (
+                    not watcher.is_alive() and not watcher_errors and
                     len(terminated_test_pid) == len(observed_restart_wal) == 1 and
                     terminated_test_pid[0] != restart_pid and
                     failed_restart.returncode == 70 and
@@ -1885,12 +1892,47 @@ raise RuntimeError("force fault boundary not reached")
                                              "zapret-api-lifecycle-before-v1:restart:",
                                              "zapret-api-lifecycle-v1:restart:running"))
                             for line in failure_lines) and
-                    failed_wal == {**observed_restart_wal[0], "phase": "restored"},
-                    "S12_NATIVE_PUBLIC_RESTART_FAILED_START_NOT_RESTORED:rc=" +
-                    str(failed_restart.returncode) + ":phase=" +
-                    str(failed_wal.get("phase")) + ":watcher=" + repr(watcher_errors) +
-                    ":observed=" + str(len(observed_restart_wal)) +
-                    ":" + failed_restart.stderr[-700:])
+                    failed_wal == {**observed_restart_wal[0], "phase": "restored"})
+            if not rollback_good:
+                # No automatic recovery/retry for an uncertain WAL. This
+                # diagnostic reports only fixed codes and metadata counts.
+                failed_id = failed_wal.get("detail", {}).get("id")
+                epoch = EPOCHS / failed_id if (
+                    isinstance(failed_id, str) and
+                    re.fullmatch(r"[a-f0-9]{32}", failed_id)) else None
+                producer_files = [p for p in PRODUCERS.iterdir()
+                                  if p.name.startswith("learning-" + failed_id + "-")] if epoch else []
+                require(all(not p.is_symlink() for p in producer_files),
+                        "S12_NATIVE_FAILED_START_PRODUCER_SYMLINK")
+                debug = PRODUCERS / "debug.log"
+                status_after = command(str(SERVICE), "status", timeout=60)
+                markers = re.findall(
+                    r"(?m)^(?:S11_FD3_FD4_TRACE=[0-9]{2}|"
+                    r"S11_EPOCH_DIAGNOSTIC=[0-2]:[A-Za-z0-9_]{1,40}:[A-Za-z0-9_]{1,80}|"
+                    r"S11_ENGINE_DIAGNOSTIC=[0-2]:[A-Za-z0-9_]{1,80}|"
+                    r"ERROR: original saved Start failed or outcome uncertain)$",
+                    failed_restart.stderr)
+                evidence = {
+                    "rc": failed_restart.returncode,
+                    "wal_phase": failed_wal.get("phase"),
+                    "watcher": [x if x in ("new-native-pid-not-observed",
+                                        "OSError", "ValueError", "TimeoutExpired")
+                                else "UNKNOWN" for x in watcher_errors],
+                    "observed": len(observed_restart_wal),
+                    "terminated": len(terminated_test_pid),
+                    "epoch_present": epoch is not None and epoch.exists(),
+                    "epoch_items": len(tuple(epoch.iterdir())) if epoch and epoch.is_dir() else -1,
+                    "producer_count": len(producer_files),
+                    "producer_nonempty": sum(p.is_file() and p.stat().st_size > 0
+                                              for p in producer_files),
+                    "debug_nonempty": debug.is_file() and debug.stat().st_size > 0,
+                    "status_rc": status_after.returncode,
+                    "owned_rules": len(g04_runtime.owned_rules()),
+                    "markers": markers[-12:],
+                }
+                raise RuntimeError("S12_NATIVE_PUBLIC_RESTART_FAILED_START_NOT_RESTORED:" +
+                                   json.dumps(evidence, sort_keys=True))
+            print("S12_NATIVE_PUBLIC_RESTART_TEST_ONLY_FRESH_SIGKILL=PASS", flush=True)
             aborted = failed_wal["detail"]["id"]
             require(aborted not in (restart_id, public_id, candidate_id) and
                     failed_wal["previous"] == restart_wal["detail"] and
@@ -1944,6 +1986,7 @@ raise RuntimeError("force fault boundary not reached")
                     "force_start_stopped_pid": stopped_start_pid,
                     "force_start_completed_history_retention": True,
                     "public_restart_rollback_history_retention": True,
+                    "public_restart_test_only_fresh_sigkill": True,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
                     "public_restart_failed_pid": terminated_test_pid[0]}
