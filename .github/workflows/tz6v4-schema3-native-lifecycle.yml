@@ -28,6 +28,8 @@ on:
       - scripts/test-tz6v5-s13-bound-lab-start.py
       - scripts/test-tz6v5-s13-bound-lab-gate.py
       - scripts/test-tz6v5-s13-bound-lab-native.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_cleanup_evidence.py
+      - scripts/test-strategy-lab-cleanup-evidence.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_semantic_witness.py
       - src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
       - scripts/test-tz6v5-s13-lab-semantic-witness.py
@@ -65,6 +67,8 @@ on:
       - scripts/test-tz6v5-s13-bound-lab-start.py
       - scripts/test-tz6v5-s13-bound-lab-gate.py
       - scripts/test-tz6v5-s13-bound-lab-native.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_cleanup_evidence.py
+      - scripts/test-strategy-lab-cleanup-evidence.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_semantic_witness.py
       - src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
       - scripts/test-tz6v5-s13-lab-semantic-witness.py
