@@ -143,6 +143,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s13-bound-lab-gate.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-native.py --self-test
           python3.13 -m py_compile scripts/test-tz6v5-s13-lab-cleanup-native.py
+          python3.13 scripts/test-tz6v5-s13-lab-cleanup-native.py --self-test
           if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
               ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1 \
               ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1 \

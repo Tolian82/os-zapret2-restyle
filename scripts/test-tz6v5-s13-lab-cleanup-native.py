@@ -7,12 +7,15 @@ with the existing FD9 inherited from the original lifecycle lock.
 """
 from __future__ import annotations
 
+import ctypes
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,8 +25,48 @@ BACKEND = SERVICE / "backend"
 CONFIG = Path("/conf/config.xml")
 WAL = Path("/var/db/zapret2/shared-apply/operation.json")
 PORTS = (9989, 9990, 9991, 9992)
-# FreeBSD stable/15 sys/netinet/in.h: IPPROTO_DIVERT=258.
-DIVERT = 258
+# FreeBSD stable/15: sys/sys/socket.h AF_DIVERT=PF_DIVERT=44.
+# sys/netinet/ip_divert.c registers SOCK_RAW on PF_DIVERT (not AF_INET);
+# div_bind nevertheless requires a 16-byte AF_INET sockaddr_in.
+PF_DIVERT = 44
+
+
+def sockaddr_in(port):
+    need(type(port) is int and 1 <= port <= 65535, "INVALID_DIVERT_PORT")
+    return bytes((16, socket.AF_INET)) + struct.pack("!H", port) + b"\x00" * 12
+
+
+@contextmanager
+def bound_divert(port):
+    """Real kernel divert PCB using FreeBSD 15 libc ABI, no traffic rule."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = libc.socket
+    create.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int)
+    create.restype = ctypes.c_int
+    bind = libc.bind
+    bind.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    bind.restype = ctypes.c_int
+    fd = create(PF_DIVERT, socket.SOCK_RAW, 0)
+    if fd < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    try:
+        address = ctypes.create_string_buffer(sockaddr_in(port), 16)
+        if bind(fd, ctypes.byref(address), 16) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        yield
+    finally:
+        os.close(fd)
+
+
+def self_test():
+    for port in (9989, 9990, 9991, 9992, 19989):
+        addr = sockaddr_in(port)
+        need(len(addr) == 16 and addr[:2] == bytes((16, socket.AF_INET))
+             and addr[2:4] == struct.pack("!H", port)
+             and addr[4:] == b"\x00" * 12, "BAD_SOCKADDR_LAYOUT")
+    print("S13_NATIVE_LAB_CENSUS_PF_DIVERT_ABI_SOURCE=PASS")
 
 
 def need(ok, label):
@@ -96,13 +139,11 @@ def exercise():
     absent, present = Evidence.ABSENT, Evidence.PRESENT
     # No IPFW rule redirects packets to these test sockets. Binding itself
     # is sufficient to exercise the real nonempty PCB + netstat decoder.
-    with socket.socket(socket.AF_INET, socket.SOCK_RAW, DIVERT) as foreign:
-        foreign.bind(("0.0.0.0", 19989))
+    with bound_divert(19989):
         observation((absent, absent, absent))
         print("S13_NATIVE_LAB_CENSUS_FOREIGN_SOCKET_IGNORED=PASS", flush=True)
         for port in PORTS:
-            with socket.socket(socket.AF_INET, socket.SOCK_RAW, DIVERT) as lab:
-                lab.bind(("0.0.0.0", port))
+            with bound_divert(port):
                 observation((absent, absent, present))
             observation((absent, absent, absent))
     print("S13_NATIVE_LAB_CENSUS_ALL_DIVERT_PORTS=PASS", flush=True)
@@ -170,6 +211,9 @@ def exercise():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--native"]:
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    elif sys.argv[1:] == ["--native"]:
+        exercise()
+    else:
         raise SystemExit(64)
-    exercise()
