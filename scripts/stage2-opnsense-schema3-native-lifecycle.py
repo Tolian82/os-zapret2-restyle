@@ -1869,6 +1869,102 @@ raise RuntimeError("force fault boundary not reached")
                         repr((sorted(eligible), sorted(expected), sorted(after))))
                 return after
 
+            def stopped_source_fd_diagnostic():
+                """Read-only, CI/disposable-only post-refusal P2b census.
+
+                Under the original FD9, report only fixed roles, counts and
+                boolean inode/owner checks. NEVER print raw fstat, source
+                names, arguments, Config contents or device IDs. No retries
+                of Stop/Start, no queue mutation or Config writer.
+                """
+                probe = r'''
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+sys.path.insert(0, sys.argv[1])
+from auto_detect_owner import attest_learning_stopped_generation
+from auto_detect_fd import (
+    _HEADER, _all_rows, probe_stopped_learning_pending_fd)
+from auto_detect_storage import ROOT, ENGINE_USER
+from voice_ipfw_adapter import require_lifecycle_lock
+
+out = {"attested": False, "sources": []}
+try:
+    require_lifecycle_lock()
+    proof = attest_learning_stopped_generation()
+    out["attested"] = True
+    writer_gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    entries = [("inbox", ROOT / "inbox.txt")]
+    entries.extend(("learning", Path(row[2])) for row in proof.learning)
+    entries.append(("debug", ROOT / "debug.log"))
+    for role, path in entries:
+        info = {"role": role, "regular": False}
+        out["sources"].append(info)
+        if path.is_symlink() or not path.is_file():
+            continue
+        st = path.lstat()
+        info.update(regular=stat.S_ISREG(st.st_mode),
+                    owner=st.st_uid == 0, gid=st.st_gid == writer_gid,
+                    mode=stat.S_IMODE(st.st_mode) == 0o660,
+                    links=st.st_nlink == 1, nonempty=st.st_size > 0)
+        if not info["regular"]:
+            continue
+        # Original P2b attestation remains the actual security decision.
+        state = probe_stopped_learning_pending_fd(
+            path, st.st_dev, st.st_ino, owner=proof.owner,
+            writer_gid=writer_gid)
+        info["fd_state"] = state.value
+        # Independently observe fstat framing WITHOUT logging actual FDs.
+        ref = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            scan = subprocess.run(
+                ["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
+                capture_output=True, text=True, timeout=8, check=False)
+            lines = scan.stdout.splitlines()
+            info.update(fstat_rc=scan.returncode, stderr=bool(scan.stderr),
+                        header=bool(lines) and tuple(lines[0].split()) == _HEADER,
+                        rows=min(4098, max(0, len(lines) - 1)),
+                        all_rows=_all_rows(scan.stdout, st.st_dev, st.st_ino,
+                            inspector_pid=os.getpid(), inspector_fd=ref).value)
+            match = 0
+            mismatch = 0
+            malformed = 0
+            for row in lines[1:4098]:
+                fields = row.split()
+                if len(fields) < 10 or not fields[5].isdigit():
+                    malformed += 1
+                elif int(fields[5]) == st.st_ino:
+                    match += 1
+                else:
+                    mismatch += 1
+            info.update(matched=min(4097, match), mismatched=min(4097, mismatch),
+                        malformed=min(4097, malformed))
+        finally:
+            os.close(ref)
+except BaseException as error:
+    out["error"] = type(error).__name__
+print(json.dumps(out, separators=(",", ":"), sort_keys=True))
+'''
+                reply = command(
+                    "/bin/sh", "-c",
+                    'exec 9</var/run/zapret2-lifecycle.lock; '
+                    '/usr/bin/lockf -s -t 5 9 && exec "$@"',
+                    "s13-disposable-readonly-fd-proof",
+                    str(SERVICE.with_name("python_runtime.sh")), "-c",
+                    probe, str(SERVICE.parent / "backend"), timeout=90)
+                text = reply.stdout.strip()
+                if len(text) > 16384:
+                    text = '{"error":"diagnostic-overlong"}'
+                if not text:
+                    text = '{"error":"diagnostic-unavailable"}'
+                print("S13_NATIVE_STOPPED_FD_DIAGNOSTIC=" + text, flush=True)
+                print("S13_NATIVE_STOPPED_FD_DIAGNOSTIC_RC=" +
+                      str(reply.returncode), flush=True)
+
             def force_start_replacement(label, predecessor, old_pid, expect_stop, prior_learning, prior_debug):
                 history_before = completed_history_snapshot()
                 result = subprocess.run([str(SERVICE), "start", "--force"], env=start_env,
@@ -1876,6 +1972,11 @@ raise RuntimeError("force fault boundary not reached")
                 record = json.loads(JOURNAL.read_bytes())
                 operation = record["detail"]["id"]
                 lines = result.stdout.splitlines()
+                if result.returncode != 0 and label == "STOPPED":
+                    # A failed original retirement is NOT permission to
+                    # mutate its journal or producer. Collect only inert FD
+                    # evidence after the original shell has released FD9.
+                    stopped_source_fd_diagnostic()
                 require(result.returncode == 0 and lines[-1:] == ["native-common-boot=" + operation] and
                         lines.count("native-common-stop-force=killed") == int(expect_stop) and
                         lines.count("native-common-stopped=" + predecessor["detail"]["id"]) == int(expect_stop) and
