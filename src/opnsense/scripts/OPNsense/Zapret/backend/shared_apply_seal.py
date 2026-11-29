@@ -209,8 +209,41 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
     under the original FD9/P2a/Config/target locks. Do not pass GUI input.
     Only the two existing managed HOSTLIST files may differ from the seal.
     """
+    digest, _, _ = _project_learning_tree(work, active, plans, owner=owner)
+    return digest
+
+
+def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
+                                   pending: dict, *, owner: int,
+                                   checkpointed: bool = False) -> dict:
+    """Read-only active-tree projection with ONE separately qualified open P1.
+
+    The caller must authenticate the ACK prefix, the open original intent,
+    original source/P1/Found plan and checkpoint (if any), under original
+    FD9/P2a/Config/target locks. This checks only the managed tree, not the
+    Found prefix, source bytes, physical ACK, or permission to resume P1.
+    Never treat a pending plan as an acknowledged plan or a Start grant.
+    """
+    if type(pending) is not dict:
+        raise SharedBundleError("invalid pending learning projection")
+    digest, installed, remaining = _project_learning_tree(
+        work, active, plans, owner=owner, pending=pending,
+        checkpointed=checkpointed)
+    return dict(tree_sha256=digest, installed_live=installed,
+                remaining_live=remaining, checkpointed=checkpointed,
+                commit_authorized=False, ack_authorized=False)
+
+
+def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int,
+                           pending: dict | None = None, checkpointed: bool = False):
     if type(plans) is not tuple or len(plans) > 512:
         raise SharedBundleError("invalid ACK projection history")
+    if (type(checkpointed) is not bool or
+            (pending is None and checkpointed) or
+            (pending is not None and (len(plans) == 512 or
+             type(pending) is not dict or pending.get("schema") != 3 or
+             type(pending.get("live")) is not dict))):
+        raise SharedBundleError("invalid pending learning projection")
     seal = verify_seal(work, owner=owner)
     release = work / "release"
     allowed = {name: "managed/hostlist-" + name + ".txt"
@@ -237,6 +270,54 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
             if row["before"] != current[path]:
                 raise SharedBundleError("ACK projection chain discontinuity")
             current[path] = row["after"]
+    # A pending plan is NOT another ACK. Its before image must continue
+    # the full ACK chain even when the physical write has not happened.
+    pins = {}
+    installed = []
+    remaining = []
+    if pending is not None:
+        from auto_detect_destination_commit import _file_identity
+        _stat(active, owner, directory=True)
+        _stat(active / "managed", owner, directory=True)
+        live = pending["live"]
+        if set(live) - set(allowed):
+            raise SharedBundleError("foreign pending learning target")
+        for name, row in sorted(live.items()):
+            path = allowed[name]
+            fields = ("before_device", "before_inode", "before_ctime_ns",
+                      "before_mtime_ns", "before_size")
+            if (type(row) is not dict or row.get("path") != str(active / path) or
+                    any(type(row.get(k)) is not str or
+                        re.fullmatch(r"[0-9a-f]{64}", row[k]) is None
+                        for k in ("before", "after")) or
+                    row["before"] == row["after"] or
+                    any(type(row.get(k)) is not int or row[k] < 0 for k in fields) or
+                    row["before_inode"] == 0):
+                raise SharedBundleError("invalid pending learning postimage")
+            if path not in originals:
+                originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+                current[path] = originals[path]
+            if row["before"] != current[path]:
+                raise SharedBundleError("pending learning chain discontinuity")
+            target = active / path
+            identity = _file_identity(_stat(target, owner))
+            observed = _hash_file(target, owner, MAX_BYTES)
+            if _file_identity(_stat(target, owner)) != identity:
+                raise SharedBundleError("pending learning target changed during read")
+            pins[path] = (identity, observed)
+            if observed == row["before"]:
+                if checkpointed or identity != tuple(row[k] for k in fields):
+                    raise SharedBundleError("pending learning preimage not original")
+                remaining.append(name)
+            elif observed == row["after"]:
+                # Original DestinationCommit writes live targets in sorted
+                # order, AFTER all Found. A non-prefix live state refuses.
+                if remaining:
+                    raise SharedBundleError("pending learning write order changed")
+                installed.append(name)
+                current[path] = observed
+            else:
+                raise SharedBundleError("foreign pending learning image")
     replacements = tuple((path, originals[path], current[path])
                          for path in sorted(originals))
     expected = _release_hash(release, owner, replacements=replacements)
@@ -246,7 +327,16 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
     if (verify_seal(work, owner=owner) != seal or
             _release_hash(release, owner, replacements=replacements) != expected):
         raise SharedBundleError("ACK projection sealed source changed")
-    return expected
+    if pending is not None:
+        _stat(active, owner, directory=True)
+        _stat(active / "managed", owner, directory=True)
+        for path, (identity, observed) in pins.items():
+            target = active / path
+            if (_file_identity(_stat(target, owner)) != identity or
+                    _hash_file(target, owner, MAX_BYTES) != observed or
+                    _file_identity(_stat(target, owner)) != identity):
+                raise SharedBundleError("pending learning target changed after projection")
+    return expected, tuple(installed), tuple(remaining)
 
 
 def main(argv: list[str]) -> int:

@@ -189,5 +189,120 @@ class TestBundleSeal(unittest.TestCase):
                 fingerprint(fake)
 
 
+    def partial_projection_fixture(self, root):
+        job, active = self.projection_fixture(root)
+        original = b"original.example\n"
+        earlier = b"earlier.example\n"
+        after = b"next.example\n"
+        youtube = active / "managed/hostlist-youtube.txt"
+        youtube.write_bytes(earlier)
+        plans = ({"live": {"youtube": self.projection_row(
+            active, "youtube", original, earlier)}},)
+        pending = {"schema": 3, "live": {}}
+        for name, before in (("user", original), ("youtube", earlier)):
+            row = self.projection_row(active, name, before, after)
+            st = Path(row["path"]).stat()
+            row.update(before_device=st.st_dev, before_inode=st.st_ino,
+                       before_ctime_ns=st.st_ctime_ns,
+                       before_mtime_ns=st.st_mtime_ns, before_size=st.st_size)
+            pending["live"][name] = row
+        return job, active, plans, pending, after
+
+    def test_partial_projection_exact_order_and_checkpoint(self):
+        from shared_apply_seal import _project_partial_learning_tree, _release_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            job, active, plans, pending, after = self.partial_projection_fixture(Path(tmp))
+            seal = verify_seal(job)
+            for count in range(3):
+                if count:
+                    name = ("user", "youtube")[count - 1]
+                    path = Path(pending["live"][name]["path"])
+                    new = path.with_suffix(".tmp")
+                    new.write_bytes(after)
+                    new.chmod(0o600)
+                    os.replace(new, path)
+                before = {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                          for p in Path(tmp).rglob("*") if p.is_file()}
+                result = _project_partial_learning_tree(
+                    job, active, plans, pending, owner=os.geteuid())
+                self.assertEqual(result, dict(
+                    tree_sha256=_release_hash(active, os.geteuid()),
+                    installed_live=("user", "youtube")[:count],
+                    remaining_live=("user", "youtube")[count:],
+                    checkpointed=False, commit_authorized=False, ack_authorized=False))
+                if count < 2:
+                    with self.assertRaises(SharedBundleError):
+                        _project_partial_learning_tree(job, active, plans, pending,
+                            owner=os.geteuid(), checkpointed=True)
+                else:
+                    checked = _project_partial_learning_tree(job, active, plans, pending,
+                        owner=os.geteuid(), checkpointed=True)
+                    self.assertEqual(checked, dict(result, checkpointed=True))
+                self.assertEqual(verify_seal(job), seal)
+                self.assertEqual(before, {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                                         for p in before})
+
+    def test_partial_projection_rejects_unsafe_intermediate_states(self):
+        from shared_apply_seal import _project_partial_learning_tree
+        for case in ("order", "foreign", "replaced-before", "rewritten-before", "wrong-chain",
+                     "wrong-path", "foreign-target", "invalid-inode", "missing-live", "schema",
+                     "immutable", "symlink", "hardlink", "extra", "too-many-plans"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                job, active, plans, pending, after = self.partial_projection_fixture(Path(tmp))
+                row = pending["live"]["user"]
+                user = Path(row["path"])
+                youtube = Path(pending["live"]["youtube"]["path"])
+                if case == "order": youtube.write_bytes(after)
+                if case == "foreign": user.write_bytes(b"foreign.example\n")
+                if case == "replaced-before":
+                    new = user.with_suffix(".tmp")
+                    new.write_bytes(user.read_bytes())
+                    os.replace(new, user)
+                if case == "rewritten-before":
+                    os.utime(user, ns=(user.stat().st_atime_ns, user.stat().st_mtime_ns + 1000000))
+                if case == "wrong-chain": row["before"] = "a" * 64
+                if case == "wrong-path": row["path"] = str(youtube)
+                if case == "foreign-target": pending["live"]["telegram"] = row
+                if case == "invalid-inode": row["before_inode"] = 0
+                if case == "missing-live": del pending["live"]
+                if case == "schema": pending["schema"] = 2
+                if case == "immutable": (active / "voice-plan.json").write_bytes(after)
+                if case == "symlink":
+                    user.unlink()
+                    user.symlink_to(job / "release/managed/hostlist-user.txt")
+                if case == "hardlink":
+                    user.unlink()
+                    os.link(job / "release/managed/hostlist-user.txt", user)
+                if case == "extra": (active / "extra.txt").write_bytes(after)
+                if case == "too-many-plans": plans = ({},) * 512
+                with self.assertRaises(SharedBundleError):
+                    _project_partial_learning_tree(job, active, plans, pending,
+                                                   owner=os.geteuid())
+
+    def test_partial_projection_rereads_target_identity(self):
+        from unittest.mock import patch
+        import shared_apply_seal as module
+        with tempfile.TemporaryDirectory() as tmp:
+            job, active, plans, pending, _ = self.partial_projection_fixture(Path(tmp))
+            original_hash = module._release_hash
+            target = Path(pending["live"]["user"]["path"])
+            hits = 0
+            def replace_after_hash(path, *args, **kwargs):
+                nonlocal hits
+                answer = original_hash(path, *args, **kwargs)
+                if path == active:
+                    hits += 1
+                    if hits == 2:
+                        new = target.with_suffix(".tmp")
+                        new.write_bytes(target.read_bytes())
+                        os.replace(new, target)
+                return answer
+            with patch.object(module, "_release_hash", side_effect=replace_after_hash):
+                with self.assertRaisesRegex(SharedBundleError, "changed after projection"):
+                    module._project_partial_learning_tree(job, active, plans, pending,
+                                                          owner=os.geteuid())
+            self.assertEqual(hits, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
