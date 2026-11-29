@@ -142,6 +142,75 @@ def timeout_races():
 
 
 
+
+# Reproduce the FreeBSD daemon(8) race with an isolated real TERM/exiting
+# child. Fault injection is limited to the test's private pidfile via PATH;
+# the production common_pidfile_read() and physical TERM run unmodified.
+RACING_POST_TERM_SED = r'''#!/bin/sh
+case "$*" in
+    *"$S12_RACE_PIDFILE"*)
+        count=0
+        if [ -f "$S12_RACE_COUNT" ]; then count=$(cat "$S12_RACE_COUNT"); fi
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$S12_RACE_COUNT"
+        if [ "$count" -eq 3 ]; then
+            case "$S12_RACE_KIND" in
+                disappear) rm -f "$S12_RACE_PIDFILE" ;;
+                replace) printf '1\n' > "$S12_RACE_PIDFILE" ;;
+                symlink) rm -f "$S12_RACE_PIDFILE"; ln -s "$S12_RACE_OTHER" "$S12_RACE_PIDFILE" ;;
+            esac
+        fi ;;
+esac
+exec /usr/bin/sed "$@"
+'''
+
+
+def post_term_pidfile_races():
+    for kind in ("disappear", "replace", "symlink"):
+        with tempfile.TemporaryDirectory(prefix="s12-postterm-") as directory:
+            root = Path(directory)
+            pidfile, counter, other, fake_sed = (root / name for name in (
+                "private.pid", "counter", "other.pid", "sed"))
+            fake_sed.write_text(RACING_POST_TERM_SED)
+            fake_sed.chmod(0o700)
+            child = subprocess.Popen(["/bin/sleep", "120"])
+            reaper = threading.Thread(target=child.wait, daemon=True)
+            reaper.start()
+            try:
+                for _ in range(100):
+                    probe = subprocess.run(
+                        ["/bin/ps", "-p", str(child.pid), "-o", "command="],
+                        capture_output=True, text=True, check=False)
+                    if probe.returncode == 0 and probe.stdout.strip().startswith("/bin/sleep "):
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("private post-TERM child did not become ready")
+                pidfile.write_text(str(child.pid) + "\n")
+                other.write_text(str(child.pid) + "\n")
+                env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get("PATH", ""),
+                           S12_RACE_PIDFILE=str(pidfile), S12_RACE_COUNT=str(counter),
+                           S12_RACE_KIND=kind, S12_RACE_OTHER=str(other))
+                result = stop(pidfile, "/bin/sleep", "launcher", env)
+                assert int(counter.read_text()) == 3, (kind, "incorrect post-TERM boundary")
+                reaper.join(3)
+                assert child.returncode == -15, (kind, child.returncode)
+                if kind == "disappear":
+                    assert result.returncode == 0 and not pidfile.exists(), (kind, result)
+                else:
+                    assert result.returncode == 1 and "pidfile-changed-after-term" in result.stderr, (kind, result)
+                    if kind == "replace":
+                        assert pidfile.read_text() == "1\n"
+                    else:
+                        assert pidfile.is_symlink() and other.read_text() == str(child.pid) + "\n"
+                assert str(pidfile) not in result.stderr, (kind, "private path leaked")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                reaper.join(5)
+    print("S12_POST_TERM_DAEMON_PIDFILE_RACE=PASS", flush=True)
+
+
 def pinned_birth():
     with tempfile.TemporaryDirectory(prefix="s12-birth-") as directory:
         pidfile = Path(directory) / "pid"
@@ -177,6 +246,7 @@ def main():
         exercise(kind, True)
         exercise(kind, False, foreign=True)
     timeout_races()
+    post_term_pidfile_races()
     print("S12_GRACEFUL_ONLY_PRIVATE_PROCESS=PASS", flush=True)
     print("S12_TERM_TIMEOUT_CLASSIFICATION=PASS", flush=True)
 

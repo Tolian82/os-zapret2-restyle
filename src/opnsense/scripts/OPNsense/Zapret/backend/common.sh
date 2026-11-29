@@ -140,7 +140,21 @@ common_graceful_stop_pidfile()
     # daemon(8) may remove its own file. Never erase replacement evidence.
     [ ! -L "$_gs_file" ] || return 1
     [ -e "$_gs_file" ] || return 0
-    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-after-term; return 1; }
+    _gs_final_pid=$(common_pidfile_read "$_gs_file" 2>/dev/null) || {
+        # daemon(8) can remove the original monitor file after the first
+        # existence check but before the final read. Accept ONLY if the
+        # pinned process is already dead and the path is now truly absent.
+        # A replaced, unreadable or symlinked file must still be refused.
+        if [ ! -e "$_gs_file" ] && [ ! -L "$_gs_file" ] &&
+           ! kill -0 "$_gs_pid" 2>/dev/null; then
+            return 0
+        fi
+        _gs_refuse pidfile-changed-after-term
+        return 1
+    }
+    [ ! -L "$_gs_file" ] && [ "$_gs_final_pid" = "$_gs_pid" ] || {
+        _gs_refuse pidfile-changed-after-term; return 1;
+    }
     if kill -0 "$_gs_pid" 2>/dev/null; then _gs_refuse pid-live-after-term; return 1; fi
     rm -f "$_gs_file"
 )
