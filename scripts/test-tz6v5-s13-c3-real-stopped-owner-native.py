@@ -45,9 +45,11 @@ def event(number: int, host: str, native: Path) -> bytes:
 
 def identity(path: Path) -> tuple:
     info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
-            info.st_nlink == 1 and not info.st_mode & 0o022,
-            "S13_C3_UNSAFE_ORIGINAL_CONFIG")
+    # Read-only fingerprint, NOT a second security policy for Config.
+    # PHP Config::lock + inherited original FD4 impose the production
+    # ownership/perms/nlink constraints; this witness only detects drift.
+    require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 16 * 1024 * 1024,
+            "S13_C3_UNREADABLE_ORIGINAL_CONFIG_PREIMAGE")
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
             info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid,
             hashlib.sha256(path.read_bytes()).hexdigest())
