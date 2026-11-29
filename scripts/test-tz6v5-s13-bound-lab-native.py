@@ -75,6 +75,8 @@ def classify_restore_log(data):
         "after_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_AFTER_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
         "preflight_stages": [s.decode("ascii") for s in stages if b"ERROR: shared Apply operation cannot advance: bound-start-preflight:" + s in lines],
         "bind_refusals": [s.decode("ascii") for s in bind if b"S11_SAVED_BIND_REFUSED=" + s in lines],
+        "bind_source_reasons": sorted({m[1].decode("ascii") for line in lines if
+            (m := re.fullmatch(rb"S11_SAVED_BIND_SOURCE_REASON=([A-Z0-9_]{1,64})", line))}),
         "physical_causes": [s.decode("ascii") for s in (b"engine-start-no-live-pid", b"engine-start-stability-unverified", b"ipfw-attach-failed") if b"ERROR: " + s in lines],
     }
 
@@ -163,6 +165,9 @@ S13_LAB_CLEANUP_EVIDENCE=private.example
 S13_LAB_RESTORE_START_RC=69
 ERROR: shared Apply operation cannot advance: bound-start-preflight:epoch
 S11_SAVED_BIND_REFUSED=original-fd3-fd4
+S11_SAVED_BIND_SOURCE_REASON=ORIGINAL_INPUT_CHANGED_DURING_CHECK
+S11_SAVED_BIND_SOURCE_REASON=/private/config.xml
+S11_SAVED_BIND_SOURCE_REASON=PRIVATE.example
 ERROR: engine-start-no-live-pid
 S13_LAB_RESTORE_START_RC=999
 S11_SAVED_BIND_REFUSED=private.example
@@ -171,6 +176,7 @@ ERROR: shared Apply operation cannot advance: bound-start-preflight:private.exam
     report = classify_restore_log(sample)
     need(report == {"cleanup_evidence": ["absent:absent:absent"], "before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
                     "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
+                    "bind_source_reasons": ["ORIGINAL_INPUT_CHANGED_DURING_CHECK"],
                     "physical_causes": ["engine-start-no-live-pid"]},
          "RESTORE_DIAGNOSTIC_CLASSIFIER_INVALID")
     def mock_ipfw(argv, **kw):

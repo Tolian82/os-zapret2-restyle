@@ -2796,6 +2796,9 @@ shared_apply_saved_start_bind_service()
     # stage + original atomic manifest writer + same original PREPARED WAL.
     shared_apply_original_source_gate "$_s11_id" --saved-start-bind || {
         echo 'S11_SAVED_BIND_REFUSED=native-s10-source' >&2
+        # The original source gate already sanitizes its fixed refusal code.
+        # configd workers need not inherit the disposable CI environment.
+        printf 'S11_SAVED_BIND_SOURCE_REASON=%s\n' "${_shared_original_gate_reason:-UNCLASSIFIED_PARITY_REFUSAL}" >&2
         return 70
     }
     # Exact original FD9 -> inherited P2a/FD3 -> native Config/FD4.
