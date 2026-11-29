@@ -98,6 +98,96 @@ class InstalledEngineObservation(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
         self.assertEqual(self.observe()["engine_sha256"], hashlib.sha256(self.binary).hexdigest())
 
+    def test_native_metadata_recheck_once_and_preserve_original_proof(self):
+        # A real runtime root metadata change caused by a normal sibling
+        # file write must not be confused with engine or checkout replacement.
+        # The original observer still refuses outside the native FD9 path.
+        real = guard._commit_sha
+        def run(native):
+            calls = []
+            def change(ref, **kwargs):
+                calls.append(ref)
+                if len(calls) == 1:
+                    sibling = self.runtime / "zapret.conf"
+                    sibling.write_bytes(b"fixture")
+                    info = self.runtime.stat()
+                    os.utime(self.runtime, ns=(info.st_atime_ns, info.st_mtime_ns + 1000000))
+                return real(ref, **kwargs)
+            locks = []
+            with patch.object(guard, "_commit_sha", side_effect=change):
+                if native:
+                    observed = guard.observe_installed_engine_identity(
+                        runtime=self.runtime, state_dir=self.state, git=self.git,
+                        owner_uid=os.geteuid(), _recheck_lock=lambda: locks.append(True))
+                    self.assertEqual(observed["engine_sha256"], hashlib.sha256(self.binary).hexdigest())
+                    self.assertEqual(observed["authorization"], "NONE")
+                    self.assertEqual(len(calls), 8)
+                    self.assertEqual(len(locks), 2)
+                else:
+                    with self.assertRaisesRegex(guard.TransactionError, "^INSTALLED_ENGINE_IDENTITY_CHANGED$"):
+                        self.observe()
+                    self.assertEqual(len(calls), 4)
+                    self.assertEqual(locks, [])
+        run(False)
+        run(True)
+
+    def test_native_metadata_recheck_refuses_protected_and_persistent_drift(self):
+        real = guard._engine_identity_stat
+        cases = ("root-inode", "root-mode", "git-directory", "persistent-root",
+                 "between-passes", "engine-proof", "marker-proof")
+        for case in cases:
+            with self.subTest(case=case):
+                counts = {}
+                locks = []
+                def changed(path, owner, *, directory=False):
+                    result = real(path, owner, directory=directory)
+                    counts[path] = counts.get(path, 0) + 1
+                    n = counts[path]
+                    if path == self.runtime and n >= 2:
+                        if case == "root-inode":
+                            return (result[0], result[1] + 1, *result[2:])
+                        if case == "root-mode":
+                            return (*result[:2], result[2] ^ 0o100, *result[3:])
+                        delta = n - 1 if case == "persistent-root" else (2 if case == "between-passes" and n >= 3 else 1)
+                        return (*result[:6], result[6] + delta, *result[7:])
+                    if case == "git-directory" and path == self.runtime / ".git" and n >= 2:
+                        return (*result[:6], result[6] + 1, *result[7:])
+                    if case == "engine-proof" and path == self.engine and n >= 3:
+                        return (*result[:6], result[6] + 1, *result[7:])
+                    if case == "marker-proof" and path == self.marker and n >= 5:
+                        return (*result[:6], result[6] + 1, *result[7:])
+                    return result
+                with patch.object(guard, "_engine_identity_stat", side_effect=changed):
+                    with self.assertRaises(guard.TransactionError):
+                        guard.observe_installed_engine_identity(
+                            runtime=self.runtime, state_dir=self.state, git=self.git,
+                            owner_uid=os.geteuid(), _recheck_lock=lambda: locks.append(True))
+                self.assertLessEqual(counts[self.runtime], 4)
+                self.assertLessEqual(len(locks), 1)
+                if case in ("root-inode", "root-mode", "git-directory"):
+                    self.assertEqual(len(locks), 0)
+                    self.assertEqual(counts[self.runtime], 2)
+        self.assertEqual(self.observe()["engine_sha256"], hashlib.sha256(self.binary).hexdigest())
+
+    def test_native_metadata_recheck_refuses_lost_original_lock(self):
+        real = guard._engine_identity_stat
+        calls = []
+        def changed(path, owner, *, directory=False):
+            result = real(path, owner, directory=directory)
+            if path == self.runtime:
+                calls.append(path)
+                if len(calls) == 2:
+                    return (*result[:6], result[6] + 1, *result[7:])
+            return result
+        def lost_lock():
+            raise guard.TransactionError("original lock lost")
+        with patch.object(guard, "_engine_identity_stat", side_effect=changed):
+            with self.assertRaisesRegex(guard.TransactionError, "original lock lost"):
+                guard.observe_installed_engine_identity(
+                    runtime=self.runtime, state_dir=self.state, git=self.git,
+                    owner_uid=os.geteuid(), _recheck_lock=lost_lock)
+        self.assertEqual(len(calls), 2)
+
     def test_original_build_draft_is_read_only_and_legacy_stays_unbound(self):
         original_marker = self.marker.read_bytes()
         candidate = guard.draft_original_setup_release_record(
