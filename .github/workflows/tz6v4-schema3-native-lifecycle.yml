@@ -89,6 +89,7 @@ jobs:
           php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
           php scripts/test-shared-apply-config.php
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
+          python3.13 scripts/test-tz6v5-s11-cli-early-args.py
           sh scripts/test-auto-detect-fd9-launch.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh

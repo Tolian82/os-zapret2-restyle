@@ -45,13 +45,23 @@ class EarlyArgs(unittest.TestCase):
                 self.assertIn(verb, r.stdout)
                 self.assertEqual(r.stderr, "")
 
-    def test_start_stop_restart_reject_unknown_and_force_before_fd9(self):
+    def test_start_stop_restart_reject_unknown_and_unqualified_force_before_fd9(self):
         for verb in ("start", "stop", "restart"):
-            for arg in ("--force", "--unknown", "--json"):
+            for arg in (("--force", "--unknown", "--json") if verb == "start"
+                        else ("--unknown", "--json")):
                 with self.subTest(verb=verb, arg=arg):
                     r = self.call(verb, arg)
                     self.assertEqual((r.returncode, r.stdout.strip(), r.stderr.strip()),
                                      (64, "", "ERROR: INVALID_ARGUMENT"))
+
+    def test_explicit_force_stop_and_restart_reach_original_bootstrap(self):
+        for verb in ("stop", "restart"):
+            with self.subTest(verb=verb):
+                help_result = self.call(verb, "--help")
+                self.assertIn("--force", help_result.stdout)
+                r = self.call(verb, "--force")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("required backend module is missing", r.stderr)
 
     def test_extra_args_rejected_before_fd9(self):
         for verb in ("start", "stop", "restart"):

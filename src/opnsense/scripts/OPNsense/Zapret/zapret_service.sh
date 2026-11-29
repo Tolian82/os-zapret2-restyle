@@ -2,15 +2,15 @@
 
 # S11-C: public option grammar BEFORE backend imports, FD9, Config, PID or IPFW.
 # This validates syntax only. No second lifecycle owner or physical path.
-# Only bound Auto explicit Stop has a guarded force path; Start/Restart remain closed.
+# Only explicit bound Auto Stop/Restart have a guarded force path; Start remains closed.
 zapret_cli_usage()
 {
     case "${1:-}" in
-        stop)
-            printf 'Usage: zapret_service.sh stop [--force|--help]\n'
+        stop|restart)
+            printf 'Usage: zapret_service.sh %s [--force|--help]\n' "$1"
             printf '       --force: verified original bound Auto owner only\n'
             ;;
-        start|restart)
+        start)
             printf 'Usage: zapret_service.sh %s [--help]\n' "$1"
             ;;
         reload)
@@ -40,13 +40,13 @@ case "${1:-}" in
             exit 0
         fi
         case "$1" in
-            stop)
+            stop|restart)
                 case "$#:${2:-}" in
                     1:|2:--configd-receipt|2:--force) ;;
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
                 esac
                 ;;
-            start|restart)
+            start)
                 case "$#:${2:-}" in
                     1:|2:--configd-receipt) ;;
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
@@ -2823,7 +2823,7 @@ shared_apply_saved_start_public_service()
 # physical Stop and public saved Start may mutate runtime on this route.
 shared_apply_restart_bound_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    case "$#:${2:-}" in 1:|2:operator-force) ;; *) return 64 ;; esac
     case "$1" in committed\ *\ strategies) ;; *) return 69 ;; esac
     _s12_restart_old=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
     case "$_s12_restart_old" in ""|*[!a-f0-9]*) return 69 ;; esac
@@ -2834,7 +2834,9 @@ shared_apply_restart_bound_service()
         "$_s12_restart_old" strategies) || return 69
     [ "$_s12_restart_pre" = bound-start=running ] || return 69
     [ "$(shared_apply_status_observe_service)" = ready ] || return 69
-    shared_apply_stop_service "$1" operator-stop || return $?
+    # Force is an explicit operator choice, never an automatic retry.
+    # The same Stop actuator still owns graceful TERM, escalation and cleanup.
+    shared_apply_stop_service "$1" "${2:-operator-stop}" || return $?
     [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
     [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
     shared_apply_saved_start_public_service "$_s12_restart_old"
@@ -4701,9 +4703,13 @@ EOF_FIRST
     # The private parameter is stripped before any normal guarded operation.
     _service_receipt_action=
     _service_force_stop=0
+    _service_force_restart=0
     if [ "$#" -eq 2 ] && [ "$1" = stop ] && [ "$2" = --force ]; then
         _service_force_stop=1
         set -- stop
+    elif [ "$#" -eq 2 ] && [ "$1" = restart ] && [ "$2" = --force ]; then
+        _service_force_restart=1
+        set -- restart
     elif [ "$#" -eq 2 ] && [ "$2" = "--configd-receipt" ]; then
         case "$1" in
             start|stop|restart)
@@ -5015,6 +5021,14 @@ EOF_FIRST
                 fi
                 if [ "${1:-}" = restart ]; then
                     extra_resources_block_pending_start_service || return 69
+                    if [ "$_service_force_restart" = 1 ]; then
+                        # No fallback, recovery-as-Restart, or old Boot. The
+                        # existing bound helper admits only exact RUNNING.
+                        shared_apply_has_record_service || return 69
+                        _shared_owner=$(shared_apply_inspect_service) || return 69
+                        shared_apply_restart_bound_service "$_shared_owner" operator-force
+                        return $?
+                    fi
                 fi
                 # A committed common owner has the same native stop/restart
                 # behavior whether it was applied now or restored at boot.

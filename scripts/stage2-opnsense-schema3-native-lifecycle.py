@@ -1446,6 +1446,15 @@ raise RuntimeError("force fault boundary not reached")
                         "S12_NATIVE_PENDING_FORCE_ACCEPTED_" + action.upper())
                 os.kill(new_pid, 0)
                 invariant_pending(pending_wal)
+            blocked_force_restart = command(str(SERVICE), "restart", "--force", timeout=90)
+            require(blocked_force_restart.returncode != 0 and
+                    not any(line.startswith(("native-common-stopped=", "native-common-boot="))
+                            for line in blocked_force_restart.stdout.splitlines()) and
+                    PID.read_text().strip() == str(new_pid),
+                    "S12_NATIVE_PENDING_FORCE_RESTART_ACCEPTED")
+            os.kill(new_pid, 0)
+            invariant_pending(pending_wal)
+            print("S12_NATIVE_FORCE_RESTART_PENDING_REFUSED=PASS", flush=True)
             print("S12_NATIVE_FORCE_INTENT_CRASH_LIVE_REFUSALS=PASS", flush=True)
 
             # Retry the exact original force actuator. It repeats real TERM,
@@ -1554,6 +1563,17 @@ raise RuntimeError("force fault boundary not reached")
                     foreign_rules() == foreign_before,
                     "S12_NATIVE_STOPPED_RESTART_MUTATED_OR_ACCEPTED")
             print("S12_NATIVE_STOPPED_RESTART_REFUSED=PASS", flush=True)
+            stopped_force_restart = subprocess.run([str(SERVICE), "restart", "--force"],
+                                                   env=start_env, capture_output=True,
+                                                   text=True, timeout=120, check=False)
+            require(stopped_force_restart.returncode != 0 and
+                    not stopped_force_restart.stdout.strip() and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == saved_image and
+                    config_identity(CONFIG.lstat()) == saved_meta and
+                    check_process(False) is None and not g04_runtime.owned_rules() and
+                    foreign_rules() == foreign_before,
+                    "S12_NATIVE_STOPPED_FORCE_RESTART_MUTATED_OR_ACCEPTED")
+            print("S12_NATIVE_STOPPED_FORCE_RESTART_REFUSED=PASS", flush=True)
             public_start = subprocess.run([str(SERVICE), "start", "--configd-receipt"],
                                           env=start_env, capture_output=True,
                                           text=True, timeout=300, check=False)
@@ -1636,6 +1656,51 @@ raise RuntimeError("force fault boundary not reached")
                      for p in retired_dir.iterdir() if p.is_file()} == retired_history,
                     "S12_NATIVE_RESTART_ORIGINAL_RETIREMENT_CHANGED")
             print("S12_NATIVE_PUBLIC_BOUND_RESTART=PASS", flush=True)
+            # Explicit force Restart must actually escalate only after the
+            # accepted graceful Stop timeout on this disposable own child.
+            ordinary_restart_id, ordinary_restart_pid = restart_id, restart_pid
+            require(check_process(True) == restart_pid,
+                    "S12_NATIVE_FORCE_RESTART_ORIGINAL_OWNER_MISSING")
+            old_force_record = JOURNAL.read_bytes()
+            require(json.loads(old_force_record) == restart_wal,
+                    "S12_NATIVE_FORCE_RESTART_ORIGINAL_WAL_CHANGED")
+            os.kill(restart_pid, signal.SIGSTOP)
+            forced_restart = subprocess.run([str(SERVICE), "restart", "--force"],
+                                            env=start_env, capture_output=True,
+                                            text=True, timeout=420, check=False)
+            force_wal = json.loads(JOURNAL.read_bytes())
+            force_id = force_wal["detail"]["id"]
+            force_lines = forced_restart.stdout.splitlines()
+            require(forced_restart.returncode == 0 and
+                    force_lines.count("native-common-stop-force=killed") == 1 and
+                    force_lines.count("native-common-stopped=" + restart_id) == 1 and
+                    force_lines[-1:] == ["native-common-boot=" + force_id] and
+                    force_id not in (restart_id, public_id, candidate_id) and
+                    force_wal["phase"] == "committed" and
+                    force_wal["previous"] == restart_wal["detail"] and
+                    force_wal["previous_manifest"] == restart_wal["manifest"] and
+                    force_wal["detail"]["candidate"] == restart_wal["detail"]["candidate"] and
+                    CONFIG.read_bytes() == saved_image and config_identity(CONFIG.lstat()) == saved_meta and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S12_NATIVE_PUBLIC_FORCE_RESTART_REFUSED:rc=" + str(forced_restart.returncode) + ":" +
+                    (forced_restart.stdout + forced_restart.stderr)[-900:])
+            force_pid = check_process(True)
+            require(force_pid not in (None, restart_pid),
+                    "S12_NATIVE_FORCE_RESTART_PID_NOT_REPLACED")
+            force_retired = EPOCHS / restart_id / "learning-retirement"
+            force_intent = force_retired / "intent.json"
+            force_ready = json.loads((force_retired / "ready.json").read_text())
+            require(force_ready.get("generation") == restart_id and
+                    force_ready.get("intent_sha256") == hashlib.sha256(
+                        force_intent.read_bytes()).hexdigest() and
+                    (force_retired / "old-debug.log").stat().st_ino == restart_debug_inode and
+                    all(not Path(row["auto_inbox"]).exists() and
+                        (force_retired / ("old-" + Path(row["auto_inbox"]).name)).is_file()
+                        for row in restart_learning),
+                    "S12_NATIVE_FORCE_RESTART_RETIREMENT_NOT_TERMINAL")
+            print("S12_NATIVE_PUBLIC_BOUND_FORCE_RESTART=PASS", flush=True)
+            restart_id, restart_pid, restart_wal = force_id, force_pid, force_wal
+            restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
             # Public negative: genuine Stop, then terminate only the next
             # fresh attested disposable child during original launch readiness.
             # Preserve the existing original FD9/FD3/FD4 path, no test hook.
@@ -1726,8 +1791,11 @@ raise RuntimeError("force fault boundary not reached")
                     "physical_start_tested": True, "early_exit_rollback_tested": True,
                     "restored_start_retry_tested": True,
                     "public_start_tested": True, "public_generation": public_id,
-                    "public_pid": public_pid, "restart_generation": restart_id,
-                    "restart_pid": restart_pid, "stopped_restart_refused": True,
+                    "public_pid": public_pid, "restart_generation": ordinary_restart_id,
+                    "restart_pid": ordinary_restart_pid, "stopped_restart_refused": True,
+                    "force_restart_generation": force_id, "force_restart_pid": force_pid,
+                    "force_restart_killed": True, "force_restart_stopped_refused": True,
+                    "force_restart_pending_refused": True,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
                     "public_restart_failed_pid": terminated_test_pid[0]}

@@ -170,9 +170,12 @@ shared_apply_status_observe_service() {{
             '                                service_api_complete "$?"\n'
             '                                return $?' in source,
             'BOUND_RESTART_NOT_WIRED_TO_ORIGINAL_DISPATCH')
+    require('shared_apply_restart_bound_service "$_shared_owner" operator-force\n'
+            '                        return $?' in source,
+            'BOUND_FORCE_RESTART_NOT_WIRED_TO_ORIGINAL_DISPATCH')
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory) / "restart.log"
-        for fault, expected_rc, expected_calls in [
+        cases = [
                 ("ok", 0, ["stop", "start"]),
                 ("stopped", 69, []),
                 ("pre", 69, []),
@@ -181,10 +184,12 @@ shared_apply_status_observe_service() {{
                 ("stop", 70, ["stop"]),
                 ("after", 70, ["stop"]),
                 ("owner-after", 70, ["stop"]),
-                ("start", 70, ["stop", "start"])]:
+                ("start", 70, ["stop", "start"])]
+        for mode, (fault, expected_rc, expected_calls) in (
+                (mode, case) for mode in ("operator-stop", "operator-force") for case in cases):
             log.write_text("")
             harness = f"""
-OLD={old}; NEW={new}; FAULT={fault}; LOG='{log}'
+OLD={old}; NEW={new}; FAULT={fault}; LOG='{log}'; MODE={mode}
 PHASE=running
 shared_apply_inspect_service() {{
     if [ "$FAULT" = foreign ] || {{
@@ -206,7 +211,7 @@ shared_apply_status_observe_service() {{
     else echo ready; fi
 }}
 shared_apply_stop_service() {{
-    [ "$1" = "committed $OLD strategies" ] && [ "$2" = operator-stop ] || return 69
+    [ "$1" = "committed $OLD strategies" ] && [ "$2" = "$MODE" ] || return 69
     echo stop >> "$LOG"
     [ "$FAULT" != stop ] || return 70
     PHASE=stopped
@@ -218,12 +223,14 @@ shared_apply_saved_start_public_service() {{
     echo "native-common-boot=$NEW"
 }}
 """
+            args = ' operator-force' if mode == "operator-force" else ''
             rc, stdout, stderr = run_shell(restart + "\n" + harness +
-                                           '\nshared_apply_restart_bound_service "committed $OLD strategies"\n')
+                                           '\nshared_apply_restart_bound_service "committed $OLD strategies"' + args + '\n')
             require(rc == expected_rc and log.read_text().splitlines() == expected_calls and
                     stdout == ("native-common-boot=" + new + "\n" if fault == "ok" else ""),
-                    "BOUND_RESTART_ROUTE_" + fault + repr((rc, stdout, stderr)))
+                    "BOUND_RESTART_ROUTE_" + mode + "_" + fault + repr((rc, stdout, stderr)))
     print('S12_BOUND_RESTART_ROUTE=PASS')
+    print('S12_BOUND_FORCE_RESTART_ROUTE=PASS')
 
 
 if __name__ == '__main__':
