@@ -651,6 +651,20 @@ def stage90_rendezvous_self_test():
     print("S13_STAGE90_RENDEZVOUS_SOURCE=PASS", flush=True)
 
 
+def verify_native_pending_context(expected):
+    """Read the installed discovery CLI under one independently acquired FD9."""
+    native_preflight()
+    result = subprocess.run(
+        ["/bin/sh", "-c",
+         'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+         "s13-discover-pending", str(SERVICE.with_name("python_runtime.sh")),
+         str(SERVICE.parent / "backend/strategy_lab_durable.py"), "pending-context"],
+        capture_output=True, text=True, timeout=30, check=False)
+    need(result.returncode == 0 and not result.stderr,
+         "NATIVE_PENDING_CONTEXT_REFUSED:rc=" + str(result.returncode))
+    need(json.loads(result.stdout) == expected, "NATIVE_PENDING_CONTEXT_MISMATCH")
+
+
 def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
     return verify_negative_lab(previous_id, previous_pid, install_overlay, "RUNNING")
 
@@ -758,6 +772,12 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
                  still_stopped() and store.pending() == [("automated", job)] and
                  store._check_intents("automated", job, initial, raw, path) == expected_intents,
                  "NEGATIVE_PUBLIC_START_NOT_BLOCKED")
+            import hashlib
+            verify_native_pending_context({"schema": 1, "pending": {
+                "kind": "automated", "job": job, "initial_state": initial_state,
+                "origin_sha256": hashlib.sha256(raw).hexdigest(),
+                "intents": ["stop"] if running else []}})
+            print(marker + "_PENDING_CONTEXT=PASS", flush=True)
             print(marker + "_PENDING=PASS", flush=True)
         # Only the test-owned socket has now been released, original installed
         # adapter restored byte-for-byte. One supported recovery, no retry.
@@ -789,6 +809,7 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
                  store._check_intents("automated", job, initial, raw, path) == set(),
                  "NEGATIVE_RECOVERY_STOPPED_AUTOSTARTED_OR_DRIFTED")
         verify_durable_receipt(job, initial_state)
+        verify_native_pending_context({"schema": 1, "pending": None})
         print(marker + "_GUARDED_RECOVERY=PASS", flush=True)
         return (new_id, pids[0]) if running else None
 

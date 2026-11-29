@@ -71,6 +71,59 @@ class DurableTests(unittest.TestCase):
     def test_before_any_job(self):
         self.assertEqual(self.store.pending(),[])
 
+    def test_pending_context_exact_and_readonly(self):
+        import hashlib
+        self.assertEqual(self.store.pending_context(), {'schema':1,'pending':None})
+        self.assertFalse(self.store.root.exists())
+        for kind, state in (('automated','RUNNING'), ('circular','STOPPED')):
+            with self.subTest(kind=kind,state=state):
+                self.store=DurableStore(self.home/(kind+'-context'),uid=os.getuid())
+                initial=self.publish(kind=kind,state=state)
+                self.source.unlink()
+                folder=self.store.root/kind/'job.ABCD'
+                def evidence():
+                    return {p.name:(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
+                            for p in folder.iterdir()}
+                expected={'kind':kind,'job':'job.ABCD','initial_state':state,
+                          'origin_sha256':hashlib.sha256(_bytes(initial)).hexdigest(),
+                          'intents':[]}
+                def check():
+                    before=evidence()
+                    self.assertEqual(self.store.pending_context(),{'schema':1,'pending':expected})
+                    self.assertEqual(evidence(),before)
+                check()
+                if state=='RUNNING':
+                    self.store.authorize(kind,'job.ABCD','stop')
+                    expected['intents']=['stop']
+                    check()
+                    self.store.authorize(kind,'job.ABCD','start')
+                    expected['intents']=['stop','start']
+                    check()
+                    with self.assertRaises(DurableError):
+                        self.store.authorize(kind,'job.ABCD','start')
+                self.finish(initial,kind)
+                self.assertEqual(self.store.pending_context(),{'schema':1,'pending':None})
+
+    def test_pending_context_corrupt_or_foreign_refused(self):
+        self.publish()
+        folder=self.store.root/'automated'/'job.ABCD'
+        target=folder/'lifecycle-snapshot.json'
+        raw=target.read_bytes()
+        target.write_bytes(b'broken')
+        with self.assertRaises(DurableError):
+            self.store.pending_context()
+        target.write_bytes(raw)
+        other=self.store._jobdir('circular','job.EFGH',create=True)
+        document=json.loads(raw)
+        document.update(lab_job_id='job.EFGH',lab_kind='circular')
+        self.write(other/'lifecycle-snapshot.json',document)
+        with self.assertRaises(DurableError):
+            self.store.pending_context()
+        (other/'lifecycle-snapshot.json').unlink()
+        (other/'foreign').write_text('unexpected')
+        with self.assertRaises(DurableError):
+            self.store.pending_context()
+
     def test_ordinary_and_circular(self):
         for kind in ('automated','circular'):
             with self.subTest(kind=kind):

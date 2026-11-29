@@ -284,6 +284,24 @@ class DurableStore:
         require(len(outstanding) <= 1, 'multiple-unresolved')
         return outstanding
 
+    def pending_context(self) -> dict:
+        """Discover the exact unresolved owner; no volatile job or action authority.
+
+        The CLI requires the original FD9 and persistent mount before entering.
+        Intent presence means an action may have been attempted, not that it
+        completed. Never interpret this descriptor as permission to replay.
+        """
+        outstanding = self.pending()
+        if not outstanding:
+            return {'schema': 1, 'pending': None}
+        kind, job = outstanding[0]
+        initial, raw = self._snapshot(kind, job)
+        require(initial['source'] == 'zapret_service', 'native-evidence-required')
+        intents = self._check_intents(kind, job, initial, raw, self._jobdir(kind, job))
+        return {'schema': 1, 'pending': {
+            'kind': kind, 'job': job, 'initial_state': initial['state'],
+            'origin_sha256': _hash(raw), 'intents': [a for a in INTENTS if a in intents]}}
+
     @staticmethod
     def _resolved(kind: str, job: str, initial: dict, raw: bytes, final: dict, receipt: dict) -> bool:
         return (receipt.get('lab_job_id') == job and receipt.get('lab_kind') == kind and
@@ -407,6 +425,9 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
+        if action == 'pending-context' and len(argv) == 2:
+            sys.stdout.buffer.write(_bytes(store.pending_context()))
+            return 0
         if action == 'read-pending' and len(argv) == 4:
             data = store.read_pending(argv[2], argv[3])
             if data is None:
