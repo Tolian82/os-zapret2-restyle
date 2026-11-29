@@ -590,10 +590,10 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
     cleanup = read_restore_diagnostic(job)
     print("S13_NATIVE_BOUND_LAB_RESTORE_DIAGNOSTIC=" + json.dumps(
         cleanup, sort_keys=True), flush=True)
+    print("S13_NATIVE_LAB_STAGE20_DIAGNOSTIC=" + json.dumps(
+        stage20_diagnostic(terminal, read_lab_snapshot(job, "timing-telemetry.json")),
+        sort_keys=True), flush=True)
     if s03.safe_stage(terminal, "20") == "FAIL":
-        print("S13_NATIVE_LAB_STAGE20_DIAGNOSTIC=" + json.dumps(
-            stage20_diagnostic(terminal, read_lab_snapshot(job, "timing-telemetry.json")),
-            sort_keys=True), flush=True)
         if status.returncode == 1 and new_id == previous_id and "epoch" in cleanup["preflight_stages"]:
             print("S13_NATIVE_LAB_STOPPED_EPOCH_DIAGNOSTIC=" + json.dumps(
                 stopped_epoch_diagnostic(previous_id), sort_keys=True), flush=True)
@@ -760,7 +760,32 @@ def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
         return new_id, pids[0]
 
 
+def stop_budget_self_test():
+    """Exercise the actual sourced Stop wrapper, not a duplicated constant."""
+    lifecycle = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh"
+    with tempfile.TemporaryDirectory() as tmp:
+        timer = Path(tmp) / "timeout"
+        timer.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 124\n")
+        timer.chmod(0o700)
+        env = dict(os.environ)
+        env.pop("STRATEGY_LAB_STOP_TIMEOUT", None)
+        env.pop("STRATEGY_LAB_RESTORE_TIMEOUT", None)
+        env.update(STRATEGY_LAB_TIMEOUT_BIN=str(timer),
+                   STRATEGY_LAB_SERVICE_SCRIPT="/bin/true")
+        shell = '. "$1"; strategy_lab_timed_service_action stop "$STRATEGY_LAB_STOP_TIMEOUT"'
+        for override, expected in ((None, "120"), ("2", "2")):
+            if override is not None:
+                env["STRATEGY_LAB_STOP_TIMEOUT"] = override
+            check = subprocess.run(["/bin/sh", "-c", shell, "s13-budget", str(lifecycle)],
+                                   env=env, capture_output=True, text=True, timeout=5)
+            need(check.returncode == 124 and check.stdout.splitlines() ==
+                 [expected, "/bin/true", "strategy-lab-stop"] and not check.stderr,
+                 "STOP_BUDGET_OR_SINGLE_WRAPPER_RC_CHANGED")
+    print("S13_NATIVE_LAB_STOP_BUDGET_SOURCE=PASS", flush=True)
+
+
 def self_test():
+    stop_budget_self_test()
     stage90_rendezvous_self_test()
     semantic_diagnostic_self_test()
     stage20_diagnostic_self_test()

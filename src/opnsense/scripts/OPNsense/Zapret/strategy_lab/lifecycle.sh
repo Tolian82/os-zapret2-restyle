@@ -3,7 +3,11 @@
 STRATEGY_LAB_SERVICE_SCRIPT="${STRATEGY_LAB_SERVICE_SCRIPT:-/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh}"
 STRATEGY_LAB_TIMEOUT_BIN="${STRATEGY_LAB_TIMEOUT_BIN:-/usr/bin/timeout}"
 STRATEGY_LAB_UNAME_BIN="${STRATEGY_LAB_UNAME_BIN:-/usr/bin/uname}"
-STRATEGY_LAB_STOP_TIMEOUT="${STRATEGY_LAB_STOP_TIMEOUT:-10}"
+# Full original Stop includes post-engine/IPFW Auto epoch retirement, not
+# merely the physical TERM. Native rc124 at the former 10-second boundary
+# left a stopped but unretired owner. Match the bounded restoration budget;
+# never retry a nonzero transition or weaken its original FD9 checks.
+STRATEGY_LAB_STOP_TIMEOUT="${STRATEGY_LAB_STOP_TIMEOUT:-120}"
 STRATEGY_LAB_RESTORE_TIMEOUT="${STRATEGY_LAB_RESTORE_TIMEOUT:-120}"
 STRATEGY_LAB_INITIAL_SERVICE_STATE=""
 STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=""

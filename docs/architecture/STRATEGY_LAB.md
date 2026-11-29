@@ -420,6 +420,8 @@ All operations remain bounded and preserve this containment hierarchy:
 
 `operation/candidate work <= stage parent <= finite job parent`.
 
+The ordinary Stop wrapper must cover the complete original FD9 Stop, including Auto epoch retirement after physical engine/IPFW shutdown. Native CI #46266436436 observed wrapper rc124 and 10,676 ms full Stage20 adapter duration at the former 10-second budget, followed by STOPPED with the existing epoch admission refused rc69. Use a separate bounded default of 120 seconds, matching the ordinary restoration budget; the search deadlines and probe/candidate budgets do not change. This is a measured boundary correction, not a guarantee of unbounded retirement. A nonzero wrapper result is still an error, no automatic repeat or new Start authority; preserve unresolved intent. Native qualification of the corrected bound remains required.
+
 The ordinary restoration Start wrapper is a separate bounded operation, not an experimental candidate probe. The default 120-second budget covers the original saved-Start orchestration and terminal readback; it does not authorize retry or acceptance of a nonzero wrapper exit. A timed-out transition retains its unresolved durable intent, and later recovery requires exact proof. The historical 45-second limit proved insufficient for at least one installed bound RUNNING Lab wrapper (rc124 with a subsequently observed committed RUNNING successor); the new budget requires exact native qualification.
 
 Current Stage-60/job parent-budget ownership is the implemented `eligible-families-v2` policy
