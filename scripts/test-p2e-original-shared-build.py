@@ -913,12 +913,41 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         ack_authorized=False)
 
         def run(**kwargs):
-            return model.process_original_learning_cycle(
-                writer, proof, self.work, config_fd=config_fd,
-                config_path=config, owned_root=owned_dir,
-                manual_hostlists=manual, global_exclude="",
-                attest=lambda: proof, inspect=drained,
-                psl=self._tz6v4_psl_for_fixtures(), **kwargs)
+            def cycle():
+                return model.process_original_learning_cycle(
+                    writer, proof, self.work, config_fd=config_fd,
+                    config_path=config, owned_root=owned_dir,
+                    manual_hostlists=manual, global_exclude="",
+                    attest=lambda: proof, inspect=drained,
+                    psl=self._tz6v4_psl_for_fixtures(), **kwargs)
+
+            if native_c3 and kwargs.get("stopped") and not getattr(
+                    self, "_s13_native_owner_refusal_proven", False):
+                # The real STOPPED proof must reject our synthetic epoch.
+                # Establish the negative with UNPATCHED production before
+                # using the isolated source-only P2c witness below.
+                physical = [debug, youtube, user, *writer.targets.values(),
+                            *(managed / ("hostlist-" + name + ".txt")
+                              for name in manual)]
+                def fingerprints():
+                    return tuple((str(p), p.stat().st_dev, p.stat().st_ino,
+                                  p.read_bytes()) for p in physical)
+                before_refusal = fingerprints()
+                with self.assertRaisesRegex(
+                        owner.GenerationRefused,
+                        "stopped_learning_original_owner_not_attested"):
+                    cycle()
+                self.assertEqual(fingerprints(), before_refusal)
+                self._s13_native_owner_refusal_proven = True
+                print("S13_C3_NATIVE_UNQUALIFIED_STOPPED_OWNER_REFUSED=PASS",
+                      flush=True)
+            # This replacement is TEST-ONLY: FD9, actual Config flock,
+            # P1/managed files, CAS, inode/ACK stay genuine FreeBSD.
+            # It does NOT qualify an installed P2c stopped owner.
+            with (patch("auto_detect_owner.attest_learning_stopped_generation",
+                        return_value=proof)
+                  if native_c3 and kwargs.get("stopped") else nullcontext()):
+                return cycle()
         try:
             with patch.object(model, "COMMON_ACTIVE", active), patch.object(
                     model, "preview_live_known_after_readonly", live_preview):
