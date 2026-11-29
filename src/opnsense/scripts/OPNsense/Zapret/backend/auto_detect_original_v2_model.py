@@ -4821,6 +4821,204 @@ def preview_original_checkpointed_learning_tree_locked(
                 cleanup_authorized=False, start_authorized=False)
 
 
+def preview_original_finished_learning_cleanup_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd):
+    """Prove a complete original N progress batch before its missing ACK.
+
+    Source-only: no P1 replay, producer unlink, new progress, ACK or Start.
+    A partial progress set, unretired pending, ambiguous rebind or rollover
+    remains outside this proof and cannot borrow its authority.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import (
+        _learning_native_records, _learning_prefix, _load,
+        learning_cycle_checkpoint,
+    )
+    from auto_detect_destination_commit import _file_identity, HOST
+    from auto_detect_epoch_receipts import _canonical
+    from shared_apply_seal import _project_partial_learning_tree
+
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS)):
+        raise V2OriginalConfigRefused("learning_progress_original_targets_required")
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from auto_detect_owner import attest_learning_stopped_generation
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_progress_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        original_fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True)
+        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+            raise V2OriginalConfigRefused("learning_progress_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        uid = writer.receipts.uid
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("learning_progress_source_owner_changed")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, uid, targets=writer.targets, _include_plan=True)
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_progress_original_live_plan_required")
+        source = _learning_native_records(slot / "native", intent, uid)
+        progress = _learning_native_records(slot / "progress", intent, uid,
+                                            progress=True)
+        source_hash = hashlib.sha256(_canonical(intent)).hexdigest()
+        checkpoint_hash = hashlib.sha256(cp_raw).hexdigest()
+        expected_entries = {"intent.json", "native", "destination", "progress"}
+        finished = []
+        physical = []
+        for n, row in source.items():
+            state = progress[n]
+            baseline = {key: val for key, val in row.items() if key != "streams"}
+            if (len(row["streams"]) != 1 or "retained_prefix" in row or
+                    set(state) != set(baseline) | {"streams"} or
+                    any(state[key] != val for key, val in baseline.items()) or
+                    len(state["streams"]) != 1 or
+                    state["path"] != row["path"]):
+                raise V2OriginalConfigRefused("learning_progress_unhandled_old_stream")
+            end = row["streams"][0]["end"]
+            original_stream = row["streams"][0]
+            path = Path(row["path"])
+            st, data, _ = _native_rebind_stable_snapshot(
+                path, uid, queue.writer_gid, allowed_links=(1,))
+            if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
+                       writer_gid=queue.writer_gid) is not FDState.DRAINED:
+                raise V2OriginalConfigRefused("learning_progress_native_not_drained")
+            action_file = slot / f"rebind-{n:03d}.json"
+            deletion_file = slot / f"delete-{n:03d}.json"
+            if action_file.exists() or action_file.is_symlink():
+                expected_entries.update((action_file.name, deletion_file.name))
+                action, action_raw = _load(action_file, uid)
+                identity = hashlib.sha256(_canonical(dict(
+                    source=source_hash, native=n,
+                    size=action.get("size"), sha256=action.get("sha256"),
+                ))).hexdigest()[:32]
+                required = {"schema", "native_number", "path",
+                            "source_intent_sha256", "checkpoint_sha256",
+                            "device", "inode", "size", "sha256", "remove",
+                            "replacement_size", "replacement_sha256", "pending_name"}
+                remove = action.get("remove")
+                if (set(action) != required or action_raw != _canonical(action) or
+                        action["schema"] != 3 or action["native_number"] != n or
+                        action["path"] != str(path) or
+                        action["source_intent_sha256"] != source_hash or
+                        action["checkpoint_sha256"] != checkpoint_hash or
+                        (action["device"], action["inode"]) !=
+                        (end["device"], end["inode"]) or
+                        action["size"] != original_stream["snapshot_size"] or
+                        action["sha256"] != original_stream["snapshot_sha256"] or
+                        action["size"] < end["offset"] or
+                        type(action["replacement_size"]) is not int or
+                        not 0 <= action["replacement_size"] < action["size"] or
+                        not isinstance(remove, list) or
+                        not 1 <= len(remove) <= 32 or
+                        remove != sorted(set(remove)) or
+                        any(type(host) is not str or not HOST.fullmatch(host)
+                            for host in remove) or
+                        type(action["replacement_sha256"]) is not str or
+                        not re.fullmatch(r"[0-9a-f]{64}", action["replacement_sha256"]) or
+                        action["pending_name"] !=
+                        f"native-{proof.generation}-{n}-{identity}.txt"):
+                    raise V2OriginalConfigRefused("learning_progress_rebind_changed")
+                old = dict(path=str(queue.pending / action["pending_name"]),
+                           device=action["device"], inode=action["inode"],
+                           offset=action["size"], prefix_sha256=action["sha256"])
+                deletion, deletion_raw = _load(deletion_file, uid)
+                expected_del = dict(schema=3, source_intent_sha256=source_hash,
+                                    checkpoint_sha256=checkpoint_hash, cursor=old)
+                if (deletion != expected_del or
+                        deletion_raw != _canonical(expected_del) or
+                        (queue.pending / action["pending_name"]).exists() or
+                        (queue.pending / action["pending_name"]).is_symlink()):
+                    raise V2OriginalConfigRefused("learning_progress_unretired_old_inode")
+                expected_live = dict(path=str(path), device=st.st_dev,
+                                     inode=st.st_ino,
+                                     offset=action["replacement_size"],
+                                     prefix_sha256=action["replacement_sha256"])
+                if ((st.st_dev, st.st_ino) == (action["device"], action["inode"]) or
+                        len(data) != action["replacement_size"] or
+                        hashlib.sha256(data).hexdigest() != action["replacement_sha256"] or
+                        state["streams"] != [expected_live]):
+                    raise V2OriginalConfigRefused("learning_progress_replacement_changed")
+                finished.append(n)
+            else:
+                if deletion_file.exists() or deletion_file.is_symlink():
+                    raise V2OriginalConfigRefused("learning_progress_orphan_delete")
+                _learning_prefix(end, st, data)
+                if state["streams"] != [end]:
+                    raise V2OriginalConfigRefused("learning_progress_unmodified_N_changed")
+            physical.append((n, st.st_dev, st.st_ino, _file_identity(st),
+                             hashlib.sha256(data).hexdigest()))
+        if set(os.listdir(slot)) != expected_entries:
+            raise V2OriginalConfigRefused("learning_progress_foreign_receipt")
+        debug_end = intent["debug"]["end"]
+        st, data, _ = _native_rebind_stable_snapshot(
+            Path(debug_end["path"]), uid, queue.writer_gid, allowed_links=(1,))
+        _learning_prefix(debug_end, st, data)
+        if inspect(Path(debug_end["path"]), st.st_dev, st.st_ino,
+                   owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED:
+            raise V2OriginalConfigRefused("learning_progress_debug_busy")
+        physical.append(("debug", st.st_dev, st.st_ino, _file_identity(st),
+                         hashlib.sha256(data).hexdigest()))
+        for name, item in plan["writes"].items():
+            content, _ = _target(writer.targets[name], uid)
+            if hashlib.sha256(content).hexdigest() != item["after"]:
+                raise V2OriginalConfigRefused("learning_progress_found_postimage_changed")
+        projected = _project_partial_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+            owner=uid, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_progress_managed_incomplete")
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        pins = []
+        for path in paths:
+            content, stat_result = _target(path, uid)
+            pins.append((str(path), _file_identity(stat_result),
+                         hashlib.sha256(content).hexdigest()))
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != original_fd or queue.segments():
+            raise V2OriginalConfigRefused("learning_progress_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_progress_stopped_owner_changed")
+        return tip, cp, cp_raw, progress, projected, tuple(physical), tuple(pins), tuple(finished)
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_progress_state_raced")
+    tip, cp, cp_raw, _, projected, _, _, finished = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                retired_native_numbers=finished, progress_complete=True,
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
