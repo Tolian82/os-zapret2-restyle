@@ -663,9 +663,15 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
-    request = envelope(
-        {"general": {"waninterface": "lo0", "enabled": "1"},
-         "hostlist": {"mode": "auto"}}, saved)
+    initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
+                      "hostlist": {"mode": "auto"}}
+    if start_physical:
+        # The installed push job executes --native-start-physical, not
+        # --native. Enable the actual scheduler through this genuine first
+        # Strategies Apply; never fake its PHP preference or drift the bound
+        # Config after its immutable root was committed.
+        initial_fields["general"]["autorestart"] = "daily"
+    request = envelope(initial_fields, saved)
     run = subprocess.run(
         [str(SERVICE), "shared-apply-run", "strategies", request],
         env=owner_service_environment(), capture_output=True, text=True,
@@ -692,8 +698,78 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(saved_root is not None and
             saved_root.findtext("general/enabled") == "1" and
             saved_root.findtext("general/waninterface") == "lo0" and
-            saved_root.findtext("hostlist/mode") == "auto",
+            saved_root.findtext("hostlist/mode") == "auto" and
+            (not start_physical or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
+
+    if start_physical:
+        # The actual push native job comes here before its proven S11/S12
+        # physical suite. A second native VM/workflow or a test-only PHP
+        # scheduler override is not needed. All test actions are the normal
+        # original installed service under its original FD9.
+        def scheduled_tick(interval: str) -> subprocess.CompletedProcess:
+            require(interval in ("daily", "hourly"), "S13_NATIVE_INTERVAL_UNTRUSTED")
+            return subprocess.run([str(SERVICE), "auto-restart-tick", interval],
+                                  env=owner_service_environment(),
+                                  capture_output=True, text=True,
+                                  timeout=420, check=False)
+
+        original_daily_config = CONFIG.read_bytes()
+        original_daily_wal = JOURNAL.read_bytes()
+        original_daily_rules = g04_runtime.owned_rules()
+        not_due = scheduled_tick("hourly")
+        require(not_due.returncode == 0 and
+                not_due.stdout.splitlines() == ["auto-restart=not-due"] and
+                CONFIG.read_bytes() == original_daily_config and
+                JOURNAL.read_bytes() == original_daily_wal and
+                check_process(True) == first_pid and
+                g04_runtime.owned_rules() == original_daily_rules,
+                "S13_NATIVE_AUTO_RESTART_NOT_DUE_CHANGED_OWNER")
+        print("S13_NATIVE_AUTO_RESTART_NOT_DUE_NOOP=PASS", flush=True)
+
+        due_old_id, due_old_pid = ident, first_pid
+        due_old_learning, due_old_debug = learning, debug_inode
+        due = scheduled_tick("daily")
+        new_id = committed_id()
+        new_pid = check_process(True)
+        due_lines = due.stdout.splitlines()
+        require(due.returncode == 0 and new_pid is not None and
+                new_id != due_old_id and new_pid != due_old_pid and
+                due_lines.count("native-common-stopped=" + due_old_id) == 1 and
+                due_lines.count("native-common-boot=" + new_id) == 1 and
+                due_lines.count("auto-restart=completed") == 1 and
+                due_lines[-1:] == ["auto-restart=completed"] and
+                CONFIG.read_bytes() == original_daily_config and
+                g04_runtime.owned_rules() == original_daily_rules,
+                "S13_NATIVE_AUTO_RESTART_BOUND_RESTART_REFUSED:rc=" +
+                str(due.returncode) + ":" + due.stderr[-500:])
+        stopped_receipts(due_old_id, due_old_learning, due_old_debug)
+        ident, first_pid = new_id, new_pid
+        learning, debug_inode = schema3_receipts(ident, first_pid)
+        print("S13_NATIVE_AUTO_RESTART_BOUND_RESTART=PASS", flush=True)
+
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+        stopped_id = ident
+        stopped_wal = JOURNAL.read_bytes()
+        stopped_due = scheduled_tick("daily")
+        require(stopped_due.returncode == 0 and
+                stopped_due.stdout.splitlines() == ["auto-restart=stopped"] and
+                JOURNAL.read_bytes() == stopped_wal and
+                CONFIG.read_bytes() == original_daily_config and
+                not g04_runtime.owned_rules() and check_process(False) is None,
+                "S13_NATIVE_AUTO_RESTART_STOPPED_AUTOSTARTED")
+        print("S13_NATIVE_AUTO_RESTART_STOPPED_NOOP=PASS", flush=True)
+
+        service_action("start")
+        ident, first_pid = committed_id(), check_process(True)
+        require(first_pid is not None and ident != stopped_id and
+                CONFIG.read_bytes() == original_daily_config and
+                g04_runtime.owned_rules() == original_daily_rules,
+                "S13_NATIVE_EXPLICIT_START_AFTER_STOPPED_REFUSED")
+        learning, debug_inode = schema3_receipts(ident, first_pid)
+        print("S13_NATIVE_OPERATOR_START_AFTER_SCHEDULED_STOPPED=PASS", flush=True)
 
     if crash:
         result = interrupted_original_retirement(
@@ -1331,11 +1407,16 @@ try {
 } finally {
   $c->unlock();
 }'''
+            # S13 push-native first Apply already persisted daily. Use a
+            # different legitimate preference for the original S12 Config
+            # drift test, then restore the exact originally saved preference.
+            drift_preference = "hourly" if start_physical else "daily"
+            native_edit = native_edit.replace("'daily'", "'" + drift_preference + "'")
             drift = command("/usr/local/bin/php", "-r", native_edit, timeout=45)
             drift_image = CONFIG.read_bytes()
             require(drift.returncode == 0 and drift_image != config_image and
                     ET.fromstring(drift_image).findtext(
-                        "./OPNsense/Zapret/general/autorestart") == "daily" and
+                        "./OPNsense/Zapret/general/autorestart") == drift_preference and
                     check_process(True) == new_pid and
                     JOURNAL.read_bytes() == final_wal and
                     g04_runtime.owned_rules() == active_rules and
@@ -1576,7 +1657,7 @@ raise RuntimeError("force fault boundary not reached")
             require(old_preference in ("off", "hourly", "daily", "weekly", "monthly"),
                     "S11_NATIVE_OLD_PREFERENCE_MISSING")
             restored_edit = command("/usr/local/bin/php", "-r",
-                native_edit.replace("'daily'", "$argv[1]").replace(
+                native_edit.replace("'" + drift_preference + "'", "$argv[1]").replace(
                     "S12 disposable original Config edit before Stop",
                     "S11 disposable restore original preference before Start"),
                 old_preference, timeout=45)
