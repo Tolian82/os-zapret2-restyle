@@ -4728,6 +4728,7 @@ def preview_original_checkpointed_learning_tree_locked(
     This is NOT ACK authority or permission to restart the original P1.
     An already-started rebind/delete/progress has a distinct recovery path.
     """
+    import os
     from auto_detect_original_history import _held
     from auto_detect_cursor_chain import learning_cycle_checkpoint
     from auto_detect_destination_commit import _file_identity
