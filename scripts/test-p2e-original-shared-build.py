@@ -1045,7 +1045,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     import auto_detect_epoch_receipts as receipts_module
                     from auto_detect_cursor_chain import CursorChainRefused
                     from auto_detect_destination_commit import DestinationRefused
-                    from shared_apply_seal import SharedBundleError, _release_hash
+                    from shared_apply_seal import _release_hash
                     user.write_bytes(b"mail.example.net\n")
                     with debug.open("ab") as out:
                         out.write(native_debug(proof.learning[1][0],
