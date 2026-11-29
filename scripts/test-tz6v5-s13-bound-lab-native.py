@@ -697,6 +697,50 @@ def verify_native_cold_stopped_observer(initial, folder):
     print("S13_C2_NATIVE_STOPPED_OBSERVER=PASS", flush=True)
 
 
+def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=False):
+    """Real same-boot observer only: no fake kernel identity or cold Start."""
+    native_preflight()
+    def files():
+        return {p.name:(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                for p in folder.iterdir()}
+    before = files()
+    before_config, before_wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    prefix = ["/bin/sh", "-c",
+        'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && '
+        'STRATEGY_LAB_LIFECYCLE_OWNER=1 exec "$@"', "s13-c3"]
+    runtime = str(SERVICE.with_name("python_runtime.sh"))
+    backend = SERVICE.parent / "backend"
+    if refuse:
+        rejected = subprocess.run(prefix + [str(SERVICE), "strategy-lab-cold-running"],
+            capture_output=True, text=True, timeout=90, check=False)
+        need(rejected.returncode == 69 and not rejected.stdout and
+             "STRATEGY_LAB_DURABLE_UNVERIFIED" in rejected.stderr and files() == before and
+             CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal,
+             "C3_NATIVE_SAME_BOOT_START_NOT_REFUSED")
+        rejected = subprocess.run(prefix + [runtime, str(backend / "strategy_lab_durable.py"),
+            "complete-cold-running"], capture_output=True, text=True, timeout=60, check=False)
+        need(rejected.returncode == 69 and not rejected.stdout and
+             "STRATEGY_LAB_DURABLE_UNVERIFIED" in rejected.stderr and files() == before,
+             "C3_NATIVE_SAME_BOOT_RECEIPT_NOT_REFUSED")
+        print("S13_C3_NATIVE_SAME_BOOT_REFUSALS=PASS", flush=True)
+    observed = subprocess.run(prefix + [runtime, "-c",
+        "import json,sys; sys.path.insert(0, sys.argv[1]); "
+        "from strategy_lab_durable import native_cold_bound_evidence; "
+        "print(json.dumps(native_cold_bound_evidence(sys.argv[2])))",
+        str(backend), state], capture_output=True, text=True, timeout=90, check=False)
+    need(observed.returncode == 0 and
+         "S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent" in observed.stderr,
+         "C3_NATIVE_BOUND_OBSERVER_REFUSED:" + state + ":rc=" + str(observed.returncode))
+    current_owner, final = json.loads(observed.stdout)
+    need(current_owner == owner and final["state"] == state and
+         final["runtime_args_hash"] == expected["runtime_args_hash"] and
+         final["effective_config_hash"] == expected["effective_config_hash"] and
+         (stopped_snapshot_valid(final) if state == "STOPPED" else final == expected) and
+         CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal and
+         files() == before, "C3_NATIVE_BOUND_OBSERVER_DRIFT:" + state)
+    print("S13_C3_NATIVE_BOUND_OBSERVER_" + state + "=PASS", flush=True)
+
+
 def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
     return verify_negative_lab(previous_id, previous_pid, install_overlay, "RUNNING")
 
@@ -825,6 +869,10 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
             verify_native_cold_stopped_observer(initial, path)
             need(still_stopped() and store.pending() == [("automated", job)],
                  "C2_NATIVE_OBSERVER_CHANGED_OWNER")
+        else:
+            verify_native_c3_bound_observer("STOPPED", previous_id, initial, path, refuse=True)
+            need(still_stopped() and store.pending() == [("automated", job)],
+                 "C3_NATIVE_OBSERVER_CHANGED_OWNER")
         recovery = subprocess.run([str(SERVICE), "strategy-lab-recover", job],
                                   capture_output=True, text=True, timeout=240, check=False)
         need(recovery.returncode == 0, "NEGATIVE_GUARDED_RECOVERY_REFUSED:rc=" +
@@ -845,6 +893,10 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
                  and PID.is_file() and not PID.is_symlink() and PID.read_text().strip() == str(pids[0])
                  and all(v is True for k, v in semantics.items() if k != "same_raw_args"),
                  "NEGATIVE_RECOVERY_SUCCESSOR_NOT_ATTESTED")
+            verify_native_c3_bound_observer("RUNNING", new_id, final, path)
+            need(s03.engine_pids() == pids and s03.current_owner() == new_id and
+                 s03.ipfw() == (owned, foreign) and CONFIG.read_bytes() == before_config,
+                 "C3_NATIVE_RUNNING_OBSERVER_CHANGED_OWNER")
         else:
             need(still_stopped() and new_id == previous_id and not pids and
                  stopped_snapshot_valid(final) and

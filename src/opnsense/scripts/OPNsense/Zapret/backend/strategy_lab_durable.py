@@ -93,6 +93,25 @@ def _require_same_boot(initial: dict) -> None:
         require(initial['kernel_boot_id'] == kernel_boot_id(), 'cold-recovery-required')
 
 
+def _native_cold_scope() -> None:
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    for path in (Path('/var/db/zapret2/pkg-update/operation.json'),
+                 Path('/var/db/zapret2-restyle/extra-resources/transaction')):
+        require(not path.exists() and not path.is_symlink(), 'foreign-pending-transaction')
+
+
+def _native_cold_semantics() -> dict:
+    import strategy_lab_cleanup_evidence as cleanup
+    require(cleanup.main() == 0, 'cold-lab-residue')
+    result = subprocess.run(['/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh',
+        'strategy-lab-evidence'], capture_output=True, timeout=30, check=False,
+        pass_fds=(9,), env={'PATH': '/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin',
+                           'LC_ALL': 'C', 'STRATEGY_LAB_LIFECYCLE_OWNER': '1'})
+    require(result.returncode == 0 and not result.stderr, 'cold-semantic-evidence')
+    return _object(result.stdout)
+
+
 def native_cold_stopped_evidence() -> dict:
     """Use only original read-only native observers under inherited FD9."""
     from shared_apply_operation import (SharedApplyOperation, committed_owner,
@@ -104,12 +123,7 @@ def native_cold_stopped_evidence() -> dict:
         _zero_processes, _empty_kernel, _reject_cold_recovery_residue)
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
-    import strategy_lab_cleanup_evidence as cleanup
-
-    require_lifecycle_lock()
-    for path in (Path('/var/db/zapret2/pkg-update/operation.json'),
-                 Path('/var/db/zapret2-restyle/extra-resources/transaction')):
-        require(not path.exists() and not path.is_symlink(), 'foreign-pending-transaction')
+    _native_cold_scope()
     record = SharedApplyOperation(owner=0).read()
     require(type(record) is dict and record.get('phase') == 'committed' and
             not {'stop_force', 'stop_cleanup', 'found', 'failure'} & record.keys(),
@@ -138,16 +152,45 @@ def native_cold_stopped_evidence() -> dict:
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         _empty_kernel(work / 'release')
-    require(cleanup.main() == 0, 'cold-lab-residue')
-    result = subprocess.run(['/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh',
-        'strategy-lab-evidence'], capture_output=True, timeout=30, check=False,
-        pass_fds=(9,), env={'PATH': '/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin',
-                           'LC_ALL': 'C', 'STRATEGY_LAB_LIFECYCLE_OWNER': '1'})
-    require(result.returncode == 0 and not result.stderr, 'cold-semantic-evidence')
-    final = _object(result.stdout)
+    final = _native_cold_semantics()
     require_lifecycle_lock()
     require(SharedApplyOperation(owner=0).read() == record, 'cold-journal-drift')
     return final
+
+
+def native_cold_bound_evidence(state: str) -> tuple[str, dict]:
+    """C3A: exact committed bound Strategies Auto owner; no repair actuator."""
+    from shared_apply_operation import (SharedApplyOperation, committed_owner,
+                                        committed_manifest, native_bound_start_preflight)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    _native_cold_scope()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    require(type(record) is dict and record.get('phase') == 'committed' and
+            not {'stop_force', 'stop_cleanup', 'found', 'failure'} & record.keys(),
+            'cold-bound-owner-required')
+    owner, pin = committed_owner(record), committed_manifest(record)
+    require(type(owner) is dict and owner.get('page') == 'strategies' and
+            type(pin) is dict and pin.get('schema') == 2, 'cold-bound-auto-required')
+    require(state in ('STOPPED', 'RUNNING') and
+            native_bound_start_preflight(owner['id'], 'strategies') == state.lower(),
+            'cold-bound-state-refused')
+    final = _native_cold_semantics()
+    _valid_snapshot(final)
+    require(final['state'] == state and final['source'] == 'zapret_service',
+            'cold-bound-state-drift')
+    require_lifecycle_lock()
+    require(store.read() == record, 'cold-journal-drift')
+    return owner['id'], final
+
+
+def _cold_direct_successor(initial: dict, final: dict) -> bool:
+    x, y = initial.get('bound_auto'), final.get('bound_auto')
+    return (initial.get('state') == final.get('state') == 'RUNNING' and
+            type(x) is dict and type(y) is dict and
+            y.get('owner_id') != x.get('owner_id') and
+            y.get('previous_id') == x.get('owner_id') and
+            _same_semantics(initial, final))
 
 
 def _valid_snapshot(s: dict) -> None:
@@ -364,7 +407,7 @@ class DurableStore:
                                 'orphan-evidence')
                     continue
                 initial, raw = self._snapshot(kind, path.name)
-                self._check_intents(kind, path.name, initial, raw, path)
+                intents = self._check_intents(kind, path.name, initial, raw, path)
                 receipt_path = path / 'lifecycle-restoration.json'
                 final_path = path / 'lifecycle-final.json'
                 if receipt_path.exists() or receipt_path.is_symlink():
@@ -372,6 +415,8 @@ class DurableStore:
                     receipt = _object(self._file(receipt_path))
                     final = _object(self._file(final_path))
                     _valid_snapshot(final)
+                    if 'cold_recovery_boot_id' in receipt and initial['state'] == 'RUNNING':
+                        require(intents == {'stop', 'start'}, 'cold-running-intents')
                     require(self._resolved(kind, path.name, initial, raw, final, receipt),
                             'invalid-restoration-receipt')
                 else:
@@ -401,7 +446,8 @@ class DurableStore:
     def _resolved(kind: str, job: str, initial: dict, raw: bytes, final: dict, receipt: dict) -> bool:
         if 'cold_recovery_boot_id' in receipt:
             boot = receipt['cold_recovery_boot_id']
-            if not (initial['source'] == 'zapret_service' and initial['state'] == 'STOPPED' and
+            if not (initial['source'] == 'zapret_service' and
+                    (initial['state'] == 'STOPPED' or _cold_direct_successor(initial, final)) and
                     initial.get('kernel_boot_id') and initial.get('common_journal_sha256') and
                     type(boot) is str and HEX32.fullmatch(boot) and
                     boot != '0' * 32 and boot != initial['kernel_boot_id']):
@@ -527,6 +573,78 @@ class DurableStore:
         self._complete(kind, job, final, receipt)
         return True
 
+    def _cold_running_context(self, context_reader):
+        pending = self.pending()
+        if not pending:
+            return None
+        kind, job = pending[0]
+        initial, raw = self._snapshot(kind, job)
+        require(initial['source'] == 'zapret_service' and initial['state'] == 'RUNNING' and
+                type(initial.get('bound_auto')) is dict, 'cold-running-bound-required')
+        _valid_capture_context(initial)
+        context = context_reader()
+        _valid_capture_context(context)
+        require(initial['kernel_boot_id'] != context['kernel_boot_id'], 'same-kernel-boot')
+        require(initial['common_journal_sha256'] is not None and
+                context['common_journal_sha256'] is not None, 'cold-common-owner-required')
+        folder = self._jobdir(kind, job)
+        intents = self._check_intents(kind, job, initial, raw, folder)
+        return kind, job, initial, raw, context, folder, intents
+
+    def _cold_running_recheck(self, context_reader, kind, job, raw, context, folder, initial, intents):
+        require(context_reader() == context and self.pending() == [(kind, job)] and
+                self._snapshot(kind, job)[1] == raw and
+                self._check_intents(kind, job, initial, raw, folder) == intents,
+                'cold-context-drift')
+
+    def authorize_cold_running(self, context_reader, stopped_reader) -> str | None:
+        """C3A: one original Start intent after proven completed Stop.
+
+        Before Stop or after any Start intent there is no action authority.
+        Only the original service may consume the returned owner immediately
+        under the same FD9. A crash leaves the intent, never a replay token.
+        """
+        found = self._cold_running_context(context_reader)
+        if found is None:
+            return None
+        kind, job, initial, raw, context, folder, intents = found
+        require(intents == {'stop'}, 'cold-running-start-not-admitted')
+        require(initial['common_journal_sha256'] == context['common_journal_sha256'],
+                'cold-journal-drift')
+        final_path = folder / 'lifecycle-final.json'
+        require(not final_path.exists() and not final_path.is_symlink(), 'cold-final-already-present')
+        owner, stopped = stopped_reader()
+        _valid_snapshot(stopped)
+        require(owner == initial['bound_auto']['owner_id'] and
+                stopped['source'] == 'zapret_service' and stopped['state'] == 'STOPPED' and
+                stopped['effective_config_hash'] == initial['effective_config_hash'] and
+                stopped['runtime_args_hash'] == initial['runtime_args_hash'],
+                'cold-running-predecessor-drift')
+        self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
+        self.authorize(kind, job, 'start')
+        return owner
+
+    def complete_cold_running(self, context_reader, running_reader) -> bool:
+        """Observe an already live direct successor; never invoke Start here."""
+        found = self._cold_running_context(context_reader)
+        if found is None:
+            return False
+        kind, job, initial, raw, context, folder, intents = found
+        require(intents == {'stop', 'start'}, 'cold-running-intents')
+        owner, final = running_reader()
+        _valid_snapshot(final)
+        require(_cold_direct_successor(initial, final) and
+                final['bound_auto']['owner_id'] == owner and
+                initial['common_journal_sha256'] != context['common_journal_sha256'],
+                'cold-running-successor-drift')
+        self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
+        receipt = {'verified': True, 'source': 'zapret_service', 'initial_state': 'RUNNING',
+                   'final_state': 'RUNNING', 'strategy_unchanged': True,
+                   'temporary_runtime_clean': True,
+                   'cold_recovery_boot_id': context['kernel_boot_id']}
+        self._complete(kind, job, final, receipt)
+        return True
+
     def _complete(self, kind: str, job: str, final: dict, receipt: dict) -> None:
         initial, raw = self._snapshot(kind, job)
         require((kind, job) in self.pending(), 'not-unresolved')
@@ -567,6 +685,19 @@ def _cli(argv: list[str]) -> int:
             return 0 if not pending else 69
         if action == 'capture-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(native_capture_context()))
+            return 0
+        if action == 'authorize-cold-running' and len(argv) == 2:
+            owner = store.authorize_cold_running(native_capture_context,
+                lambda: native_cold_bound_evidence('STOPPED'))
+            if owner is None:
+                return 3
+            print(owner)
+            return 0
+        if action == 'complete-cold-running' and len(argv) == 2:
+            if not store.complete_cold_running(native_capture_context,
+                    lambda: native_cold_bound_evidence('RUNNING')):
+                return 3
+            print('lab-durable=cold-running-verified')
             return 0
         if action == 'complete-cold-stopped' and len(argv) == 2:
             if not store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence):

@@ -381,6 +381,23 @@ strategy_lab_semantic_evidence()
         "${_strategy_lab_semantic_firewall_hash}" "${_strategy_lab_semantic_bound_auto}"
 }
 
+strategy_lab_cold_running_service()
+{
+    [ "$#" -eq 0 ] || return 64
+    # The existing durable store attests original FD9, real new kernel,
+    # exact retired predecessor and publishes the single original Start intent.
+    # A failed/uncertain action MUST NOT enter any other executor.
+    _lab_cold_old=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        authorize-cold-running) || return $?
+    case "$_lab_cold_old" in ''|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_lab_cold_old}" -eq 32 ] || return 69
+    shared_apply_saved_start_public_service "$_lab_cold_old" || return $?
+    # The existing successor must be actually RUNNING and directly linked.
+    # Receipt-only recovery is separate; it cannot issue a physical Start.
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        complete-cold-running || return 70
+}
+
 strategy_lab_internal_dispatch()
 {
     : "${PKG_UPDATE_RECORD:=/var/db/zapret2/pkg-update/operation.json}"
@@ -462,6 +479,10 @@ strategy_lab_internal_dispatch()
             [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
             [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
             extra_resources_native_build_saved_service
+            ;;
+        strategy-lab-cold-running)
+            shift
+            strategy_lab_cold_running_service "$@"
             ;;
         strategy-lab-start)
             # Internal Strategy Lab start inherits FD9. A direct caller must
@@ -5356,7 +5377,7 @@ case "${1:-}" in
                 ;;
         esac
         ;;
-    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
+    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
         ;;
     strategy-lab|strategy-lab-circular|strategy-lab-recover)

@@ -183,6 +183,122 @@ class DurableTests(unittest.TestCase):
             self.store.complete('automated', 'job.ABCD', self.end, self.done)
         self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
 
+    def cold_running_fixture(self, kind='automated', linked=True, state='RUNNING'):
+        original = {'kernel_boot_id':'1'*32, 'common_journal_sha256':'a'*64}
+        current = {**original, 'kernel_boot_id':'2'*32}
+        first = {**snap(state, linked), **original}
+        self.write(self.source, first)
+        self.store.capture(kind, 'job.ABCD', self.source)
+        self.source.unlink()
+        folder = self.store.root/kind/'job.ABCD'
+        stopped = snap('STOPPED')
+        return first, current, stopped, folder
+
+    def test_cold_running_single_start_then_complete_both_namespaces(self):
+        for kind in ('automated','circular'):
+            with self.subTest(kind=kind):
+                self.store = DurableStore(self.home/(kind+'-running'), uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture(kind)
+                self.store.authorize(kind, 'job.ABCD', 'stop')
+                read = lambda: ('1'*32, stopped)
+                self.assertEqual(self.store.authorize_cold_running(lambda: current, read), '1'*32)
+                before = {p.name:p.read_bytes() for p in folder.iterdir()}
+                with self.assertRaises(DurableError):
+                    self.store.authorize_cold_running(lambda: current, self.fail)
+                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+                after = restored(first)
+                after.pop('kernel_boot_id'); after.pop('common_journal_sha256')
+                new = {**current, 'common_journal_sha256':'b'*64}
+                self.assertTrue(self.store.complete_cold_running(lambda: new, lambda: ('6'*32, after)))
+                self.assertEqual(self.store.pending(), [])
+                done = json.loads((folder/'lifecycle-restoration.json').read_bytes())
+                self.assertEqual(done['cold_recovery_boot_id'], '2'*32)
+                self.assertEqual(done['final_state'], 'RUNNING')
+                self.assertEqual(before['lifecycle-start-intent.json'],
+                                 (folder/'lifecycle-start-intent.json').read_bytes())
+                self.assertIsNone(self.store.authorize_cold_running(self.fail, self.fail))
+                self.assertFalse(self.store.complete_cold_running(self.fail, self.fail))
+
+    def test_cold_running_admission_refusals(self):
+        for name in ('same-boot','no-stop','start-attempted','journal-drift','config-drift',
+                     'args-drift','foreign-owner','residue','final-present','context-drift'):
+            with self.subTest(name=name):
+                self.store = DurableStore(self.home/name, uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture()
+                if name != 'no-stop':
+                    self.store.authorize('automated','job.ABCD','stop')
+                if name == 'start-attempted':
+                    self.store.authorize('automated','job.ABCD','start')
+                if name == 'same-boot': current['kernel_boot_id'] = first['kernel_boot_id']
+                if name == 'journal-drift': current['common_journal_sha256'] = 'b'*64
+                if name == 'config-drift': stopped['effective_config_hash'] = 'c'*64
+                if name == 'args-drift': stopped['runtime_args_hash'] = 'c'*64
+                owner = '9'*32 if name == 'foreign-owner' else '1'*32
+                def evidence():
+                    if name == 'residue': raise DurableError('residue')
+                    return owner, stopped
+                if name == 'final-present': self.write(folder/'lifecycle-final.json', stopped)
+                observations = iter((current, {**current,'common_journal_sha256':'c'*64}))
+                reader = (lambda: next(observations)) if name == 'context-drift' else lambda: current
+                before = {p.name:(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes()) for p in folder.iterdir()}
+                with self.assertRaises(DurableError):
+                    self.store.authorize_cold_running(reader, evidence)
+                self.assertEqual(before, {p.name:(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes()) for p in folder.iterdir()})
+                self.assertEqual(self.store.pending(), [('automated','job.ABCD')])
+
+    def test_cold_running_after_attempt_no_replay_and_no_false_receipt(self):
+        for name in ('same-owner','wrong-predecessor','wrong-candidate','wrong-args',
+                     'wrong-config','wrong-firewall','not-running','journal-not-changed',
+                     'wrong-live-owner','no-start-intent','partial-final-drift'):
+            with self.subTest(name=name):
+                self.store = DurableStore(self.home/name, uid=os.getuid())
+                first, current, stopped, folder = self.cold_running_fixture()
+                self.store.authorize('automated','job.ABCD','stop')
+                if name != 'no-start-intent': self.store.authorize('automated','job.ABCD','start')
+                after = restored(first)
+                after.pop('kernel_boot_id'); after.pop('common_journal_sha256')
+                if name == 'same-owner': after = {k:v for k,v in first.items() if k not in current}
+                if name == 'wrong-predecessor': after['bound_auto']['previous_id'] = '9'*32
+                if name == 'wrong-candidate': after['bound_auto']['candidate_sha256'] = '9'*64
+                if name == 'wrong-args': after['bound_auto']['canonical_args_sha256'] = '9'*64
+                if name == 'wrong-config': after['effective_config_hash'] = '9'*64
+                if name == 'wrong-firewall': after['normal_firewall_hash'] = '9'*64
+                if name == 'not-running': after = stopped
+                if name != 'journal-not-changed': current['common_journal_sha256'] = 'b'*64
+                owner = '9'*32 if name == 'wrong-live-owner' else '6'*32
+                if name == 'partial-final-drift': self.write(folder/'lifecycle-final.json', stopped)
+                before = {p.name:p.read_bytes() for p in folder.iterdir()}
+                with self.assertRaises(DurableError):
+                    self.store.complete_cold_running(lambda: current, lambda: (owner, after))
+                self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
+                self.assertEqual(self.store.pending(), [('automated','job.ABCD')])
+                if name != 'no-start-intent':
+                    with self.assertRaises(DurableError):
+                        self.store.authorize_cold_running(lambda: current, self.fail)
+
+    def test_cold_running_receipt_requires_start_intent_on_readback(self):
+        first, current, stopped, folder = self.cold_running_fixture()
+        self.store.authorize('automated','job.ABCD','stop')
+        self.store.authorize_cold_running(lambda: current, lambda: ('1'*32, stopped))
+        current['common_journal_sha256'] = 'b'*64
+        after = restored(first)
+        after.pop('kernel_boot_id'); after.pop('common_journal_sha256')
+        self.write(folder/'lifecycle-final.json', after)
+        self.assertTrue(self.store.complete_cold_running(lambda: current, lambda: ('6'*32, after)))
+        (folder/'lifecycle-start-intent.json').unlink()
+        with self.assertRaises(DurableError):
+            self.store.pending()
+
+    def test_cold_running_rejects_unbound_and_stopped(self):
+        for name, state in (('unbound', 'RUNNING'), ('stopped','STOPPED')):
+            self.store = DurableStore(self.home/name, uid=os.getuid())
+            first, current, stopped, folder = self.cold_running_fixture(linked=False, state=state)
+            with self.assertRaises(DurableError):
+                self.store.authorize_cold_running(lambda: current, self.fail)
+            with self.assertRaises(DurableError):
+                self.store.complete_cold_running(lambda: current, self.fail)
+            self.assertEqual(self.store.pending(), [('automated','job.ABCD')])
+
     def test_pending_context_exact_and_readonly(self):
         import hashlib
         self.assertEqual(self.store.pending_context(), {'schema':1,'pending':None})
