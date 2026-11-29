@@ -4718,6 +4718,108 @@ def preview_original_partial_learning_tree_locked(
                 remaining_found=qualified["remaining_found"])
 
 
+def preview_original_checkpointed_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd):
+    """Read-only original checkpoint without ACK, before native cleanup.
+
+    Requires one full cycle-zero ACK prefix, one original open intent, exact
+    P1 checkpoint, unchanged postimage Found and immutable managed tree.
+    This is NOT ACK authority or permission to restart the original P1.
+    An already-started rebind/delete/progress has a distinct recovery path.
+    """
+    from auto_detect_original_history import _held
+    from auto_detect_cursor_chain import learning_cycle_checkpoint
+    from auto_detect_destination_commit import _file_identity
+    from shared_apply_seal import _project_partial_learning_tree
+
+    if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
+            set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
+            any(writer.targets[name] != owned_root / (name + ".txt")
+                for name in KNOWN_HOSTLISTS)):
+        raise V2OriginalConfigRefused("learning_checkpoint_original_targets_required")
+
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from auto_detect_owner import attest_learning_stopped_generation
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_checkpoint_not_stopped_owner")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        queue = writer.queue
+        queue._verify()
+        held_fd = queue.locked_fd
+        chain = CursorChain(writer.receipts, queue)
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=writer.targets,
+                                 _projection_open=True)
+        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+            raise V2OriginalConfigRefused("learning_checkpoint_open_history_required")
+        slot, intent = tip["slot"], tip["intent"]
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256 or
+                set(os.listdir(slot)) != {"intent.json", "native", "destination"}):
+            raise V2OriginalConfigRefused("learning_checkpoint_foreign_slot_state")
+        cp, cp_raw, plan = learning_cycle_checkpoint(
+            slot, intent, writer.receipts.uid, targets=writer.targets,
+            _include_plan=True)
+        if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
+            raise V2OriginalConfigRefused("learning_checkpoint_live_plan_required")
+        prefix = chain.attest_learning_cycle_prefix(
+            proof, workspace, slot, intent, attest=attest, inspect=inspect)
+        if (prefix.get("source_intent_sha256") != plan["source_intent_sha256"] or
+                prefix.get("p2b_drained") is not True or
+                prefix.get("commit_authorized") is not False or
+                prefix.get("ack_authorized") is not False):
+            raise V2OriginalConfigRefused("learning_checkpoint_source_not_original")
+        for name, row in plan["writes"].items():
+            data, _ = _target(writer.targets[name], writer.receipts.uid)
+            if hashlib.sha256(data).hexdigest() != row["after"]:
+                raise V2OriginalConfigRefused("learning_checkpoint_found_postimage_changed")
+        projected = _project_partial_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+            owner=writer.receipts.uid, checkpointed=True)
+        if projected["remaining_live"]:
+            raise V2OriginalConfigRefused("learning_checkpoint_managed_not_complete")
+        paths = list(writer.targets.values()) + [
+            COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
+            for name in KNOWN_HOSTLISTS]
+        if len(set(paths)) != len(paths):
+            raise V2OriginalConfigRefused("learning_checkpoint_foreign_target_alias")
+        pins = {}
+        for path in paths:
+            data, st = _target(path, writer.receipts.uid)
+            pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        if queue.locked_fd != held_fd or queue.segments():
+            raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
+        if sys.platform.startswith("freebsd"):
+            require_lifecycle_lock()
+            if attest_learning_stopped_generation() != proof:
+                raise V2OriginalConfigRefused("learning_checkpoint_stopped_owner_changed")
+        return tip, cp, cp_raw, plan, projected, pins
+
+    first = snapshot()
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
+    tip, cp, cp_raw, _, projected, _ = first
+    return dict(tree_sha256=projected["tree_sha256"],
+                sequence=tip["sequence"],
+                previous_ack_sha256=tip["previous_ack_sha256"],
+                checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
+                plan_sha256=cp["plan_sha256"],
+                checkpointed=True, source_prefix_attested=True,
+                commit_authorized=False, ack_authorized=False,
+                cleanup_authorized=False, start_authorized=False)
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,

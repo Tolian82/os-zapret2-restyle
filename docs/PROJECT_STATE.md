@@ -1,3 +1,11 @@
+## 29 November 2026 — C3B2b3b source GO; C3B2b3c1 checkpoint-before-ACK destination proof (candidate)
+
+Exact [3c5f52eb #46303179804](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46303179804) SUCCESS: 37/37 durable, 11/11 seal, 2/2 original P1/WAL portable integration fixtures. C3B2b3b source GO, not a native cold recovery claim.
+
+C3B2b3c1 adds an import-only original stopped-owner, held-FD9/P2a/Config/target-lock checkpoint-before-ACK read-only observer. Only one exact open cycle-zero intent with the full original ACK prefix, full P1 checkpoint and plan, unchanged native N/debug positive prefix with P2b DRAINED, every Found planned postimage, all managed planned postimages and unchanged full sealed active release qualify. Double-check identity and digest of every target and every original receipt. No progress, rebind, delete, pending files or rollover accepted: an interrupted cleanup already underway requires separate source/progress proof. Every output explicitly denies Start, cleanup, commit and ACK authority. No production lifecycle caller/Config writer, physical process action or added journal.
+
+S0: local full git checkout DNS-refused; exact new 100-line helper syntax checked with Python compile and SHA1 5780027f; exact 97-line fixture branch syntax checked with Python AST and SHA1 5d51cf2e. The existing original P1/WAL fixture now physically commits Found/managed/checkpoint, injects interruption before cleanup/ACK, verifies read-only checkpoint proof, negative checkpoint/source/Found/active/progress/rollover cases and existing original ACK replay. This full fixture needs exact-head CI; no VM/owner device/release. C3B2b3c2 partial physical cleanup and production hook remain OPEN, as do C4/C5/C6. Candidate _242; main _241 unchanged.
+
 ## 29 November 2026 — C3B2b3a source GO; C3B2b3b pre-checkpoint original P1 attestation (candidate)
 
 Exact [6d8c2b8b source #46302036131](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46302036131) SUCCESS: 37/37 durable, 11/11 seal and 1/1 actual portable ACK projection fixture PASS.
