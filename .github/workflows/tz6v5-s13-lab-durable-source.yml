@@ -1,0 +1,37 @@
+name: S13 Strategy Lab durable evidence source gate
+
+on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
+      - scripts/test-strategy-lab-durable.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s13-lab-durable-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Exact-head isolated durable snapshot and negative unit checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Atomic source evidence and failure-mode checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          git diff --check HEAD^ HEAD
+          python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py scripts/test-strategy-lab-durable.py
+          python3 scripts/test-strategy-lab-durable.py -v
