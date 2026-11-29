@@ -76,8 +76,11 @@ def append_once(path: Path, payload: bytes) -> None:
         os.close(fd)
 
 
-def ack_files(generation: str) -> dict[str, bytes]:
+def ack_files(generation: str, *, pristine_ok: bool = False) -> dict[str, bytes]:
     folder = EPOCHS / generation / "cursor-chain-v2"
+    if not folder.exists() and not folder.is_symlink():
+        require(pristine_ok, "S13_C3_ORIGINAL_CURSOR_CHAIN_UNAVAILABLE")
+        return {}  # Brand-new original epoch, BEFORE the first P1.
     require(folder.is_dir() and not folder.is_symlink(),
             "S13_C3_ORIGINAL_CURSOR_CHAIN_UNAVAILABLE")
     entries = {}
@@ -160,7 +163,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     argv_before = (ACTIVE / "dvtws.args").read_bytes()
     map_before = (ACTIVE / "auto-detect-generation.json").read_bytes()
     rules_before = foreign_rules()
-    ack_before = ack_files(generation)
+    ack_before = ack_files(generation, pristine_ok=True)
     require(canary.check_process(True) == engine_pid and
             canary.committed_id() == generation and
             bool(runtime.owned_rules()) and
