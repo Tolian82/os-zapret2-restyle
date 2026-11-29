@@ -145,6 +145,16 @@ class ProtectedPkgUpdate(unittest.TestCase):
         self.assertNotIn(private, m.restore_finish_evidence(
             result([], 70, stderr="pkg-update-finish-failed=boot\n" + private)))
         self.assertIn('pkg-update-finish-failed=boot', SERVICE.read_text())
+        # S13: protected finish must call the original Common Start-mode
+        # admission. A bound Auto predecessor requires a new linked WAL,
+        # while the previous bare Boot path would reject it before Start.
+        service_source = SERVICE.read_text()
+        self.assertIn('shared_apply_boot_service "${_pkg_new_owner}" start',
+                      service_source)
+        bound_start_gate = service_source.split('shared_apply_boot_service()\n{', 1)[1].split('\n}', 1)[0]
+        self.assertIn('if [ "${2:-}" = start ]; then', bound_start_gate)
+        self.assertIn('preflight_shared_apply_journal common-bound-start', bound_start_gate)
+        self.assertIn('shared_apply_saved_start_public_service "$_shared_boot_id"', bound_start_gate)
         self.assertIn('native-common-boot-guard=execute', SERVICE.read_text())
         self.assertIn('native-common-boot-guard=receipt', SERVICE.read_text())
 
@@ -185,7 +195,11 @@ wan_first_service() { return 0; }
 extra_resources_block_pending_start_service() { return 0; }
 shared_apply_has_record_service() { [ "${OWNER_MODE:-legacy}" = common ]; }
 shared_apply_inspect_service() { printf 'committed original\\n'; }
-shared_apply_boot_service() { return "${BOOT_RC:-0}"; }
+shared_apply_boot_service() {
+    # Genuine original caller must choose Start, not unqualified Boot.
+    [ "$#" -eq 2 ] && [ "$2" = start ] || return 69
+    return "${BOOT_RC:-0}"
+}
 start_service() { return "${START_RC:-0}"; }
 pkg_update_finish_service pkg-update-finish sha version
 """

@@ -4255,7 +4255,11 @@ pkg_update_finish_service()
         if shared_apply_has_record_service; then
             _pkg_new_owner=$(shared_apply_inspect_service) || return 69
             case "${_pkg_new_owner}" in
-                committed\ *) shared_apply_boot_service "${_pkg_new_owner}" || {
+                committed\ *) shared_apply_boot_service "${_pkg_new_owner}" start || {
+                    # Original Start-mode gate is mandatory for bound Auto:
+                    # verified STOPPED -> one linked saved Start, never a
+                    # historical Boot bypass or legacy process fallback.
+                    # Keep the exact existing failure stage/record for review.
                     # Fixed diagnostic only; never expose saved Config or shell trace.
                     echo "pkg-update-finish-failed=boot" >&2
                     return 70
