@@ -121,9 +121,62 @@ def native_root() -> str:
     return sha
 
 
+def _running_status_failure_diagnostic(status: subprocess.CompletedProcess) -> dict:
+    """Fail-only bounded native counters; no raw stderr, argv, PID or journal."""
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+
+    def pidfile(path: Path) -> tuple[bool, bool, bool]:
+        if not path.is_file() or path.is_symlink():
+            return (False, path.is_symlink(), False)
+        try:
+            raw = path.read_text(encoding="ascii").strip()
+            pid = int(raw) if raw.isdecimal() else 0
+            if pid <= 1:
+                return (True, False, False)
+            os.kill(pid, 0)  # Existence probe ONLY, no signal.
+            return (True, False, True)
+        except (OSError, UnicodeError, ValueError):
+            return (True, False, False)
+
+    stdout = status.stdout.strip() if isinstance(status.stdout, str) else ""
+    state = ("ready" if stdout == "zapret is running"
+             else "stopped" if stdout == "zapret is not running"
+             else "incomplete" if stdout == "zapret is in an incomplete runtime state"
+             else "other")
+    phase = "unavailable"
+    try:
+        if JOURNAL.is_file() and not JOURNAL.is_symlink():
+            document = json.loads(JOURNAL.read_text())
+            value = document.get("phase")
+            phase = value if value in (
+                "committed", "restored", "prepared", "activating",
+                "activated", "config-saved", "requires-review") else "other"
+    except (OSError, UnicodeError, ValueError, TypeError):
+        pass
+    processes = command("/bin/ps", "-ax", "-o", "pid=", "-o", "command=", timeout=15)
+    count = -1
+    if processes.returncode == 0 and isinstance(processes.stdout, str):
+        count = sum(1 for row in processes.stdout.splitlines()
+                    if re.match(r"^\s*[0-9]+\s+", row)
+                    and row.split(None, 1)[1].startswith(str(ENGINE) + " "))
+    return {
+        "status_rc": status.returncode if type(status.returncode) is int else -1,
+        "status_state": state,
+        "stderr_empty": status.stderr == "",
+        "pidfile": pidfile(PID),
+        "monitor_pidfile": pidfile(monitor),
+        "actual_engine_process_count": count,
+        "committed_journal_phase": phase,
+    }
+
+
 def check_process(expected_running: bool) -> int | None:
     status = command(str(SERVICE), "status", timeout=60)
     if expected_running:
+        if status.returncode != 0 or "zapret is running" not in status.stdout:
+            print("S13_NATIVE_RUNNING_STATUS_DIAGNOSTIC=" + json.dumps(
+                _running_status_failure_diagnostic(status), sort_keys=True),
+                flush=True)
         require(status.returncode == 0 and "zapret is running" in status.stdout,
                 "CANARY_NATIVE_RUNNING_STATUS_REFUSED")
         require(PID.is_file() and not PID.is_symlink() and
@@ -731,7 +784,23 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         due_old_learning, due_old_debug = learning, debug_inode
         due = scheduled_tick("daily")
         new_id = committed_id()
-        new_pid = check_process(True)
+        try:
+            new_pid = check_process(True)
+        except Refused:
+            allowed = {"native-common-stopped=", "native-common-boot=",
+                       "auto-restart=completed"}
+            markers = due.stdout.splitlines()
+            print("S13_NATIVE_DUE_TICK_STATUS_DIAGNOSTIC=" + json.dumps({
+                "tick_rc": due.returncode,
+                "tick_stderr_empty": due.stderr == "",
+                "tick_expected_marker_count": sum(
+                    item == "auto-restart=completed" or
+                    any(item.startswith(prefix) for prefix in allowed if prefix.endswith("="))
+                    for item in markers),
+                "tick_completed_marker": markers[-1:] == ["auto-restart=completed"],
+                "tick_line_count": len(markers),
+            }, sort_keys=True), flush=True)
+            raise
         due_lines = due.stdout.splitlines()
         require(due.returncode == 0 and new_pid is not None and
                 new_id != due_old_id and new_pid != due_old_pid and
