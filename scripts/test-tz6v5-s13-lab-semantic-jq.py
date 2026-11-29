@@ -22,12 +22,18 @@ ID = lambda character: character * 32
 
 def predicates():
     source = SOURCE.read_text()
+    # Scope to the original production functions. Other lifecycle helpers
+    # can have their own jq -e expressions and must never be captured.
+    fetch_source = source.split("\nstrategy_lab_fetch_semantic_evidence()\n", 1)[1].split(
+        "\nstrategy_lab_semantic_snapshot_valid()\n", 1)[0]
+    verify_source = source.split("\nstrategy_lab_verify_semantic_restoration()\n", 1)[1].split(
+        "\nstrategy_lab_restore_initial_service_state()\n", 1)[0]
     fetch = re.findall(
         r'"\$\{STRATEGY_LAB_JQ\}" -e \x27(.*?)\x27 "\$\{_strategy_lab_evidence_tmp\}"',
-        source, re.S)
+        fetch_source, re.S)
     verify = re.findall(
         r'if "\$\{STRATEGY_LAB_JQ\}" -e --slurpfile initial "\$\{_strategy_lab_initial\}" \x27(.*?)\x27 "\$\{_strategy_lab_final\}"',
-        source, re.S)
+        verify_source, re.S)
     if len(fetch) != 1 or len(verify) != 1:
         raise RuntimeError("S13_LAB_SEMANTIC_SOURCE_JQ_NOT_UNIQUE")
     return fetch[0], verify[0]
