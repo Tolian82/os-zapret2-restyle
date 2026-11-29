@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,9 @@ PID = Path("/var/run/dvtws2.pid")
 JOURNAL = Path("/var/db/zapret2/shared-apply/operation.json")
 CONFIG = Path("/conf/config.xml")
 GEN = re.compile(r"[0-9a-f]{32}\Z")
+JOB = re.compile(r"job\.[A-Za-z0-9]{4,40}\Z")
+HASH = re.compile(r"[a-f0-9]{64}\Z")
+LAB_JOBS = Path("/var/run/zapret2-restyle/strategy-lab/jobs")
 
 
 class Refused(RuntimeError):
@@ -54,6 +58,97 @@ def native_preflight():
          re.fullmatch(r"[a-f0-9]{40}",
                       os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")) is not None,
          "DISPOSABLE_OPNSENSE_ONLY")
+
+
+
+def semantic_diagnostic(initial, final):
+    """Expose comparison predicates, never the evidence values themselves."""
+    def as_dict(value):
+        return value if type(value) is dict else {}
+
+    def equal_field(a, b, field):
+        return (field in a and field in b and a[field] is not None and
+                type(a[field]) is type(b[field]) and a[field] == b[field])
+
+    def qualified(value, pattern):
+        return type(value) is str and pattern.fullmatch(value) is not None
+
+    a, b = as_dict(initial), as_dict(final)
+    x, y = as_dict(a.get("bound_auto")), as_dict(b.get("bound_auto"))
+    return {
+        "initial_snapshot_readable": type(initial) is dict,
+        "final_snapshot_readable": type(final) is dict,
+        "initial_snapshot_running": a.get("state") == "RUNNING",
+        "final_snapshot_running": b.get("state") == "RUNNING",
+        "initial_bound_auto_present": bool(x),
+        "final_bound_auto_present": bool(y),
+        "initial_owner_valid": qualified(x.get("owner_id"), GEN),
+        "final_owner_valid": qualified(y.get("owner_id"), GEN),
+        "owner_changed": qualified(x.get("owner_id"), GEN) and
+                         qualified(y.get("owner_id"), GEN) and
+                         x["owner_id"] != y["owner_id"],
+        "direct_predecessor": qualified(x.get("owner_id"), GEN) and
+                              y.get("previous_id") == x["owner_id"],
+        "same_raw_args": equal_field(a, b, "runtime_args_hash"),
+        "same_effective_config": equal_field(a, b, "effective_config_hash"),
+        "same_normal_firewall": equal_field(a, b, "normal_firewall_hash"),
+        **{"same_" + key: qualified(x.get(key), HASH) and
+           equal_field(x, y, key) for key in (
+               "candidate_sha256", "canonical_args_sha256",
+               "original_args_sha256", "learning_roles_sha256")},
+        "same_learning_count": type(x.get("learning_count")) is int and
+                               1 <= x["learning_count"] <= 64 and
+                               equal_field(x, y, "learning_count"),
+    }
+
+
+def read_lab_snapshot(job, filename):
+    """Read only the existing disposable-guest job evidence; never log bytes."""
+    if not isinstance(job, str) or JOB.fullmatch(job) is None or filename not in (
+            "lifecycle-snapshot.json", "lifecycle-final.json"):
+        return None
+    try:
+        directory = LAB_JOBS / job
+        for parent in (LAB_JOBS, directory):
+            info = parent.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0:
+                return None
+        fd = os.open(directory / filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                    not 1 <= info.st_size <= 65536):
+                return None
+            data = stream.read(65537)
+        if len(data) != info.st_size:
+            return None
+        value = json.loads(data)
+        return value if type(value) is dict else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def semantic_diagnostic_self_test():
+    secret = "private.example"
+    x = {"owner_id": "a" * 32, "candidate_sha256": "c" * 64,
+         "canonical_args_sha256": "d" * 64, "original_args_sha256": "e" * 64,
+         "learning_roles_sha256": "f" * 64, "learning_count": 2}
+    a = {"state": "RUNNING", "runtime_args_hash": "old",
+         "effective_config_hash": "cfg", "normal_firewall_hash": "fw",
+         "bound_auto": x, "private": secret}
+    b = {**a, "runtime_args_hash": "new", "bound_auto": {
+        **x, "owner_id": "b" * 32, "previous_id": x["owner_id"]}}
+    result = semantic_diagnostic(a, b)
+    assert all(type(v) is bool for v in result.values())
+    assert not result["same_raw_args"] and all(
+        v for k, v in result.items() if k != "same_raw_args")
+    assert secret not in json.dumps(result)
+    changed = {**b, "bound_auto": {**b["bound_auto"], "candidate_sha256": "0" * 64}}
+    assert not semantic_diagnostic(a, changed)["same_candidate_sha256"]
+    assert not semantic_diagnostic(a, {**b, "bound_auto": None})["final_bound_auto_present"]
+    assert not any(semantic_diagnostic(None, None).values())
+    assert read_lab_snapshot("../invalid", "lifecycle-snapshot.json") is None
+    assert read_lab_snapshot("job.valid", "config.xml") is None
 
 
 def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, int]:
@@ -133,6 +228,11 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
                           new_id != previous_id,
         "one_new_pid": current_pid is not None and current_pid != previous_pid,
         **witnesses}, sort_keys=True), flush=True)
+    # The product remains authoritative: diagnostics cannot change acceptance.
+    print("S13_NATIVE_BOUND_LAB_SEMANTIC_PREDICATES=" + json.dumps(
+        semantic_diagnostic(read_lab_snapshot(job, "lifecycle-snapshot.json"),
+                            read_lab_snapshot(job, "lifecycle-final.json")),
+        sort_keys=True), flush=True)
     need(s03.acceptance(terminal) and s03.verified_physical_report(witnesses) and
          isinstance(new_id, str) and GEN.fullmatch(new_id) is not None and
          new_id != previous_id and current_pid is not None and
@@ -143,6 +243,7 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
 
 
 def self_test():
+    semantic_diagnostic_self_test()
     need(GEN.fullmatch("f" * 32) is not None and
          GEN.fullmatch("z" * 32) is None and
          GEN.fullmatch("f" * 31) is None,
