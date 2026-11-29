@@ -17,6 +17,57 @@ strategy_lab_service_status_code()
 strategy_lab_lifecycle_snapshot_file(){ printf '%s/lifecycle-snapshot.json\n' "${JOB_DIR}"; }
 strategy_lab_lifecycle_restoration_file(){ printf '%s/lifecycle-restoration.json\n' "${JOB_DIR}"; }
 
+strategy_lab_durable_command()
+{
+    _sl_durable_action="$1"
+    shift
+    _sl_durable_status=$(strategy_lab_status_file "${JOB_ID}") || return 1
+    case "${_sl_durable_status}" in
+        */status.json) STRATEGY_LAB_DURABLE_KIND=automated ;;
+        */state.json) STRATEGY_LAB_DURABLE_KIND=circular ;;
+        *) return 1 ;;
+    esac
+    export STRATEGY_LAB_DURABLE_KIND JOB_ID
+    "${SCRIPT_DIR}/python_runtime.sh" "${SCRIPT_DIR}/backend/strategy_lab_durable.py" \
+        "${_sl_durable_action}" "${STRATEGY_LAB_DURABLE_KIND}" "${JOB_ID}" "$@"
+}
+
+strategy_lab_load_durable_context()
+{
+    # The sealed snapshot, not status.json or the volatile projection, owns
+    # the initial state. Restore the projection only for existing consumers.
+    _sl_durable_snapshot=$(strategy_lab_lifecycle_snapshot_file) || return 1
+    _sl_durable_tmp=$(mktemp "${JOB_DIR}/.durable-snapshot.XXXXXX") || return 1
+    if strategy_lab_durable_command read-pending > "${_sl_durable_tmp}"; then
+        _sl_durable_rc=0
+    else
+        _sl_durable_rc=$?
+    fi
+    if [ "${_sl_durable_rc}" -eq 3 ]; then
+        rm -f "${_sl_durable_tmp}"
+        # No durable obligation means no ordinary mutation. A prior GUI
+        # snapshot claiming capture without its authority is an error.
+        _sl_durable_status=$(strategy_lab_status_file "${JOB_ID}") || return 1
+        "${STRATEGY_LAB_JQ}" -e '((.lifecycle_snapshot.state // "")=="") and ((.initial_service_state // "")=="")' \
+            "${_sl_durable_status}" >/dev/null || return 1
+        STRATEGY_LAB_INITIAL_SERVICE_STATE=''
+        STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=''
+        return 0
+    fi
+    if [ "${_sl_durable_rc}" -ne 0 ]; then
+        rm -f "${_sl_durable_tmp}"
+        return 1
+    fi
+    STRATEGY_LAB_INITIAL_SERVICE_STATE=$("${STRATEGY_LAB_JQ}" -er '.state | select(.=="RUNNING" or .=="STOPPED")' "${_sl_durable_tmp}") &&
+    STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=$("${STRATEGY_LAB_JQ}" -er '.source | select(.=="zapret_service")' "${_sl_durable_tmp}") &&
+    chmod 0644 "${_sl_durable_tmp}" &&
+    mv -f "${_sl_durable_tmp}" "${_sl_durable_snapshot}" || {
+        rm -f "${_sl_durable_tmp}"
+        return 1
+    }
+    export STRATEGY_LAB_INITIAL_SERVICE_STATE STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE
+}
+
 strategy_lab_record_json_field()
 {
     _strategy_lab_record_field="$1"
@@ -109,11 +160,17 @@ strategy_lab_capture_initial_service_state()
         strategy_lab_semantic_snapshot_valid "${_strategy_lab_snapshot}" "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" || { STRATEGY_LAB_INITIAL_SERVICE_STATE="INCOMPLETE"; return 1; }
     else
         _strategy_lab_evidence_status=$?
-        [ "${_strategy_lab_evidence_status}" -eq 2 ] || { STRATEGY_LAB_INITIAL_SERVICE_STATE="INCOMPLETE"; return 1; }
+        [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" != 1 ] &&
+            [ "${_strategy_lab_evidence_status}" -eq 2 ] || { STRATEGY_LAB_INITIAL_SERVICE_STATE="INCOMPLETE"; return 1; }
         STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=legacy-status
         strategy_lab_write_legacy_snapshot "${_strategy_lab_snapshot}" || return 1
     fi
     export STRATEGY_LAB_INITIAL_SERVICE_STATE STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE
+    # Native jobs cannot pass Stage10 until the existing semantic snapshot
+    # has been sealed, fsynced and read back under original FD9.
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        strategy_lab_durable_command capture "${_strategy_lab_snapshot}" >/dev/null || return 1
+    fi
     strategy_lab_record_json_field lifecycle_snapshot "${_strategy_lab_snapshot}"
 }
 
@@ -150,8 +207,18 @@ strategy_lab_stop_normal_service()
     # A job-local diagnostic in the original FD9 worker, not an extra writer.
     # command: is the timeout WRAPPER exit, never an invented nested Stop rc.
     STRATEGY_LAB_STOP_FAILURE=''
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        strategy_lab_load_durable_context || return 1
+        [ -n "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" ] || return 1
+    fi
     case "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" in
         RUNNING)
+            if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+                if strategy_lab_service_status_code; then :; else
+                    STRATEGY_LAB_STOP_FAILURE="status:$?"
+                    return 1
+                fi
+            fi
             if strategy_lab_timed_service_action stop "${STRATEGY_LAB_STOP_TIMEOUT}"; then :; else
                 STRATEGY_LAB_STOP_FAILURE="command:$?"
                 return 1
@@ -208,7 +275,17 @@ strategy_lab_write_restoration_result()
         --argjson strategy_unchanged "${_strategy_lab_restore_strategy_unchanged}" --argjson temporary_runtime_clean "${_strategy_lab_restore_runtime_clean}" '
         {verified:$verified,source:$source,initial_state:$initial_state,final_state:$final_state,
          strategy_unchanged:$strategy_unchanged,temporary_runtime_clean:$temporary_runtime_clean}' > "${_strategy_lab_restore_output}" || return 1
-    chmod 0644 "${_strategy_lab_restore_output}"
+    chmod 0644 "${_strategy_lab_restore_output}" || return 1
+    # The existing GUI receipt is a projection, not recovery authority.
+    # Resolve the original durable obligation BEFORE reporting verified=true.
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ] &&
+       [ "${_strategy_lab_restore_verified}" = true ]; then
+        if ! strategy_lab_durable_command complete "${JOB_DIR}/lifecycle-final.json" \
+            "${_strategy_lab_restore_output}" >/dev/null; then
+            rm -f "${_strategy_lab_restore_output}"
+            return 1
+        fi
+    fi
     strategy_lab_record_json_field restoration "${_strategy_lab_restore_output}"
 }
 
@@ -247,6 +324,9 @@ strategy_lab_verify_semantic_restoration()
 
 strategy_lab_restore_initial_service_state()
 {
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        strategy_lab_load_durable_context || return 1
+    fi
     if ! strategy_lab_cleanup_temporary_runtime; then strategy_lab_write_restoration_result false "${STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE:-unknown}" unknown false false || true; return 1; fi
     case "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" in
         RUNNING) strategy_lab_restore_running_state || { strategy_lab_write_restoration_result false "${STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE:-unknown}" unknown false true || true; return 1; } ;;

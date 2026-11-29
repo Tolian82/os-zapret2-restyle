@@ -23,6 +23,7 @@ NAME = re.compile(r'job\.[A-Za-z0-9]{4,40}\Z')
 HEX32 = re.compile(r'[0-9a-f]{32}\Z')
 HEX64 = re.compile(r'[0-9a-f]{64}\Z')
 MAX_SIZE = 65536
+INTENTS = ('stop', 'start')
 
 
 class DurableError(RuntimeError):
@@ -80,6 +81,8 @@ def _valid_snapshot(s: dict) -> None:
         require(type(witness) is dict and witness.get('schema') == 1 and
                 isinstance(witness.get('owner_id'), str) and
                 HEX32.fullmatch(witness['owner_id']) is not None and
+                (witness.get('previous_id') is None or
+                 (type(witness['previous_id']) is str and HEX32.fullmatch(witness['previous_id']))) and
                 all(type(witness.get(k)) is str and HEX64.fullmatch(witness[k])
                     for k in ('candidate_sha256', 'canonical_args_sha256',
                               'original_args_sha256', 'learning_roles_sha256')) and
@@ -95,9 +98,13 @@ def _same_semantics(initial: dict, final: dict) -> bool:
     if not (initial['effective_config_hash'] == final.get('effective_config_hash') and
             initial['normal_firewall_hash'] == final.get('normal_firewall_hash')):
         return False
-    if initial['runtime_args_hash'] == final.get('runtime_args_hash'):
-        return True
     x, y = initial.get('bound_auto'), final.get('bound_auto')
+    if x is None and y is None:
+        return initial['runtime_args_hash'] == final.get('runtime_args_hash')
+    if type(x) is not dict or type(y) is not dict:
+        return False
+    if x.get('owner_id') == y.get('owner_id'):
+        return x == y and initial['runtime_args_hash'] == final.get('runtime_args_hash')
     return (initial['state'] == 'RUNNING' and type(x) is dict and type(y) is dict and
             x.get('schema') == y.get('schema') == 1 and
             x.get('owner_id') != y.get('owner_id') and
@@ -117,8 +124,14 @@ def persistent_fs(mount_output: str, root: Path = ROOT) -> bool:
             continue
         mountpoint = parts[1].rstrip('/') or '/'
         if str(root) == mountpoint or str(root).startswith(mountpoint.rstrip('/') + '/'):
-            matches.append((len(mountpoint), parts[2]))
-    return bool(matches) and max(matches)[1] in ('ufs', 'zfs')
+            if len(parts) < 4:
+                return False
+            options = parts[3].split(',')
+            matches.append((len(mountpoint), parts[2], 'rw' in options and 'ro' not in options))
+        elif mountpoint.startswith(str(root).rstrip('/') + '/'):
+            # A separate nested mount can invalidate the evidence boundary.
+            return False
+    return bool(matches) and max(matches)[1] in ('ufs', 'zfs') and max(matches)[2]
 
 
 class DurableStore:
@@ -256,12 +269,14 @@ class DurableStore:
                                 'orphan-evidence')
                     continue
                 initial, raw = self._snapshot(kind, path.name)
+                self._check_intents(kind, path.name, initial, raw, path)
                 receipt_path = path / 'lifecycle-restoration.json'
                 final_path = path / 'lifecycle-final.json'
                 if receipt_path.exists() or receipt_path.is_symlink():
                     require(final_path.exists() and not final_path.is_symlink(), 'final-missing')
                     receipt = _object(self._file(receipt_path))
                     final = _object(self._file(final_path))
+                    _valid_snapshot(final)
                     require(self._resolved(kind, path.name, initial, raw, final, receipt),
                             'invalid-restoration-receipt')
                 else:
@@ -304,6 +319,54 @@ class DurableStore:
         require((kind, job) in self.pending(), 'not-unresolved')
         return True
 
+    def read_pending(self, kind: str, job: str) -> bytes | None:
+        """Only exact durable ownership can supply a recovery snapshot."""
+        _allowed_job(kind, job)
+        outstanding = self.pending()
+        if not outstanding:
+            return None
+        require(outstanding == [(kind, job)], 'different-pending-owner')
+        return self._snapshot(kind, job)[1]
+
+    @staticmethod
+    def _intent(kind: str, job: str, action: str, raw: bytes) -> dict:
+        return {'schema': 1, 'lab_kind': kind, 'lab_job_id': job,
+                'lab_origin_sha256': _hash(raw), 'action': action}
+
+    def _check_intents(self, kind: str, job: str, initial: dict, raw: bytes,
+                       path: Path) -> set[str]:
+        present = set()
+        for action in INTENTS:
+            item = path / ('lifecycle-' + action + '-intent.json')
+            if item.exists() or item.is_symlink():
+                require(initial['state'] == 'RUNNING' and
+                        self._file(item) == _bytes(self._intent(kind, job, action, raw)),
+                        'invalid-transition-intent')
+                present.add(action)
+        require('start' not in present or 'stop' in present, 'start-without-stop-intent')
+        return present
+
+    def authorize(self, kind: str, job: str, action: str) -> None:
+        """Single-use, durable intent before the existing physical action.
+
+        A crash after publishing an intent is deliberately uncertain; it
+        never grants an automatic second invocation of that transition.
+        """
+        require(action in INTENTS, 'invalid-action')
+        require(self.read_pending(kind, job) is not None, 'not-unresolved')
+        initial, raw = self._snapshot(kind, job)
+        require(initial['source'] == 'zapret_service' and initial['state'] == 'RUNNING',
+                'transition-not-authorized')
+        path = self._jobdir(kind, job)
+        present = self._check_intents(kind, job, initial, raw, path)
+        require(action not in present, 'transition-already-attempted')
+        require(action != 'start' or 'stop' in present, 'start-without-stop-intent')
+        require(action != 'stop' or not present, 'stop-after-transition')
+        self._write(path / ('lifecycle-' + action + '-intent.json'),
+                    _bytes(self._intent(kind, job, action, raw)))
+        require(action in self._check_intents(kind, job, initial, raw, path),
+                'transition-readback')
+
     def complete(self, kind: str, job: str, final_path: Path, receipt_path: Path) -> None:
         initial, raw = self._snapshot(kind, job)
         require((kind, job) in self.pending(), 'not-unresolved')
@@ -344,9 +407,23 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
-        if action in ('capture', 'verify') and len(argv) == 5:
+        if action == 'read-pending' and len(argv) == 4:
+            data = store.read_pending(argv[2], argv[3])
+            if data is None:
+                return 3
+            sys.stdout.buffer.write(data)
+            return 0
+        if action == 'recover-owner' and len(argv) == 3:
+            pending = store.pending()
+            require(not pending or pending[0][1] == argv[2], 'different-pending-owner')
+            return 0
+        if action == 'authorize' and len(argv) == 5:
+            store.authorize(argv[2], argv[3], argv[4])
+        elif action in ('capture', 'verify') and len(argv) == 5:
             kind, job, path = argv[2], argv[3], Path(argv[4])
             if action == 'capture':
+                require(_object(store._file(path)).get('source') == 'zapret_service',
+                        'native-evidence-required')
                 store.capture(kind, job, path)
             else:
                 store.verify(kind, job, path)

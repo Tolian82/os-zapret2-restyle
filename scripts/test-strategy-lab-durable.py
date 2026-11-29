@@ -177,6 +177,59 @@ class DurableTests(unittest.TestCase):
             self.store.capture('automated','job.ABCD',self.source)
         self.assertEqual(self.store.pending(),[])
 
+    def test_read_pending_after_projection_disappears(self):
+        first=self.publish()
+        self.source.unlink()
+        self.assertEqual(json.loads(self.store.read_pending('automated','job.ABCD')),first)
+        with self.assertRaises(DurableError):
+            self.store.read_pending('circular','job.ABCD')
+        self.finish(first)
+        self.assertIsNone(self.store.read_pending('automated','job.ABCD'))
+
+    def test_single_use_stop_start_intents(self):
+        first=self.publish(linked=True)
+        with self.assertRaises(DurableError):
+            self.store.authorize('automated','job.ABCD','start')
+        self.store.authorize('automated','job.ABCD','stop')
+        with self.assertRaises(DurableError):
+            self.store.authorize('automated','job.ABCD','stop')
+        self.store.authorize('automated','job.ABCD','start')
+        # New process/store object, no volatile state: same durable fence.
+        new=DurableStore(self.store.root,uid=os.getuid())
+        with self.assertRaises(DurableError):
+            new.authorize('automated','job.ABCD','start')
+        self.finish(first)
+
+    def test_stopped_never_authorizes_mutation(self):
+        first=self.publish(state='STOPPED')
+        for action in ('start','stop'):
+            with self.assertRaises(DurableError):
+                self.store.authorize('automated','job.ABCD',action)
+        self.finish(first)
+
+    def test_corrupt_intent_refused(self):
+        self.publish()
+        self.store.authorize('automated','job.ABCD','stop')
+        p=self.store.root/'automated'/'job.ABCD'/'lifecycle-stop-intent.json'
+        p.write_bytes(b'{"action":"stop"}\n')
+        with self.assertRaises(DurableError):
+            self.store.pending()
+
+    def test_same_raw_args_do_not_hide_foreign_bound_owner(self):
+        first=self.publish(linked=True)
+        bad=restored(first)
+        bad['runtime_args_hash']=first['runtime_args_hash']
+        bad['bound_auto']['candidate_sha256']='0'*64
+        self.write(self.end,bad)
+        self.write(self.done,receipt(first))
+        with self.assertRaises(DurableError):
+            self.store.complete('automated','job.ABCD',self.end,self.done)
+
+    def test_readonly_and_nested_mount_refused(self):
+        root=Path('/var/db/zapret2-restyle/strategy-lab')
+        self.assertFalse(persistent_fs('/dev/ada0p2 / ufs ro 1 1',root))
+        self.assertFalse(persistent_fs('/dev/ada0p2 / ufs rw 1 1\ntmpfs '+str(root)+'/automated tmpfs rw 0 0',root))
+
     def test_unsafe_job_rejected(self):
         self.write(self.source,snap())
         for job in ('../etc','job.x','job.ABCD/../../','other.ABCD'):

@@ -397,6 +397,18 @@ strategy_lab_internal_dispatch()
         esac
     fi
 
+    # The original native Lab worker must publish a single-use intent
+    # before the EXISTING physical executor. Extra Resources and older
+    # non-Lab internal callers retain their separate original ownership.
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        case "${1:-}" in
+            strategy-lab-stop|strategy-lab-start)
+                "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" authorize \
+                    "${STRATEGY_LAB_DURABLE_KIND:-}" "${JOB_ID:-}" "${1#strategy-lab-}" >/dev/null || return 69
+                ;;
+        esac
+    fi
+
     # Strategy Lab already owns inherited lockf fd 9 and calls these
     # privileged internal actions directly. Do not let its stop/start
     # bypass the pending whole-runtime/IPFW journal guard simply because
@@ -497,8 +509,9 @@ run_strategy_lab_worker()
     }
 
     STRATEGY_LAB_LIFECYCLE_OWNER=1
+    STRATEGY_LAB_DURABLE_OWNER=1
     STRATEGY_LAB_SERVICE_SCRIPT="$0"
-    export STRATEGY_LAB_LIFECYCLE_OWNER STRATEGY_LAB_SERVICE_SCRIPT
+    export STRATEGY_LAB_LIFECYCLE_OWNER STRATEGY_LAB_DURABLE_OWNER STRATEGY_LAB_SERVICE_SCRIPT
     exec "${_strategy_lab_worker}" "${_strategy_lab_job_id}"
 }
 
@@ -4893,6 +4906,27 @@ EOF_FIRST
                     "${_service_receipt_action}"
             fi
             return 75
+        fi
+        # Original FD9 also protects unresolved Lab obligations. The
+        # volatile active/latest pointers are not authority. With no durable
+        # directory there is no new Python dependency on ordinary Stop.
+        # A cold pending owner currently refuses activation; do not guess a
+        # reboot recovery or issue a blind second Start.
+        if [ -e /var/db/zapret2-restyle/strategy-lab ] ||
+           [ -L /var/db/zapret2-restyle/strategy-lab ] ||
+           [ -L /var/db/zapret2-restyle ]; then
+            case "${1:-}" in
+                status|telegram-voice-status|native-voice-lifecycle-inspect) ;;
+                strategy-lab-recover)
+                    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" recover-owner "${2:-}" >/dev/null || return 69
+                    ;;
+                *)
+                    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" pending >/dev/null || {
+                        echo 'ERROR: STRATEGY_LAB_DURABLE_PENDING_OR_UNVERIFIED' >&2
+                        return 69
+                    }
+                    ;;
+            esac
         fi
         # S11-C: original FD9 is already held. Capture an independent
         # read-only pre-action state from the same existing native observer.

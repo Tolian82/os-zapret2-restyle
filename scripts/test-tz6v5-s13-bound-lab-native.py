@@ -307,6 +307,29 @@ def run_lab_http(s03, voice):
     return web, job, terminal
 
 
+def verify_durable_receipt(job, state):
+    """Installed source readback; no repair, process or lock mutation."""
+    native_preflight()
+    spec = importlib.util.spec_from_file_location(
+        "installed_strategy_lab_durable", SERVICE.parent / "backend/strategy_lab_durable.py")
+    need(spec is not None and spec.loader is not None, "DURABLE_MODULE_MISSING")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    store = module.DurableStore()
+    initial, raw = store._snapshot("automated", job)
+    folder = store._jobdir("automated", job)
+    final = module._object(store._file(folder / "lifecycle-final.json"))
+    receipt = module._object(store._file(folder / "lifecycle-restoration.json"))
+    intents = store._check_intents("automated", job, initial, raw, folder)
+    need(not store.pending() and initial["state"] == state and
+         store._resolved("automated", job, initial, raw, final, receipt) and
+         intents == ({"stop", "start"} if state == "RUNNING" else set()) and
+         initial == read_lab_snapshot(job, "lifecycle-snapshot.json") and
+         final == read_lab_snapshot(job, "lifecycle-final.json"),
+         "DURABLE_RECEIPT_OR_TRANSITIONS_UNVERIFIED")
+    print("S13_NATIVE_BOUND_LAB_DURABLE_" + state + "=PASS", flush=True)
+
+
 def verify_bound_stopped_lab(previous_id: str) -> None:
     """A real intentionally STOPPED bound owner must stay stopped after Lab."""
     native_preflight()
@@ -346,6 +369,7 @@ def verify_bound_stopped_lab(previous_id: str) -> None:
     print("S13_NATIVE_BOUND_LAB_STOPPED_DIAGNOSTIC=" + json.dumps(
         {"stage": s03.summarize(terminal), **witnesses}, sort_keys=True), flush=True)
     need(all(v is True for v in witnesses.values()), "STOPPED_RESTORATION_FAILED")
+    verify_durable_receipt(job, "STOPPED")
     print("S13_NATIVE_BOUND_LAB_STOPPED_RESTORED=PASS", flush=True)
 
 
@@ -415,6 +439,7 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
          new_id != previous_id and current_pid is not None and
          current_pid != previous_pid,
          "STAGE90_99_OR_PHYSICAL_RESTORE_FAILED")
+    verify_durable_receipt(job, "RUNNING")
     print("S13_NATIVE_BOUND_LAB_RUNNING_RESTORED=PASS", flush=True)
     return new_id, current_pid
 
