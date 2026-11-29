@@ -1454,6 +1454,13 @@ raise RuntimeError("force fault boundary not reached")
                     "S12_NATIVE_PENDING_FORCE_RESTART_ACCEPTED")
             os.kill(new_pid, 0)
             invariant_pending(pending_wal)
+            blocked_force_start = command(str(SERVICE), "start", "--force", timeout=90)
+            require(blocked_force_start.returncode != 0 and not blocked_force_start.stdout.strip() and
+                    PID.read_text().strip() == str(new_pid),
+                    "S11_NATIVE_PENDING_FORCE_START_ACCEPTED")
+            os.kill(new_pid, 0)
+            invariant_pending(pending_wal)
+            print("S11_NATIVE_FORCE_START_PENDING_REFUSED=PASS", flush=True)
             print("S12_NATIVE_FORCE_RESTART_PENDING_REFUSED=PASS", flush=True)
             print("S12_NATIVE_FORCE_INTENT_CRASH_LIVE_REFUSALS=PASS", flush=True)
 
@@ -1528,6 +1535,13 @@ raise RuntimeError("force fault boundary not reached")
                     check_process(False) is None and not g04_runtime.owned_rules() and
                     foreign_rules() == foreign_before,
                     "S11_NATIVE_PUBLIC_START_CONFIG_DRIFT_ACCEPTED")
+            blocked_drift_force_start = command(str(SERVICE), "start", "--force", timeout=90)
+            require(blocked_drift_force_start.returncode != 0 and not blocked_drift_force_start.stdout.strip() and
+                    JOURNAL.read_bytes() == final_wal and CONFIG.read_bytes() == drift_image and
+                    check_process(False) is None and not g04_runtime.owned_rules() and
+                    foreign_rules() == foreign_before,
+                    "S11_NATIVE_FORCE_START_CONFIG_DRIFT_ACCEPTED")
+            print("S11_NATIVE_FORCE_START_CONFIG_DRIFT_REFUSED=PASS", flush=True)
             print("S11_NATIVE_PUBLIC_START_CONFIG_DRIFT_REFUSED=PASS", flush=True)
             # Test-only native Config preference restore, not a new writer.
             old_preference = ET.fromstring(config_image).findtext(
@@ -1701,6 +1715,78 @@ raise RuntimeError("force fault boundary not reached")
             print("S12_NATIVE_PUBLIC_BOUND_FORCE_RESTART=PASS", flush=True)
             restart_id, restart_pid, restart_wal = force_id, force_pid, force_wal
             restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
+            healthy_wal = JOURNAL.read_bytes()
+            healthy_force_start = subprocess.run([str(SERVICE), "start", "--force"],
+                                                  env=start_env, capture_output=True, text=True,
+                                                  timeout=120, check=False)
+            require(healthy_force_start.returncode == 0 and
+                    healthy_force_start.stdout.splitlines() == ["native-common-boot=" + restart_id] and
+                    JOURNAL.read_bytes() == healthy_wal and check_process(True) == restart_pid and
+                    CONFIG.read_bytes() == saved_image and config_identity(CONFIG.lstat()) == saved_meta and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S11_NATIVE_HEALTHY_FORCE_START_CHANGED_OWNER")
+            print("S11_NATIVE_HEALTHY_FORCE_START_NOOP=PASS", flush=True)
+
+            def force_start_replacement(label, predecessor, old_pid, expect_stop, prior_learning, prior_debug):
+                result = subprocess.run([str(SERVICE), "start", "--force"], env=start_env,
+                                        capture_output=True, text=True, timeout=420, check=False)
+                record = json.loads(JOURNAL.read_bytes())
+                operation = record["detail"]["id"]
+                lines = result.stdout.splitlines()
+                require(result.returncode == 0 and lines[-1:] == ["native-common-boot=" + operation] and
+                        lines.count("native-common-stop-force=killed") == int(expect_stop) and
+                        lines.count("native-common-stopped=" + predecessor["detail"]["id"]) == int(expect_stop) and
+                        operation != predecessor["detail"]["id"] and record["phase"] == "committed" and
+                        record["previous"] == predecessor["detail"] and
+                        record["previous_manifest"] == predecessor["manifest"] and
+                        record["detail"]["candidate"] == predecessor["detail"]["candidate"] and
+                        CONFIG.read_bytes() == saved_image and config_identity(CONFIG.lstat()) == saved_meta and
+                        g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                        "S11_NATIVE_FORCE_START_" + label + "_REFUSED:rc=" + str(result.returncode) +
+                        ":" + (result.stdout + result.stderr)[-900:])
+                pid = check_process(True)
+                require(pid not in (None, old_pid), "S11_NATIVE_FORCE_START_PID_NOT_REPLACED")
+                retired = EPOCHS / predecessor["detail"]["id"] / "learning-retirement"
+                intent = retired / "intent.json"
+                ready = json.loads((retired / "ready.json").read_text())
+                require(ready.get("generation") == predecessor["detail"]["id"] and
+                        ready.get("intent_sha256") == hashlib.sha256(intent.read_bytes()).hexdigest() and
+                        (retired / "old-debug.log").stat().st_ino == prior_debug and
+                        all(not Path(row["auto_inbox"]).exists() and
+                            (retired / ("old-" + Path(row["auto_inbox"]).name)).is_file()
+                            for row in prior_learning),
+                        "S11_NATIVE_FORCE_START_RETIREMENT_NOT_TERMINAL")
+                print("S11_NATIVE_FORCE_START_" + label + "=PASS", flush=True)
+                return operation, pid, record
+
+            # Real kernel-stopped original with monitor still alive.
+            os.kill(restart_pid, signal.SIGSTOP)
+            restart_id, restart_pid, restart_wal = force_start_replacement(
+                "SUSPENDED", restart_wal, restart_pid, True, restart_learning, restart_debug_inode)
+            restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
+            suspended_start_pid = restart_pid
+            # Real partial owner: ordinary Stop cannot finish its own
+            # frozen child. Explicit force Start must reuse the same actuator.
+            partial_wal = JOURNAL.read_bytes()
+            os.kill(restart_pid, signal.SIGSTOP)
+            partial_stop = command(str(SERVICE), "stop", "--configd-receipt", timeout=120)
+            require(partial_stop.returncode == 70 and
+                    "qualified engine TERM timeout" in partial_stop.stderr and
+                    JOURNAL.read_bytes() == partial_wal and
+                    PID.read_text().strip() == str(restart_pid) and
+                    g04_runtime.owned_rules() == active_rules and foreign_rules() == foreign_before,
+                    "S11_NATIVE_FORCE_START_PARTIAL_FIXTURE_REFUSED")
+            restart_id, restart_pid, restart_wal = force_start_replacement(
+                "PARTIAL", restart_wal, restart_pid, True, restart_learning, restart_debug_inode)
+            restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
+            partial_start_pid = restart_pid
+            # Already stopped: explicit force must be just ordinary Start.
+            service_action("stop")
+            check_process(False)
+            restart_id, restart_pid, restart_wal = force_start_replacement(
+                "STOPPED", restart_wal, restart_pid, False, restart_learning, restart_debug_inode)
+            restart_learning, restart_debug_inode = schema3_receipts(restart_id, restart_pid)
+            stopped_start_pid = restart_pid
             # Public negative: genuine Stop, then terminate only the next
             # fresh attested disposable child during original launch readiness.
             # Preserve the existing original FD9/FD3/FD4 path, no test hook.
@@ -1796,6 +1882,11 @@ raise RuntimeError("force fault boundary not reached")
                     "force_restart_generation": force_id, "force_restart_pid": force_pid,
                     "force_restart_killed": True, "force_restart_stopped_refused": True,
                     "force_restart_pending_refused": True,
+                    "force_start_healthy_noop": True, "force_start_pending_refused": True,
+                    "force_start_config_drift_refused": True,
+                    "force_start_suspended_pid": suspended_start_pid,
+                    "force_start_partial_pid": partial_start_pid,
+                    "force_start_stopped_pid": stopped_start_pid,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
                     "public_restart_failed_pid": terminated_test_pid[0]}

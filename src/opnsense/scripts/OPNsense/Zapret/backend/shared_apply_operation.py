@@ -2327,8 +2327,12 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     return pin["schema"]
 
 
-def native_bound_start_preflight(operation: str, page: str) -> str:
-    """Read the committed Start preimage under original FD9 without changing it."""
+def native_bound_start_preflight(operation: str, page: str, *, force: bool = False) -> str:
+    """Read the committed Start preimage under original FD9 without changing it.
+
+    Explicit force adds only a proven live blocker classification. No signal,
+    recovery mutation or alternative Start authority is supplied by this gate.
+    """
     import subprocess
 
     from auto_detect_minute import inspect_inert_release
@@ -2368,6 +2372,8 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
         work = WORK / operation
         release = work / "release"
         learning = pin["schema"] == 2
+        if force and (not learning or page != "strategies" or restored):
+            raise SharedOperationError("force Start requires committed Auto owner")
 
         def observe():
             nonlocal stage
@@ -2417,8 +2423,28 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
                 raise SharedOperationError("sealed ordinary IPFW range changed")
             stage = "runtime"
             state = examine_shared(record)
-            if (type(state) is not dict or state.get("source") != "native-common" or
-                    state.get("config_digest") != detail["candidate"]):
+            if type(state) is not dict or state.get("source") != "native-common":
+                raise SharedOperationError("native runtime has no matching owner")
+            if (force and state.get("state") == "interrupted" and
+                    state.get("condition") == "common-runtime-partial"):
+                # Status cannot identify a partial owner. Reuse the original
+                # Stop continuation proof (full tree, kernel, epoch, child
+                # and absent monitor), not a generic UNKNOWN/foreign PID.
+                stage = "epoch"
+                partial = native_bound_auto_stop_gate(operation, continuation=True)
+                from auto_detect_owner import StopContinuationProof
+                if (type(partial) is not StopContinuationProof or
+                        partial.operation_id != operation or
+                        partial.candidate_sha256 != detail["candidate"]):
+                    raise SharedOperationError("force Start partial owner refused")
+                executable = _running_executable_identity(
+                    partial.pid, engine["engine_sha256"], executable=Path(CHILD_EXEC),
+                    runner=subprocess.run)
+                if (native_bound_auto_stop_gate(operation, continuation=True) != partial or
+                        store.read() != record):
+                    raise SharedOperationError("force Start partial owner changed")
+                return ("blocked", partial, executable), engine, manifest, effective, tree
+            if state.get("config_digest") != detail["candidate"]:
                 raise SharedOperationError("native runtime has no matching owner")
             if state["state"] == "ready":
                 if restored:
@@ -2452,6 +2478,22 @@ def native_bound_start_preflight(operation: str, page: str) -> str:
                         proof.owner_candidate_sha256 != detail["candidate"]):
                     raise SharedOperationError("Start epoch belongs to another owner")
                 runtime += (proof,)
+                if force and runtime[0] == "running":
+                    # Query ONLY the already attested PID; do not infer
+                    # a hang from inactivity or a generic Status failure.
+                    # FreeBSD T identifies kernel-stopped execution.
+                    state_query = subprocess.run(
+                        ["/bin/ps", "-p", str(running.pid), "-o", "state="],
+                        capture_output=True, text=True, timeout=5, check=False,
+                        env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+                    code = state_query.stdout.strip()
+                    if (state_query.returncode != 0 or state_query.stderr or
+                            not code or not code.isascii() or
+                            any(c.isspace() for c in code) or
+                            code[0] not in "DILRSTW"):
+                        raise SharedOperationError("force Start process state unverified")
+                    if code[0] == "T":
+                        runtime = ("blocked", *runtime[1:])
             else:
                 if inspect_inert_release(release, owner_uid=0) != "inactive":
                     raise SharedOperationError("unexpected Auto producer in inert release")
@@ -3362,7 +3404,8 @@ def main(argv: list[str]) -> int:
             "common-bound-auto-stop-cleanup-resume", "common-bound-auto-stop-cleanup-finish") and
         bool(OP_ID.fullmatch(argv[3])))
     bound_start_request = (
-        len(argv) == 5 and argv[1:3] == ["native-gate", "common-bound-start"] and
+        len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-bound-start", "common-bound-force-start") and
         bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("strategies", "voice"))
     retry_context = argv[1:] == ["first-retry-context"]
     retry_stage = argv[1:] == ["native-gate", "common-first-retry-stage"]
@@ -3481,7 +3524,9 @@ def main(argv: list[str]) -> int:
             native_bound_stop_cleanup(argv[3], action)
             print("native-common-stop-cleanup=" + action)
         elif bound_start_request:
-            print("bound-start=" + native_bound_start_preflight(argv[3], argv[4]))
+            force = argv[2] == "common-bound-force-start"
+            print(("bound-force-start=" if force else "bound-start=") +
+                  native_bound_start_preflight(argv[3], argv[4], force=force))
         elif bound_prepare_request:
             native_bound_prepare_gate(argv[3])
         elif bound_saved_start_build_request:

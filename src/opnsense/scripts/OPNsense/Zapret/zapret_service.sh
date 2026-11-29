@@ -2,16 +2,13 @@
 
 # S11-C: public option grammar BEFORE backend imports, FD9, Config, PID or IPFW.
 # This validates syntax only. No second lifecycle owner or physical path.
-# Only explicit bound Auto Stop/Restart have a guarded force path; Start remains closed.
+# Explicit force is restricted to verified original bound Auto owners.
 zapret_cli_usage()
 {
     case "${1:-}" in
-        stop|restart)
+        start|stop|restart)
             printf 'Usage: zapret_service.sh %s [--force|--help]\n' "$1"
             printf '       --force: verified original bound Auto owner only\n'
-            ;;
-        start)
-            printf 'Usage: zapret_service.sh %s [--help]\n' "$1"
             ;;
         reload)
             printf 'Usage: zapret_service.sh reload --check [--json]\n'
@@ -40,15 +37,9 @@ case "${1:-}" in
             exit 0
         fi
         case "$1" in
-            stop|restart)
+            start|stop|restart)
                 case "$#:${2:-}" in
                     1:|2:--configd-receipt|2:--force) ;;
-                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
-                esac
-                ;;
-            start)
-                case "$#:${2:-}" in
-                    1:|2:--configd-receipt) ;;
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
                 esac
                 ;;
@@ -2818,6 +2809,35 @@ shared_apply_saved_start_public_service()
     [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf 'native-common-boot=%s\n' "$_s11_public_new"
 }
+# S11: explicit force Start may remove only a proven original blocker.
+# Healthy RUNNING is idempotent. No pending-force recovery or legacy fallback.
+shared_apply_start_force_bound_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _s11_force_old=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    case "$_s11_force_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_force_old}" -eq 32 ] || return 69
+    [ "$1" = "committed $_s11_force_old strategies" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _s11_force_pre=$(preflight_shared_apply_journal common-bound-force-start \
+        "$_s11_force_old" strategies) || return 69
+    case "$_s11_force_pre" in
+        bound-force-start=running)
+            [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+            printf 'native-common-boot=%s\n' "$_s11_force_old"
+            return 0 ;;
+        bound-force-start=stopped)
+            ;;
+        bound-force-start=blocked)
+            shared_apply_stop_service "$1" operator-force || return $?
+            ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_saved_start_public_service "$_s11_force_old"
+}
 # S12: full operator Restart for the qualified bound Strategies Auto owner.
 # The original FD9 dispatcher already owns the lock. Only the accepted
 # physical Stop and public saved Start may mutate runtime on this route.
@@ -4704,7 +4724,11 @@ EOF_FIRST
     _service_receipt_action=
     _service_force_stop=0
     _service_force_restart=0
-    if [ "$#" -eq 2 ] && [ "$1" = stop ] && [ "$2" = --force ]; then
+    _service_force_start=0
+    if [ "$#" -eq 2 ] && [ "$1" = start ] && [ "$2" = --force ]; then
+        _service_force_start=1
+        set -- start
+    elif [ "$#" -eq 2 ] && [ "$1" = stop ] && [ "$2" = --force ]; then
         _service_force_stop=1
         set -- stop
     elif [ "$#" -eq 2 ] && [ "$1" = restart ] && [ "$2" = --force ]; then
@@ -4829,7 +4853,8 @@ EOF_FIRST
             start)
                 # A pending FIRST_BASE may have saved Enabled=OFF and no WAN.
                 # Admit only original recovery, never a new Start without WAN.
-                if shared_apply_has_record_service &&
+                if [ "$_service_force_start" = 0 ] &&
+                   shared_apply_has_record_service &&
                    "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 &&
                    _first_pending=$(shared_apply_inspect_service); then
                     case "$_first_pending" in
@@ -4893,6 +4918,12 @@ EOF_FIRST
         case "${1:-}" in
             start|reconfigure)
                 extra_resources_block_pending_start_service || return 69
+                if [ "$_service_force_start" = 1 ]; then
+                    shared_apply_has_record_service || return 69
+                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    shared_apply_start_force_bound_service "$_shared_owner"
+                    return $?
+                fi
                 # A committed common owner gets the common native boot path,
                 # never the old template/engine builder. Pending/foreign
                 # evidence still blocks start before any kernel mutation.

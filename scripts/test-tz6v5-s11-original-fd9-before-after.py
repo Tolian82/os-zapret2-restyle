@@ -232,6 +232,63 @@ shared_apply_saved_start_public_service() {{
     print('S12_BOUND_RESTART_ROUTE=PASS')
     print('S12_BOUND_FORCE_RESTART_ROUTE=PASS')
 
+    force_start = extract(source, 'shared_apply_start_force_bound_service()\n{',
+                          '\n# S12: full operator Restart')
+    require('shared_apply_start_force_bound_service "$_shared_owner"\n'
+            '                    return $?' in source,
+            'FORCE_START_NOT_WIRED_TO_ORIGINAL_DISPATCH')
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "force-start.log"
+        for mode, fault, expected_rc, calls in [
+                ("running", "ok", 0, []),
+                ("running", "status", 69, []),
+                ("stopped", "ok", 0, ["start"]),
+                ("blocked", "ok", 0, ["stop", "start"]),
+                ("blocked", "pre", 69, []),
+                ("blocked", "foreign", 69, []),
+                ("blocked", "stop", 70, ["stop"]),
+                ("blocked", "status", 70, ["stop"]),
+                ("blocked", "start", 70, ["stop", "start"]),
+                ("unknown", "ok", 69, [])]:
+            log.write_text("")
+            harness = f"""
+OLD={old}; NEW={new}; MODE={mode}; FAULT={fault}; LOG='{log}'
+PHASE=$MODE
+shared_apply_inspect_service() {{
+    if [ "$FAULT" = foreign ]; then echo "committed $NEW strategies"
+    else echo "committed $OLD strategies"; fi
+}}
+preflight_shared_apply_journal() {{
+    [ "$1:$2:$3" = "common-bound-force-start:$OLD:strategies" ] || return 69
+    [ "$FAULT" != pre ] || return 69
+    echo "bound-force-start=$MODE"
+}}
+shared_apply_status_observe_service() {{
+    [ "$FAULT" != status ] || return 69
+    case "$PHASE" in running) echo ready ;; stopped) echo stopped ;; *) return 69 ;; esac
+}}
+shared_apply_stop_service() {{
+    [ "$1" = "committed $OLD strategies" ] && [ "$2" = operator-force ] || return 69
+    echo stop >> "$LOG"
+    [ "$FAULT" != stop ] || return 70
+    PHASE=stopped
+}}
+shared_apply_saved_start_public_service() {{
+    [ "$1" = "$OLD" ] && [ "$PHASE" = stopped ] || return 69
+    echo start >> "$LOG"
+    [ "$FAULT" != start ] || return 70
+    echo "native-common-boot=$NEW"
+}}
+"""
+            rc, stdout, stderr = run_shell(force_start + "\n" + harness +
+                                           '\nshared_apply_start_force_bound_service "committed $OLD strategies"\n')
+            expected = ("native-common-boot=" + (old if mode == "running" else new) + "\n"
+                        if expected_rc == 0 else "")
+            require(rc == expected_rc and log.read_text().splitlines() == calls and
+                    stdout == expected,
+                    "FORCE_START_ROUTE_" + mode + "_" + fault + repr((rc, stdout, stderr)))
+    print('S11C_BOUND_FORCE_START_ROUTE=PASS')
+
 
 if __name__ == '__main__':
     try:
