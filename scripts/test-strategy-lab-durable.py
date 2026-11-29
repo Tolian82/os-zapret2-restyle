@@ -253,6 +253,30 @@ class DurableTests(unittest.TestCase):
                 self.assertEqual(before, {p.name:p.read_bytes() for p in folder.iterdir()})
                 self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
 
+    def test_cold_terminal_executor_selects_only_original_archive_route(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from strategy_lab_durable import native_cold_terminal_repair
+        for acked, action in ((False, '--retire-terminal-only'),
+                              (True, '--retire-acked-terminal')):
+            with self.subTest(acked=acked):
+                for rc, out, err in ((0, b'auto-detect-retire=idle\n', b''),
+                                     (0, b'auto-detect-retire=processed\n', b''),
+                                     (69, b'', b''), (0, b'auto-detect-retire=idle\n', b'warning')):
+                    with patch('strategy_lab_durable._native_cold_scope') as scope, \
+                         patch('strategy_lab_durable.subprocess.run', return_value=
+                               SimpleNamespace(returncode=rc, stdout=out, stderr=err)) as runner:
+                        if rc == 0 and out == b'auto-detect-retire=idle\n' and not err:
+                            native_cold_terminal_repair(acked_terminal=acked)
+                            self.assertEqual(scope.call_count, 2)
+                        else:
+                            with self.assertRaises(DurableError):
+                                native_cold_terminal_repair(acked_terminal=acked)
+                            self.assertEqual(scope.call_count, 1)
+                        runner.assert_called_once()
+                        self.assertEqual(runner.call_args.args[0][-1], action)
+                        self.assertEqual(runner.call_args.kwargs['pass_fds'], (9,))
+
     def test_cold_terminal_retirement_no_pending_is_noop(self):
         self.assertFalse(self.store.repair_cold_retirement(self.fail, self.fail, self.fail, self.fail))
 

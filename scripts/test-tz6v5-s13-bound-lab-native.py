@@ -778,6 +778,13 @@ def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=Fa
              CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal,
              "C3B_NATIVE_SAME_BOOT_RETIREMENT_NOT_REFUSED")
         print("S13_C3B_NATIVE_SAME_BOOT_REFUSAL=PASS", flush=True)
+        rejected = subprocess.run(prefix + [runtime, str(backend / "strategy_lab_durable.py"),
+            "repair-cold-acked"], capture_output=True, text=True, timeout=60, check=False)
+        need(rejected.returncode == 69 and not rejected.stdout and
+             "STRATEGY_LAB_DURABLE_UNVERIFIED" in rejected.stderr and files() == before and
+             CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal,
+             "C3B2A_NATIVE_SAME_BOOT_ACKED_RETIREMENT_NOT_REFUSED")
+        print("S13_C3B2A_NATIVE_SAME_BOOT_REFUSAL=PASS", flush=True)
         # Observe the actual stopped predecessor with the separate archive
         # preimage gate. Do not forge a boot ID or invoke the archive repair.
         archive = subprocess.run(prefix + [runtime, "-c",

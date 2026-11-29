@@ -163,6 +163,8 @@ jobs:
           sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
           python3.13 scripts/test-strategy-lab-durable.py -v
+          python3.13 scripts/test-auto-detect-learning-retirement.py
+          python3.13 scripts/test-auto-detect-minute.py
           python3.13 scripts/test-strategy-lab-durable-bridge.py
           PYTHONPATH=src/opnsense/scripts/OPNsense/Zapret/backend python3.13 scripts/test-strategy-lab-cleanup-evidence.py -v
           sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh

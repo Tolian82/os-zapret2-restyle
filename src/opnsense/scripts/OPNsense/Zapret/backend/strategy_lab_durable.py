@@ -187,12 +187,13 @@ def native_cold_bound_evidence(state: str, *, retirement_only: bool = False) -> 
     return owner['id'], final
 
 
-def native_cold_terminal_repair() -> None:
-    """Resume only the original already-sealed retirement intent; no P1 cycle."""
+def native_cold_terminal_repair(*, acked_terminal: bool = False) -> None:
+    """Original terminal retirement only, never a stopped P1/ACK cycle."""
     _native_cold_scope()
     script = '/usr/local/opnsense/scripts/OPNsense/Zapret'
+    action = '--retire-acked-terminal' if acked_terminal else '--retire-terminal-only'
     result = subprocess.run([script + '/python_runtime.sh',
-        script + '/backend/auto_detect_minute.py', '--retire-terminal-only'],
+        script + '/backend/auto_detect_minute.py', action],
         capture_output=True, timeout=120, check=False, pass_fds=(9,))
     require(result.returncode == 0 and result.stdout == b'auto-detect-retire=idle\n' and
             not result.stderr, 'cold-terminal-retirement-refused')
@@ -614,11 +615,11 @@ class DurableStore:
 
     def repair_cold_retirement(self, context_reader, preimage_reader,
                                repair, retired_reader) -> bool:
-        """C3B1: resume original terminal archive without authorizing Start.
+        """C3B: resume or create the original terminal archive, never Start.
 
         An already durable Stop intent, identical common owner and new boot
-        are mandatory. The original archive executor separately checks its
-        terminal intent under P2a; it may not enter the Config/P1 path.
+        are mandatory. The original archive executor verifies the terminal
+        intent, or exact already-ACKed source bytes under P2a; no P1 path.
         """
         found = self._cold_running_context(context_reader)
         if found is None:
@@ -732,10 +733,10 @@ def _cli(argv: list[str]) -> int:
         if action == 'capture-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(native_capture_context()))
             return 0
-        if action == 'repair-cold-retirement' and len(argv) == 2:
+        if action in ('repair-cold-retirement', 'repair-cold-acked') and len(argv) == 2:
             if not store.repair_cold_retirement(native_capture_context,
                     lambda: native_cold_bound_evidence('STOPPED', retirement_only=True),
-                    native_cold_terminal_repair,
+                    lambda: native_cold_terminal_repair(acked_terminal=action == 'repair-cold-acked'),
                     lambda: native_cold_bound_evidence('STOPPED')):
                 return 3
             print('lab-durable=cold-retirement-verified')

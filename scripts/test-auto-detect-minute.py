@@ -359,6 +359,66 @@ class MinuteIngressContract(unittest.TestCase):
             output.getvalue())
         self.assertNotIn(private, output.getvalue())
 
+    def test_cold_acked_terminal_does_not_enter_p1_or_create_queue_lock(self):
+        from types import SimpleNamespace
+        from auto_detect_owner import LearningGenerationProof
+        from auto_detect_learning_retirement import LearningRetirementRefused
+        generation = 'a' * 32
+        proof = LearningGenerationProof(
+            OwnerToken(4242, 'Sun Nov 15 08:00:00 2026', '/tmp/dvtws2'),
+            generation, generation, 'b' * 64, 'c' * 64, 'd' * 64,
+            ((3, 'youtube', str(minute.QUEUE_ROOT /
+                    ('learning-' + generation + '-3.txt'))),))
+        folder = self.active / generation
+        folder.mkdir()
+        for case in ('new-acked', 'unsealed', 'unacked-source', 'old-intent',
+                     'terminal-only', 'missing-lock'):
+            with self.subTest(case=case):
+                intent = folder / 'learning-retirement' / 'intent.json'
+                if case == 'old-intent':
+                    intent.parent.mkdir(exist_ok=True)
+                    intent.write_text('{}')
+                elif intent.exists():
+                    intent.unlink()
+                lock_info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600,
+                                            st_uid=0, st_gid=0, st_nlink=1)
+                with patch.object(minute.sys, 'platform', 'freebsd15'), \
+                     patch.object(minute.os, 'geteuid', return_value=0), \
+                     patch.object(minute, 'require_lifecycle_lock'), \
+                     patch.object(minute, '_entry_present', return_value=True), \
+                     patch.object(minute, '_secure_bytes', return_value=b'{"schema":3}'), \
+                     patch('pwd.getpwnam', return_value=SimpleNamespace(pw_gid=65534)), \
+                     patch('auto_detect_owner.attest_learning_stopped_generation', return_value=proof), \
+                     patch.object(minute, 'DurableInbox') as queue, \
+                     patch.object(minute, 'EpochReceipts') as receipts, \
+                     patch.object(Path, 'lstat', side_effect=FileNotFoundError if case == 'missing-lock' else None,
+                                  return_value=lock_info), \
+                     patch('auto_detect_learning_retirement._tip') as tip, \
+                     patch('auto_detect_learning_retirement.retired_learning_stopped') as terminal, \
+                     patch.object(minute, 'run_native_original_v2_cycle_once') as p1, \
+                     redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+                    receipts.return_value._generation.return_value = folder
+                    if case == 'unsealed':
+                        tip.side_effect = LearningRetirementRefused('stopped_learning_unacknowledged_source')
+                    if case == 'unacked-source':
+                        terminal.side_effect = LearningRetirementRefused('stopped_learning_terminal_bytes_not_acked')
+                    terminal.return_value = True
+                    rc = minute.native_retire_once(terminal_only=True,
+                                                   acked_terminal=case != 'terminal-only')
+                    self.assertEqual(rc, 0 if case in ('new-acked', 'old-intent') else 69)
+                    self.assertEqual(output.getvalue(), 'auto-detect-retire=idle\n' if rc == 0 else '')
+                    p1.assert_not_called()
+                    if case == 'missing-lock':
+                        queue.return_value.exclusive.assert_not_called()
+                    else:
+                        queue.return_value.exclusive.assert_called_once_with(existing_only=True)
+                    self.assertEqual(tip.call_count, int(case in ('new-acked', 'unsealed', 'unacked-source')))
+                    if tip.called:
+                        self.assertIs(tip.call_args.kwargs['repair'], False)
+                    self.assertEqual(terminal.call_count, int(case in ('new-acked', 'old-intent', 'unacked-source')))
+                    if terminal.called:
+                        self.assertIs(terminal.call_args.kwargs['repair'], True)
+
     def test_native_entry_refuses_foreign_platform_and_cli_args(self):
         self.assertEqual(native_minute_once(['arbitrary']), 64)
         if sys.platform.startswith('freebsd') and os.geteuid() == 0:

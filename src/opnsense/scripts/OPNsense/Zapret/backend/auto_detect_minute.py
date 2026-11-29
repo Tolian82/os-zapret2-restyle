@@ -312,7 +312,8 @@ def original_lock_guard(exc: BaseException) -> str | None:
     return reason if reason in _SAFE_ORIGINAL_LOCK_GUARDS else "unknown"
 
 
-def native_retire_once(*, terminal_only: bool = False) -> int:
+def native_retire_once(*, terminal_only: bool = False,
+                       acked_terminal: bool = False) -> int:
     """One old-owner post-Stop Config/P1/ACK, never a cron restart gate.
 
     Caller must have removed the single old engine and original monitor.
@@ -323,6 +324,8 @@ def native_retire_once(*, terminal_only: bool = False) -> int:
         return 69
     try:
         require_lifecycle_lock()
+        if acked_terminal and not terminal_only:
+            raise MinuteRefused("retirement_acked_terminal_requires_terminal_only")
         # The original post-Stop command has ONE owner, ONE FD9 and ONE
         # PHP Config/P1 completion. Native schema3 may use the very same
         # transaction for actual stopped N/debug events, but it must never
@@ -358,7 +361,7 @@ def native_retire_once(*, terminal_only: bool = False) -> int:
                             info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or
                             info.st_nlink != 1):
                         raise MinuteRefused("retirement_original_existing_lock_required")
-                with queue.exclusive():
+                with (queue.exclusive(existing_only=True) if terminal_only else queue.exclusive()):
                     folder = receipts._generation(
                         stopped_proof.generation, create=False)
                     # An immutable terminal intent may have been published
@@ -368,7 +371,15 @@ def native_retire_once(*, terminal_only: bool = False) -> int:
                                    "intent.json").exists() or
                                   (folder / "learning-retirement" /
                                    "intent.json").is_symlink())
-                    if recovering:
+                    if acked_terminal and not recovering:
+                        # No open/unsealed slot, pending ACK or debug cut
+                        # may enter this path. The original terminal plan
+                        # itself then checks exact ACK offsets/digests and
+                        # drained original inodes before publishing intent.
+                        from auto_detect_learning_retirement import _tip
+                        _tip(receipts, queue, stopped_proof,
+                             WORK / stopped_proof.generation, repair=False)
+                    if recovering or acked_terminal:
                         finished = retired_learning_stopped(
                             receipts, queue, stopped_proof,
                             WORK / stopped_proof.generation,
@@ -548,6 +559,8 @@ if __name__ == '__main__':
         raise SystemExit(native_retire_once())
     if args == ['--retire-terminal-only']:
         raise SystemExit(native_retire_once(terminal_only=True))
+    if args == ['--retire-acked-terminal']:
+        raise SystemExit(native_retire_once(terminal_only=True, acked_terminal=True))
     if args == ['--retired-ready']:
         raise SystemExit(native_retired_ready())
     if args == ['--retired-ready', '--inherited-queue']:
