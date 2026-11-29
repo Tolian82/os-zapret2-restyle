@@ -741,6 +741,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "rebind-stage-swap"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_tz6v4_post_unlink_before_progress_projection(self):
+        self.native_cycle_case = "rebind-stage-unlink"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_inflight_delete_intent_projection(self):
         self.native_cycle_case = "rebind-stage-delete"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -1079,6 +1083,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     original_once = receipts_module._write_once
                     original_replace = os.replace
                     original_rotate = queue._rotate_original_source
+                    original_acknowledge = queue.acknowledge
 
                     def stop_after_action(folder, name, *args):
                         result = original_once(folder, name, *args)
@@ -1101,6 +1106,12 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             raise OSError("injected_after_original_delete_intent")
                         return result
 
+                    def stop_after_unlink(*args, **kwargs):
+                        result = original_acknowledge(*args, **kwargs)
+                        if result is True:
+                            raise OSError("injected_after_original_queue_unlink")
+                        return result
+
                     if stage == "action":
                         interception = patch.object(receipts_module, "_write_once",
                                                     stop_after_action)
@@ -1113,6 +1124,9 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     elif stage == "delete":
                         interception = patch.object(receipts_module, "_write_once",
                                                     stop_after_delete)
+                    elif stage == "unlink":
+                        interception = patch.object(queue, "acknowledge",
+                                                    stop_after_unlink)
                     else:
                         self.fail("unknown original rebind injection")
                     with interception:
@@ -1128,6 +1142,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         "link": "linked-unreplaced",
                         "swap": "replaced-retained",
                         "delete": "delete-intent",
+                        "unlink": "deleted-before-progress",
                     }[stage]
 
                     def inventory():
@@ -1147,6 +1162,9 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                                                  attest=lambda: proof, inspect=drained,
                                                  psl=self._tz6v4_psl_for_fixtures())
                                 arguments.update(kwargs)
+                                if stage == "unlink":
+                                    return model.preview_original_post_unlink_learning_rebind_locked(
+                                        writer, proof, self.work, **arguments)
                                 return model.preview_original_inflight_learning_rebind_locked(
                                     writer, proof, self.work, **arguments)
                         finally:
@@ -1162,8 +1180,20 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     evidence = observe()
                     self.assertEqual(evidence["phase"], expected)
                     self.assertEqual(evidence["tree_sha256"], _release_hash(active, os.geteuid()))
+                    if stage == "unlink":
+                        self.assertFalse(pending.exists())
+                        with writer.exclusive_targets(), self.assertRaises(V2OriginalConfigRefused):
+                            model.preview_original_inflight_learning_rebind_locked(
+                                writer, proof, self.work, config_fd=config_fd,
+                                config_path=config, owned_root=owned_dir,
+                                manual_hostlists=manual, global_exclude="",
+                                attest=lambda: proof, inspect=drained,
+                                psl=self._tz6v4_psl_for_fixtures())
                     self.assertEqual(evidence["native_number"], first_n)
-                    self.assertEqual(evidence["old_inode_retained"], stage != "action")
+                    self.assertEqual(evidence["old_inode_retained"],
+                                     stage in ("link", "swap", "delete"))
+                    self.assertEqual(evidence["missing_old_proven_by_delete_receipt"],
+                                     stage == "unlink")
                     for key in ("commit_authorized", "ack_authorized",
                                 "cleanup_authorized", "start_authorized"):
                         self.assertFalse(evidence[key])

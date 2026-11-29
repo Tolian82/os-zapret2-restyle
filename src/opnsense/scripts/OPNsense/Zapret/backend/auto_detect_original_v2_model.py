@@ -5075,8 +5075,8 @@ def preview_original_partial_learning_cleanup_locked(
 def preview_original_inflight_learning_rebind_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
-        psl=None):
-    """Read-only first-N rebind proof with the exact old inode still present.
+        psl=None, _deleted=False):
+    """Read-only first-N rebind proof, including bound post-unlink receipt.
 
     A prepared action, pre-replace hardlink, detached old inode, or bound
     delete intent is evidence only. Neither checkpoint nor this observation
@@ -5093,6 +5093,8 @@ def preview_original_inflight_learning_rebind_locked(
     from auto_detect_epoch_receipts import _canonical
     from shared_apply_seal import _project_partial_learning_tree
 
+    if type(_deleted) is not bool:
+        raise V2OriginalConfigRefused("learning_inflight_invalid_retirement_mode")
     if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
             set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
             any(writer.targets[name] != owned_root / (name + ".txt")
@@ -5187,30 +5189,39 @@ def preview_original_inflight_learning_rebind_locked(
         path = Path(source[first_n]["path"])
         live_st, live_data, live_pin = _native_rebind_stable_snapshot(
             path, uid, queue.writer_gid, allowed_links=(1, 2))
+        deletion_file = slot / f"delete-{first_n:03d}.json"
+        has_deletion = deletion_file.exists() or deletion_file.is_symlink()
+        old_retired = (not pending_exists and
+                       (live_st.st_dev, live_st.st_ino) !=
+                       (action["device"], action["inode"]))
+        if old_retired and (not _deleted or not has_deletion):
+            raise V2OriginalConfigRefused("learning_inflight_unqualified_old_absence")
         old_st, old_data, old_pin = live_st, live_data, live_pin
         if pending_exists:
             old_st, old_data, old_pin = _native_rebind_stable_snapshot(
                 pending_path, uid, queue.writer_gid, allowed_links=(1, 2))
-        if ((old_st.st_dev, old_st.st_ino) !=
-                (action["device"], action["inode"]) or
-                len(old_data) != action["size"] or
-                hashlib.sha256(old_data).hexdigest() != action["sha256"]):
-            raise V2OriginalConfigRefused("learning_inflight_old_preimage_changed")
-        _learning_prefix(end, old_st, old_data)
-        eligible = _learning_safe_native_hosts(
-            writer, proof, source[first_n], old_data, owned_root=owned_root,
-            manual_hostlists=manual_hostlists, global_exclude=global_exclude,
-            psl=psl)
-        if removal != sorted(eligible)[:32]:
-            raise V2OriginalConfigRefused("learning_inflight_p1_cleanup_changed")
-        replacement = b"".join(line for line in old_data.splitlines(keepends=True)
-                               if line[:-1].decode("ascii") not in set(removal))
-        if (len(replacement) != action["replacement_size"] or
-                hashlib.sha256(replacement).hexdigest() !=
-                action["replacement_sha256"]):
-            raise V2OriginalConfigRefused("learning_inflight_replacement_changed")
-        deletion_file = slot / f"delete-{first_n:03d}.json"
-        has_deletion = deletion_file.exists() or deletion_file.is_symlink()
+        if not old_retired:
+            if ((old_st.st_dev, old_st.st_ino) !=
+                    (action["device"], action["inode"]) or
+                    len(old_data) != action["size"] or
+                    hashlib.sha256(old_data).hexdigest() != action["sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_old_preimage_changed")
+            _learning_prefix(end, old_st, old_data)
+            eligible = _learning_safe_native_hosts(
+                writer, proof, source[first_n], old_data, owned_root=owned_root,
+                manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                psl=psl)
+            if removal != sorted(eligible)[:32]:
+                raise V2OriginalConfigRefused("learning_inflight_p1_cleanup_changed")
+            replacement = b"".join(line for line in old_data.splitlines(keepends=True)
+                                   if line[:-1].decode("ascii") not in set(removal))
+            if (len(replacement) != action["replacement_size"] or
+                    hashlib.sha256(replacement).hexdigest() !=
+                    action["replacement_sha256"]):
+                raise V2OriginalConfigRefused("learning_inflight_replacement_changed")
+        # An unlinked old inode cannot be reread. Require its original
+        # source snapshot, immutable rebind record and canonical delete
+        # intent, but DO NOT infer an independent physical ACK permission.
         if (live_st.st_dev, live_st.st_ino) == (
                 action["device"], action["inode"]):
             if (has_deletion or live_data != old_data or
@@ -5220,13 +5231,17 @@ def preview_original_inflight_learning_rebind_locked(
                 raise V2OriginalConfigRefused("learning_inflight_pre_replace_changed")
             phase = "linked-unreplaced" if pending_exists else "action-prepared"
         else:
-            if (not pending_exists or live_st.st_nlink != 1 or
-                    old_st.st_nlink != 1 or
+            if (live_st.st_nlink != 1 or
+                    (not old_retired and (not pending_exists or
+                                         old_st.st_nlink != 1)) or
                     len(live_data) != action["replacement_size"] or
                     hashlib.sha256(live_data).hexdigest() !=
                     action["replacement_sha256"]):
                 raise V2OriginalConfigRefused("learning_inflight_detached_old_absent")
-            phase = "delete-intent" if has_deletion else "replaced-retained"
+            phase = ("deleted-before-progress" if old_retired else
+                     "delete-intent" if has_deletion else "replaced-retained")
+        if _deleted and phase != "deleted-before-progress":
+            raise V2OriginalConfigRefused("learning_inflight_retirement_phase_mismatch")
         expected_entries = {"intent.json", "native", "destination",
                             "progress", action_file.name}
         if has_deletion:
@@ -5316,9 +5331,26 @@ def preview_original_inflight_learning_rebind_locked(
                 checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
                 plan_sha256=cp["plan_sha256"],
                 native_number=action["native_number"], phase=phase,
-                old_inode_retained=phase != "action-prepared",
+                old_inode_retained=phase in (
+                    "linked-unreplaced", "replaced-retained", "delete-intent"),
+                missing_old_proven_by_delete_receipt=(phase == "deleted-before-progress"),
                 commit_authorized=False, ack_authorized=False,
                 cleanup_authorized=False, start_authorized=False)
+
+
+def preview_original_post_unlink_learning_rebind_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
+        psl=None):
+    """Read-only original unlink-before-progress: receipt, not live old bytes.
+
+    No independent authorization for ACK, cleanup, Start or a second writer.
+    """
+    return preview_original_inflight_learning_rebind_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+        attest=attest, inspect=inspect, psl=psl, _deleted=True)
 
 
 def process_original_learning_cycle(

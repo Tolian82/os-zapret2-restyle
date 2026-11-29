@@ -1,3 +1,9 @@
+## 29 November 2026 — C3B2b3c2c1 source GO; C3B2b3c2c2 post-unlink-before-progress (candidate)
+
+Exact [d7a21bd2 source #46307758940](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46307758940) SUCCESS 57/57: 37 durable, 11 seal, 9 original P1/WAL portable fixtures.
+
+C3B2b3c2c2 adds a separate import-only read-only observer for a state after the ORIGINAL queue unlinks a bound old pending inode but before original progress. Existing inflight original proof gets only an explicitly scoped opt-in mode: full previous ACKs, true source/checkpoint, unchanged Found and sealed managed tree, original source N snapshot SHA pinned in original rebind, canonical original delete intent bound to checkpoint and source, absent pending, correct replacement with new live inode, unchanged other N/debug and two full FD9/Config/P2a/GUI/STOPPED observations. Old inode bytes are NOT claimably reread after unlink: this is receipt-based evidence only, and the return explicitly denies Start, cleanup, commit and ACK. The ordinary pre-unlink inspector still refuses the absent old inode. Existing original P1/WAL fixture now interrupts immediately after true queue.acknowledge unlink, before writing progress, and then exercises same writer to original ACK. No second writer, journal or production caller. Exact source CI pending, C4/C5/C6 OPEN, draft _242, main untouched.
+
 ## 29 November 2026 — C3B2b3c2b source GO; C3B2b3c2c1 original in-flight rebind (candidate)
 
 Exact [bbbbf85b #46307059327](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46307059327) SUCCESS 53/53 (37 durable, 11 seal, 5 original P1/WAL portable fixtures). Partial progress strict original N prefix source GO; no native reboot/production caller evidence.
