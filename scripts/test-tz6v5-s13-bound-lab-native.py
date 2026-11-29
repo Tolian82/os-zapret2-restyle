@@ -652,19 +652,36 @@ def stage90_rendezvous_self_test():
 
 
 def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
+    return verify_negative_lab(previous_id, previous_pid, install_overlay, "RUNNING")
+
+
+def verify_negative_stopped_lab(previous_id, install_overlay):
+    verify_negative_lab(previous_id, None, install_overlay, "STOPPED")
+
+
+def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_state):
     """Real HTTP job, real stranded PCB, real protected same-boot recovery."""
     native_preflight()
     fixture = load("test-tz6v5-s13-lab-cleanup-native.py")
     fixture.preflight()
     s03 = load("test-tz6v5-s03e3h-running-lab.py")
     voice = load("stage2-opnsense-real-native-voice-http.py")
+    need(initial_state in ("RUNNING", "STOPPED"), "NEGATIVE_INITIAL_STATE")
+    running = initial_state == "RUNNING"
+    marker = "S13_NATIVE_LAB_NEGATIVE_STAGE90" + ("" if running else "_STOPPED")
+    expected_intents = {"stop"} if running else set()
+    status = subprocess.run([str(SERVICE), "status"], capture_output=True,
+                            text=True, timeout=30, check=False)
     need(type(previous_id) is str and GEN.fullmatch(previous_id) is not None
-         and type(previous_pid) is int and previous_pid > 1
          and s03.current_owner() == previous_id
-         and s03.engine_pids() == [previous_pid], "NEGATIVE_RUNNING_PREIMAGE")
+         and ((running and type(previous_pid) is int and previous_pid > 1
+               and status.returncode == 0 and s03.engine_pids() == [previous_pid])
+              or (not running and previous_pid is None and status.returncode == 1
+                  and not s03.engine_pids() and not PID.exists() and not PID.is_symlink())),
+         "NEGATIVE_OWNER_PREIMAGE")
     before_wal, before_config = JOURNAL.read_bytes(), CONFIG.read_bytes()
     before_owned, before_foreign = s03.ipfw()
-    need(bool(before_owned), "NEGATIVE_RUNNING_FIREWALL_PREIMAGE")
+    need(bool(before_owned) == running, "NEGATIVE_FIREWALL_PREIMAGE")
     adapter = SERVICE.parent / "strategy_lab_stage_adapter.sh"
     repo_adapter = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_stage_adapter.sh"
     original = repo_adapter.read_bytes()
@@ -701,20 +718,27 @@ def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
             need(held and adapter.read_bytes() == original, "NEGATIVE_RENDEZVOUS_NOT_REACHED")
             report = s03.summarize(terminal)
             cleanup = read_restore_diagnostic(job)
-            print("S13_NATIVE_LAB_NEGATIVE_STAGE90_DIAGNOSTIC=" + json.dumps(
+            print(marker + "_DIAGNOSTIC=" + json.dumps(
                 {"stage": report, "restore": cleanup}, sort_keys=True), flush=True)
             need(report["stage_statuses"]["20"] == "PASS" and
                  report["stage90"] == "FAIL" and report["stage99"] == "FAIL" and
                  report["outcome_class"] == "RESTORE_FAILED" and report["job_terminal"] and
-                 report["restoration_initial_running"] and not report["restoration_verified"] and
+                 terminal.get("initial_service_state") == initial_state and
+                 type(terminal.get("restoration")) is dict and
+                 terminal["restoration"].get("initial_state") == initial_state and
+                 report["restoration_initial_running"] == running and
+                 not report["restoration_verified"] and
                  not report["temporary_runtime_clean"] and
                  cleanup["cleanup_evidence"] == ["absent:absent:present"] and
                  not cleanup["start_wrapper_rc"], "NEGATIVE_ORIGINAL_STAGE90_REFUSAL_MISSING")
             initial, raw = store._snapshot("automated", job)
             path = store._jobdir("automated", job)
-            need(store.pending() == [("automated", job)] and initial["state"] == "RUNNING" and
-                 initial.get("bound_auto", {}).get("owner_id") == previous_id and
-                 store._check_intents("automated", job, initial, raw, path) == {"stop"} and
+            need(store.pending() == [("automated", job)] and initial["state"] == initial_state and
+                 initial == read_lab_snapshot(job, "lifecycle-snapshot.json") and
+                 ((running and type(initial.get("bound_auto")) is dict and
+                   initial["bound_auto"].get("owner_id") == previous_id) or
+                  (not running and stopped_snapshot_valid(initial))) and
+                 store._check_intents("automated", job, initial, raw, path) == expected_intents and
                  not (path / "lifecycle-restoration.json").exists() and
                  not (path / "lifecycle-final.json").exists(),
                  "NEGATIVE_PENDING_OBLIGATION_NOT_EXACT")
@@ -732,9 +756,9 @@ def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
             need(refusal.returncode == 69 and
                  "STRATEGY_LAB_DURABLE_PENDING_OR_UNVERIFIED" in refusal.stderr and
                  still_stopped() and store.pending() == [("automated", job)] and
-                 store._check_intents("automated", job, initial, raw, path) == {"stop"},
+                 store._check_intents("automated", job, initial, raw, path) == expected_intents,
                  "NEGATIVE_PUBLIC_START_NOT_BLOCKED")
-            print("S13_NATIVE_LAB_NEGATIVE_STAGE90_PENDING=PASS", flush=True)
+            print(marker + "_PENDING=PASS", flush=True)
         # Only the test-owned socket has now been released, original installed
         # adapter restored byte-for-byte. One supported recovery, no retry.
         recovery = subprocess.run([str(SERVICE), "strategy-lab-recover", job],
@@ -747,17 +771,26 @@ def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
         pids = s03.engine_pids()
         owned, foreign = s03.ipfw()
         final = read_lab_snapshot(job, "lifecycle-final.json")
-        semantics = semantic_diagnostic(initial, final)
-        need(status.returncode == 0 and type(new_id) is str and GEN.fullmatch(new_id) is not None
-             and new_id != previous_id and len(pids) == 1 and pids[0] != previous_pid
-             and PID.is_file() and not PID.is_symlink() and PID.read_text().strip() == str(pids[0])
-             and owned == before_owned and foreign == before_foreign
-             and CONFIG.read_bytes() == before_config
-             and all(v is True for k, v in semantics.items() if k != "same_raw_args"),
-             "NEGATIVE_RECOVERY_SUCCESSOR_NOT_ATTESTED")
-        verify_durable_receipt(job, "RUNNING")
-        print("S13_NATIVE_LAB_NEGATIVE_STAGE90_GUARDED_RECOVERY=PASS", flush=True)
-        return new_id, pids[0]
+        need(owned == before_owned and foreign == before_foreign
+             and CONFIG.read_bytes() == before_config,
+             "NEGATIVE_RECOVERY_CONFIG_OR_FIREWALL_CHANGED")
+        if running:
+            semantics = semantic_diagnostic(initial, final)
+            need(status.returncode == 0 and type(new_id) is str and GEN.fullmatch(new_id) is not None
+                 and new_id != previous_id and len(pids) == 1 and pids[0] != previous_pid
+                 and PID.is_file() and not PID.is_symlink() and PID.read_text().strip() == str(pids[0])
+                 and all(v is True for k, v in semantics.items() if k != "same_raw_args"),
+                 "NEGATIVE_RECOVERY_SUCCESSOR_NOT_ATTESTED")
+        else:
+            need(still_stopped() and new_id == previous_id and not pids and
+                 stopped_snapshot_valid(final) and
+                 initial["runtime_args_hash"] == final["runtime_args_hash"] and
+                 initial["effective_config_hash"] == final["effective_config_hash"] and
+                 store._check_intents("automated", job, initial, raw, path) == set(),
+                 "NEGATIVE_RECOVERY_STOPPED_AUTOSTARTED_OR_DRIFTED")
+        verify_durable_receipt(job, initial_state)
+        print(marker + "_GUARDED_RECOVERY=PASS", flush=True)
+        return (new_id, pids[0]) if running else None
 
 
 def stop_budget_self_test():
@@ -815,6 +848,11 @@ def self_test():
          stage.index(stop_boundary) < stage.index(stopped) < stage.index(explicit_start) and
          'service_action("start")' not in stage[stage.index(stop_boundary):stage.index(stopped)],
          "STOPPED_LAB_NOT_BEFORE_EXPLICIT_START")
+    negative_stopped = "bound_lab.verify_negative_stopped_lab("
+    need(stage.count(negative_stopped) == 1 and
+         stage.index(stopped) < stage.index(negative_stopped) < stage.index(explicit_start) and
+         'service_action("start")' not in stage[stage.index(stopped):stage.index(negative_stopped)],
+         "NEGATIVE_STOPPED_LAB_NOT_BEFORE_OPERATOR_START")
     print("S13_BOUND_LAB_NATIVE_PRECHECK=PASS")
 
 

@@ -837,6 +837,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         bound_lab.verify_bound_stopped_lab(stopped_id)
         check_process(False)
         stopped_receipts(ident, learning, debug_inode)
+        bound_lab.verify_negative_stopped_lab(
+            stopped_id, _install_disposable_retirement_overlay)
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
         # Same guest, independently verified STOPPED preimage. Hold the
         # original FD9 while the disposable fixture binds real divert PCBs,
         # creates a harmless count rule and tests actual cleanup observer.
