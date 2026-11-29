@@ -1735,10 +1735,15 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             CursorChainRefused, "learning_debug_cut_original_owner_required"):
                         chain.learning_debug_highwater_candidate(
                             proof, self.work, attest=lambda: None, inspect=drained)
-                user.write_bytes(b"mail.example.org\n")
+                stopped_cas = case in ("stopped-cas", "stopped-cas-drift")
+                candidate_host = "mail.example.net" if stopped_cas else "mail.example.org"
+                expected_found = b"example.net\n" if stopped_cas else b"example.org\n"
+                # The sealed User manual list ALREADY contains example.org.
+                # A stopped-CAS test must discover a genuinely NEW PSL root.
+                user.write_bytes((candidate_host + "\n").encode())
                 with debug.open("ab") as out:
                     out.write(native_debug(proof.learning[1][0],
-                                           "mail.example.org", str(user)))
+                                           candidate_host, str(user)))
                 if case in ("diagnostic-highwater", "debug-cut-crash",
                             "debug-cut-repeat", "debug-cut-late-old",
                             "debug-cut-late-positive",
@@ -1760,7 +1765,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     # Both reject BEFORE any destination/ACK modification.
                     with self.assertRaises((V2OriginalConfigRefused, SharedBundleError)):
                         run(stopped=True)
-                    self.assertEqual(user.read_bytes(), b"mail.example.org\n")
+                    self.assertEqual(user.read_bytes(), (candidate_host + "\n").encode())
                     self.assertEqual(writer.targets["user"].read_bytes(), b"")
                     physical.write_bytes(baseline)
                 self.assertTrue(run(stopped=case in
@@ -1779,9 +1784,20 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         "next_ack_present": (root / "00000001" / "ack.json").is_file(),
                     }, sort_keys=True), flush=True)
                 self.assertEqual(writer.targets["user"].read_bytes(),
-                                 b"example.org\n")
-                self.assertEqual((managed / "hostlist-user.txt").read_bytes(),
-                                 b"example.org\n")
+                                 expected_found)
+                managed_user_image = (managed / "hostlist-user.txt").read_bytes()
+                if stopped_cas:
+                    # The new root is merged with (not substituted for) the
+                    # original sealed manual root.
+                    self.assertEqual(
+                        set(managed_user_image.splitlines()),
+                        set(manual["user"].encode().splitlines()) | {b"example.net"})
+                    self.assertEqual(
+                        len(managed_user_image.splitlines()),
+                        len(set(managed_user_image.splitlines())))
+                    self.assertTrue(managed_user_image.endswith(b"\n"))
+                else:
+                    self.assertEqual(managed_user_image, b"example.org\n")
                 self.assertEqual(user.read_bytes(), b"")
                 if case in ("diagnostic-highwater", "debug-cut-crash",
                             "debug-cut-repeat", "debug-cut-late-old",
