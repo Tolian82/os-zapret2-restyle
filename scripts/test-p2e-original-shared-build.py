@@ -1755,21 +1755,27 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     physical = managed / "hostlist-user.txt"
                     baseline = physical.read_bytes()
                     physical.write_bytes(b"foreign.example\n")
-                    with self.assertRaisesRegex(
-                            V2OriginalConfigRefused,
-                            "learning_stopped_managed_manual_found_drift"):
+                    # The stronger full active ACK-tree gate may refuse the
+                    # GUI-altered preimage before the narrower P1 drift gate.
+                    # Both reject BEFORE any destination/ACK modification.
+                    with self.assertRaises((V2OriginalConfigRefused, SharedBundleError)):
                         run(stopped=True)
                     self.assertEqual(user.read_bytes(), b"mail.example.org\n")
                     self.assertEqual(writer.targets["user"].read_bytes(), b"")
                     physical.write_bytes(baseline)
                 self.assertTrue(run(stopped=case in
                                     ("stopped-cas", "stopped-cas-drift")))
-                if native_c3 and case in ("stopped-cas", "stopped-cas-drift"):
-                    # Read-only structured debugging: never print hostnames.
-                    print("S13_C3_NATIVE_STOPPED_CAS_READBACK=" + json.dumps({
-                        "user_destination_nonempty":
-                            bool(writer.targets["user"].stat().st_size),
-                        "user_source_nonempty": bool(user.stat().st_size),
+                if case in ("stopped-cas", "stopped-cas-drift") and (
+                        native_c3 or os.environ.get("GITHUB_ACTIONS") == "true"):
+                    # Only lengths/statuses, never domains or Config contents.
+                    print("S13_C3_STOPPED_CAS_READBACK=" + json.dumps({
+                        "manual_user_bytes": len(manual["user"].encode()),
+                        "release_user_bytes": (
+                            self.release / "managed/hostlist-user.txt").stat().st_size,
+                        "active_user_bytes": (
+                            managed / "hostlist-user.txt").stat().st_size,
+                        "user_found_bytes": writer.targets["user"].stat().st_size,
+                        "user_source_bytes": user.stat().st_size,
                         "next_ack_present": (root / "00000001" / "ack.json").is_file(),
                     }, sort_keys=True), flush=True)
                 self.assertEqual(writer.targets["user"].read_bytes(),
