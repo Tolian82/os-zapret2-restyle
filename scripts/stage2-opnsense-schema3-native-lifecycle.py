@@ -762,6 +762,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S13_NATIVE_AUTO_RESTART_STOPPED_AUTOSTARTED")
         print("S13_NATIVE_AUTO_RESTART_STOPPED_NOOP=PASS", flush=True)
 
+        bound_lab = module("test-tz6v5-s13-bound-lab-native.py")
+        # Separate owner-approved STOPPED contract: no automatic ordinary Start.
+        # Any refusal aborts this native job before the explicit operator Start.
+        bound_lab.verify_bound_stopped_lab(stopped_id)
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+
         service_action("start")
         ident, first_pid = committed_id(), check_process(True)
         require(first_pid is not None and ident != stopped_id and
@@ -780,7 +787,6 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     if start_physical:
         prior_lab_id, prior_lab_pid = ident, first_pid
         prior_lab_learning, prior_lab_debug = learning, debug_inode
-        bound_lab = module("test-tz6v5-s13-bound-lab-native.py")
         ident, first_pid = bound_lab.verify_bound_running_lab(
             prior_lab_id, prior_lab_pid)
         stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)

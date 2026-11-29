@@ -151,26 +151,72 @@ def semantic_diagnostic_self_test():
     assert read_lab_snapshot("job.valid", "config.xml") is None
 
 
-def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, int]:
-    native_preflight()
-    need(isinstance(previous_id, str) and GEN.fullmatch(previous_id) is not None and
-         type(previous_pid) is int and previous_pid > 1,
-         "INVALID_BOUND_PREDECESSOR")
-    old = json.loads(JOURNAL.read_bytes())
-    need(old.get("phase") == "committed" and
-         old.get("detail", {}).get("page") == "strategies" and
-         old.get("detail", {}).get("id") == previous_id and
-         old.get("manifest", {}).get("schema") == 2 and
-         PID.is_file() and not PID.is_symlink() and
-         PID.read_text().strip() == str(previous_pid),
-         "PREDECESSOR_NOT_BOUND")
+def stopped_snapshot_valid(value):
+    return (type(value) is dict and value.get("schema") == 1 and
+            value.get("source") == "zapret_service" and
+            value.get("state") == "STOPPED" and
+            value.get("child_running") is False and
+            value.get("supervisor_running") is False and
+            value.get("normal_firewall_hash") == "empty" and
+            value.get("bound_auto") is None and
+            type(value.get("runtime_args_hash")) is str and
+            bool(value["runtime_args_hash"]) and
+            type(value.get("effective_config_hash")) is str and
+            value["effective_config_hash"] not in ("", "missing", "unavailable"))
 
-    s03 = load("test-tz6v5-s03e3h-running-lab.py")
-    voice = load("stage2-opnsense-real-native-voice-http.py")
-    saved_config = CONFIG.read_bytes()
-    before_owned, before_foreign = s03.ipfw()
-    need(s03.current_owner() == previous_id and
-         s03.engine_pids() == [previous_pid], "PREDECESSOR_NOT_RUNNING")
+
+def stopped_acceptance(terminal, initial, final):
+    if not (type(terminal) is dict and stopped_snapshot_valid(initial) and
+            stopped_snapshot_valid(final)):
+        return False
+    restore = terminal.get("restoration")
+    stages = terminal.get("stages")
+    if type(restore) is not dict or type(stages) is not list or len(stages) > 64:
+        return False
+    return (terminal.get("state") == "completed" and
+            terminal.get("current_stage") == "99" and
+            terminal.get("initial_service_state") == "STOPPED" and
+            restore.get("source") == "zapret_service" and
+            restore.get("initial_state") == "STOPPED" and
+            restore.get("final_state") == "STOPPED" and
+            all(restore.get(k) is True for k in (
+                "verified", "strategy_unchanged", "temporary_runtime_clean")) and
+            all([row.get("status") for row in stages
+                 if type(row) is dict and row.get("number") == n] == ["PASS"]
+                for n in ("10", "20", "90", "99")) and
+            initial["runtime_args_hash"] == final["runtime_args_hash"] and
+            initial["effective_config_hash"] == final["effective_config_hash"])
+
+
+def stopped_acceptance_self_test():
+    snap = {"schema": 1, "source": "zapret_service", "state": "STOPPED",
+            "child_running": False, "supervisor_running": False,
+            "normal_firewall_hash": "empty", "bound_auto": None,
+            "runtime_args_hash": "missing", "effective_config_hash": "a" * 64}
+    valid = {"state": "completed", "current_stage": "99",
+             "initial_service_state": "STOPPED",
+             "stages": [{"number": n, "status": "PASS"}
+                        for n in ("10", "20", "90", "99")],
+             "restoration": {"source": "zapret_service", "verified": True,
+                             "initial_state": "STOPPED", "final_state": "STOPPED",
+                             "strategy_unchanged": True, "temporary_runtime_clean": True}}
+    assert stopped_acceptance(valid, snap, snap)
+    for changed in ({"state": "RUNNING"}, {"child_running": True},
+                    {"supervisor_running": True}, {"normal_firewall_hash": "changed"},
+                    {"bound_auto": {}}, {"runtime_args_hash": "changed"},
+                    {"effective_config_hash": "changed"}, {"source": "legacy-status"}):
+        assert not stopped_acceptance(valid, snap, {**snap, **changed})
+    for changed in ({"verified": False}, {"final_state": "RUNNING"},
+                    {"strategy_unchanged": False}, {"temporary_runtime_clean": False}):
+        assert not stopped_acceptance(
+            {**valid, "restoration": {**valid["restoration"], **changed}}, snap, snap)
+    assert not stopped_acceptance({**valid, "stages": valid["stages"] + [valid["stages"][-1]]}, snap, snap)
+    assert not stopped_acceptance({**valid, "stages": valid["stages"][:-1]}, snap, snap)
+    assert not stopped_acceptance(valid, None, snap)
+    print("S13_BOUND_STOPPED_ACCEPTANCE_SOURCE=PASS")
+
+
+def run_lab_http(s03, voice):
     web = voice.GuestHttps()
     voice.login(web)
     need(web.api("POST", s03.LAB + "status", {"job_id": "@active"}).get("status") == "idle",
@@ -195,6 +241,72 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
         time.sleep(2)
     need(isinstance(terminal, dict) and terminal.get("job_id") == job,
          "NO_TERMINAL_RESULT")
+    return web, job, terminal
+
+
+def verify_bound_stopped_lab(previous_id: str) -> None:
+    """A real intentionally STOPPED bound owner must stay stopped after Lab."""
+    native_preflight()
+    need(type(previous_id) is str and GEN.fullmatch(previous_id) is not None,
+         "INVALID_STOPPED_PREDECESSOR")
+    s03 = load("test-tz6v5-s03e3h-running-lab.py")
+    voice = load("stage2-opnsense-real-native-voice-http.py")
+    old_bytes = JOURNAL.read_bytes()
+    old = json.loads(old_bytes)
+    saved_config = CONFIG.read_bytes()
+    before_owned, before_foreign = s03.ipfw()
+    before_status = subprocess.run([str(SERVICE), "status"], capture_output=True,
+                                   text=True, timeout=30, check=False)
+    need(old.get("manifest", {}).get("schema") == 2 and
+         s03.current_owner() == previous_id and before_status.returncode == 1 and
+         not PID.exists() and not PID.is_symlink() and not s03.engine_pids() and
+         not before_owned, "PREDECESSOR_NOT_BOUND_STOPPED")
+
+    web, job, terminal = run_lab_http(s03, voice)
+    after_status = subprocess.run([str(SERVICE), "status"], capture_output=True,
+                                  text=True, timeout=30, check=False)
+    after_owned, after_foreign = s03.ipfw()
+    initial = read_lab_snapshot(job, "lifecycle-snapshot.json")
+    final = read_lab_snapshot(job, "lifecycle-final.json")
+    witnesses = {
+        "stopped_cli": after_status.returncode == 1,
+        "no_engine_or_pidfile": not s03.engine_pids() and
+                                not PID.exists() and not PID.is_symlink(),
+        "same_original_journal": JOURNAL.read_bytes() == old_bytes,
+        "same_saved_config": CONFIG.read_bytes() == saved_config,
+        "no_owned_ipfw": not after_owned,
+        "foreign_ipfw_unchanged": before_foreign == after_foreign,
+        "lab_idle": web.api("POST", s03.LAB + "status",
+                           {"job_id": "@active"}).get("status") == "idle",
+        "verified_stopped_restoration": stopped_acceptance(terminal, initial, final),
+    }
+    print("S13_NATIVE_BOUND_LAB_STOPPED_DIAGNOSTIC=" + json.dumps(
+        {"stage": s03.summarize(terminal), **witnesses}, sort_keys=True), flush=True)
+    need(all(v is True for v in witnesses.values()), "STOPPED_RESTORATION_FAILED")
+    print("S13_NATIVE_BOUND_LAB_STOPPED_RESTORED=PASS", flush=True)
+
+
+def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, int]:
+    native_preflight()
+    need(isinstance(previous_id, str) and GEN.fullmatch(previous_id) is not None and
+         type(previous_pid) is int and previous_pid > 1,
+         "INVALID_BOUND_PREDECESSOR")
+    old = json.loads(JOURNAL.read_bytes())
+    need(old.get("phase") == "committed" and
+         old.get("detail", {}).get("page") == "strategies" and
+         old.get("detail", {}).get("id") == previous_id and
+         old.get("manifest", {}).get("schema") == 2 and
+         PID.is_file() and not PID.is_symlink() and
+         PID.read_text().strip() == str(previous_pid),
+         "PREDECESSOR_NOT_BOUND")
+
+    s03 = load("test-tz6v5-s03e3h-running-lab.py")
+    voice = load("stage2-opnsense-real-native-voice-http.py")
+    saved_config = CONFIG.read_bytes()
+    before_owned, before_foreign = s03.ipfw()
+    need(s03.current_owner() == previous_id and
+         s03.engine_pids() == [previous_pid], "PREDECESSOR_NOT_RUNNING")
+    web, job, terminal = run_lab_http(s03, voice)
 
     # Collect safe read-only evidence before assertions; no automatic
     # recovery or retries after a real Stage90 failure.
@@ -244,6 +356,7 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
 
 def self_test():
     semantic_diagnostic_self_test()
+    stopped_acceptance_self_test()
     need(GEN.fullmatch("f" * 32) is not None and
          GEN.fullmatch("z" * 32) is None and
          GEN.fullmatch("f" * 31) is None,
@@ -261,6 +374,13 @@ def self_test():
     need(stage.count(marker) == 1 and boundary in stage and
          0 <= stage.index(marker) < stage.index(boundary),
          "NATIVE_LAB_PROBE_AFTER_EARLY_RETURN")
+    stopped = "bound_lab.verify_bound_stopped_lab(stopped_id)"
+    stop_boundary = 'print("S13_NATIVE_AUTO_RESTART_STOPPED_NOOP=PASS"'
+    explicit_start = 'print("S13_NATIVE_OPERATOR_START_AFTER_SCHEDULED_STOPPED=PASS"'
+    need(stage.count(stopped) == 1 and stop_boundary in stage and explicit_start in stage and
+         stage.index(stop_boundary) < stage.index(stopped) < stage.index(explicit_start) and
+         'service_action("start")' not in stage[stage.index(stop_boundary):stage.index(stopped)],
+         "STOPPED_LAB_NOT_BEFORE_EXPLICIT_START")
     print("S13_BOUND_LAB_NATIVE_PRECHECK=PASS")
 
 
