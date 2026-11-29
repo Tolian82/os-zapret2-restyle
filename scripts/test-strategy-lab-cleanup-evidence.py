@@ -118,7 +118,7 @@ class SocketTests(unittest.TestCase):
     def test_unknown_diagnostic_preserves_strict_classification(self):
         cases = (
             ((74,b'',b'error'), ('first-rc',74)),
-            ((0,pcb(2,actual=1),b''), ('first-pcb-count-mismatch',2,1)),
+            ((0,pcb(1,actual=2),b''), ('first-pcb-count-mismatch',1,2)),
             ((0,pcb(tail_gen=6),b''), ('first-pcb-header-tail',0,0)),
             ((0,b'',b''), ('first-pcb-size',)),
         )
@@ -133,8 +133,8 @@ class SocketTests(unittest.TestCase):
             (((0,pcb(2),b''),(0,listing(989),'')), ('netstat-count',2,1)),
             (((0,pcb(1),b''),(0,listing(989),''),(0,pcb(1,gen=6),b'')),
                 ('pcb-changed',1,1)),
-            (((0,pcb(1),b''),(0,listing(989),''),(0,pcb(2,actual=1),b'')),
-                ('last-pcb-count-mismatch',2,1)),
+            (((0,pcb(1),b''),(0,listing(989),''),(0,pcb(1,actual=2),b'')),
+                ('last-pcb-count-mismatch',1,2)),
         ):
             with self.subTest(expected=expected):
                 seen=[]
@@ -146,6 +146,28 @@ class SocketTests(unittest.TestCase):
             self.assertIs(socket_evidence(fixture((0,pcb(1),b''),(0,listing(port),''),
                 (0,pcb(1),b'')), diagnostic=lambda *args: seen.append(args)), expected)
             self.assertEqual(seen,[])
+
+    def test_allocated_three_bound_one(self):
+        data = pcb(3,actual=1)
+        self.assertIs(socket_evidence(fixture((0,data,b''),(0,listing(989),''),(0,data,b''))), E.ABSENT)
+
+    def test_unbound_does_not_mask_any_lab_port(self):
+        data = pcb(4,actual=2)
+        for port in range(9989,9993):
+            with self.subTest(port=port):
+                self.assertIs(socket_evidence(fixture((0,data,b''),(0,listing(989,port),''),(0,data,b''))), E.PRESENT)
+
+    def test_allocation_and_bound_counts_must_both_be_stable(self):
+        first = pcb(3,actual=1)
+        for after in (pcb(4,actual=1),pcb(3,actual=2),pcb(3,gen=6,actual=1)):
+            self.assertIs(socket_evidence(fixture((0,first,b''),(0,listing(989),''),(0,after,b''))), E.UNKNOWN)
+
+    def test_unbound_only_and_overcount_remain_unknown(self):
+        for data in (pcb(3,actual=0),pcb(1,actual=2)):
+            self.assertIs(socket_evidence(fixture((0,data,b''))), E.UNKNOWN)
+
+    def test_incomplete_listing_with_unbound_sockets(self):
+        self.assertIs(socket_evidence(fixture((0,pcb(4,actual=2),b''),(0,listing(989),''))), E.UNKNOWN)
 
     def test_sysctl_timeout(self):
         self.assertIs(socket_evidence(fixture(subprocess.TimeoutExpired('sysctl',5))), E.UNKNOWN)

@@ -136,11 +136,17 @@ def _pcb_envelope(data, diagnostic=None):
         count += 1
     if offset != len(data) - XIG.size:
         return reject('pcb-record-boundary', count)
-    if count != head[1]:
-        return reject('pcb-count-mismatch', head[1], count)
-    # The global socket-generation count may change for unrelated TCP/UDP;
-    # divert generation/count must remain stable across both kernel reads.
-    return count, head[3]
+    # FreeBSD 15 div_attach/div_detach count all allocated sockets, but
+    # div_pcblist emits only records in the bound-port hash. Unbound sockets
+    # cannot receive diverted traffic. The independently read netstat list
+    # must match the exported record count, not the allocation count.
+    allocated = head[1]
+    if count > allocated or (count == 0 and allocated != 0):
+        # Keep the empty-with-live-allocations case conservatively UNKNOWN.
+        return reject('pcb-count-mismatch', allocated, count)
+    # The global socket-generation count may change for unrelated TCP/UDP.
+    # Both divert counts, record size and divert generation must be stable.
+    return count, head[3], allocated, size
 
 
 def _pcb_read(runner):

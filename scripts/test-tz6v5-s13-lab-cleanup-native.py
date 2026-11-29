@@ -38,7 +38,7 @@ def sockaddr_in(port):
 
 @contextmanager
 def bound_divert(port):
-    """Real kernel divert PCB using FreeBSD 15 libc ABI, no traffic rule."""
+    """Real kernel divert PCB; None leaves it allocated but unbound."""
     libc = ctypes.CDLL(None, use_errno=True)
     create = libc.socket
     create.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int)
@@ -51,10 +51,11 @@ def bound_divert(port):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
     try:
-        address = ctypes.create_string_buffer(sockaddr_in(port), 16)
-        if bind(fd, ctypes.byref(address), 16) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
+        if port is not None:
+            address = ctypes.create_string_buffer(sockaddr_in(port), 16)
+            if bind(fd, ctypes.byref(address), 16) != 0:
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
         yield
     finally:
         os.close(fd)
@@ -144,6 +145,7 @@ strategy_lab_cleanup_temporary_runtime
                 "pcb_rc": pcb.returncode if pcb is not None else -1,
                 "pcb_bytes": len(pcb.stdout) if pcb is not None else -1,
                 "pcb_count": envelope[0] if envelope is not None else -1,
+                "pcb_allocated": envelope[2] if envelope is not None else -1,
                 "listing_rc": report.returncode if report is not None else -1,
                 "listing_lines": len(lines),
                 "header0_ok": bool(lines and lines[0] ==
@@ -171,6 +173,22 @@ strategy_lab_cleanup_temporary_runtime
                 observation((absent, absent, present))
             observation((absent, absent, absent))
     print("S13_NATIVE_LAB_CENSUS_ALL_DIVERT_PORTS=PASS", flush=True)
+
+    # FreeBSD div_pcblist counts allocations, but emits bound hash records.
+    # Reproduce the exact C3 RUNNING 3:1 topology without a physical Start.
+    with bound_divert(19989), bound_divert(None), bound_divert(None):
+        pcb = _pcb_read(subprocess.run)
+        envelope = (_pcb_envelope(pcb.stdout) if pcb is not None
+                    and pcb.returncode == 0 and not pcb.stderr else None)
+        need(envelope is not None and envelope[0] == 1 and envelope[2] == 3,
+             "EXPECTED_ALLOCATED_THREE_BOUND_ONE")
+        observation((absent, absent, absent))
+        for port in PORTS:
+            with bound_divert(port):
+                observation((absent, absent, present))
+            observation((absent, absent, absent))
+    observation((absent, absent, absent))
+    print("S13_NATIVE_LAB_CENSUS_UNBOUND_ALLOCATIONS=PASS", flush=True)
 
     # Real private process with the Lab command signature, not an actual
     # packet engine; distinguish the process observer from the socket one.
