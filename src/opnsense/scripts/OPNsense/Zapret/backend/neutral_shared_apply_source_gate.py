@@ -564,7 +564,31 @@ def _s10_native_bound_engine_readback() -> dict:
     try:
         from extra_resources_upstream_guard import native_bound_engine_for_s10_readback
         return native_bound_engine_for_s10_readback()
-    except (ImportError, ValueError, RuntimeError, OSError):
+    except (ImportError, ValueError, RuntimeError, OSError) as exc:
+        # Existing disposable-only diagnostic switch; not an authorization,
+        # retry, or change to the guard. Only exact source-owned constants.
+        if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
+            allowed = {
+                "INSTALLED_ENGINE_CONTEXT_INVALID", "INSTALLED_ENGINE_SETUP_UNFINISHED",
+                "INSTALLED_ENGINE_UNSAFE_IDENTITY", "INSTALLED_ENGINE_RELEASE_MARKER_INVALID",
+                "ORIGINAL_RELEASE_RECORD_INVALID", "INSTALLED_ENGINE_TAG_HEAD_MISMATCH",
+                "INSTALLED_ENGINE_ELF_UNQUALIFIED", "INSTALLED_ENGINE_BOUND_RECORD_MISMATCH",
+                "INSTALLED_ENGINE_IDENTITY_CHANGED", "INSTALLED_ENGINE_IDENTITY_UNQUALIFIED",
+                "INSTALLED_ENGINE_GIT_IDENTITY_CHANGED", "INSTALLED_ENGINE_MARKER_IDENTITY_CHANGED",
+                "INSTALLED_ENGINE_FILE_IDENTITY_CHANGED", "INSTALLED_ENGINE_RUNTIME_DIR_CHANGED",
+                "INSTALLED_ENGINE_GIT_DIR_CHANGED", "INSTALLED_ENGINE_BINARIES_DIR_CHANGED",
+                "INSTALLED_ENGINE_MY_DIR_CHANGED", "INSTALLED_ENGINE_STATE_DIR_CHANGED",
+                "S10_ORIGINAL_BOUND_ENGINE_REQUIRED",
+            }
+            node = exc
+            for index in range(3):
+                if node is None:
+                    break
+                token = str(node)
+                print("S11_ENGINE_DIAGNOSTIC=" + str(index) + ":" +
+                      (token if token in allowed else "REDACTED"),
+                      file=sys.stderr, flush=True)
+                node = node.__cause__
         raise OriginalSourceGateRefused("S10_BOUND_ENGINE_UNQUALIFIED") from None
     finally:
         sys.path.pop(0)

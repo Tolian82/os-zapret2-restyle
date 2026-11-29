@@ -70,6 +70,34 @@ class InstalledEngineObservation(unittest.TestCase):
         self.assertEqual(receipt["authorization"], "NONE")
         self.assertEqual(before, (self.marker.read_bytes(), self.engine.read_bytes()))
 
+    def test_observation_distinguishes_directory_and_file_drift_without_admission(self):
+        # The original public refusal remains identical. Only an internal
+        # fixed cause distinguishes which immutable read changed.
+        for path, directory, expected in (
+                (self.runtime, True, "INSTALLED_ENGINE_RUNTIME_DIR_CHANGED"),
+                (self.runtime / ".git", True, "INSTALLED_ENGINE_GIT_DIR_CHANGED"),
+                (self.runtime / "binaries", True, "INSTALLED_ENGINE_BINARIES_DIR_CHANGED"),
+                (self.engine.parent, True, "INSTALLED_ENGINE_MY_DIR_CHANGED"),
+                (self.state, True, "INSTALLED_ENGINE_STATE_DIR_CHANGED"),
+                (self.engine, False, "INSTALLED_ENGINE_FILE_IDENTITY_CHANGED")):
+            with self.subTest(path=path):
+                real_stat = guard._engine_identity_stat
+                calls = []
+                def changed(candidate, owner, *, directory=False):
+                    result = real_stat(candidate, owner, directory=directory)
+                    if candidate == path:
+                        calls.append(candidate)
+                        if len(calls) == 2:
+                            result = (*result[:6], result[6] + 1, *result[7:])
+                    return result
+                with patch.object(guard, "_engine_identity_stat", side_effect=changed):
+                    with self.assertRaisesRegex(guard.TransactionError,
+                                                "^INSTALLED_ENGINE_IDENTITY_CHANGED$") as error:
+                        self.observe()
+                self.assertEqual(str(error.exception.__cause__), expected)
+                self.assertEqual(len(calls), 2)
+        self.assertEqual(self.observe()["engine_sha256"], hashlib.sha256(self.binary).hexdigest())
+
     def test_original_build_draft_is_read_only_and_legacy_stays_unbound(self):
         original_marker = self.marker.read_bytes()
         candidate = guard.draft_original_setup_release_record(

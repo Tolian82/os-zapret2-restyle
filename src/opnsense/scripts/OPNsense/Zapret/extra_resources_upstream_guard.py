@@ -673,14 +673,26 @@ def observe_installed_engine_identity(*, runtime: Path, state_dir: Path,
         if (bound_commit is not None and
                 (bound_commit != head or bound_digest != digest)):
             raise TransactionError("INSTALLED_ENGINE_BOUND_RECORD_MISMATCH")
+        # Preserve the same short-circuit proof and public refusal. Fixed
+        # internal causes distinguish the exact failed re-attestation for
+        # disposable native CI without leaking paths, tags, bytes or hashes.
         if (head != _commit_sha("HEAD", runtime=runtime, git=git)
-                or head != _commit_sha("refs/tags/" + release, runtime=runtime, git=git)
-                or (release, marker_id, bound_commit, bound_digest) !=
-                    _installed_release_marker(marker, owner_uid)
-                or engine_id != _engine_identity_stat(engine, owner_uid)
-                or before != tuple(_engine_identity_stat(path, owner_uid, directory=True)
-                                   for path in dirs)):
-            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED")
+                or head != _commit_sha("refs/tags/" + release, runtime=runtime, git=git)):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_GIT_IDENTITY_CHANGED")
+        if (release, marker_id, bound_commit, bound_digest) != _installed_release_marker(marker, owner_uid):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_MARKER_IDENTITY_CHANGED")
+        if engine_id != _engine_identity_stat(engine, owner_uid):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_FILE_IDENTITY_CHANGED")
+        after = tuple(_engine_identity_stat(path, owner_uid, directory=True) for path in dirs)
+        if before != after:
+            labels = ("INSTALLED_ENGINE_RUNTIME_DIR_CHANGED", "INSTALLED_ENGINE_GIT_DIR_CHANGED",
+                      "INSTALLED_ENGINE_BINARIES_DIR_CHANGED", "INSTALLED_ENGINE_MY_DIR_CHANGED",
+                      "INSTALLED_ENGINE_STATE_DIR_CHANGED")
+            changed = next(label for label, old, new in zip(labels, before, after) if old != new)
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(changed)
         assert_quiescent_setup()
     except (OSError, ValueError, subprocess.SubprocessError, EngineABIError):
         raise TransactionError("INSTALLED_ENGINE_IDENTITY_UNQUALIFIED") from None

@@ -9,6 +9,9 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
       - scripts/test-tz6v5-s12-graceful-stop.py
+      - src/opnsense/scripts/OPNsense/Zapret/extra_resources_upstream_guard.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - scripts/test-extra-resources-upstream-guard.py
       - scripts/test-shared-apply-stop.sh
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
@@ -35,6 +38,9 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
       - scripts/test-tz6v5-s12-graceful-stop.py
+      - src/opnsense/scripts/OPNsense/Zapret/extra_resources_upstream_guard.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - scripts/test-extra-resources-upstream-guard.py
       - scripts/test-shared-apply-stop.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
@@ -90,6 +96,7 @@ jobs:
           php scripts/test-shared-apply-config.php
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
           python3.13 scripts/test-tz6v5-s11-cli-early-args.py
+          python3.13 scripts/test-extra-resources-upstream-guard.py
           sh scripts/test-auto-detect-fd9-launch.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
