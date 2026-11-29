@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""S13 C3: one disposable installed STOPPED P2c/PHP original-P1 proof.
+
+This is TEST DATA, not a claim that dvtws2 discovered a real domain.
+The original engine, journal, FD9 Stop and PHP->Python FD4 writer are NOT
+patched, mocked or wrapped here. No second worker, Config writer or WAL.
+Never run against an operator appliance or outside the bounded CI VM.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+CONFIG = Path("/conf/config.xml")
+ACTIVE = Path("/usr/local/etc/zapret2/runtime-v2")
+PRODUCERS = Path("/var/db/zapret2-auto-detect")
+OWNED = Path("/var/db/zapret2/auto-detect-owned")
+EPOCHS = Path("/var/db/zapret2/auto-detect-epochs")
+JOURNAL = Path("/var/db/zapret2/shared-apply/operation.json")
+HOST = "cdn.s13c3p2c-20261130.org"
+ROOT = "s13c3p2c-20261130.org"
+
+
+def require(state: bool, code: str) -> None:
+    if not state:
+        raise RuntimeError(code)
+
+
+def event(number: int, host: str, native: Path) -> bytes:
+    require(type(number) is int and 1 <= number <= 255 and
+            re.fullmatch(r"[a-z0-9.-]{4,100}", host) is not None and
+            native.parent == PRODUCERS and
+            re.fullmatch(r"learning-[0-9a-f]{32}-[1-9][0-9]{0,2}\\.txt",
+                         native.name) is not None,
+            "S13_C3_UNQUALIFIED_DISPOSABLE_NATIVE_EVENT")
+    return (f"12:00 : {host} : profile {number} (learn) "
+            f": client 198.51.100.1 : proto tls : adding to {native}\\n").encode("ascii")
+
+
+def identity(path: Path) -> tuple:
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+            info.st_nlink == 1 and not info.st_mode & 0o022,
+            "S13_C3_UNSAFE_ORIGINAL_CONFIG")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid,
+            hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def append_once(path: Path, payload: bytes) -> None:
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and
+            before.st_size == 0 and len(payload) <= 4096,
+            "S13_C3_UNQUALIFIED_PRODUCER_PREIMAGE")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        actual = os.fstat(fd)
+        require((actual.st_dev, actual.st_ino) == (before.st_dev, before.st_ino),
+                "S13_C3_PRODUCER_INODE_RACED")
+        require(os.write(fd, payload) == len(payload),
+                "S13_C3_NATIVE_SHORT_APPEND")
+        os.fsync(fd)
+        after = os.fstat(fd)
+        require((after.st_dev, after.st_ino, after.st_size) ==
+                (before.st_dev, before.st_ino, len(payload)),
+                "S13_C3_NATIVE_APPEND_RACED")
+    finally:
+        os.close(fd)
+
+
+def ack_files(generation: str) -> dict[str, bytes]:
+    folder = EPOCHS / generation / "cursor-chain-v2"
+    require(folder.is_dir() and not folder.is_symlink(),
+            "S13_C3_ORIGINAL_CURSOR_CHAIN_UNAVAILABLE")
+    entries = {}
+    for p in folder.glob("*/ack.json"):
+        require(p.parent.name.isdecimal() and len(p.parent.name) == 8 and
+                not p.is_symlink() and p.is_file(),
+                "S13_C3_FOREIGN_ACK_OBJECT")
+        entries[p.parent.name] = p.read_bytes()
+    return entries
+
+
+def foreign_rules() -> tuple[str, ...]:
+    result = subprocess.run(["/sbin/ipfw", "list"], capture_output=True,
+                            text=True, timeout=20, check=False)
+    require(result.returncode == 0 and bool(result.stdout.strip()),
+            "S13_C3_IPFW_CENSUS_UNAVAILABLE")
+    rows = []
+    for line in result.stdout.splitlines():
+        words = line.split()
+        require(words and words[0].isdigit(), "S13_C3_UNTRUSTED_IPFW_CENSUS")
+        if not 19000 <= int(words[0]) <= 19099:
+            rows.append(line)
+    return tuple(rows)
+
+
+def native_root() -> None:
+    require(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
+            os.environ.get("GITHUB_ACTIONS") == "true" and
+            os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+            os.environ.get("ZAPRET2_STAGE2_REAL_CLEAN_INSTALL") == "1" and
+            os.environ.get("ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL") == "1" and
+            os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1" and
+            Path("/usr/local/opnsense").is_dir(),
+            "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE")
+
+
+def prove_real_stopped_owner(*, generation: str, engine_pid: int,
+                             learning: list[dict], debug_inode: int,
+                             canary, runtime) -> None:
+    native_root()
+    require(re.fullmatch(r"[0-9a-f]{32}", generation) is not None and
+            type(engine_pid) is int and engine_pid > 1,
+            "S13_C3_REAL_ENGINE_OR_GENERATION_REQUIRED")
+    choices = [row for row in learning if row.get("hostlist") == "user"]
+    require(len(choices) == 1, "S13_C3_EXACT_USER_LEARNING_PROFILE_REQUIRED")
+    row = choices[0]
+    number, native = row.get("native_number"), Path(row.get("auto_inbox", ""))
+    require(native == PRODUCERS / ("learning-" + generation + "-" +
+                                    str(number) + ".txt"),
+            "S13_C3_NATIVE_ROW_NOT_ORIGINAL_GENERATION")
+    managed = ACTIVE / "managed/hostlist-user.txt"
+    found = OWNED / "user.txt"
+    debug = PRODUCERS / "debug.log"
+    require(managed.is_file() and found.is_file() and debug.is_file() and
+            not managed.is_symlink() and not found.is_symlink() and
+            not debug.is_symlink() and debug.stat().st_ino == debug_inode,
+            "S13_C3_REAL_USER_FOUND_DEBUG_MISSING")
+    manual_before, owned_before = managed.read_bytes(), found.read_bytes()
+    marker = (ROOT + "\\n").encode("ascii")
+    require(marker not in manual_before.splitlines(keepends=True) and
+            marker not in owned_before.splitlines(keepends=True) and
+            b"\\r" not in manual_before + owned_before,
+            "S13_C3_DOMAIN_ALREADY_KNOWN")
+    config_before, journal_before = identity(CONFIG), JOURNAL.read_bytes()
+    argv_before = (ACTIVE / "dvtws.args").read_bytes()
+    map_before = (ACTIVE / "auto-detect-generation.json").read_bytes()
+    rules_before = foreign_rules()
+    ack_before = ack_files(generation)
+    require(canary.check_process(True) == engine_pid and
+            canary.committed_id() == generation and
+            bool(runtime.owned_rules()) and
+            native.stat().st_size == 0 and debug.stat().st_size == 0,
+            "S13_C3_NATIVE_PRETRAFFIC_NOT_PRISTINE")
+
+    # A one-use test append is deliberately visible in both real producer
+    # inodes. Never touch Config/managed/Found or any original WAL directly.
+    append_once(native, (HOST + "\\n").encode("ascii"))
+    append_once(debug, event(number, HOST, native))
+    require(canary.check_process(True) == engine_pid and
+            identity(CONFIG) == config_before and
+            JOURNAL.read_bytes() == journal_before and
+            foreign_rules() == rules_before,
+            "S13_C3_DISPOSABLE_EVENT_CHANGED_OWNER")
+    print("S13_C3_NATIVE_TEST_EVENT_IN_ORIGINAL_INODES=PASS", flush=True)
+
+    # The installed service owns physical Stop, genuine stopped P2c proof,
+    # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
+    # Do NOT import/call P1 or pass a synthetic owner to this test.
+    stop = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
+                          env=canary.owner_service_environment(),
+                          capture_output=True, text=True, timeout=180,
+                          check=False)
+    require(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
+                "zapret-api-lifecycle-before-v1:stop:RUNNING",
+                "zapret-api-lifecycle-v1:stop:stopped"] and
+            "native-common-stop-continuation=qualified" in stop.stdout.splitlines(),
+            "S13_C3_ORIGINAL_SERVICE_STOP_REFUSED:rc=" + str(stop.returncode))
+    require(canary.check_process(False) is None and
+            canary.committed_id() == generation and
+            JOURNAL.read_bytes() == journal_before and
+            identity(CONFIG) == config_before and
+            foreign_rules() == rules_before and
+            not runtime.owned_rules() and
+            (ACTIVE / "dvtws.args").read_bytes() == argv_before and
+            (ACTIVE / "auto-detect-generation.json").read_bytes() == map_before,
+            "S13_C3_STOP_CHANGED_CONFIG_WAL_IPFW_OR_OWNER")
+    canary.stopped_receipts(generation, learning, debug_inode)
+    require(marker in found.read_bytes().splitlines(keepends=True) and
+            marker in managed.read_bytes().splitlines(keepends=True) and
+            set(found.read_bytes().splitlines()) ==
+                set(owned_before.splitlines()) | {marker.rstrip(b"\\n")} and
+            set(managed.read_bytes().splitlines()) ==
+                set(manual_before.splitlines()) | {marker.rstrip(b"\\n")},
+            "S13_C3_REAL_STOPPED_P1_FOUND_CAS_MISSING")
+    ack_after = ack_files(generation)
+    new_acks = sorted(set(ack_after) - set(ack_before))
+    require(bool(new_acks) and
+            all(ack_after[k] == v for k, v in ack_before.items()),
+            "S13_C3_ORIGINAL_ACK_CHAIN_NOT_EXTENDED")
+    for key in new_acks:
+        row = json.loads(ack_after[key])
+        require(row.get("schema") == 3 and
+                row.get("kind") == "original-learning-cursor-acked" and
+                row.get("generation") == generation and
+                row.get("ack_authorized") is False,
+                "S13_C3_UNQUALIFIED_ORIGINAL_ACK")
+    print("S13_C3_NATIVE_REAL_P2C_PHP_FD4_P1_ACK=PASS", flush=True)
+
+    # Exact same post-Stop original owner must not create a new ACK on a
+    # repeated operator Stop, nor write Config, managed files or firewall.
+    found_after = found.read_bytes()
+    managed_after = managed.read_bytes()
+    repeated = subprocess.run([str(canary.SERVICE), "stop"],
+                              env=canary.owner_service_environment(),
+                              capture_output=True, text=True, timeout=180,
+                              check=False)
+    require(repeated.returncode == 0 and
+            ack_files(generation) == ack_after and
+            found.read_bytes() == found_after and
+            managed.read_bytes() == managed_after and
+            JOURNAL.read_bytes() == journal_before and
+            identity(CONFIG) == config_before and
+            foreign_rules() == rules_before and
+            not runtime.owned_rules() and
+            canary.check_process(False) is None,
+            "S13_C3_REPEATED_STOP_NOT_IDEMPOTENT")
+    print("S13_C3_NATIVE_REAL_STOPPED_SECOND_STOP_NOOP=PASS", flush=True)
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--self-test"]:
+        expected = PRODUCERS / "learning-" / "bad.txt"
+        try:
+            event(0, HOST, expected)
+        except RuntimeError:
+            print("S13_C3_SOURCE_INVALID_EVENT_REFUSED=PASS")
+        else:
+            return 1
+        return 0
+    native_root()
+    print("S13_C3_ONLY_IN_EXISTING_NATIVE_LIFECYCLE_CANARY", file=sys.stderr)
+    return 69
+
+
+if __name__ == "__main__":
+    sys.exit(main())

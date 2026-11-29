@@ -665,7 +665,7 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
 
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
-            start_physical: bool = False) -> dict:
+            start_physical: bool = False, stopped_p2c: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -747,6 +747,21 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(first_pid is not None, "CANARY_START_PID_MISSING")
     learning, debug_inode = schema3_receipts(ident, first_pid)
     print("S11_NATIVE_FIRST_BOUND_AUTO_NO_REGRESSION=PASS", flush=True)
+    if stopped_p2c:
+        # Separate C3 witness: real installed engine / original Stop / PHP FD4.
+        # No test override of P2c or product writer. The native-N event is
+        # explicitly a disposable physical append, not a traffic claim.
+        p2c = module("test-tz6v5-s13-c3-real-stopped-owner-native.py")
+        p2c.prove_real_stopped_owner(
+            generation=ident, engine_pid=first_pid, learning=learning,
+            debug_inode=debug_inode, canary=sys.modules[__name__],
+            runtime=g04_runtime)
+        return {
+            "status": "PASS_S13_C3_REAL_STOPPED_P2C_NATIVE_SOURCE_INJECTION",
+            "source_sha": head, "original_bound_generation": ident,
+            "original_stop_only": True, "test_injected_native_event": True,
+            "real_network_discovery": False, "actual_power_reboot": False,
+        }
     saved_root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
     require(saved_root is not None and
             saved_root.findtext("general/enabled") == "1" and
@@ -2575,13 +2590,14 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
         record = execute(crash=sys.argv[1:] == ["--native-crash"],
                          start_preflight=sys.argv[1:] == ["--native-start-preflight"],
-                         start_physical=sys.argv[1:] == ["--native-start-physical"])
+                         start_physical=sys.argv[1:] == ["--native-start-physical"],
+                         stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
