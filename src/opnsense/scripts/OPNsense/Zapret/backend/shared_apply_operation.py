@@ -3336,6 +3336,18 @@ def native_lifecycle_gate(action: str | None = None, *,
     if committed_manifest(record) is not None or (
             phase not in TERMINAL and
             ("manifest" in record or "previous_manifest" in record)):
+        # S13: only this inherited-FD9 Lab caller may use the
+        # existing fully attested read-only bound Start preflight. All
+        # incomplete/foreign Config, process, epoch and IPFW states refuse.
+        if (action == "strategy-lab-native" and root == DEFAULT_ROOT and
+                phase == "committed" and "found" not in record and
+                "failure" not in record and
+                committed_manifest(record)["schema"] == 2):
+            owner = committed_owner(record)
+            if (owner is not None and owner["page"] == "strategies" and
+                    native_bound_start_preflight(owner["id"], "strategies") in
+                        ("running", "stopped")):
+                return {"state": "clear", "safe_to_mutate": True}
         # Only the existing pre-save cold recovery functions may reconcile
         # an exact inert bound owner. All Apply/Start/Stop/Lab, Found, live
         # Auto and saved/uncertain recovery remain fenced.

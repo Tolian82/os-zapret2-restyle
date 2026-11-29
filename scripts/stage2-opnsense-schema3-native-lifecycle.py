@@ -2387,6 +2387,17 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             saved_root.findtext("hostlist/mode") == "auto",
             "CANARY_RUNNING_SCHEMA3_ORIGINAL_MODEL_NOT_RESTORED")
 
+    # S13: real HTTP Standard Lab on the same installed bound RUNNING
+    # Strategies Auto owner. Never repair, retry or hide a failed stage90.
+    if start_physical:
+        prior_lab_id, prior_lab_pid = ident, first_pid
+        prior_lab_learning, prior_lab_debug = learning, debug_inode
+        bound_lab = module("test-tz6v5-s13-bound-lab-native.py")
+        ident, first_pid = bound_lab.verify_bound_running_lab(
+            prior_lab_id, prior_lab_pid)
+        stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
+        learning, debug_inode = schema3_receipts(ident, first_pid)
+
     # Operator-authorized Stop only, no SIGSTOP/SIGCONT, no second daemon.
     service_action("stop")
     check_process(False)

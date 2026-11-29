@@ -24,6 +24,10 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owner.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/test-tz6v5-s13-bound-lab-start.py
+      - scripts/test-tz6v5-s13-bound-lab-gate.py
+      - scripts/test-tz6v5-s13-bound-lab-native.py
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_origin_map.py
@@ -52,6 +56,10 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
       - scripts/test-extra-resources-upstream-guard.py
       - scripts/test-shared-apply-stop.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/test-tz6v5-s13-bound-lab-start.py
+      - scripts/test-tz6v5-s13-bound-lab-gate.py
+      - scripts/test-tz6v5-s13-bound-lab-native.py
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
@@ -107,6 +115,9 @@ jobs:
           python3.13 scripts/test-protected-pkg-update.py -q
           python3.13 scripts/test-auto-restart-policy.py
           python3.13 scripts/test-tz6v5-s13-auto-restart-bound.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-start.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-gate.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-native.py --self-test
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
           python3.13 scripts/test-tz6v5-s11-typed-physical-failure.py
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php

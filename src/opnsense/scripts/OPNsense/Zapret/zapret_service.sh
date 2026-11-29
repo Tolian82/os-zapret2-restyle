@@ -452,7 +452,13 @@ strategy_lab_internal_dispatch()
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
-                        shared_apply_boot_service "$_lab_owner"
+                        # Reuse verified saved Start for bound Strategies Auto.
+                        # Voice and older Common Boot keep their existing route.
+                        case "$_lab_owner" in
+                            committed\ *\ strategies)
+                                shared_apply_boot_service "$_lab_owner" start ;;
+                            *) shared_apply_boot_service "$_lab_owner" ;;
+                        esac
                         return $?
                         ;;
                     none|restored) ;;
