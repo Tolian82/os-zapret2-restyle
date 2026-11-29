@@ -42,22 +42,11 @@ case "${1:-}" in
         count=$((count + 1))
         printf '%s\n' "${count}" > "${MOCK_STARTS}"
         case "${MOCK_MODE}" in
-            recover)
-                if [ "${count}" -eq 1 ]; then
-                    printf '%s\n' INCOMPLETE > "${MOCK_STATE}"
-                    exit 1
-                fi
-                printf '%s\n' RUNNING > "${MOCK_STATE}"
-                exit 0
-                ;;
-            late-running)
-                printf '%s\n' RUNNING > "${MOCK_STATE}"
-                exit 1
-                ;;
-            fail-twice)
-                printf '%s\n' INCOMPLETE > "${MOCK_STATE}"
-                exit 1
-                ;;
+            success) printf '%s\n' RUNNING > "${MOCK_STATE}"; exit 0 ;;
+            incomplete) printf '%s\n' INCOMPLETE > "${MOCK_STATE}"; exit 1 ;;
+            late-running) printf '%s\n' RUNNING > "${MOCK_STATE}"; exit 1 ;;
+            stopped-failure) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 1 ;;
+            no-transition) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 0 ;;
             *) exit 64 ;;
         esac
         ;;
@@ -95,35 +84,35 @@ reset_fixture()
     : > "${TIMEOUT_LOG}"
 }
 
-reset_fixture
-export MOCK_MODE=recover
-strategy_lab_restore_running_state ||
-    fail 'one interrupted start was not normalized and recovered'
-[ "$(cat "${STATE}")" = RUNNING ] || fail 'recovery did not reach RUNNING'
-[ "$(cat "${STARTS}")" -eq 2 ] || fail 'recovery did not use exactly one second start attempt'
-[ "$(cat "${STOPS}")" -eq 1 ] || fail 'INCOMPLETE first attempt was not normalized exactly once'
-[ "$(grep -c '^45 strategy-lab-start$' "${TIMEOUT_LOG}")" -eq 2 ] ||
-    fail 'start attempts did not receive the full restoration timeout'
-[ "$(grep -c '^10 strategy-lab-stop$' "${TIMEOUT_LOG}")" -eq 1 ] ||
-    fail 'recovery normalization did not use the bounded stop action'
+check_case()
+{
+    reset_fixture
+    printf '%s\n' "$1" > "${STATE}"
+    export MOCK_MODE="$2"
+    if "$3"; then rc=0; else rc=$?; fi
+    [ "$rc:$(cat "${STARTS}"):$(cat "${STOPS}")" = "$4" ] ||
+        fail "$1/$2/$3: rc, Start or Stop count differs from $4"
+    [ "$(cat "${STATE}")" = "$5" ] ||
+        fail "$1/$2/$3: physical state changed unexpectedly"
+    expected_starts=$(printf '%s\n' "$4" | cut -d: -f2)
+    [ "$(grep -c '^45 strategy-lab-start$' "${TIMEOUT_LOG}" || true)" -eq "$expected_starts" ] ||
+        fail "$1/$2/$3: Start timeout or call count differs"
+    if grep -q 'strategy-lab-stop' "${TIMEOUT_LOG}"; then
+        fail "$1/$2/$3: unexpected automatic Stop"
+    fi
+}
 
-reset_fixture
-export MOCK_MODE=late-running
-strategy_lab_restore_running_state ||
-    fail 'nonzero outer start result was rejected even though service reached RUNNING'
-[ "$(cat "${STATE}")" = RUNNING ] || fail 'late-running fixture did not remain RUNNING'
-[ "$(cat "${STARTS}")" -eq 1 ] || fail 'healthy late completion triggered an unnecessary retry'
-[ "$(cat "${STOPS}")" -eq 0 ] || fail 'healthy late completion was unnecessarily stopped'
-
-reset_fixture
-export MOCK_MODE=fail-twice
-if strategy_lab_restore_running_state; then
-    fail 'two failed starts were incorrectly accepted'
-fi
-[ "$(cat "${STARTS}")" -eq 2 ] || fail 'restoration performed an unbounded or incomplete retry sequence'
-[ "$(cat "${STOPS}")" -eq 2 ] || fail 'failed starts were not normalized after each attempt'
-[ "$(cat "${STATE}")" = STOPPED ] || fail 'final failed restoration was left INCOMPLETE'
+check_case STOPPED incomplete strategy_lab_restore_running_state 1:1:0 INCOMPLETE
+check_case STOPPED late-running strategy_lab_restore_running_state 1:1:0 RUNNING
+check_case STOPPED stopped-failure strategy_lab_restore_running_state 1:1:0 STOPPED
+check_case STOPPED no-transition strategy_lab_restore_running_state 1:1:0 STOPPED
+check_case STOPPED success strategy_lab_restore_running_state 0:1:0 RUNNING
+check_case RUNNING success strategy_lab_restore_running_state 0:0:0 RUNNING
+check_case INCOMPLETE success strategy_lab_restore_running_state 1:0:0 INCOMPLETE
+check_case UNKNOWN success strategy_lab_restore_running_state 1:0:0 UNKNOWN
+check_case STOPPED success strategy_lab_restore_stopped_state 0:0:0 STOPPED
+check_case RUNNING success strategy_lab_restore_stopped_state 1:0:0 RUNNING
+check_case INCOMPLETE success strategy_lab_restore_stopped_state 1:0:0 INCOMPLETE
 
 sh -n "${LIFECYCLE}"
-
-echo 'PASS: RUNNING restoration has sufficient bounded time, one recovery attempt, and safe failure normalization'
+echo 'PASS: Strategy Lab restoration delegates at most one verified STOPPED Start and refuses uncertain transitions without automatic Stop/retry'

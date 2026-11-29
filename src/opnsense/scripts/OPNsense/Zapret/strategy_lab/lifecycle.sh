@@ -181,30 +181,17 @@ strategy_lab_cleanup_temporary_runtime()
     return 0
 }
 
-strategy_lab_normalize_stopped_state()
-{
-    if strategy_lab_service_status_code; then _strategy_lab_current_status=0; else _strategy_lab_current_status=$?; fi
-    case "${_strategy_lab_current_status}" in
-        1) return 0 ;;
-        0|2) strategy_lab_timed_service_action stop "${STRATEGY_LAB_STOP_TIMEOUT}" || return 1; strategy_lab_verify_stopped ;;
-        *) return 1 ;;
-    esac
-}
-
 strategy_lab_restore_running_state()
 {
+    # Only a verified STOPPED state may enter the shared guarded Start.
+    # A failed or uncertain transition is not authorization for another Stop
+    # or Start; the original lifecycle owner retains recovery authority.
     if strategy_lab_service_status_code; then return 0; else _strategy_lab_current_status=$?; fi
-    case "${_strategy_lab_current_status}" in 1) ;; 2) strategy_lab_normalize_stopped_state || return 1 ;; *) return 1 ;; esac
-    _strategy_lab_restore_attempt=1
-    while [ "${_strategy_lab_restore_attempt}" -le 2 ]; do
-        if strategy_lab_timed_service_action start "${STRATEGY_LAB_RESTORE_TIMEOUT}"; then strategy_lab_verify_running && return 0; else strategy_lab_verify_running && return 0; fi
-        if [ "${_strategy_lab_restore_attempt}" -ge 2 ]; then strategy_lab_normalize_stopped_state || true; return 1; fi
-        strategy_lab_normalize_stopped_state || return 1
-        _strategy_lab_restore_attempt=$((_strategy_lab_restore_attempt + 1))
-    done
-    return 1
+    [ "${_strategy_lab_current_status}" -eq 1 ] || return 1
+    strategy_lab_timed_service_action start "${STRATEGY_LAB_RESTORE_TIMEOUT}" || return 1
+    strategy_lab_verify_running
 }
-strategy_lab_restore_stopped_state(){ strategy_lab_normalize_stopped_state; }
+strategy_lab_restore_stopped_state(){ strategy_lab_verify_stopped; }
 
 strategy_lab_write_restoration_result()
 {
