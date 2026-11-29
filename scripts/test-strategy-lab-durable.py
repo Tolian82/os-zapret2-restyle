@@ -71,6 +71,118 @@ class DurableTests(unittest.TestCase):
     def test_before_any_job(self):
         self.assertEqual(self.store.pending(),[])
 
+    def test_kernel_boot_identity(self):
+        from types import SimpleNamespace
+        from strategy_lab_durable import kernel_boot_id
+        def run(result):
+            def runner(argv, **kwargs):
+                self.assertEqual(argv, ['/sbin/sysctl', '-b', 'kern.boot_id'])
+                return result
+            return runner
+        raw = bytes(range(16))
+        self.assertEqual(kernel_boot_id(run(SimpleNamespace(returncode=0, stdout=raw,
+                                                            stderr=b''))), raw.hex())
+        for rc, out, err in ((1, raw, b''), (0, raw, b'error'), (0, raw[:15], b''),
+                             (0, raw + b'\n', b''), (0, bytes(16), b''),
+                             (0, 'x'*16, b'')):
+            with self.subTest(rc=rc, out=out, err=err), self.assertRaises(DurableError):
+                kernel_boot_id(run(SimpleNamespace(returncode=rc, stdout=out, stderr=err)))
+
+    def test_cold_stopped_both_namespaces_and_partial_final(self):
+        context = {'kernel_boot_id':'1'*32, 'common_journal_sha256':'a'*64}
+        current = {**context, 'kernel_boot_id':'2'*32}
+        final = snap('STOPPED')
+        for kind in ('automated', 'circular'):
+            with self.subTest(kind=kind):
+                self.store = DurableStore(self.home/(kind+'-cold'), uid=os.getuid())
+                self.write(self.source, {**final, **context})
+                self.store.capture(kind, 'job.ABCD', self.source)
+                self.source.unlink()
+                folder = self.store.root/kind/'job.ABCD'
+                before = (folder/'lifecycle-snapshot.json').read_bytes()
+                if kind == 'circular':
+                    self.write(folder/'lifecycle-final.json', final)
+                self.assertTrue(self.store.complete_cold_stopped(lambda: current, lambda: final))
+                self.assertEqual(self.store.pending(), [])
+                done = json.loads((folder/'lifecycle-restoration.json').read_bytes())
+                self.assertEqual(done['cold_recovery_boot_id'], current['kernel_boot_id'])
+                self.assertEqual(done['initial_state'], 'STOPPED')
+                self.assertEqual((folder/'lifecycle-snapshot.json').read_bytes(), before)
+                self.assertFalse((folder/'lifecycle-start-intent.json').exists())
+                self.assertFalse((folder/'lifecycle-stop-intent.json').exists())
+                self.assertFalse(self.store.complete_cold_stopped(self.fail, self.fail))
+
+    def test_cold_stopped_refusals_preserve_pending(self):
+        original = {'kernel_boot_id':'1'*32, 'common_journal_sha256':'a'*64}
+        current = {**original, 'kernel_boot_id':'2'*32}
+        final = snap('STOPPED')
+        cases = [
+            ('legacy', final, current, None),
+            ('same-boot', {**final, **original}, original, None),
+            ('no-common-owner', {**final, **original, 'common_journal_sha256':None}, current, None),
+            ('changed-journal', {**final, **original}, {**current, 'common_journal_sha256':'b'*64}, None),
+            ('running', {**snap(), **original}, current, None),
+            ('changed-config', {**final, **original}, current, {**final, 'effective_config_hash':'c'*64}),
+            ('changed-args', {**final, **original}, current, {**final, 'runtime_args_hash':'c'*64}),
+            ('engine-present', {**final, **original}, current, snap()),
+            ('kernel-residue', {**final, **original}, current, {**final, 'normal_firewall_hash':'b'*64}),
+        ]
+        for name, initial, now, observed in cases:
+            with self.subTest(name=name):
+                self.store = DurableStore(self.home/name, uid=os.getuid())
+                self.write(self.source, initial)
+                self.store.capture('automated', 'job.ABCD', self.source)
+                folder = self.store.root/'automated'/'job.ABCD'
+                def files():
+                    return {p.name:(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                            for p in folder.iterdir()}
+                before = files()
+                with self.assertRaises(DurableError):
+                    self.store.complete_cold_stopped(lambda: now,
+                        self.fail if observed is None else lambda: observed)
+                self.assertEqual(files(), before)
+                self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
+
+    def test_cold_context_recheck_and_failed_observer(self):
+        context = {'kernel_boot_id':'1'*32, 'common_journal_sha256':'a'*64}
+        current = {**context, 'kernel_boot_id':'2'*32}
+        final = snap('STOPPED')
+        self.write(self.source, {**final, **context})
+        self.store.capture('automated', 'job.ABCD', self.source)
+        folder = self.store.root/'automated'/'job.ABCD'
+        def residue():
+            raise DurableError('cold-lab-residue')
+        with self.assertRaises(DurableError):
+            self.store.complete_cold_stopped(lambda: current, residue)
+        observations = iter((current, {**current, 'common_journal_sha256':'b'*64}))
+        with self.assertRaises(DurableError):
+            self.store.complete_cold_stopped(lambda: next(observations), lambda: final)
+        self.assertEqual(set(p.name for p in folder.iterdir()), {'lifecycle-snapshot.json'})
+        self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
+
+    def test_cold_metadata_and_same_boot_fence(self):
+        from unittest.mock import patch
+        from strategy_lab_durable import _require_same_boot
+        context = {'kernel_boot_id':'1'*32, 'common_journal_sha256':'a'*64}
+        for bad in ({'kernel_boot_id':'1'*32}, {**context, 'kernel_boot_id':'0'*32},
+                    {**context, 'common_journal_sha256':'broken'}):
+            self.write(self.source, {**snap('STOPPED'), **bad})
+            with self.assertRaises(DurableError):
+                self.store.capture('automated', 'job.ABCD', self.source)
+        initial = {**snap('STOPPED'), **context}
+        with patch('strategy_lab_durable.kernel_boot_id', return_value='2'*32):
+            with self.assertRaises(DurableError):
+                _require_same_boot(initial)
+        with patch('strategy_lab_durable.kernel_boot_id', return_value='1'*32):
+            _require_same_boot(initial)
+        self.write(self.source, initial)
+        self.store.capture('automated', 'job.ABCD', self.source)
+        self.write(self.end, snap('STOPPED'))
+        self.write(self.done, {**receipt(initial), 'cold_recovery_boot_id':'2'*32})
+        with self.assertRaises(DurableError):
+            self.store.complete('automated', 'job.ABCD', self.end, self.done)
+        self.assertEqual(self.store.pending(), [('automated', 'job.ABCD')])
+
     def test_pending_context_exact_and_readonly(self):
         import hashlib
         self.assertEqual(self.store.pending_context(), {'schema':1,'pending':None})

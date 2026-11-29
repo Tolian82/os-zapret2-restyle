@@ -173,6 +173,16 @@ strategy_lab_capture_initial_service_state()
     # Native jobs cannot pass Stage10 until the existing semantic snapshot
     # has been sealed, fsynced and read back under original FD9.
     if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        _sl_capture_context=$("${SCRIPT_DIR}/python_runtime.sh" \
+            "${SCRIPT_DIR}/backend/strategy_lab_durable.py" capture-context) || return 1
+        _sl_capture_tmp=$(mktemp "${JOB_DIR}/.capture-context.XXXXXX") || return 1
+        if ! "${STRATEGY_LAB_JQ}" -c --argjson context "${_sl_capture_context}" \
+            '. + $context' "${_strategy_lab_snapshot}" > "${_sl_capture_tmp}" ||
+           ! chmod 0644 "${_sl_capture_tmp}" ||
+           ! mv -f "${_sl_capture_tmp}" "${_strategy_lab_snapshot}"; then
+            rm -f "${_sl_capture_tmp}"
+            return 1
+        fi
         strategy_lab_durable_command capture "${_strategy_lab_snapshot}" >/dev/null || return 1
     fi
     strategy_lab_record_json_field lifecycle_snapshot "${_strategy_lab_snapshot}"

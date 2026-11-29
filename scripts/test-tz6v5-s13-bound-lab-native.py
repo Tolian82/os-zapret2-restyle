@@ -665,6 +665,38 @@ def verify_native_pending_context(expected):
     need(json.loads(result.stdout) == expected, "NATIVE_PENDING_CONTEXT_MISMATCH")
 
 
+def verify_native_cold_stopped_observer(initial, folder):
+    """Actual native read-only C2 observer, never simulate a reboot on the guest."""
+    native_preflight()
+    def files():
+        return {p.name:(p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                for p in folder.iterdir()}
+    before = files()
+    prefix = ["/bin/sh", "-c",
+        'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+        "s13-cold-stopped", str(SERVICE.with_name("python_runtime.sh"))]
+    refusal = subprocess.run(prefix + [str(SERVICE.parent / "backend/strategy_lab_durable.py"),
+        "complete-cold-stopped"], capture_output=True, text=True, timeout=60, check=False)
+    need(refusal.returncode == 69 and not refusal.stdout and
+         "STRATEGY_LAB_DURABLE_UNVERIFIED" in refusal.stderr and files() == before,
+         "C2_NATIVE_SAME_BOOT_REFUSAL")
+    print("S13_C2_NATIVE_SAME_BOOT_REFUSAL=PASS", flush=True)
+    observed = subprocess.run(prefix + ["-c",
+        "import json,sys; sys.path.insert(0, sys.argv[1]); "
+        "from strategy_lab_durable import native_cold_stopped_evidence; "
+        "print(json.dumps(native_cold_stopped_evidence()))", str(SERVICE.parent / "backend")],
+        capture_output=True, text=True, timeout=90, check=False)
+    need(observed.returncode == 0 and
+         "S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent" in observed.stderr,
+         "C2_NATIVE_STOPPED_OBSERVER_REFUSED:rc=" + str(observed.returncode))
+    final = json.loads(observed.stdout)
+    need(stopped_snapshot_valid(final) and
+         final["runtime_args_hash"] == initial["runtime_args_hash"] and
+         final["effective_config_hash"] == initial["effective_config_hash"] and
+         files() == before, "C2_NATIVE_STOPPED_OBSERVER_DRIFT")
+    print("S13_C2_NATIVE_STOPPED_OBSERVER=PASS", flush=True)
+
+
 def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
     return verify_negative_lab(previous_id, previous_pid, install_overlay, "RUNNING")
 
@@ -773,6 +805,14 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
                  store._check_intents("automated", job, initial, raw, path) == expected_intents,
                  "NEGATIVE_PUBLIC_START_NOT_BLOCKED")
             import hashlib
+            boot = subprocess.run(["/sbin/sysctl", "-b", "kern.boot_id"],
+                                  capture_output=True, timeout=5, check=False)
+            need(boot.returncode == 0 and not boot.stderr and len(boot.stdout) == 16 and
+                 any(boot.stdout) and initial.get("kernel_boot_id") == boot.stdout.hex() and
+                 initial.get("common_journal_sha256") ==
+                 hashlib.sha256(durable._bytes(json.loads(before_wal))).hexdigest(),
+                 "C2_NATIVE_CAPTURE_CONTEXT_MISMATCH")
+            print(marker + "_KERNEL_BOOT_ID=PASS", flush=True)
             verify_native_pending_context({"schema": 1, "pending": {
                 "kind": "automated", "job": job, "initial_state": initial_state,
                 "origin_sha256": hashlib.sha256(raw).hexdigest(),
@@ -781,6 +821,10 @@ def verify_negative_lab(previous_id, previous_pid, install_overlay, initial_stat
             print(marker + "_PENDING=PASS", flush=True)
         # Only the test-owned socket has now been released, original installed
         # adapter restored byte-for-byte. One supported recovery, no retry.
+        if not running:
+            verify_native_cold_stopped_observer(initial, path)
+            need(still_stopped() and store.pending() == [("automated", job)],
+                 "C2_NATIVE_OBSERVER_CHANGED_OWNER")
         recovery = subprocess.run([str(SERVICE), "strategy-lab-recover", job],
                                   capture_output=True, text=True, timeout=240, check=False)
         need(recovery.returncode == 0, "NEGATIVE_GUARDED_RECOVERY_REFUSED:rc=" +

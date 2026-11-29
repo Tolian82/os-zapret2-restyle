@@ -58,9 +58,104 @@ def _allowed_job(kind: str, job: str) -> None:
     require(kind in KINDS and NAME.fullmatch(job) is not None, 'job-identity')
 
 
+def kernel_boot_id(runner=subprocess.run) -> str:
+    """FreeBSD's immutable random 128-bit kernel boot identity, not wall time."""
+    result = runner(['/sbin/sysctl', '-b', 'kern.boot_id'], capture_output=True,
+                    timeout=5, check=False)
+    require(result.returncode == 0 and not result.stderr and
+            type(result.stdout) is bytes and len(result.stdout) == 16 and
+            any(result.stdout), 'kernel-boot-id-unavailable')
+    return result.stdout.hex()
+
+
+def _valid_capture_context(context: dict) -> None:
+    require(type(context.get('kernel_boot_id')) is str and
+            HEX32.fullmatch(context['kernel_boot_id']) is not None and
+            context['kernel_boot_id'] != '0' * 32 and
+            'common_journal_sha256' in context and
+            (context['common_journal_sha256'] is None or
+             (type(context['common_journal_sha256']) is str and
+              HEX64.fullmatch(context['common_journal_sha256']) is not None)),
+            'snapshot-boot-context')
+
+
+def native_capture_context() -> dict:
+    from shared_apply_operation import SharedApplyOperation
+    record = SharedApplyOperation(owner=0).read()
+    return {'kernel_boot_id': kernel_boot_id(),
+            'common_journal_sha256': _hash(_bytes(record)) if record is not None else None}
+
+
+def _require_same_boot(initial: dict) -> None:
+    # Preserve historical same-boot worker compatibility. Only new snapshots
+    # with a sealed kernel identity may enter the dedicated cold path.
+    if 'kernel_boot_id' in initial:
+        require(initial['kernel_boot_id'] == kernel_boot_id(), 'cold-recovery-required')
+
+
+def native_cold_stopped_evidence() -> dict:
+    """Use only original read-only native observers under inherited FD9."""
+    from shared_apply_operation import (SharedApplyOperation, committed_owner,
+                                        committed_manifest, native_lifecycle_gate,
+                                        native_bound_start_preflight)
+    from shared_apply_seal import WORK
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_quiescent_preimage import (CHILD_PID, MONITOR_PID, DAEMON_PID,
+        _zero_processes, _empty_kernel, _reject_cold_recovery_residue)
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    import strategy_lab_cleanup_evidence as cleanup
+
+    require_lifecycle_lock()
+    for path in (Path('/var/db/zapret2/pkg-update/operation.json'),
+                 Path('/var/db/zapret2-restyle/extra-resources/transaction')):
+        require(not path.exists() and not path.is_symlink(), 'foreign-pending-transaction')
+    record = SharedApplyOperation(owner=0).read()
+    require(type(record) is dict and record.get('phase') == 'committed' and
+            not {'stop_force', 'stop_cleanup', 'found', 'failure'} & record.keys(),
+            'cold-common-owner-required')
+    owner = committed_owner(record)
+    require(type(owner) is dict, 'cold-common-owner-required')
+    work = WORK / owner['id']
+    if committed_manifest(record) is not None:
+        # Existing bound gate proves exact saved Config, release, engine,
+        # retired Auto epoch and absence of the ordinary kernel owner.
+        require(native_bound_start_preflight(owner['id'], owner['page']) == 'stopped',
+                'cold-bound-owner-not-stopped')
+    else:
+        require(native_lifecycle_gate('strategy-lab-native').get('safe_to_mutate') is True,
+                'cold-common-gate')
+        _full_prior_tree(work, COMMON_ACTIVE, 0)
+        config = subprocess.run(['/usr/local/bin/php',
+            '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+            'saved', owner['id'], owner['page']], capture_output=True,
+            timeout=12, check=False, pass_fds=(9,))
+        require(config.returncode == 0 and not config.stderr, 'cold-saved-config')
+        saved = _object(config.stdout)
+        require(saved.get('result') == 'committed' and
+                saved.get('snapshot') == owner['candidate'] and
+                saved.get('enabled') in ('0', '1'), 'cold-saved-config')
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        _empty_kernel(work / 'release')
+    require(cleanup.main() == 0, 'cold-lab-residue')
+    result = subprocess.run(['/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh',
+        'strategy-lab-evidence'], capture_output=True, timeout=30, check=False,
+        pass_fds=(9,), env={'PATH': '/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin',
+                           'LC_ALL': 'C', 'STRATEGY_LAB_LIFECYCLE_OWNER': '1'})
+    require(result.returncode == 0 and not result.stderr, 'cold-semantic-evidence')
+    final = _object(result.stdout)
+    require_lifecycle_lock()
+    require(SharedApplyOperation(owner=0).read() == record, 'cold-journal-drift')
+    return final
+
+
 def _valid_snapshot(s: dict) -> None:
     require(s.get('schema') == 1 and s.get('source') in ('zapret_service', 'legacy-status')
             and s.get('state') in ('RUNNING', 'STOPPED'), 'snapshot-state')
+    if {'kernel_boot_id', 'common_journal_sha256'} & s.keys():
+        require(s['source'] == 'zapret_service', 'native-boot-context-required')
+        _valid_capture_context(s)
     if s['source'] == 'legacy-status':
         require(s.get('child_running') is None and s.get('supervisor_running') is None,
                 'legacy-source')
@@ -304,6 +399,13 @@ class DurableStore:
 
     @staticmethod
     def _resolved(kind: str, job: str, initial: dict, raw: bytes, final: dict, receipt: dict) -> bool:
+        if 'cold_recovery_boot_id' in receipt:
+            boot = receipt['cold_recovery_boot_id']
+            if not (initial['source'] == 'zapret_service' and initial['state'] == 'STOPPED' and
+                    initial.get('kernel_boot_id') and initial.get('common_journal_sha256') and
+                    type(boot) is str and HEX32.fullmatch(boot) and
+                    boot != '0' * 32 and boot != initial['kernel_boot_id']):
+                return False
         return (receipt.get('lab_job_id') == job and receipt.get('lab_kind') == kind and
                 receipt.get('lab_origin_sha256') == _hash(raw) and
                 receipt.get('lab_final_sha256') == _hash(_bytes(final)) and
@@ -386,11 +488,49 @@ class DurableStore:
                 'transition-readback')
 
     def complete(self, kind: str, job: str, final_path: Path, receipt_path: Path) -> None:
+        final = _object(self._file(final_path))
+        receipt = _object(self._file(receipt_path))
+        require('cold_recovery_boot_id' not in receipt, 'reserved-cold-receipt-field')
+        self._complete(kind, job, final, receipt)
+
+    def complete_cold_stopped(self, context_reader, evidence_reader) -> bool:
+        """Finish the exact STOPPED obligation without any transition intent.
+
+        Production CLI supplies only fixed kernel/native observers. The two
+        readers are injectable solely for deterministic portable unit tests.
+        """
+        pending = self.pending()
+        if not pending:
+            return False
+        kind, job = pending[0]
+        initial, raw = self._snapshot(kind, job)
+        require(initial['source'] == 'zapret_service' and initial['state'] == 'STOPPED',
+                'cold-stopped-required')
+        _valid_capture_context(initial)
+        context = context_reader()
+        _valid_capture_context(context)
+        require(initial['kernel_boot_id'] != context['kernel_boot_id'], 'same-kernel-boot')
+        require(initial['common_journal_sha256'] is not None and
+                initial['common_journal_sha256'] == context['common_journal_sha256'],
+                'cold-journal-drift')
+        require(not self._check_intents(kind, job, initial, raw, self._jobdir(kind, job)),
+                'cold-stopped-has-intents')
+        final = evidence_reader()
+        _valid_snapshot(final)
+        require(_same_semantics(initial, final), 'semantic-drift')
+        require(context_reader() == context and self.pending() == pending and
+                self._snapshot(kind, job)[1] == raw, 'cold-context-drift')
+        receipt = {'verified': True, 'source': 'zapret_service', 'initial_state': 'STOPPED',
+                   'final_state': 'STOPPED', 'strategy_unchanged': True,
+                   'temporary_runtime_clean': True,
+                   'cold_recovery_boot_id': context['kernel_boot_id']}
+        self._complete(kind, job, final, receipt)
+        return True
+
+    def _complete(self, kind: str, job: str, final: dict, receipt: dict) -> None:
         initial, raw = self._snapshot(kind, job)
         require((kind, job) in self.pending(), 'not-unresolved')
-        final = _object(self._file(final_path))
         _valid_snapshot(final)
-        receipt = _object(self._file(receipt_path))
         require(_same_semantics(initial, final), 'semantic-drift')
         # This is a sealed copy of the existing verified restoration receipt,
         # never a separately owned status decision.
@@ -425,6 +565,14 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
+        if action == 'capture-context' and len(argv) == 2:
+            sys.stdout.buffer.write(_bytes(native_capture_context()))
+            return 0
+        if action == 'complete-cold-stopped' and len(argv) == 2:
+            if not store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence):
+                return 3
+            print('lab-durable=cold-stopped-verified')
+            return 0
         if action == 'pending-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(store.pending_context()))
             return 0
@@ -437,24 +585,31 @@ def _cli(argv: list[str]) -> int:
         if action == 'recover-owner' and len(argv) == 3:
             pending = store.pending()
             require(not pending or pending[0][1] == argv[2], 'different-pending-owner')
+            if pending:
+                _require_same_boot(store._snapshot(*pending[0])[0])
             return 0
         if action == 'authorize' and len(argv) == 5:
+            _require_same_boot(store._snapshot(argv[2], argv[3])[0])
             store.authorize(argv[2], argv[3], argv[4])
         elif action in ('capture', 'verify') and len(argv) == 5:
             kind, job, path = argv[2], argv[3], Path(argv[4])
             if action == 'capture':
-                require(_object(store._file(path)).get('source') == 'zapret_service',
-                        'native-evidence-required')
+                initial = _object(store._file(path))
+                require(initial.get('source') == 'zapret_service', 'native-evidence-required')
+                require(all(initial.get(key) == value for key, value in
+                            native_capture_context().items()), 'capture-context-drift')
+                _valid_capture_context(initial)
                 store.capture(kind, job, path)
             else:
                 store.verify(kind, job, path)
         elif action == 'complete' and len(argv) == 6:
+            _require_same_boot(store._snapshot(argv[2], argv[3])[0])
             store.complete(argv[2], argv[3], Path(argv[4]), Path(argv[5]))
         else:
             return 64
         print('lab-durable=' + ('published' if action == 'capture' else action + '-verified'))
         return 0
-    except (OSError, ValueError, DurableError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         print('ERROR: STRATEGY_LAB_DURABLE_UNVERIFIED', file=sys.stderr)
         return 69
 
