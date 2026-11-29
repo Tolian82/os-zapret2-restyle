@@ -67,6 +67,7 @@ def classify_restore_log(data):
     bind = (b"build-command", b"build-receipt", b"sealed-build-scope", b"original-wal", b"prepared-receipt", b"native-s10-source", b"original-fd3-fd4", b"original-locked-receipt")
     lines = set(data.splitlines())
     return {
+        "cleanup_evidence": sorted({m[1].decode("ascii") for line in lines if (m := re.fullmatch(rb"S13_LAB_CLEANUP_EVIDENCE=(unknown|(?:absent|present|unknown):(?:absent|present|unknown):(?:absent|present|unknown))", line))}),
         "before_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_BEFORE_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
         "start_wrapper_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_START_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
         "after_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_AFTER_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
@@ -105,6 +106,8 @@ def read_restore_diagnostic(job):
 
 def restore_diagnostic_self_test():
     sample = b"""S13_LAB_RESTORE_BEFORE_RC=1
+S13_LAB_CLEANUP_EVIDENCE=absent:absent:absent
+S13_LAB_CLEANUP_EVIDENCE=private.example
 S13_LAB_RESTORE_START_RC=69
 ERROR: shared Apply operation cannot advance: bound-start-preflight:epoch
 S11_SAVED_BIND_REFUSED=original-fd3-fd4
@@ -114,7 +117,7 @@ S11_SAVED_BIND_REFUSED=private.example
 ERROR: shared Apply operation cannot advance: bound-start-preflight:private.example
 """
     report = classify_restore_log(sample)
-    need(report == {"before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
+    need(report == {"cleanup_evidence": ["absent:absent:absent"], "before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
                     "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
                     "physical_causes": ["engine-start-no-live-pid"]},
          "RESTORE_DIAGNOSTIC_CLASSIFIER_INVALID")
@@ -368,6 +371,9 @@ def verify_bound_stopped_lab(previous_id: str) -> None:
     }
     print("S13_NATIVE_BOUND_LAB_STOPPED_DIAGNOSTIC=" + json.dumps(
         {"stage": s03.summarize(terminal), **witnesses}, sort_keys=True), flush=True)
+    cleanup = read_restore_diagnostic(job)
+    print("S13_NATIVE_BOUND_LAB_STOPPED_CLEANUP=" + json.dumps(cleanup, sort_keys=True), flush=True)
+    need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "STOPPED_CLEANUP_UNVERIFIED")
     need(all(v is True for v in witnesses.values()), "STOPPED_RESTORATION_FAILED")
     verify_durable_receipt(job, "STOPPED")
     print("S13_NATIVE_BOUND_LAB_STOPPED_RESTORED=PASS", flush=True)
@@ -432,8 +438,10 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
         semantic_diagnostic(read_lab_snapshot(job, "lifecycle-snapshot.json"),
                             read_lab_snapshot(job, "lifecycle-final.json")),
         sort_keys=True), flush=True)
+    cleanup = read_restore_diagnostic(job)
     print("S13_NATIVE_BOUND_LAB_RESTORE_DIAGNOSTIC=" + json.dumps(
-        read_restore_diagnostic(job), sort_keys=True), flush=True)
+        cleanup, sort_keys=True), flush=True)
+    need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "RUNNING_CLEANUP_UNVERIFIED")
     need(s03.acceptance(terminal) and s03.verified_physical_report(witnesses) and
          isinstance(new_id, str) and GEN.fullmatch(new_id) is not None and
          new_id != previous_id and current_pid is not None and

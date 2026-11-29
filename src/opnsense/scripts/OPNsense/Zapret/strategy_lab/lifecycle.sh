@@ -243,7 +243,13 @@ strategy_lab_cleanup_temporary_runtime()
     if command -v strategy_lab_candidate_pid_file >/dev/null 2>&1 && command -v strategy_lab_candidate_process_running >/dev/null 2>&1 && [ -n "${JOB_ID:-}" ]; then
         _strategy_lab_candidate_pid=$(strategy_lab_candidate_pid_file "${JOB_ID}")
         strategy_lab_candidate_process_running "${_strategy_lab_candidate_pid}" && return 1
-        [ ! -e "${_strategy_lab_candidate_pid}" ] || return 1
+        [ ! -e "${_strategy_lab_candidate_pid}" ] && [ ! -L "${_strategy_lab_candidate_pid}" ] || return 1
+    fi
+    # Legacy cleanup commands can swallow a failed system query. Native
+    # restoration may proceed only after a separate read-only proof of
+    # absence for the full Lab rule/process/divert allocation, under FD9.
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        "${SCRIPT_DIR}/python_runtime.sh" "${SCRIPT_DIR}/backend/strategy_lab_cleanup_evidence.py" || return 1
     fi
     return 0
 }
