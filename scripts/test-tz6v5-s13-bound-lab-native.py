@@ -77,6 +77,56 @@ def classify_restore_log(data):
     }
 
 
+def native_ipfw_readonly_diagnostic(runner=subprocess.run):
+    """Bounded, read-only guest census metadata; never disclose actual rules."""
+    kwargs = dict(capture_output=True, text=True, encoding="utf-8",
+                  errors="strict", timeout=5, check=False,
+                  env={**os.environ, "LC_ALL": "C"})
+    def bounded_rc(rc):
+        return rc if type(rc) is int and 0 <= rc <= 255 else -1
+    try:
+        report = runner(["/sbin/ipfw", "-q", "list"], **kwargs)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return {"query": "unavailable"}
+    if type(report.stdout) is not str or type(report.stderr) is not str:
+        return {"query": "invalid-output"}
+    if len(report.stdout) + len(report.stderr) > 2 * 1024 * 1024:
+        return {"query": "oversized"}
+    numbers = []
+    malformed = 0
+    for line in report.stdout.splitlines():
+        match = re.fullmatch(r"\s*([0-9]{1,5})\s+\S.*", line)
+        if match is None:
+            malformed += 1
+        else:
+            numbers.append(int(match[1]))
+    diagnostic = {
+        "query": "success" if report.returncode == 0 else "nonzero",
+        "returncode": bounded_rc(report.returncode),
+        "stdout_empty": not bool(report.stdout.strip()),
+        "stderr_empty": not bool(report.stderr.strip()),
+        "protocol_unavailable": report.stderr.strip() ==
+            "ipfw: retrieving config failed: Protocol not available",
+        "lines": len(report.stdout.splitlines()),
+        "malformed": malformed,
+        "terminal_count": numbers.count(65535),
+        "terminal_last": bool(numbers) and numbers[-1] == 65535,
+    }
+    modules = {}
+    for name in ("ipfw", "ipdivert"):
+        try:
+            probe = runner(["/sbin/kldstat", "-q", "-m", name], **kwargs)
+            modules[name] = {
+                "returncode": bounded_rc(probe.returncode),
+                "stdout_empty": type(probe.stdout) is str and not bool(probe.stdout.strip()),
+                "stderr_empty": type(probe.stderr) is str and not bool(probe.stderr.strip()),
+            }
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            modules[name] = {"query": "unavailable"}
+    diagnostic["modules"] = modules
+    return diagnostic
+
+
 def read_restore_diagnostic(job):
     # Read-only existing daemon log in the disposable guest. Never emit its
     # bytes, paths, arguments or unknown errors; no second service action.
@@ -121,6 +171,17 @@ ERROR: shared Apply operation cannot advance: bound-start-preflight:private.exam
                     "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
                     "physical_causes": ["engine-start-no-live-pid"]},
          "RESTORE_DIAGNOSTIC_CLASSIFIER_INVALID")
+    def mock_ipfw(argv, **kw):
+        if argv[:2] == ["/sbin/ipfw", "-q"]:
+            return subprocess.CompletedProcess(argv, 0, "65535 allow ip from any to any\\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+    ipfw_report = native_ipfw_readonly_diagnostic(mock_ipfw)
+    need(ipfw_report["query"] == "success" and
+         ipfw_report["terminal_count"] == 1 and ipfw_report["terminal_last"] and
+         ipfw_report["malformed"] == 0 and
+         ipfw_report["modules"]["ipfw"]["returncode"] == 1,
+         "IPFW_DIAGNOSTIC_SELF_TEST")
+    need("allow ip" not in json.dumps(ipfw_report), "IPFW_DIAGNOSTIC_UNREDACTED")
     need("private.example" not in json.dumps(report) and
          not any(classify_restore_log(b"").values()) and
          read_restore_diagnostic("../invalid")["log_available"] is False,
@@ -373,6 +434,9 @@ def verify_bound_stopped_lab(previous_id: str) -> None:
         {"stage": s03.summarize(terminal), **witnesses}, sort_keys=True), flush=True)
     cleanup = read_restore_diagnostic(job)
     print("S13_NATIVE_BOUND_LAB_STOPPED_CLEANUP=" + json.dumps(cleanup, sort_keys=True), flush=True)
+    if cleanup["cleanup_evidence"] != ["absent:absent:absent"]:
+        print("S13_NATIVE_BOUND_LAB_STOPPED_IPFW_CENSUS=" +
+              json.dumps(native_ipfw_readonly_diagnostic(), sort_keys=True), flush=True)
     need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "STOPPED_CLEANUP_UNVERIFIED")
     need(all(v is True for v in witnesses.values()), "STOPPED_RESTORATION_FAILED")
     verify_durable_receipt(job, "STOPPED")
