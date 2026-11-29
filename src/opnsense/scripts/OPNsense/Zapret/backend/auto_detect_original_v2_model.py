@@ -4760,13 +4760,20 @@ def preview_original_checkpointed_learning_tree_locked(
                 len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
             raise V2OriginalConfigRefused("learning_checkpoint_open_history_required")
         slot, intent = tip["slot"], tip["intent"]
+        entries = set(os.listdir(slot))
+        if "progress" in entries:
+            from auto_detect_epoch_receipts import _directory
+            _directory(slot / "progress", writer.receipts.uid)
+            if os.listdir(slot / "progress"):
+                raise V2OriginalConfigRefused("learning_checkpoint_progress_not_empty")
+            entries.remove("progress")
         if (intent.get("kind") != "original-learning-cycle-prepared" or
                 intent.get("generation") != proof.generation or
                 intent.get("operation_id") != proof.operation_id or
                 intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
                 intent.get("final_args_sha256") != proof.final_args_sha256 or
                 intent.get("native_map_sha256") != proof.native_map_sha256 or
-                set(os.listdir(slot)) != {"intent.json", "native", "destination"}):
+                entries != {"intent.json", "native", "destination"}):
             raise V2OriginalConfigRefused("learning_checkpoint_foreign_slot_state")
         cp, cp_raw, plan = learning_cycle_checkpoint(
             slot, intent, writer.receipts.uid, targets=writer.targets,
@@ -4887,7 +4894,9 @@ def preview_original_finished_learning_cleanup_locked(
             _directory(progress_dir, uid)
             names = set(os.listdir(progress_dir))
             expected = {f"{n:03d}.json" for n in source}
-            if not names or names == expected or names - expected:
+            ordered = [f"{n:03d}.json" for n in source]
+            if (not names or names == expected or names - expected or
+                    names != set(ordered[:len(names)])):
                 raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
             progress = {}
             for n in source:
@@ -5388,6 +5397,9 @@ def _preflight_original_stopped_learning_resume_locked(
     if tip["cycle"] != 0 or tip.get("debug_cut_pending") is not None:
         raise V2OriginalConfigRefused("learning_stopped_preflight_unsupported_history")
     if tip["intent"] is None:
+        preview_original_acked_learning_tree_locked(
+            writer, proof, workspace, config_fd=config_fd,
+            config_path=config_path, attest=attest)
         return "complete-ack-prefix"
     slot = tip["slot"]
     if slot is None:
@@ -5408,6 +5420,14 @@ def _preflight_original_stopped_learning_resume_locked(
         # is still handled by the existing original source/Config CAS.
         if set(os.listdir(slot)) != {"intent.json", "native"}:
             raise V2OriginalConfigRefused("learning_stopped_preflight_unsealed_effect")
+        from shared_apply_seal import _project_acked_learning_tree
+        _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, tip["acked_plans"], owner=writer.receipts.uid)
+        if (chain.learning_tip(
+                proof, workspace, reclaim_unsealed=False,
+                _projection_targets=writer.targets, _projection_open=True) != tip):
+            raise V2OriginalConfigRefused("learning_stopped_preflight_prepared_raced")
+        _held(writer, proof, workspace, config_fd, config_path, attest)
         return "prepared-intent"
     # Only original checkpoint validation may authorize the next state.
     if not destination.is_dir():
@@ -5432,7 +5452,11 @@ def _preflight_original_stopped_learning_resume_locked(
         first_n = tip["intent"]["native_numbers"][0]
         action = slot / f"rebind-{first_n:03d}.json"
         if not action.exists() and not action.is_symlink():
-            raise V2OriginalConfigRefused("learning_stopped_preflight_empty_progress")
+            preview_original_checkpointed_learning_tree_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                attest=attest, inspect=inspect)
+            return "empty-progress-before-first-action"
         from auto_detect_cursor_chain import _load
         original_action, _ = _load(action, writer.receipts.uid)
         pending = writer.queue.pending / str(original_action.get("pending_name"))

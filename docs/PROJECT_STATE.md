@@ -1,3 +1,9 @@
+## 30 November 2026 — C3B2b3c3b STOPPED preflight boundary hardening (candidate)
+
+Exact [ded41c1a #46311944738](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46311944738) source SUCCESS: 37/37 durable, 11/11 seal, 10/10 original P1/WAL integrations. Original STOPPED now attests before P1 preparation and again before physical ACK; RUNNING untouched.
+
+This change hardens no-open ACK state with full live tree projection, and freezes the same original ACK postimage for an unmodified prepared intent. The original writer's empty 0700 progress directory after fsync and before any first-N action is allowed ONLY after the original checkpoint/Found/managed/native proof; any unknown entry refuses. Partial N progress is required to be a strict ordered prefix of original N, rejecting later-only receipts. Source test checks foreign managed post-ACK editing refuses the original STOPPED path, and empty-progress normal replay succeeds while unknown entries refuse BEFORE physical ACK. No second writer/journal, no public Start/Boot. Exact fast CI pending, C4/C5/C6 native acceptance OPEN; candidate _242, main unchanged.
+
 ## 30 November 2026 — C3B2b3c3a STOPPED original preflight integration (candidate)
 
 Exact [630ea364 #46308096305](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46308096305) source SUCCESS: 37 durable + 11 seal + 10 original P1/WAL actual portable fixtures = 58/58 PASS. C3B2b3c2c2 post-unlink before progress source GO.

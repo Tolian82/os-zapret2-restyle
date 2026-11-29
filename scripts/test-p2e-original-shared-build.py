@@ -1494,11 +1494,18 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             path.write_bytes(original)
                     extra = slot / "progress"
                     extra.mkdir(mode=0o700)
+                    self.assertEqual(observe(), evidence)
+                    (extra / "foreign.json").write_bytes(b"{}\n")
                     try:
                         with self.assertRaises(V2OriginalConfigRefused):
                             observe()
+                        with self.assertRaises(V2OriginalConfigRefused):
+                            run(stopped=True)
                     finally:
-                        extra.rmdir()
+                        (extra / "foreign.json").unlink()
+                    # Leave an originally admissible empty progress directory
+                    # until original STOPPED replay and subsequent ACK.
+                    self.assertEqual(observe(), evidence)
                     staged = root.parent / NEXT
                     staged.mkdir(mode=0o700)
                     try:
@@ -1595,6 +1602,16 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     before = inventory()
                     self.assertEqual(project(), digest)
                     self.assertEqual(inventory(), before)
+                    # A completed ACK cannot legitimize a later foreign edit.
+                    original_managed = (managed / "hostlist-user.txt").read_bytes()
+                    try:
+                        (managed / "hostlist-user.txt").write_bytes(b"foreign.example\n")
+                        with self.assertRaises((V2OriginalConfigRefused,
+                                                SharedBundleError)):
+                            run(stopped=True)
+                    finally:
+                        (managed / "hostlist-user.txt").write_bytes(original_managed)
+                    self.assertFalse(run(stopped=True))
                     return
                 if case == "foreign-positive":
                     # The first non-native "adding to" must not be treated
