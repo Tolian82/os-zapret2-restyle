@@ -89,7 +89,7 @@ check_case()
     reset_fixture
     printf '%s\n' "$1" > "${STATE}"
     export MOCK_MODE="$2"
-    if "$3"; then rc=0; else rc=$?; fi
+    if "$3" 2>"${TEST_ROOT}/restore.stderr"; then rc=0; else rc=$?; fi
     [ "$rc:$(cat "${STARTS}"):$(cat "${STOPS}")" = "$4" ] ||
         fail "$1/$2/$3: rc, Start or Stop count differs from $4"
     [ "$(cat "${STATE}")" = "$5" ] ||
@@ -99,6 +99,18 @@ check_case()
         fail "$1/$2/$3: Start timeout or call count differs"
     if grep -q 'strategy-lab-stop' "${TIMEOUT_LOG}"; then
         fail "$1/$2/$3: unexpected automatic Stop"
+    fi
+    if [ "$3" = strategy_lab_restore_running_state ]; then
+        case "$1" in RUNNING) before=0 ;; STOPPED) before=1 ;; INCOMPLETE) before=2 ;; *) before=3 ;; esac
+        grep -Fxq "S13_LAB_RESTORE_BEFORE_RC=$before" "${TEST_ROOT}/restore.stderr" ||
+            fail 'initial status diagnostic missing'
+        if [ "$expected_starts" -eq 1 ]; then
+            case "$2" in success|no-transition) start_rc=0 ;; *) start_rc=1 ;; esac
+            grep -Fxq "S13_LAB_RESTORE_START_RC=$start_rc" "${TEST_ROOT}/restore.stderr" ||
+                fail 'first Start wrapper diagnostic missing'
+        elif grep -q '^S13_LAB_RESTORE_START_RC=' "${TEST_ROOT}/restore.stderr"; then
+            fail 'invented Start wrapper result'
+        fi
     fi
 }
 

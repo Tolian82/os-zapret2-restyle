@@ -186,10 +186,16 @@ strategy_lab_restore_running_state()
     # Only a verified STOPPED state may enter the shared guarded Start.
     # A failed or uncertain transition is not authorization for another Stop
     # or Start; the original lifecycle owner retains recovery authority.
-    if strategy_lab_service_status_code; then return 0; else _strategy_lab_current_status=$?; fi
+    if strategy_lab_service_status_code; then _strategy_lab_current_status=0; else _strategy_lab_current_status=$?; fi
+    printf 'S13_LAB_RESTORE_BEFORE_RC=%s\n' "${_strategy_lab_current_status}" >&2
+    [ "${_strategy_lab_current_status}" -ne 0 ] || return 0
     [ "${_strategy_lab_current_status}" -eq 1 ] || return 1
-    strategy_lab_timed_service_action start "${STRATEGY_LAB_RESTORE_TIMEOUT}" || return 1
-    strategy_lab_verify_running
+    if strategy_lab_timed_service_action start "${STRATEGY_LAB_RESTORE_TIMEOUT}"; then _strategy_lab_start_rc=0; else _strategy_lab_start_rc=$?; fi
+    printf 'S13_LAB_RESTORE_START_RC=%s\n' "${_strategy_lab_start_rc}" >&2
+    [ "${_strategy_lab_start_rc}" -eq 0 ] || return 1
+    if strategy_lab_verify_running; then _strategy_lab_after_rc=0; else _strategy_lab_after_rc=$?; fi
+    printf 'S13_LAB_RESTORE_AFTER_RC=%s\n' "${_strategy_lab_after_rc}" >&2
+    return "${_strategy_lab_after_rc}"
 }
 strategy_lab_restore_stopped_state(){ strategy_lab_verify_stopped; }
 

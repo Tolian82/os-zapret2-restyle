@@ -61,6 +61,69 @@ def native_preflight():
 
 
 
+def classify_restore_log(data):
+    """Only source-owned fixed codes, never arbitrary log text."""
+    stages = (b"owner", b"config", b"engine", b"release", b"wan", b"firewall", b"runtime", b"epoch")
+    bind = (b"build-command", b"build-receipt", b"sealed-build-scope", b"original-wal", b"prepared-receipt", b"native-s10-source", b"original-fd3-fd4", b"original-locked-receipt")
+    lines = set(data.splitlines())
+    return {
+        "before_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_BEFORE_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
+        "start_wrapper_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_START_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
+        "after_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_AFTER_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
+        "preflight_stages": [s.decode("ascii") for s in stages if b"ERROR: shared Apply operation cannot advance: bound-start-preflight:" + s in lines],
+        "bind_refusals": [s.decode("ascii") for s in bind if b"S11_SAVED_BIND_REFUSED=" + s in lines],
+        "physical_causes": [s.decode("ascii") for s in (b"engine-start-no-live-pid", b"engine-start-stability-unverified", b"ipfw-attach-failed") if b"ERROR: " + s in lines],
+    }
+
+
+def read_restore_diagnostic(job):
+    # Read-only existing daemon log in the disposable guest. Never emit its
+    # bytes, paths, arguments or unknown errors; no second service action.
+    result = {"log_available": False, **classify_restore_log(b"")}
+    if not isinstance(job, str) or JOB.fullmatch(job) is None:
+        return result
+    try:
+        folder = Path("/var/log/zapret2/strategy-lab")
+        for parent in (folder.parent, folder):
+            meta = parent.lstat()
+            if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0:
+                return result
+        fd = os.open(folder / (job + ".log"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_nlink != 1:
+                return result
+            offset = max(0, meta.st_size - 65536)
+            stream.seek(offset)
+            data = stream.read(65536)
+        if offset:
+            data = data.partition(b"\n")[2]
+        return {"log_available": True, **classify_restore_log(data)}
+    except OSError:
+        return result
+
+
+def restore_diagnostic_self_test():
+    sample = b"""S13_LAB_RESTORE_BEFORE_RC=1
+S13_LAB_RESTORE_START_RC=69
+ERROR: shared Apply operation cannot advance: bound-start-preflight:epoch
+S11_SAVED_BIND_REFUSED=original-fd3-fd4
+ERROR: engine-start-no-live-pid
+S13_LAB_RESTORE_START_RC=999
+S11_SAVED_BIND_REFUSED=private.example
+ERROR: shared Apply operation cannot advance: bound-start-preflight:private.example
+"""
+    report = classify_restore_log(sample)
+    need(report == {"before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
+                    "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
+                    "physical_causes": ["engine-start-no-live-pid"]},
+         "RESTORE_DIAGNOSTIC_CLASSIFIER_INVALID")
+    need("private.example" not in json.dumps(report) and
+         not any(classify_restore_log(b"").values()) and
+         read_restore_diagnostic("../invalid")["log_available"] is False,
+         "RESTORE_DIAGNOSTIC_UNTRUSTED_INPUT")
+
+
 def semantic_diagnostic(initial, final):
     """Expose comparison predicates, never the evidence values themselves."""
     def as_dict(value):
@@ -345,6 +408,8 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
         semantic_diagnostic(read_lab_snapshot(job, "lifecycle-snapshot.json"),
                             read_lab_snapshot(job, "lifecycle-final.json")),
         sort_keys=True), flush=True)
+    print("S13_NATIVE_BOUND_LAB_RESTORE_DIAGNOSTIC=" + json.dumps(
+        read_restore_diagnostic(job), sort_keys=True), flush=True)
     need(s03.acceptance(terminal) and s03.verified_physical_report(witnesses) and
          isinstance(new_id, str) and GEN.fullmatch(new_id) is not None and
          new_id != previous_id and current_pid is not None and
@@ -357,6 +422,7 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
 def self_test():
     semantic_diagnostic_self_test()
     stopped_acceptance_self_test()
+    restore_diagnostic_self_test()
     need(GEN.fullmatch("f" * 32) is not None and
          GEN.fullmatch("z" * 32) is None and
          GEN.fullmatch("f" * 31) is None,
