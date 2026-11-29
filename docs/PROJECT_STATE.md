@@ -1,3 +1,11 @@
+## 29 November 2026 — C3B2b3c2a source GO; C3B2b3c2b first completed N progress / second N unchanged (candidate)
+
+Exact [9dbe66ee source #46306838221](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46306838221) SUCCESS: 37/37 durable, 11/11 seal, 4/4 original P1/WAL portable fixtures. Full canonical progress/physical rebind-delete-before-ACK state source-qualified; no installed cold OPNsense claim.
+
+C3B2b3c2b extends ONLY the existing read-only original stopped-owner progress verifier, with a separate partial entry: allow a nonempty proper subset of authenticated N progress receipts, where every not-yet-processed N still has its original exact full source snapshot (same device, inode, digest, prefix) and has no rebind/delete receipt; every completed N is checked by the already-qualified physical rebind/delete/progress logic. Original zero-cycle ACK/checkpoint, Found and full sealed managed postimage, Config+FD9/P2a/GUI locks, no unknown pending, no foreign slot entry, all native/debug and target identities checked twice. Any action on an unfinished N or retained old pending remains REFUSE. Neither entrypoint grants cleanup, ACK or Start.
+
+Existing original P1/WAL portable fixture injects crash after first of two original N progress receipts fsynced and actual rebind/delete physical completion, demands no ACK and no data loss, refuses a missing/corrupt progress/foreign native image, then uses original writer to finish remaining N and ACK without second writer. This fixture uses injected process/FD attestation and is source-only. Full exact-head CI pending; no owner device, VM, package or main change. Next C3B2b3c2c: crash after rebind creation/before deletion receipt, retained-old pending, progress absent and native inode changes; then C4 Boot, C5 native cold reboot and C6 crash acceptance. Candidate 0.6.5_242.
+
 ## 29 November 2026 — C3B2b3c1 source GO; C3B2b3c2a fully committed native progress before missing ACK (candidate)
 
 Exact [2fda617c source #46305536630](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46305536630) SUCCESS: 37/37 durable, 11/11 seal, 3/3 original P1/WAL portable integrations. The first 40431925 gate had a missing os import in the new observer, corrected and retested at 2fda617c.

@@ -43,4 +43,4 @@ jobs:
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py scripts/test-shared-apply-seal.py
           python3 scripts/test-shared-apply-seal.py
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py scripts/test-p2e-original-shared-build.py
-          python3 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_tz6v4_acked_projection OriginalSharedGeneration.test_tz6v4_partial_projection OriginalSharedGeneration.test_tz6v4_checkpointed_projection OriginalSharedGeneration.test_tz6v4_finished_progress_projection -v
+          python3 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_tz6v4_acked_projection OriginalSharedGeneration.test_tz6v4_partial_projection OriginalSharedGeneration.test_tz6v4_checkpointed_projection OriginalSharedGeneration.test_tz6v4_finished_progress_projection OriginalSharedGeneration.test_tz6v4_partial_progress_projection -v

@@ -4823,7 +4823,7 @@ def preview_original_checkpointed_learning_tree_locked(
 
 def preview_original_finished_learning_cleanup_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
-        attest, inspect=probe_pending_fd):
+        attest, inspect=probe_pending_fd, _partial=False):
     """Prove a complete original N progress batch before its missing ACK.
 
     Source-only: no P1 replay, producer unlink, new progress, ACK or Start.
@@ -4840,6 +4840,8 @@ def preview_original_finished_learning_cleanup_locked(
     from auto_detect_epoch_receipts import _canonical
     from shared_apply_seal import _project_partial_learning_tree
 
+    if type(_partial) is not bool:
+        raise V2OriginalConfigRefused("learning_progress_partial_mode_invalid")
     if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
             set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
             any(writer.targets[name] != owned_root / (name + ".txt")
@@ -4879,21 +4881,41 @@ def preview_original_finished_learning_cleanup_locked(
         if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
             raise V2OriginalConfigRefused("learning_progress_original_live_plan_required")
         source = _learning_native_records(slot / "native", intent, uid)
-        progress = _learning_native_records(slot / "progress", intent, uid,
-                                            progress=True)
+        if _partial:
+            from auto_detect_epoch_receipts import _directory
+            progress_dir = slot / "progress"
+            _directory(progress_dir, uid)
+            names = set(os.listdir(progress_dir))
+            expected = {f"{n:03d}.json" for n in source}
+            if not names or names == expected or names - expected:
+                raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
+            progress = {}
+            for n in source:
+                if f"{n:03d}.json" in names:
+                    state, raw_state = _load(progress_dir / f"{n:03d}.json", uid)
+                    if raw_state != _canonical(state):
+                        raise V2OriginalConfigRefused("learning_progress_partial_record_changed")
+                    progress[n] = state
+        else:
+            progress = _learning_native_records(slot / "progress", intent, uid,
+                                                progress=True)
         source_hash = hashlib.sha256(_canonical(intent)).hexdigest()
         checkpoint_hash = hashlib.sha256(cp_raw).hexdigest()
         expected_entries = {"intent.json", "native", "destination", "progress"}
         finished = []
+        unprocessed = []
         physical = []
         for n, row in source.items():
-            state = progress[n]
+            state = progress.get(n)
             baseline = {key: val for key, val in row.items() if key != "streams"}
             if (len(row["streams"]) != 1 or "retained_prefix" in row or
-                    set(state) != set(baseline) | {"streams"} or
-                    any(state[key] != val for key, val in baseline.items()) or
-                    len(state["streams"]) != 1 or
-                    state["path"] != row["path"]):
+                    (state is not None and (
+                        type(state) is not dict or
+                        set(state) != set(baseline) | {"streams"} or
+                        any(state[key] != val for key, val in baseline.items()) or
+                        type(state["streams"]) is not list or
+                        len(state["streams"]) != 1 or
+                        state["path"] != row["path"]))):
                 raise V2OriginalConfigRefused("learning_progress_unhandled_old_stream")
             end = row["streams"][0]["end"]
             original_stream = row["streams"][0]
@@ -4905,6 +4927,19 @@ def preview_original_finished_learning_cleanup_locked(
                 raise V2OriginalConfigRefused("learning_progress_native_not_drained")
             action_file = slot / f"rebind-{n:03d}.json"
             deletion_file = slot / f"delete-{n:03d}.json"
+            if state is None:
+                if (not _partial or action_file.exists() or action_file.is_symlink() or
+                        deletion_file.exists() or deletion_file.is_symlink()):
+                    raise V2OriginalConfigRefused("learning_progress_uncommitted_action")
+                _learning_prefix(end, st, data)
+                if (len(data) != original_stream["snapshot_size"] or
+                        hashlib.sha256(data).hexdigest() !=
+                        original_stream["snapshot_sha256"]):
+                    raise V2OriginalConfigRefused("learning_progress_unprocessed_N_changed")
+                unprocessed.append(n)
+                physical.append((n, st.st_dev, st.st_ino, _file_identity(st),
+                                 hashlib.sha256(data).hexdigest()))
+                continue
             if action_file.exists() or action_file.is_symlink():
                 expected_entries.update((action_file.name, deletion_file.name))
                 action, action_raw = _load(action_file, uid)
@@ -5003,20 +5038,38 @@ def preview_original_finished_learning_cleanup_locked(
             require_lifecycle_lock()
             if attest_learning_stopped_generation() != proof:
                 raise V2OriginalConfigRefused("learning_progress_stopped_owner_changed")
-        return tip, cp, cp_raw, progress, projected, tuple(physical), tuple(pins), tuple(finished)
+        return (tip, cp, cp_raw, progress, projected, tuple(physical),
+                tuple(pins), tuple(finished), tuple(unprocessed))
 
     first = snapshot()
     if snapshot() != first:
         raise V2OriginalConfigRefused("learning_progress_state_raced")
-    tip, cp, cp_raw, _, projected, _, _, finished = first
+    tip, cp, cp_raw, progress, projected, _, _, finished, unprocessed = first
     return dict(tree_sha256=projected["tree_sha256"],
                 sequence=tip["sequence"],
                 previous_ack_sha256=tip["previous_ack_sha256"],
                 checkpoint_sha256=hashlib.sha256(cp_raw).hexdigest(),
                 plan_sha256=cp["plan_sha256"],
-                retired_native_numbers=finished, progress_complete=True,
+                retired_native_numbers=finished,
+                progressed_native_numbers=tuple(progress),
+                remaining_native_numbers=unprocessed,
+                progress_complete=not _partial,
                 commit_authorized=False, ack_authorized=False,
                 cleanup_authorized=False, start_authorized=False)
+
+
+def preview_original_partial_learning_cleanup_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        attest, inspect=probe_pending_fd):
+    """Read-only completed N prefix with unchanged unprocessed native suffix.
+
+    Does not authorize an original ACK, resume, cleanup or Start. Refuse an
+    action begun on any unprocessed N, retained pending and mixed histories.
+    """
+    return preview_original_finished_learning_cleanup_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        attest=attest, inspect=inspect, _partial=True)
 
 
 def process_original_learning_cycle(

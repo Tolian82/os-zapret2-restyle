@@ -729,6 +729,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.exercise_independent_cycles = True
         self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch()
 
+    def test_tz6v4_partial_progress_projection(self):
+        self.native_cycle_case = "partial-progress-projection"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_finished_progress_projection(self):
         self.native_cycle_case = "finished-progress-projection"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -815,7 +819,8 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         active = self.root / "independent-runtime"
         managed = active / "managed"
         if getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
-                                                       "checkpoint-projection", "finished-progress-projection"):
+                                                       "checkpoint-projection", "finished-progress-projection",
+                                                       "partial-progress-projection"):
             shutil.copytree(self.release, active)
             manual = {name: (managed / ("hostlist-" + name + ".txt")).read_text()
                       for name in ("youtube", "user")}
@@ -1039,6 +1044,89 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             writer, proof, self.work, config_fd=config_fd,
                             config_path=config, attest=lambda: proof)
                     self.assertEqual(final, after["tree_sha256"])
+                    self.assertFalse(run(stopped=True))
+                    return
+                if case == "partial-progress-projection":
+                    import auto_detect_epoch_receipts as receipts_module
+                    from auto_detect_cursor_chain import CursorChainRefused
+                    from auto_detect_destination_commit import DestinationRefused
+                    from shared_apply_seal import _release_hash
+                    first_n, other_n = proof.learning[0][0], proof.learning[1][0]
+                    youtube.write_bytes(b"fresh.example.net\n")
+                    with debug.open("ab") as out:
+                        out.write(native_debug(first_n, "fresh.example.net",
+                                               str(youtube)))
+                    slot = root / "00000001"
+                    original_write = receipts_module._write_once
+                    def crash_after_one_progress(folder, name, *args):
+                        result = original_write(folder, name, *args)
+                        if folder == slot / "progress" and name == f"{first_n:03d}.json":
+                            raise OSError("injected_after_original_first_N_progress")
+                        return result
+                    with patch.object(receipts_module, "_write_once", crash_after_one_progress):
+                        with self.assertRaises(OSError):
+                            run(stopped=True)
+                    self.assertTrue((slot / "progress" / f"{first_n:03d}.json").is_file())
+                    self.assertFalse((slot / "progress" / f"{other_n:03d}.json").exists())
+                    self.assertTrue((slot / f"rebind-{first_n:03d}.json").is_file())
+                    self.assertTrue((slot / f"delete-{first_n:03d}.json").is_file())
+                    self.assertFalse((slot / "ack.json").exists())
+                    self.assertEqual(queue.segments(), [])
+                    self.assertEqual(youtube.read_bytes(), b"")
+
+                    def inventory():
+                        return {str(p): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
+                                for folder in (root, active, self.work, owned_dir, queue.root)
+                                for p in folder.rglob("*") if p.is_file()}
+
+                    def observe():
+                        before = inventory()
+                        try:
+                            with writer.exclusive_targets(), patch.object(
+                                    writer, "_locked_commit", side_effect=AssertionError(
+                                        "partial N progress proof attempted a write")):
+                                return model.preview_original_partial_learning_cleanup_locked(
+                                    writer, proof, self.work, config_fd=config_fd,
+                                    config_path=config, owned_root=owned_dir,
+                                    attest=lambda: proof, inspect=drained)
+                        finally:
+                            self.assertEqual(inventory(), before)
+
+                    evidence = observe()
+                    self.assertFalse(evidence["progress_complete"])
+                    self.assertIn(first_n, evidence["retired_native_numbers"])
+                    self.assertEqual(evidence["progressed_native_numbers"], (first_n,))
+                    self.assertEqual(evidence["remaining_native_numbers"], (other_n,))
+                    self.assertEqual(evidence["tree_sha256"], _release_hash(active, os.geteuid()))
+                    for field in ("commit_authorized", "ack_authorized",
+                                  "cleanup_authorized", "start_authorized"):
+                        self.assertFalse(evidence[field])
+                    with writer.exclusive_targets():
+                        with self.assertRaises(CursorChainRefused):
+                            model.preview_original_finished_learning_cleanup_locked(
+                                writer, proof, self.work, config_fd=config_fd,
+                                config_path=config, owned_root=owned_dir,
+                                attest=lambda: proof, inspect=drained)
+                    for path in (slot / "progress" / f"{first_n:03d}.json",
+                                 slot / f"rebind-{first_n:03d}.json",
+                                 slot / f"delete-{first_n:03d}.json", user):
+                        original = path.read_bytes()
+                        try:
+                            path.write_bytes(b"foreign.example.net\n")
+                            with self.assertRaises((V2OriginalConfigRefused,
+                                                    CursorChainRefused, DestinationRefused,
+                                                    SharedBundleError)):
+                                observe()
+                        finally:
+                            path.write_bytes(original)
+                    self.assertEqual(observe(), evidence)
+                    self.assertTrue(run(stopped=True))
+                    self.assertTrue((slot / "ack.json").is_file())
+                    with writer.exclusive_targets():
+                        final = model.preview_original_acked_learning_tree_locked(
+                            writer, proof, self.work, config_fd=config_fd,
+                            config_path=config, attest=lambda: proof)
+                    self.assertEqual(final, evidence["tree_sha256"])
                     self.assertFalse(run(stopped=True))
                     return
                 if case == "finished-progress-projection":
