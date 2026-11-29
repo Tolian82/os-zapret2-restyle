@@ -112,6 +112,21 @@ def native_root() -> None:
             "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE")
 
 
+def selected_learning_profile(learning: list[dict]) -> dict:
+    """Only a real SOURCE-QUALIFIED native learning profile, never observer."""
+    choices = [row for row in learning if (
+        isinstance(row, dict) and row.get("role") == "learning" and
+        row.get("hostlist") in ("youtube", "user") and
+        type(row.get("native_number")) is int)]
+    require(bool(choices) and all(
+        isinstance(row.get("auto_inbox"), str) for row in choices),
+        "S13_C3_CANONICAL_LEARNING_PROFILE_REQUIRED")
+    # The fresh installed default may have only YouTube. Never forge User
+    # learning by guessing from an authored (non-learning) strategy profile.
+    return sorted(choices, key=lambda row: (
+        row["hostlist"] != "user", row["native_number"]))[0]
+
+
 def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                              learning: list[dict], debug_inode: int,
                              canary, runtime) -> None:
@@ -119,15 +134,15 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     require(re.fullmatch(r"[0-9a-f]{32}", generation) is not None and
             type(engine_pid) is int and engine_pid > 1,
             "S13_C3_REAL_ENGINE_OR_GENERATION_REQUIRED")
-    choices = [row for row in learning if row.get("hostlist") == "user"]
-    require(len(choices) == 1, "S13_C3_EXACT_USER_LEARNING_PROFILE_REQUIRED")
-    row = choices[0]
-    number, native = row.get("native_number"), Path(row.get("auto_inbox", ""))
+    row = selected_learning_profile(learning)
+    selected = row["hostlist"]
+    number, native = row["native_number"], Path(row["auto_inbox"])
     require(native == PRODUCERS / ("learning-" + generation + "-" +
                                     str(number) + ".txt"),
             "S13_C3_NATIVE_ROW_NOT_ORIGINAL_GENERATION")
-    managed = ACTIVE / "managed/hostlist-user.txt"
-    found = OWNED / "user.txt"
+    managed = ACTIVE / "managed" / ("hostlist-" + selected + ".txt")
+    found = OWNED / (selected + ".txt")
+    print("S13_C3_NATIVE_SELECTED_VERIFIED_LEARNING=" + selected, flush=True)
     debug = PRODUCERS / "debug.log"
     require(managed.is_file() and found.is_file() and debug.is_file() and
             not managed.is_symlink() and not found.is_symlink() and
@@ -231,9 +246,23 @@ def main() -> int:
         try:
             event(0, HOST, expected)
         except RuntimeError:
-            print("S13_C3_SOURCE_INVALID_EVENT_REFUSED=PASS")
+            pass
         else:
             return 1
+        sample = [
+            {"role": "working", "hostlist": "user", "native_number": 3,
+             "auto_inbox": str(PRODUCERS / "learning-abc-3.txt")},
+            {"role": "learning", "hostlist": "youtube", "native_number": 4,
+             "auto_inbox": str(PRODUCERS / "learning-abc-4.txt")},
+        ]
+        if selected_learning_profile(sample)["hostlist"] != "youtube":
+            return 1
+        sample.append({
+            "role": "learning", "hostlist": "user", "native_number": 5,
+            "auto_inbox": str(PRODUCERS / "learning-abc-5.txt")})
+        if selected_learning_profile(sample)["hostlist"] != "user":
+            return 1
+        print("S13_C3_SOURCE_REAL_LEARNING_SELECTION=PASS")
         return 0
     native_root()
     print("S13_C3_ONLY_IN_EXISTING_NATIVE_LIFECYCLE_CANARY", file=sys.stderr)
