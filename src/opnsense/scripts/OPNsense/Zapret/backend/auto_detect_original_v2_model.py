@@ -5367,6 +5367,98 @@ def preview_original_post_unlink_learning_rebind_locked(
         attest=attest, inspect=inspect, psl=psl, _deleted=True)
 
 
+def _preflight_original_stopped_learning_resume_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect, psl):
+    """Stop-only, read-only safety gate BEFORE original P1 or physical ACK.
+
+    Route only qualified old P1/checkpoint, progress, and first-N rebind
+    states to their original read-only witnesses. Ambiguous progress and
+    mixed/multi-N rebind remain a refusal. No separate writer or journal.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from auto_detect_epoch_receipts import _directory
+
+    _held(writer, proof, workspace, config_fd, config_path, attest)
+    chain = CursorChain(writer.receipts, writer.queue)
+    tip = chain.learning_tip(
+        proof, workspace, reclaim_unsealed=False,
+        _projection_targets=writer.targets, _projection_open=True)
+    if tip["cycle"] != 0 or tip.get("debug_cut_pending") is not None:
+        raise V2OriginalConfigRefused("learning_stopped_preflight_unsupported_history")
+    if tip["intent"] is None:
+        return "complete-ack-prefix"
+    slot = tip["slot"]
+    if slot is None:
+        raise V2OriginalConfigRefused("learning_stopped_preflight_missing_slot")
+    destination = slot / "destination"
+    cp = destination / "checkpoint.json"
+    if not cp.exists() and not cp.is_symlink():
+        plan = destination / "plan.json"
+        if plan.exists() or plan.is_symlink():
+            preview_original_partial_learning_tree_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
+            return "partial-p1"
+        # An original prepared intent without any P1 destination effects
+        # is still handled by the existing original source/Config CAS.
+        if set(os.listdir(slot)) != {"intent.json", "native"}:
+            raise V2OriginalConfigRefused("learning_stopped_preflight_unsealed_effect")
+        return "prepared-intent"
+    # Only original checkpoint validation may authorize the next state.
+    if not destination.is_dir():
+        raise V2OriginalConfigRefused("learning_stopped_preflight_missing_destination")
+    progress_dir = slot / "progress"
+    if progress_dir.exists() or progress_dir.is_symlink():
+        _directory(progress_dir, writer.receipts.uid)
+        progress_names = set(os.listdir(progress_dir))
+        if progress_names:
+            native = {f"{n:03d}.json" for n in tip["intent"]["native_numbers"]}
+            if not progress_names <= native:
+                raise V2OriginalConfigRefused("learning_stopped_preflight_foreign_progress")
+            checker = (preview_original_finished_learning_cleanup_locked
+                       if progress_names == native else
+                       preview_original_partial_learning_cleanup_locked)
+            checker(writer, proof, workspace, config_fd=config_fd,
+                    config_path=config_path, owned_root=owned_root,
+                    attest=attest, inspect=inspect)
+            return "progress"
+        # Empty progress is only expected once the original physical
+        # completer has started; its first-N in-flight action MUST exist.
+        first_n = tip["intent"]["native_numbers"][0]
+        action = slot / f"rebind-{first_n:03d}.json"
+        if not action.exists() and not action.is_symlink():
+            raise V2OriginalConfigRefused("learning_stopped_preflight_empty_progress")
+        from auto_detect_cursor_chain import _load
+        original_action, _ = _load(action, writer.receipts.uid)
+        pending = writer.queue.pending / str(original_action.get("pending_name"))
+        native_live = writer.queue.root / (
+            f"learning-{proof.generation}-{first_n}.txt")
+        from auto_detect_queue import _stat_regular
+        st = _stat_regular(native_live, writer.receipts.uid,
+                           writer_gid=writer.queue.writer_gid)
+        missing_old = ((st.st_dev, st.st_ino) !=
+                       (original_action.get("device"), original_action.get("inode"))
+                       and not pending.exists() and not pending.is_symlink())
+        checker = (preview_original_post_unlink_learning_rebind_locked
+                   if missing_old else preview_original_inflight_learning_rebind_locked)
+        checker(writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
+        return "rebind"
+    preview_original_checkpointed_learning_tree_locked(
+        writer, proof, workspace, config_fd=config_fd,
+        config_path=config_path, owned_root=owned_root,
+        attest=attest, inspect=inspect)
+    return "checkpoint"
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
@@ -5388,6 +5480,13 @@ def process_original_learning_cycle(
             from auto_detect_owner import attest_learning_stopped_generation
             if attest_learning_stopped_generation() != proof:
                 raise V2OriginalConfigRefused("learning_cycle_not_stopped_owner")
+        if stopped:
+            _preflight_original_stopped_learning_resume_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
         # A RUNNING dvtws2 may use the original owner to rotate a fully
         # ACKed 2-MiB diagnostic inode. A STOPPED generation must first
         # finish its remaining native/Config/P1 WAL without inventing a
@@ -5413,6 +5512,13 @@ def process_original_learning_cycle(
     intent = json.loads(_read(slot / "intent.json", writer.receipts.uid))
     with writer.exclusive_targets():
         _held(writer, proof, workspace, config_fd, config_path, attest)
+        if stopped:
+            _preflight_original_stopped_learning_resume_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists,
+                global_exclude=global_exclude, attest=attest,
+                inspect=inspect, psl=psl)
         _complete_original_learning_cycle_locked(
             writer, proof, workspace, slot, intent, owned_root=owned_root,
             manual_hostlists=manual_hostlists, global_exclude=global_exclude,

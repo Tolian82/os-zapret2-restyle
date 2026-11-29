@@ -1397,6 +1397,19 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     finally:
                         parked.rename(missing)
                     self.assertEqual(observe(), evidence)
+                    # The STOPPED product caller must reject forged progress
+                    # BEFORE it may invoke the physical ACK-only completer.
+                    progress_path = slot / "progress" / f"{n:03d}.json"
+                    progress_original = progress_path.read_bytes()
+                    try:
+                        progress_path.write_bytes(b"{}\n")
+                        with self.assertRaises((V2OriginalConfigRefused,
+                                                CursorChainRefused,
+                                                DestinationRefused)):
+                            run(stopped=True)
+                        self.assertFalse((slot / "ack.json").exists())
+                    finally:
+                        progress_path.write_bytes(progress_original)
                     self.assertTrue(run(stopped=True))
                     self.assertTrue((slot / "ack.json").is_file())
                     with writer.exclusive_targets():
