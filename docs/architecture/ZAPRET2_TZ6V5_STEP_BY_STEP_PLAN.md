@@ -351,7 +351,7 @@ Apply [DEVELOPMENT_PLANNING.md](../DEVELOPMENT_PLANNING.md) DEV-007/DEV-017 and 
 1. Следуя S02, заменить физические ветки в Strategies/Voice toolbar, OPNsense service configd, Common/Voice Apply + `backend/apply_runtime.sh`, Lab, `pkg-update prepare/finish`, setup/upstream Install Version, Boot/recovery, auto-restart, runtime-failure callback.
 2. Context (Lab/pkg/Apply) сохраняет свои validation/rollback/receipts, но не выбирает собственный Common vs legacy и не держит второй physical process/IPFW writer. При inherited FD9 **нет nested lock/CLI reentry**.
 3. `restart/reconfigure` — guarded Stop→Start под непрерывным FD9; confirmed user STOPPED не запускается из-за scheduler. Проверить все handler/CLI paths автоматически и фактически на GUI.
-4. Лаборатория не должна требовать ordinary sealed manifest/непустую пользовательскую Strategy или прежний release для работы с исходно STOPPED. Job-owned temporary runtime остаётся отделённым от обычного Start; при наличии ordinary owner Lab использует ту же original FD9 безопасность.
+4. Лаборатория не должна требовать ordinary sealed manifest/непустую пользовательскую Strategy или прежний release для работы с исходно STOPPED. Job-owned temporary runtime остаётся отделённым от обычного Start; при наличии ordinary owner Lab использует ту же original FD9 безопасность. **Утверждено владельцем 29.11.2026:** реализовать [гибридную архитектуру Lab](STRATEGY_LAB.md#approved-hybrid-lifecycle-architecture) по ТЗ §6.1: общий физический Stop/Start только для основной службы, независимый job-owned экспериментальный runtime. До Stop атомарно и долговечно сохранить исходное фактическое состояние в существующем job snapshot/state (не Config/Enabled); удерживать original FD9 до подтверждённой очистки и восстановления. Исходно RUNNING → общий Stop → доказанный STOPPED → Lab → очистка → общий Start → проверенный RUNNING; исходно STOPPED → Lab → очистка → STOPPED без Start. UNKNOWN/INCOMPLETE, неудачная остановка/очистка/неподтверждённое восстановление — отказ, не обходной запуск. Проверить crash/reboot recovery, scheduler/Apply/pkg contention, сохранность Config/foreign IPFW и новую связанную Auto-эпоху. Не переводить экспериментальные запуски на ordinary Start.
 
 5. При переводе всех callers на единый физический Start/Stop заменить **только** их старые GUI error reason/translation mappings. Сохранить поддерживаемые исторические Lab restore и protected package recovery receipts; не трогать независимые Voice/Input/Strategy/Lab messages.
 
@@ -361,7 +361,7 @@ Apply [DEVELOPMENT_PLANNING.md](../DEVELOPMENT_PLANNING.md) DEV-007/DEV-017 and 
 
 8. Перед подключением всех callers проверить, что Apply/Voice/Lab/Boot/pkg/purge используют **одинаковые** границы и не выходят из собственного active диапазона при rollback или interrupted transaction.
 
-**GO:** один physical dispatcher и одна политика, все пути из S02 трассируются. **NO-GO:** альтернативный direct exec/kill/IPFW script.
+**GO:** один physical dispatcher и одна политика для основной службы, все пути из S02 трассируются; отдельный job-owned временный runtime Lab в его активном диапазоне — требуемое исключение, не второй ordinary lifecycle. **NO-GO:** альтернативный ordinary direct exec/kill/IPFW script, отсутствие полной STOPPED перед Lab, запуск из исходного STOPPED или неподтверждённое восстановление.
 
 ### S14. Apply/Restart/Boot/rollback end-to-end
 
@@ -385,7 +385,7 @@ Apply [DEVELOPMENT_PLANNING.md](../DEVELOPMENT_PLANNING.md) DEV-007/DEV-017 and 
 
 1. Read-only изучить `job.iDvhRh`, stage20/90/99 telemetry и genuine owner snapshot; на disposable OPNsense воспроизвести до-Lab RUNNING и STOPPED.
 2. Исследовать original `runtime_args_hash` при валидной schema3 rotation и 10s Stop timeout **как гипотезы**, только с фактическим stage/rc. Не менять таймауты/guards наугад.
-3. Исправить исключительно доказанный маршрут через canonical S13; проверить RUNNING→RUNNING, STOPPED→STOPPED на success/timeout/failure/cancel/interrupted restore.
+3. Исправить исключительно доказанный маршрут через canonical S13; проверить RUNNING→RUNNING, STOPPED→STOPPED на success/timeout/failure/cancel/interrupted restore. Следовать [утверждённому гибридному контракту](STRATEGY_LAB.md#approved-hybrid-lifecycle-architecture): доказать durable initial snapshot до Stop, отсутствие обычного runtime во время испытаний, очистку Lab до восстановления, crash/reboot replay под original FD9, отсутствие самозапуска из исходно STOPPED и честный RESTORE_FAILED при неполном/неопределённом исходе. Проверять semantic equivalence с допустимой новой Auto-эпохой; не ослаблять hash/owner guards без доказательства и не считать manual repair PASS.
 4. **G08 before first Start:** после S06 WAN-only Save и штатной установки upstream (но ни одного ordinary Start), user Strategy и YouTube Domains намеренно пусты, Enabled=OFF, нет active ordinary manifest. Запустить настоящие `/api/zapret/strategy_lab/start/status/result` Standard RU и Extended EN. Подтвердить отдельные Jobs, Stage 90 `restoration.verified=true`, STOPPED→STOPPED, отсутствие обычного PID и owned IPFW 19000–19131, неизменность Config. Stage40 TARGET_ACCESSIBLE допустим и не доказывает DPI bypass.
 
 **GO:** native semantic restoration + truthful Stage 90/99. **NO-GO:** manual Stop→Start считается Lab PASS.
