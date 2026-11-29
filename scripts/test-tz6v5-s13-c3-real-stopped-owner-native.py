@@ -215,6 +215,8 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                     "intent": (slot / "intent.json").is_file(),
                     "checkpoint": (slot / "destination/checkpoint.json").is_file(),
                     "ack": (slot / "ack.json").is_file(),
+                    "progress_present": progress.is_dir() and not progress.is_symlink(),
+                    "rebind_present": any(slot.glob("rebind-*.json")),
                     "progress_count": len(list(progress.glob("*.json")))
                         if progress.is_dir() and not progress.is_symlink() else 0,
                 })
@@ -243,6 +245,11 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
         }
         print("S13_C3_NATIVE_STOP_REFUSAL_DIAGNOSTIC=" +
               json.dumps(diagnostic, sort_keys=True), flush=True)
+        # Read-only original source qualification, under fresh FD9/P2a and
+        # the real Config flock; never repair or replay P1 here.
+        print("S13_C3_NATIVE_CHECKPOINT_SOURCE_PROBE=" +
+              json.dumps(run_original_checkpoint_readonly_probe(generation),
+                         sort_keys=True), flush=True)
     require(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
                 "zapret-api-lifecycle-before-v1:stop:RUNNING",
                 "zapret-api-lifecycle-v1:stop:stopped"] and
@@ -300,7 +307,116 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     print("S13_C3_NATIVE_REAL_STOPPED_SECOND_STOP_NOOP=PASS", flush=True)
 
 
+
+def original_checkpoint_readonly_probe(generation: str) -> int:
+    """Bounded independent check with genuine FD9/P2a/Config/GUI locks.
+
+    This probe is non-authorizing and may never invoke P1 or ACK. It is
+    called only after the unmodified installed service has already failed.
+    """
+    native_root()
+    require(os.environ.get("ZAPRET2_S13_C3_READONLY_PROBE") == "1" and
+            re.fullmatch(r"[0-9a-f]{32}", generation) is not None,
+            "S13_C3_READONLY_PROBE_NOT_QUALIFIED")
+    import fcntl
+    import pwd
+    sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/Zapret/backend")
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from auto_detect_owner import attest_learning_stopped_generation, WORK
+    from auto_detect_queue import DurableInbox
+    from auto_detect_storage import ROOT as QUEUE_ROOT, ENGINE_USER
+    from auto_detect_destination_commit import DestinationCommit
+    from auto_detect_epoch_receipts import EpochReceipts
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST, AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT
+    from auto_detect_original_v2_model import (
+        preview_original_checkpointed_learning_tree_locked,
+    )
+    from auto_detect_fd import probe_stopped_learning_pending_fd
+
+    def safe(exc: BaseException) -> dict:
+        detail = str(exc)
+        if not re.fullmatch(r"[a-z0-9_]{1,100}", detail):
+            detail = "not_source_defined"
+        name = type(exc).__name__
+        if not re.fullmatch(r"[A-Za-z]{1,100}", name):
+            name = "Unexpected"
+        return {"kind": name, "reason": detail}
+
+    try:
+        require_lifecycle_lock()
+        proof = attest_learning_stopped_generation()
+        require(proof.generation == generation,
+                "S13_C3_READONLY_GENERATION_CHANGED")
+        gid = pwd.getpwnam(ENGINE_USER).pw_gid
+        queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
+        receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
+        writer = DestinationCommit(
+            receipts, queue, {
+                "auto": AUTO_HOSTLIST,
+                "youtube": OWNED_ROOT / "youtube.txt",
+                "user": OWNED_ROOT / "user.txt",
+            }, AUTO_LOCK)
+        with queue.exclusive(existing_only=True):
+            fd = os.open(CONFIG, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with writer.exclusive_targets():
+                    view = preview_original_checkpointed_learning_tree_locked(
+                        writer, proof, WORK / proof.operation_id,
+                        config_fd=fd, config_path=CONFIG,
+                        owned_root=OWNED_ROOT,
+                        attest=attest_learning_stopped_generation,
+                        inspect=probe_stopped_learning_pending_fd)
+                    result = {
+                        "outcome": "PASS",
+                        "source_prefix_attested":
+                            view.get("source_prefix_attested") is True,
+                        "checkpointed": view.get("checkpointed") is True,
+                        "commit_authorized":
+                            view.get("commit_authorized") is True,
+                        "ack_authorized": view.get("ack_authorized") is True,
+                    }
+            finally:
+                os.close(fd)
+    except Exception as exc:
+        result = {"outcome": "REFUSED", **safe(exc)}
+    print("S13_C3_CHECKPOINT_READONLY=" +
+          json.dumps(result, sort_keys=True), flush=True)
+    return 0
+
+
+def run_original_checkpoint_readonly_probe(generation: str) -> dict:
+    cmd = [
+        "/bin/sh", "-c",
+        'exec 9</var/run/zapret2-lifecycle.lock; '
+        '/usr/bin/lockf -s -t 8 9 && exec "$@"',
+        "s13-c3-cold-readonly",
+        "/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh",
+        str(Path(__file__).resolve()), "--checkpoint-probe", generation,
+    ]
+    env = os.environ.copy()
+    env["ZAPRET2_S13_C3_READONLY_PROBE"] = "1"
+    result = subprocess.run(cmd, env=env, capture_output=True,
+                            text=True, timeout=45, check=False)
+    markers = [line.removeprefix("S13_C3_CHECKPOINT_READONLY=")
+               for line in result.stdout.splitlines()
+               if line.startswith("S13_C3_CHECKPOINT_READONLY=")]
+    if result.returncode != 0 or len(markers) != 1:
+        return {"outcome": "NOT_AVAILABLE", "probe_rc": result.returncode}
+    try:
+        parsed = json.loads(markers[0])
+        if (type(parsed) is not dict or
+                parsed.get("outcome") not in {"PASS", "REFUSED"}):
+            raise ValueError("unrecognized")
+        return parsed
+    except (ValueError, TypeError):
+        return {"outcome": "INVALID_READBACK"}
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--checkpoint-probe":
+        return original_checkpoint_readonly_probe(sys.argv[2])
     if sys.argv[1:] == ["--self-test"]:
         expected = PRODUCERS / "learning-" / "bad.txt"
         try:
