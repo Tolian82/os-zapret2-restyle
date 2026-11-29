@@ -47,6 +47,7 @@ case "${1:-}" in
             late-running) printf '%s\n' RUNNING > "${MOCK_STATE}"; exit 1 ;;
             stopped-failure) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 1 ;;
             no-transition) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 0 ;;
+            delayed-running) printf '%s\n' RUNNING > "${MOCK_STATE}"; sleep 2; exit 0 ;;
             *) exit 64 ;;
         esac
         ;;
@@ -73,8 +74,8 @@ STRATEGY_LAB_TIMEOUT_BIN="${TIMEOUT}"
 unset STRATEGY_LAB_RESTORE_TIMEOUT 2>/dev/null || true
 . "${LIFECYCLE}"
 
-[ "${STRATEGY_LAB_RESTORE_TIMEOUT}" -ge 30 ] ||
-    fail 'restoration timeout is shorter than the bounded native startup path'
+[ "${STRATEGY_LAB_RESTORE_TIMEOUT}" -eq 120 ] ||
+    fail 'restoration timeout must cover the qualified native saved Start budget'
 
 reset_fixture()
 {
@@ -95,7 +96,7 @@ check_case()
     [ "$(cat "${STATE}")" = "$5" ] ||
         fail "$1/$2/$3: physical state changed unexpectedly"
     expected_starts=$(printf '%s\n' "$4" | cut -d: -f2)
-    [ "$(grep -c '^45 strategy-lab-start$' "${TIMEOUT_LOG}" || true)" -eq "$expected_starts" ] ||
+    [ "$(grep -c '^120 strategy-lab-start$' "${TIMEOUT_LOG}" || true)" -eq "$expected_starts" ] ||
         fail "$1/$2/$3: Start timeout or call count differs"
     if grep -q 'strategy-lab-stop' "${TIMEOUT_LOG}"; then
         fail "$1/$2/$3: unexpected automatic Stop"
@@ -125,6 +126,28 @@ check_case UNKNOWN success strategy_lab_restore_running_state 1:0:0 UNKNOWN
 check_case STOPPED success strategy_lab_restore_stopped_state 0:0:0 STOPPED
 check_case RUNNING success strategy_lab_restore_stopped_state 1:0:0 RUNNING
 check_case INCOMPLETE success strategy_lab_restore_stopped_state 1:0:0 INCOMPLETE
+
+# Real timeout utility: the child publishes RUNNING before its final receipt.
+# Scaled deadlines exercise the exact production wrapper without sleeping 120s.
+STRATEGY_LAB_TIMEOUT_BIN=/usr/bin/timeout
+[ -x "${STRATEGY_LAB_TIMEOUT_BIN}" ] || fail 'real timeout utility unavailable'
+for limit in 1 5; do
+    reset_fixture
+    export MOCK_MODE=delayed-running
+    STRATEGY_LAB_RESTORE_TIMEOUT="$limit"
+    if strategy_lab_restore_running_state 2>"${TEST_ROOT}/restore.stderr"; then rc=0; else rc=$?; fi
+    [ "$(cat "${STARTS}"):$(cat "${STOPS}"):$(cat "${STATE}")" = '1:0:RUNNING' ] ||
+        fail 'delayed Start changed physical action count'
+    if [ "$limit" -eq 1 ]; then
+        [ "$rc" -eq 1 ] || fail 'expired Start was accepted'
+        grep -Fxq 'S13_LAB_RESTORE_START_RC=124' "${TEST_ROOT}/restore.stderr" || fail 'real timeout rc missing'
+        if grep -q '^S13_LAB_RESTORE_AFTER_RC=' "${TEST_ROOT}/restore.stderr"; then fail 'timeout was treated as success'; fi
+    else
+        [ "$rc" -eq 0 ] || fail 'bounded delayed Start was refused'
+        grep -Fxq 'S13_LAB_RESTORE_START_RC=0' "${TEST_ROOT}/restore.stderr" || fail 'completed wrapper rc missing'
+        grep -Fxq 'S13_LAB_RESTORE_AFTER_RC=0' "${TEST_ROOT}/restore.stderr" || fail 'RUNNING not verified'
+    fi
+done
 
 sh -n "${LIFECYCLE}"
 echo 'PASS: Strategy Lab restoration delegates at most one verified STOPPED Start and refuses uncertain transitions without automatic Stop/retry'

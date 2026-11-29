@@ -420,6 +420,8 @@ All operations remain bounded and preserve this containment hierarchy:
 
 `operation/candidate work <= stage parent <= finite job parent`.
 
+The ordinary restoration Start wrapper is a separate bounded operation, not an experimental candidate probe. The default 120-second budget covers the original saved-Start orchestration and terminal readback; it does not authorize retry or acceptance of a nonzero wrapper exit. A timed-out transition retains its unresolved durable intent, and later recovery requires exact proof. The historical 45-second limit proved insufficient for at least one installed bound RUNNING Lab wrapper (rc124 with a subsequently observed committed RUNNING successor); the new budget requires exact native qualification.
+
 Current Stage-60/job parent-budget ownership is the implemented `eligible-families-v2` policy
 documented in `docs/architecture/STRATEGY_LAB_ADAPTIVE_BUDGET.md`. Admission uses remaining
 absolute budget and cleanup/restoration remain bounded/mandatory.
