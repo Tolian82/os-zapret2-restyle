@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 
 CONFIG = Path("/conf/config.xml")
 ACTIVE = Path("/usr/local/etc/zapret2/runtime-v2")
@@ -118,6 +119,92 @@ def snapshot_only_service_environment(canary) -> dict:
     return env
 
 
+def original_ufs_private_ctime_probe() -> dict:
+    """Disposable native-only writer/reader reproduction on PRIVATE files.
+
+    Same UFS volume, outside the verified installed active release. Reuse
+    the existing original DestinationCommit _replace + _target implementation
+    and original FreeBSD global fstat invocation; never touch actual
+    Config, Found, managed, queue, WAL, engine or IPFW. This experiment is
+    diagnostic only and has no authority to authorize Stop/P1/N/ACK.
+    """
+    native_root()
+    from auto_detect_destination_commit import _replace, _target, _file_identity
+
+    outcome = {"status": "unavailable"}
+    # Only the native installed active directory's filesystem is relevant.
+    # Do not create probe objects inside the sealed active release.
+    try:
+        managed_stat = (ACTIVE / "managed").lstat()
+        parent = ACTIVE.parent
+        parent_stat = parent.lstat()
+        fs = subprocess.run(
+            ["/usr/bin/stat", "-f", "%T", str(parent)],
+            capture_output=True, text=True, timeout=10, check=False)
+        if (not stat.S_ISDIR(managed_stat.st_mode) or
+                not stat.S_ISDIR(parent_stat.st_mode) or
+                managed_stat.st_dev != parent_stat.st_dev or
+                fs.returncode != 0 or fs.stdout.strip() != "ufs"):
+            return outcome
+        examined, changed_ctime, changed_other = 0, 0, 0
+        # Six fresh private inodes; no retries of the original Stop.
+        with tempfile.TemporaryDirectory(
+                prefix=".s13-c3-private-ufs-", dir=str(parent)) as name:
+            folder = Path(name)
+            for index in range(6):
+                target = folder / f"private-managed-{index}.txt"
+                pending = folder / f"private-native-{index}.txt"
+                original = b"example.org\n"
+                replacement = original + (
+                    f"cdn{index}.example.org\n".encode("ascii"))
+                for file, data in ((target, original),
+                                   (pending, b"fixed-native\n")):
+                    fd = os.open(file, os.O_WRONLY | os.O_CREAT |
+                                 os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    try:
+                        require(os.write(fd, data) == len(data),
+                                "S13_C3_PRIVATE_UFS_SHORT_WRITE")
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                # Production stage uses the SAME code path, but the callback
+                # only records private test state; it never writes a WAL.
+                _replace(target, original, replacement, 0,
+                         stage_fn=lambda *_: None)
+                def snapshot():
+                    # Match the original stopped P2b global FD census before
+                    # reading the already-installed managed postimage.
+                    for _ in range(2):
+                        result = subprocess.run(
+                            ["/usr/bin/fstat", "-n", "-v", "-m",
+                             str(pending)], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=10,
+                            check=False)
+                        if result.returncode != 0:
+                            raise RuntimeError("private_native_fstat_refused")
+                    data, info = _target(target, 0)
+                    if data != replacement:
+                        raise RuntimeError("private_target_postimage_changed")
+                    return _file_identity(info)
+                before, after = snapshot(), snapshot()
+                examined += 1
+                if before != after:
+                    if (before[:2] == after[:2] and
+                            before[3:] == after[3:]):
+                        changed_ctime += 1
+                    else:
+                        changed_other += 1
+        outcome = {"status": "sampled", "samples": examined,
+                   "ctime_only": changed_ctime,
+                   "other_identity": changed_other}
+    except (OSError, ValueError, RuntimeError, TypeError,
+            subprocess.SubprocessError):
+        # Probe must never obscure the real original public Stop result.
+        outcome = {"status": "unavailable"}
+    return outcome
+
+
 def native_root() -> None:
     require(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
             os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -192,6 +279,12 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             foreign_rules() == rules_before,
             "S13_C3_DISPOSABLE_EVENT_CHANGED_OWNER")
     print("S13_C3_NATIVE_TEST_EVENT_IN_ORIGINAL_INODES=PASS", flush=True)
+
+    # One-use, fail-inert, separate private UFS micro-reproduction. It
+    # cannot authorize or alter the original FD9/P1/ACK/Stop.
+    print("S13_C3_NATIVE_ISOLATED_UFS_CTIME=" +
+          json.dumps(original_ufs_private_ctime_probe(), sort_keys=True),
+          flush=True)
 
     # The installed service owns physical Stop, genuine stopped P2c proof,
     # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
@@ -874,6 +967,12 @@ def main() -> int:
         assert snapshot_only_service_environment(Dummy()) == {
             "TEST_TOKEN": "unchanged",
             "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "2"}
+        try:
+            original_ufs_private_ctime_probe()
+        except RuntimeError as exc:
+            assert str(exc) == "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE"
+        else:
+            return 1
         expected = PRODUCERS / "learning-" / "bad.txt"
         try:
             event(0, HOST, expected)

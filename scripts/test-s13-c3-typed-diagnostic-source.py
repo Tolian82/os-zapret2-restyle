@@ -228,6 +228,18 @@ def main() -> None:
             "'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC')") in php_bridge
     assert "'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' => '1'" not in php_bridge
     assert "getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC') === '1'" not in php_bridge
+    private_test = (ROOT /
+        "scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py"
+    ).read_text()
+    assert "def original_ufs_private_ctime_probe() -> dict:" in private_test
+    assert "native_root()" in private_test
+    assert 'prefix=".s13-c3-private-ufs-", dir=str(parent)' in private_test
+    assert "managed_stat.st_dev != parent_stat.st_dev" in private_test
+    assert "fs.stdout.strip() != \"ufs\"" in private_test
+    assert "_replace(target, original, replacement, 0," in private_test
+    assert "[\"/usr/bin/fstat\", \"-n\", \"-v\", \"-m\"," in private_test
+    assert "S13_C3_NATIVE_ISOLATED_UFS_CTIME=" in private_test
+    assert "S13_C3_NATIVE_TEST_EVENT_IN_ORIGINAL_INODES=PASS" in private_test
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()
