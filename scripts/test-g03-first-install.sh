@@ -16,7 +16,7 @@ fail() { echo "FAIL G03: $*" >&2; exit 1; }
 cat > "$ROOT/service" <<'EOF'
 #!/bin/sh
 case "$1" in
-  strategy-lab-status|status) exit 1 ;;
+  upstream-service-status|status) exit 1 ;;
   *) echo "unexpected service mutation" >&2; exit 70 ;;
 esac
 EOF

@@ -77,7 +77,7 @@ class C4IntentAdmission(unittest.TestCase):
         self.writer.chmod(0o700)
         self.marker = self.base / 'pkg-update-operation.json'
 
-    def dispatch(self, action, **fields):
+    def dispatch(self, action, *args, **fields):
         env = {**os.environ, 'LAB_TEST_LOG': str(self.log),
                'LAB_TEST_WRITER': str(self.writer),
                'LAB_TEST_PACKAGE_MARKER': str(self.marker)}
@@ -92,7 +92,7 @@ class C4IntentAdmission(unittest.TestCase):
             + 'JOB_ID=job.ABCD\n'
             + self.extracted + '\nstrategy_lab_internal_dispatch "$@"\n'
         )
-        ran = subprocess.run(['/bin/sh', '-c', functions, 'c4', action],
+        ran = subprocess.run(['/bin/sh', '-c', functions, 'c4', action, *args],
                              env=env, capture_output=True, text=True,
                              timeout=5, check=False)
         lines = self.log.read_text().splitlines()
@@ -170,6 +170,49 @@ class C4IntentAdmission(unittest.TestCase):
     def test_nonmutating_status_never_records_intent(self):
         rc, operations = self.dispatch('strategy-lab-status')
         self.assertEqual((rc, operations), (0, ['status']))
+
+    def test_upstream_install_and_recovery_use_same_actuators_without_lab_intent(self):
+        for owner in ('UPSTREAM_RUNTIME_LIFECYCLE_OWNER',
+                      'UPSTREAM_RECOVERY_LIFECYCLE_OWNER'):
+            fields = {'SETUP_TRANSACTION_LOCK_OWNER': '1',
+                      'LAB_TEST_DURABLE_OWNER': '0', owner: '1'}
+            for action, expected in (
+                ('upstream-service-stop', ['preflight', 'physical-stop']),
+                ('upstream-service-start', ['wan', 'preflight', 'physical-start']),
+                ('upstream-service-status', ['status']),
+            ):
+                with self.subTest(owner=owner, action=action):
+                    self.log.write_text('')
+                    self.assertEqual(self.dispatch(action, **fields), (0, expected))
+
+    def test_upstream_mixed_or_missing_context_refuses_before_action(self):
+        valid = dict(SETUP_TRANSACTION_LOCK_OWNER='1',
+                     UPSTREAM_RUNTIME_LIFECYCLE_OWNER='1',
+                     LAB_TEST_DURABLE_OWNER='0')
+        for action in ('upstream-service-start', 'upstream-service-stop',
+                       'upstream-service-status'):
+            for bad in (dict(SETUP_TRANSACTION_LOCK_OWNER='0'),
+                        dict(UPSTREAM_RUNTIME_LIFECYCLE_OWNER='0'),
+                        dict(UPSTREAM_RECOVERY_LIFECYCLE_OWNER='1'),
+                        dict(LAB_TEST_DURABLE_OWNER='1')):
+                with self.subTest(action=action, bad=bad):
+                    self.log.write_text('')
+                    self.assertEqual(self.dispatch(action, **{**valid, **bad}), (75, []))
+            self.log.write_text('')
+            self.assertEqual(self.dispatch(action, 'extra', **valid), (64, []))
+            self.assertEqual(self.dispatch(action, **valid, LAB_TEST_LOCK_FAIL='1'), (77, []))
+
+    def test_upstream_cannot_use_lab_transport_or_bypass_package_fence(self):
+        fields = dict(SETUP_TRANSACTION_LOCK_OWNER='1',
+                      UPSTREAM_RUNTIME_LIFECYCLE_OWNER='1',
+                      LAB_TEST_DURABLE_OWNER='0')
+        self.marker.touch()
+        for verb in ('start', 'stop', 'status'):
+            with self.subTest(verb=verb):
+                self.log.write_text('')
+                self.assertEqual(self.dispatch('strategy-lab-' + verb, **fields), (75, []))
+                self.assertEqual(self.dispatch('upstream-service-' + verb, **fields),
+                                 (0, ['status']) if verb == 'status' else (69, []))
 
 
 if __name__ == '__main__':

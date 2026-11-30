@@ -344,7 +344,7 @@ install_runtime()
     # that same lock recursively. Inspect through the inherited-FD9 path.
     _setup_status_mode=status
     if [ "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}" = 1 ]; then
-        _setup_status_mode=strategy-lab-status
+        _setup_status_mode=upstream-service-status
     fi
     if "${SERVICE_SCRIPT}" "${_setup_status_mode}" >/dev/null 2>&1; then
         _initial_service_status=0

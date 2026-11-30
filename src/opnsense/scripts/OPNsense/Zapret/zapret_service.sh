@@ -505,34 +505,54 @@ ordinary_service_owner_service()
     esac
 }
 
-strategy_lab_internal_dispatch()
+ordinary_inherited_lifecycle_dispatch()
 {
     : "${PKG_UPDATE_RECORD:=/var/db/zapret2/pkg-update/operation.json}"
     strategy_lab_lock_owner_valid || {
         echo "ERROR: Strategy Lab internal lifecycle action has no lock owner" >&2
         return 77
     }
-    # The Lab's inherited-FD9 internal actions bypass the ordinary service
-    # wrapper. They must honor the SAME native package-update transaction.
+    # Setup already owns setup.lock -> original FD9. Distinguish that
+    # context from a durable Lab job before any observation or actuator.
+    # The historical STRATEGY_LAB_LIFECYCLE_OWNER flag is still the shared
+    # inherited-FD9 transport marker for installed setup/extra resources.
+    case "${1:-}" in
+        upstream-service-status|upstream-service-stop|upstream-service-start)
+            [ "$#" -eq 1 ] || return 64
+            [ "${SETUP_TRANSACTION_LOCK_OWNER:-0}" = 1 ] &&
+            [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 0 ] || return 75
+            case "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}:${UPSTREAM_RECOVERY_LIFECYCLE_OWNER:-0}" in
+                1:0|0:1) ;;
+                *) return 75 ;;
+            esac
+            ;;
+        *)
+            # Never use the Lab/extra-resource context as an alternate
+            # setup transport or consume Lab intent from an installer.
+            [ "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}:${UPSTREAM_RECOVERY_LIFECYCLE_OWNER:-0}" = 0:0 ] || return 75
+            ;;
+    esac
+    # Inherited-FD9 actions bypass the ordinary service wrapper, but honor
+    # the SAME native package-update transaction.
     if [ -e "${PKG_UPDATE_RECORD}" ] || [ -L "${PKG_UPDATE_RECORD}" ]; then
-        case "${1:-}" in strategy-lab-status|strategy-lab-evidence) ;;
+        case "${1:-}" in strategy-lab-status|upstream-service-status|strategy-lab-evidence) ;;
             *) echo "ERROR: protected package update requires review" >&2
                return 69 ;;
         esac
     fi
 
-    # Strategy Lab already owns inherited lockf fd 9 and calls these
-    # privileged internal actions directly. Do not let its stop/start
-    # bypass the pending whole-runtime/IPFW journal guard simply because
-    # no new service_with_lifecycle_lock invocation occurs.
+    # Both admitted contexts borrow original FD9. Share the same guarded
+    # physical owner selection and actuators; never re-enter the public CLI.
+    # The legacy-named native journal gate remains the original policy;
+    # only a durable Lab job may record a Lab transition intent.
     case "${1:-}" in
-        strategy-lab-status)
+        strategy-lab-status|upstream-service-status)
             service_dispatch status
             ;;
         strategy-lab-evidence)
             strategy_lab_semantic_evidence
             ;;
-        strategy-lab-stop)
+        strategy-lab-stop|upstream-service-stop)
             _lab_owner=$(ordinary_service_owner_service terminal) || return 69
             if [ "$_lab_owner" != legacy ]; then
                 case "$_lab_owner" in
@@ -580,9 +600,9 @@ strategy_lab_internal_dispatch()
             shift
             strategy_lab_cold_running_service "$@"
             ;;
-        strategy-lab-start)
-            # Internal Strategy Lab start inherits FD9. A direct caller must
-            # not bypass the external launcher WAN-first gate before ANY
+        strategy-lab-start|upstream-service-start)
+            # Internal Start inherits FD9. A direct caller must not bypass
+            # the external launcher WAN-first gate before ANY
             # common/legacy engine or IPFW owner restoration.
             wan_first_service require || return $?
             _lab_owner=$(ordinary_service_owner_service terminal) || return 69
@@ -611,6 +631,12 @@ strategy_lab_internal_dispatch()
             return 64
             ;;
     esac
+}
+
+strategy_lab_internal_dispatch()
+{
+    # Compatibility entry for existing Lab and extra-resource callers.
+    ordinary_inherited_lifecycle_dispatch "$@"
 }
 
 run_strategy_lab_worker()
@@ -5503,6 +5529,9 @@ case "${1:-}" in
                 exit $?
                 ;;
         esac
+        ;;
+    upstream-service-status|upstream-service-stop|upstream-service-start)
+        ordinary_inherited_lifecycle_dispatch "$@"
         ;;
     strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
