@@ -106,6 +106,88 @@ def foreign_rules() -> tuple[str, ...]:
     return tuple(rows)
 
 
+def classify_native_metadata_syscalls(log: str, target: str) -> dict:
+    """Bounded native kdump classification: emit no paths, args or bytes."""
+    if type(log) is not str or len(log) > 12_000_000 or type(target) is not str:
+        return {"status": "unavailable"}
+    calls = re.compile(r"^\s*(\d+)\s+\S+\s+CALL\s+([a-z][a-z0-9_]*)\(")
+    names = re.compile(r'^\s*(\d+)\s+\S+\s+NAMI\s+"([^"]+)"')
+    ret = re.compile(r"^\s*(\d+)\s+\S+\s+RET\s+([a-z][a-z0-9_]*)\s+")
+    attr = frozenset((
+        "chmod", "fchmod", "fchmodat", "chown", "fchown", "lchown",
+        "chflags", "fchflags", "utimes", "futimes", "lutimes",
+        "utimensat", "futimens", "truncate", "ftruncate",
+        "link", "linkat", "unlink", "unlinkat", "rename", "renameat"))
+    current = {}
+    all_calls = touched = name_lookups = fd_only = 0
+    for line in log.splitlines():
+        match = calls.match(line)
+        if match:
+            pid, method = match.groups()
+            current[pid] = (method, False)
+            if method in attr:
+                all_calls += 1
+                if method in {"fchmod", "fchown", "fchflags", "futimes",
+                              "futimens", "ftruncate"}:
+                    fd_only += 1
+            continue
+        match = names.match(line)
+        if match:
+            pid, path = match.groups()
+            if path == target:
+                name_lookups += 1
+                if pid in current and current[pid][0] in attr:
+                    current[pid] = (current[pid][0], True)
+            continue
+        match = ret.match(line)
+        if match:
+            pid, method = match.groups()
+            if pid in current:
+                before, on_target = current.pop(pid)
+                if before == method and on_target and method in attr:
+                    touched += 1
+    return {
+        "status": "parsed",
+        "metadata_syscalls": all_calls,
+        "target_path_metadata_syscalls": touched,
+        "target_namei": name_lookups,
+        "fd_only_syscalls": fd_only,
+    }
+
+
+def run_original_stop_with_disposable_trace(canary):
+    command = [str(canary.SERVICE), "stop", "--configd-receipt"]
+    options = dict(env=canary.owner_service_environment(),
+                   capture_output=True, text=True, timeout=180, check=False)
+    if os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") != "1":
+        return subprocess.run(command, **options), None
+    tracer = Path("/usr/bin/ktrace")
+    dumper = Path("/usr/bin/kdump")
+    if not tracer.is_file() or not dumper.is_file():
+        return subprocess.run(command, **options), {"status": "unavailable"}
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="s13-c3-ctime-", dir="/var/tmp") as dirname:
+        destination = Path(dirname) / "trace"
+        # Only syscall names and path lookups: never data, argv or environment.
+        # One-use test instrument, NOT an alternate service/FD9 executor.
+        stop = subprocess.run([str(tracer), "-i", "-t", "cn", "-f",
+                               str(destination), *command], **options)
+        result = {"status": "unavailable"}
+        if destination.is_file() and 0 < destination.stat().st_size <= 12_000_000:
+            try:
+                dumped = subprocess.run([str(dumper), "-s", "-t", "cn", "-f",
+                                         str(destination)],
+                                        capture_output=True, text=True,
+                                        timeout=30, check=False)
+                if dumped.returncode == 0:
+                    result = classify_native_metadata_syscalls(
+                        dumped.stdout, str(ACTIVE / "managed" /
+                                           "hostlist-youtube.txt"))
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                pass
+        return stop, result
+
+
 def native_root() -> None:
     require(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
             os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -184,10 +266,10 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     # The installed service owns physical Stop, genuine stopped P2c proof,
     # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
     # Do NOT import/call P1 or pass a synthetic owner to this test.
-    stop = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
-                          env=canary.owner_service_environment(),
-                          capture_output=True, text=True, timeout=180,
-                          check=False)
+    stop, trace = run_original_stop_with_disposable_trace(canary)
+    if trace is not None:
+        print("S13_C3_NATIVE_ORIGINAL_KTRACE=" +
+              json.dumps(trace, sort_keys=True), flush=True)
     if stop.returncode != 0:
         # On failure, disclose only fixed typed guard values and bounded
         # structural booleans/counts. Never disclose user domains, Config
@@ -863,6 +945,22 @@ def main() -> int:
             "role": "learning", "hostlist": "user", "native_number": 5,
             "auto_inbox": str(PRODUCERS / "learning-abc-5.txt")})
         if selected_learning_profile(sample)["hostlist"] != "user":
+            return 1
+        trace_sample = (
+            '  123 python CALL chmod(0x7fff,0x1a4)\n'
+            '  123 python NAMI "' + str(ACTIVE / "managed" /
+                                         "hostlist-youtube.txt") + '"\n'
+            '  123 python RET chmod 0\n'
+            '  123 python CALL fchmod(0x3,0x1a4)\n'
+            '  123 python RET fchmod 0\n')
+        parsed = classify_native_metadata_syscalls(
+            trace_sample, str(ACTIVE / "managed" / "hostlist-youtube.txt"))
+        if parsed != {"status": "parsed", "metadata_syscalls": 2,
+                      "target_path_metadata_syscalls": 1,
+                      "target_namei": 1, "fd_only_syscalls": 1}:
+            return 1
+        if classify_native_metadata_syscalls("x" * 12_000_001, "bad") != {
+                "status": "unavailable"}:
             return 1
         print("S13_C3_SOURCE_REAL_LEARNING_SELECTION=PASS")
         return 0
