@@ -426,11 +426,107 @@ def canonicalize_clean_stopped_fixture(initial: dict) -> dict:
     return observed
 
 
+def capture_product_stage10(job: str, store, initial: dict) -> dict:
+    """Real installed Stage10 function, controlled GUI projection only.
+
+    No test-only template reload, pre-repair or direct DurableStore.capture.
+    The genuine PHP/FD3/FD4 path must publish the snapshot itself.
+    """
+    from auto_detect_destination_commit import _target, _target_identity
+    source = HERE.parent / 'src/opnsense/scripts/OPNsense/Zapret'
+    for relative in ('strategy_lab/lifecycle.sh', 'backend/strategy_lab_durable.py',
+                     'backend/shared_apply_render.py', 'shared_apply_config.php'):
+        need(sha(SERVICE.parent / relative) == sha(source / relative),
+             'STAGE10_INSTALLED_SOURCE_DRIFT')
+    require_lifecycle_lock()
+    durable._valid_snapshot(initial)
+    need(initial['state'] == 'STOPPED' and not store.pending(), 'STAGE10_ORIGINAL_STOPPED_REQUIRED')
+    template = sealed_common_template_probe()
+    need(template['digest'] is not None and sha(RENDERED) != template['digest'],
+         'STAGE10_FIXTURE_MUST_BE_GENUINELY_STALE')
+    config = Path('/conf/config.xml')
+    saved, wal = sha(config), sha(JOURNAL)
+
+    def list_images():
+        images = []
+        for name in ('hostlist.txt', 'hostlist-exclude.txt'):
+            path = RENDERED.parent / name
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                images.append(None)
+                continue
+            data, info = _target(path, 0)
+            images.append((data, _target_identity(info)))
+        return tuple(images)
+
+    lists = list_images()
+    before_inode = RENDERED.lstat().st_ino
+    foreign = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
+    need(foreign.returncode == 0 and not foreign.stderr, 'STAGE10_IPFW_PREIMAGE_REQUIRED')
+    # The locked child is not a public alternate route. No actual FD4 => no
+    # publication, no durable obligation and no change to the original files.
+    refused = subprocess.run(['/usr/local/bin/python3', str(BACKEND / 'strategy_lab_durable.py'),
+        'capture-bound-stopped-locked', 'automated', job, 'a' * 32, saved, wal],
+        pass_fds=(9,), capture_output=True, timeout=30, check=False)
+    need(refused.returncode != 0 and not refused.stdout and not store.pending() and
+         sha(RENDERED) == initial['effective_config_hash'] and list_images() == lists and
+         sha(config) == saved and sha(JOURNAL) == wal, 'STAGE10_UNHELD_FD4_MUTATED')
+    script = r'''
+set -eu
+SCRIPT_DIR=/usr/local/opnsense/scripts/OPNsense/Zapret
+STRATEGY_LAB_JQ=/usr/local/bin/jq
+STRATEGY_LAB_DURABLE_OWNER=1
+STRATEGY_LAB_LIFECYCLE_OWNER=1
+JOB_ID="$1"
+JOB_DIR="$2"
+export STRATEGY_LAB_DURABLE_OWNER STRATEGY_LAB_LIFECYCLE_OWNER JOB_ID JOB_DIR
+strategy_lab_status_file(){ printf '%s/status.json\n' "$JOB_DIR"; }
+# Only the disposable GUI projection is substituted. All capture, native
+# evidence, Config/P2a lock, and persistent store code is the installed code.
+strategy_lab_set_json_field(){
+    [ "$1" = "$JOB_ID" ] && [ "$2" = lifecycle_snapshot ] || return 1
+    cp "$3" "$JOB_DIR/status-projection.json"
+}
+. "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
+strategy_lab_capture_initial_service_state
+[ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = STOPPED ]
+[ "$STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE" = zapret_service ]
+'''
+    with tempfile.TemporaryDirectory(prefix='s13-c4-stage10-', dir='/var/tmp') as directory:
+        # The real capture may have a durable obligation if a receipt is lost.
+        # Do not impose a kill timeout on the joined native mutation chain.
+        result = subprocess.run(['/bin/sh', '-c', script, 'stage10', job, directory],
+                                pass_fds=(9,), capture_output=True, check=False)
+        if result.returncode != 0:
+            print('S13_C4_STAGE10_CHILD_RC=' + str(result.returncode), flush=True)
+        need(result.returncode == 0, 'STAGE10_PRODUCT_CAPTURE_REFUSED')
+        projection = Path(directory) / 'lifecycle-snapshot.json'
+        raw = projection.read_bytes()
+        need(raw == (Path(directory) / 'status-projection.json').read_bytes() ==
+             store.read_pending('automated', job), 'STAGE10_DURABLE_PROJECTION_DRIFT')
+    observed = evidence()
+    after_foreign = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
+    need({k: v for k, v in observed.items() if k != 'effective_config_hash'} ==
+         {k: v for k, v in initial.items() if k != 'effective_config_hash'} and
+         observed['effective_config_hash'] == template['digest'] == sha(RENDERED) and
+         RENDERED.lstat().st_ino != before_inode and list_images() == lists and
+         sha(config) == saved and sha(JOURNAL) == wal and
+         (after_foreign.returncode, after_foreign.stdout, after_foreign.stderr) ==
+         (foreign.returncode, foreign.stdout, foreign.stderr) and
+         raw == durable._bytes({**observed, **durable.native_capture_context()}),
+         'STAGE10_PRODUCT_CAPTURE_POSTIMAGE_DRIFT')
+    print('S13_C4_STAGE10_NATIVE=PASS_STALE_CONFIG_SELECTIVE_CAPTURE_ORIGINAL_FD9_FD3_FD4', flush=True)
+    print('S13_C4_STAGE10_NATIVE_NO_FD4=PASS_NO_PUBLICATION', flush=True)
+    return observed
+
+
 def before_reboot():
     preflight()
     store = durable.DurableStore()
     need(not store.pending(), "PREEXISTING_DURABLE_LAB_OBLIGATION")
-    initial = canonicalize_clean_stopped_fixture(evidence())
+    job = "job.C4STOP" + SHA[:12]
+    initial = capture_product_stage10(job, store, evidence())
     need(initial["state"] == "STOPPED" and
          initial["child_running"] is False and
          initial["supervisor_running"] is False and
@@ -444,18 +540,6 @@ def before_reboot():
          "NOT_ORIGINAL_STOPPED_COMMON_JOURNAL")
     snapshot = {**initial, **context}
     durable._valid_snapshot(snapshot)
-    job = "job.C4STOP" + SHA[:12]
-    with tempfile.NamedTemporaryFile(prefix="s13-c4-cold-input-",
-                                     dir="/var/tmp", delete=False) as f:
-        source = Path(f.name)
-        os.fchmod(f.fileno(), 0o600)
-        f.write(durable._bytes(snapshot))
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        store.capture("automated", job, source)
-    finally:
-        source.unlink()
     pending = store.pending_context()
     need(pending.get("pending") == {
          "kind": "automated", "job": job, "initial_state": "STOPPED",

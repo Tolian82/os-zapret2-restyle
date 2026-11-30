@@ -159,6 +159,30 @@ strategy_lab_capture_initial_service_state()
         case "${_strategy_lab_state_status}" in 1) STRATEGY_LAB_INITIAL_SERVICE_STATE="STOPPED" ;; *) STRATEGY_LAB_INITIAL_SERVICE_STATE="INCOMPLETE"; return 1 ;; esac
     fi
     _strategy_lab_snapshot=$(strategy_lab_lifecycle_snapshot_file)
+    # Only the selected committed bound Strategies Auto owner uses the new
+    # joined FD9/P2a/Config capture. rc=3 explicitly means a different scope;
+    # all selected-owner refusals are fatal, never a legacy snapshot fallback.
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ] &&
+       [ "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" = STOPPED ]; then
+        _sl_bound_tmp=$(mktemp "${JOB_DIR}/.bound-capture.XXXXXX") || return 1
+        if strategy_lab_durable_command capture-bound-stopped > "${_sl_bound_tmp}"; then
+            STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=zapret_service
+            if ! strategy_lab_semantic_snapshot_valid "${_sl_bound_tmp}" STOPPED ||
+               ! chmod 0644 "${_sl_bound_tmp}" ||
+               ! mv -f "${_sl_bound_tmp}" "${_strategy_lab_snapshot}"; then
+                rm -f "${_sl_bound_tmp}"
+                STRATEGY_LAB_INITIAL_SERVICE_STATE=INCOMPLETE
+                return 1
+            fi
+            export STRATEGY_LAB_INITIAL_SERVICE_STATE STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE
+            strategy_lab_record_json_field lifecycle_snapshot "${_strategy_lab_snapshot}"
+            return $?
+        else
+            _sl_bound_rc=$?
+        fi
+        rm -f "${_sl_bound_tmp}"
+        [ "${_sl_bound_rc}" -eq 3 ] || { STRATEGY_LAB_INITIAL_SERVICE_STATE=INCOMPLETE; return 1; }
+    fi
     if strategy_lab_fetch_semantic_evidence "${_strategy_lab_snapshot}"; then
         STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=zapret_service
         strategy_lab_semantic_snapshot_valid "${_strategy_lab_snapshot}" "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" || { STRATEGY_LAB_INITIAL_SERVICE_STATE="INCOMPLETE"; return 1; }

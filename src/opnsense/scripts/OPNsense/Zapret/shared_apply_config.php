@@ -1010,8 +1010,71 @@ final class SharedApplyConfigWorker
         }
     }
 
+    /** Stage10 bound STOPPED capture: original FD9 -> borrowed P2a -> native Config. */
+    private static function labBoundStoppedCapture(array $argv): int
+    {
+        if (count($argv) !== 8 || !in_array($argv[2], ['automated', 'circular'], true) ||
+            !preg_match('/^job\.[A-Za-z0-9]{4,40}$/D', $argv[3]) ||
+            !preg_match('/^[a-f0-9]{32}$/D', $argv[4]) ||
+            !preg_match('/^[a-f0-9]{64}$/D', $argv[5]) ||
+            !preg_match('/^[a-f0-9]{64}$/D', $argv[6]) ||
+            !preg_match('/^[1-9][0-9]{0,3}$/D', $argv[7])) {
+            return 64;
+        }
+        $queue = null;
+        try {
+            SharedApplyLifecycleLock::assertHeld();
+            $queue = self::openOriginalFoundQueue((int)$argv[7]);
+            self::requireReadableConfig();
+            require_once('script/load_phalcon.php');
+            $config = \OPNsense\Core\Config::getInstance();
+            $config->lock();
+            try {
+                self::requireReadableConfig();
+                $reflection = new \ReflectionObject($config);
+                $handle = $reflection->getProperty('config_file_handle')->getValue($config);
+                $fd9 = @fopen('php://fd/9', 'rb');
+                if (!is_resource($handle) || !is_resource($fd9) ||
+                    $reflection->getProperty('config_file')->getValue($config) !== '/conf/config.xml') {
+                    throw new \RuntimeException('Original Lab Config descriptors missing');
+                }
+                $pipes = [];
+                $proc = @proc_open([
+                    '/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh',
+                    '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py',
+                    'capture-bound-stopped-locked', $argv[2], $argv[3], $argv[4], $argv[5], $argv[6]
+                ], [0=>['file','/dev/null','r'], 1=>['pipe','w'], 2=>['file','/dev/null','a'],
+                    3=>$queue, 4=>$handle, 9=>$fd9], $pipes, null,
+                    ['LC_ALL'=>'C', 'PATH'=>'/usr/bin:/bin:/usr/local/bin']);
+                if (!is_resource($proc)) {
+                    throw new \RuntimeException('Original Lab capture child unavailable');
+                }
+                [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes, 120.0);
+                if ($failed || $code !== 0 || $output === '') {
+                    throw new \RuntimeException('Original Lab capture outcome refused');
+                }
+                self::requireReadableConfig();
+                SharedApplyLifecycleLock::assertHeld();
+            } finally {
+                $config->unlock();
+            }
+            echo $output;
+            return 0;
+        } catch (\Throwable $error) {
+            fwrite(STDERR, "ERROR: original bound Lab capture unverified\n");
+            return 69;
+        } finally {
+            if (is_resource($queue)) {
+                fclose($queue);
+            }
+        }
+    }
+
     public static function main(array $argv): int
     {
+        if (($argv[1] ?? '') === 'lab-bound-stopped-capture') {
+            return self::labBoundStoppedCapture($argv);
+        }
         if (count($argv) === 2 && $argv[1] === 'auto-restart') {
             try {
                 echo self::autoRestartPreference(), "\n";

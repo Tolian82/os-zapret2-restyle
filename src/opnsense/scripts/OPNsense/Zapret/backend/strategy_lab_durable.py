@@ -200,6 +200,209 @@ def native_cold_terminal_repair(*, acked_terminal: bool = False) -> None:
     _native_cold_scope()
 
 
+def _bound_stopped_capture_owner(record):
+    """Select only the qualified committed Strategies Auto scope.
+
+    Other existing Lab admission routes are unchanged. A selected bound
+    owner can never fall back to the old capture after a failed attestation.
+    """
+    from shared_apply_operation import committed_owner, committed_manifest
+    if record is None:
+        return None
+    pin = committed_manifest(record)
+    if pin is None or pin.get('schema') != 2:
+        return None
+    owner = committed_owner(record)
+    require(record.get('phase') == 'committed' and type(owner) is dict and
+            owner.get('page') == 'strategies' and
+            not {'stop_force', 'stop_cleanup', 'found', 'failure'} & record.keys(),
+            'bound-stopped-capture-owner')
+    return owner
+
+
+def _bound_capture_input_images() -> tuple[bytes, bytes]:
+    """Fixed saved XML/WAL images; native Config account is not always root."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from neutral_shared_apply_source_gate import _read
+    from shared_apply_render import MAX_XML
+    from shared_apply_operation import DEFAULT_ROOT, RECORD
+    parent = CONFIG_PATH.parent.lstat()
+    named = CONFIG_PATH.lstat()
+    require(stat.S_ISDIR(parent.st_mode) and not parent.st_mode & 0o022 and
+            named.st_uid == parent.st_uid and named.st_gid == parent.st_gid == 0,
+            'bound-capture-config-owner')
+    raw = _read(CONFIG_PATH, parent.st_uid, MAX_XML)
+    after = CONFIG_PATH.lstat()
+    pafter = CONFIG_PATH.parent.lstat()
+    identity = lambda st: (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode,
+                           st.st_nlink, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
+    require(identity(named) == identity(after) and identity(parent) == identity(pafter),
+            'bound-capture-config-raced')
+    return raw, _read(DEFAULT_ROOT / RECORD, 0, MAX_XML)
+
+
+def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
+                               semantics, context, render, publish) -> bytes:
+    """One existing durable capture, after selective derived Config CAS.
+
+    All injected functions belong to the same locked native invocation.
+    No durable snapshot is published before canonical readback. Once one
+    exists, a failed receipt is uncertain and must not be retried blindly.
+    """
+    _allowed_job(kind, job)
+    require(not store.pending(), 'pending-restoration')
+    before = observe()
+    initial = semantics()
+    _valid_snapshot(initial)
+    require(initial['state'] == 'STOPPED' and initial['source'] == 'zapret_service',
+            'bound-capture-not-stopped')
+    original_context = context()
+    _valid_capture_context(original_context)
+    require(original_context['common_journal_sha256'] is not None, 'bound-capture-wal-required')
+    images = render(before[0], owner_xml=before[1])
+
+    def attest():
+        return (not store.pending() and observe() == before and
+                context() == original_context)
+
+    require(attest(), 'bound-capture-preimage-drift')
+    require(publish(images, attest=attest) in ('canonicalized', 'already-canonical'),
+            'bound-capture-canonical-publication')
+    final = semantics()
+    _valid_snapshot(final)
+    require({k: v for k, v in initial.items() if k != 'effective_config_hash'} ==
+            {k: v for k, v in final.items() if k != 'effective_config_hash'} and
+            final['effective_config_hash'] == _hash(images['zapret.conf']) and attest(),
+            'bound-capture-semantic-drift')
+    snapshot = {**final, **original_context}
+    _valid_snapshot(snapshot)
+    raw = _bytes(snapshot)
+    with tempfile.TemporaryDirectory(prefix='zapret-lab-capture-') as tmp:
+        source = Path(tmp) / 'snapshot.json'
+        fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        require(attest(), 'bound-capture-before-durable-drift')
+        store.capture(kind, job, source)
+    require(store.read_pending(kind, job) == raw and observe() == before and
+            context() == original_context and semantics() == final,
+            'bound-capture-durable-readback')
+    return raw
+
+
+def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
+    """Outer original FD9 -> P2a -> existing PHP Config worker, joined."""
+    from shared_apply_operation import SharedApplyOperation, native_bound_start_preflight
+    from auto_detect_post_drop import _original_epoch_queue
+    _allowed_job(kind, job)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    owner = _bound_stopped_capture_owner(record)
+    if owner is None:
+        return None
+    _native_cold_scope()
+    durable = DurableStore()
+    require(not durable.pending(), 'pending-restoration')
+    before = _bound_capture_input_images()
+    require(native_bound_start_preflight(owner['id'], owner['page']) == 'stopped' and
+            store.read() == record and _bound_capture_input_images() == before,
+            'bound-capture-original-preflight')
+    queue, _ = _original_epoch_queue()
+    with queue.exclusive(existing_only=True):
+        require(store.read() == record and _bound_capture_input_images() == before,
+                'bound-capture-before-config-lock')
+        # Never kill a joined native mutation child or drop FD3 while it
+        # might still publish. Existing PHP join bounds receipt acceptance.
+        result = subprocess.run(['/usr/local/bin/php',
+            '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+            'lab-bound-stopped-capture', kind, job, owner['id'],
+            _hash(before[0]), _hash(before[1]), str(queue.locked_fd)],
+            capture_output=True, check=False, pass_fds=(9, queue.locked_fd))
+        require(result.returncode == 0 and not result.stderr and
+                durable.read_pending(kind, job) == result.stdout and
+                store.read() == record and _bound_capture_input_images() == before,
+                'bound-capture-joined-receipt')
+        _native_cold_scope()
+        return result.stdout
+
+
+def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
+                                        config_digest: str, wal_digest: str) -> bytes:
+    """Actual Stage10 native capture under the borrowed original FD9/3/4."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_learning_gc import qualified_completed_learning
+    from auto_detect_owner import attest_learning_stopped_generation
+    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_seal import WORK, verify_seal
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_shared_apply_source_gate import _read
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_quiescent_preimage import (_zero_processes, _empty_kernel,
+        _verify_idle_producer, CHILD_PID, MONITOR_PID, DAEMON_PID)
+    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent
+    from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
+    from auto_detect_destination_commit import _target, _target_identity
+    _allowed_job(kind, job)
+    require(HEX32.fullmatch(operation) is not None and
+            all(HEX64.fullmatch(v) is not None for v in (config_digest, wal_digest)),
+            'bound-capture-lock-input')
+    _native_cold_scope()
+    assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    owner = _bound_stopped_capture_owner(record)
+    require(type(owner) is dict and owner['id'] == operation, 'bound-capture-owner-drift')
+    work = WORK / operation
+    queue, receipts = _original_epoch_queue()
+
+    def list_images():
+        result = []
+        for name in ('hostlist.txt', 'hostlist-exclude.txt'):
+            path = Path(TARGETS[name])
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                result.append(None)
+                continue
+            data, info = _target(path, 0)
+            result.append((data, _target_identity(info)))
+        return tuple(result)
+
+    def observe():
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        saved, wal = _bound_capture_input_images()
+        require(store.read() == record and _hash(saved) == config_digest and
+                _hash(wal) == wal_digest, 'bound-capture-config-wal-drift')
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        candidate = _read(work / 'candidate.xml', 0, MAX_XML)
+        require(_hash(candidate) == verify_seal(work, owner=0)['sha256']['candidate.xml'],
+                'bound-capture-candidate-drift')
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        kernel = _empty_kernel(work / 'release')
+        full = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        proof = attest_learning_stopped_generation()
+        retired = qualified_completed_learning(receipts, queue, operation,
+                                              expected_candidate=owner['candidate'])
+        idle = _verify_idle_producer(queue, receipts)
+        fw = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
+        require((fw.returncode == 0 and not fw.stderr) or
+                (kernel == 'native-kernel-absent' and _ipfw_kernel_confirmed_absent()),
+                'bound-capture-ipfw-evidence')
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        return (saved, candidate, kernel, full, proof, retired, idle,
+                (fw.returncode, fw.stdout, fw.stderr), list_images())
+
+    with queue.inherited_exclusive(3):
+        return _capture_canonical_stopped(DurableStore(), kind, job, observe=observe,
+            semantics=_native_cold_semantics, context=native_capture_context,
+            render=canonical_rendered_images, publish=publish_canonical_config_locked)
+
+
 def _cold_direct_successor(initial: dict, final: dict) -> bool:
     x, y = initial.get('bound_auto'), final.get('bound_auto')
     return (initial.get('state') == final.get('state') == 'RUNNING' and
@@ -730,6 +933,16 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
+        if action == 'capture-bound-stopped' and len(argv) == 4:
+            raw = native_capture_bound_stopped(argv[2], argv[3])
+            if raw is None:
+                return 3  # Unselected scope, never a failed bound proof.
+            sys.stdout.buffer.write(raw)
+            return 0
+        if action == 'capture-bound-stopped-locked' and len(argv) == 7:
+            raw = native_capture_bound_stopped_locked(*argv[2:])
+            sys.stdout.buffer.write(raw)
+            return 0
         if action == 'capture-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(native_capture_context()))
             return 0
