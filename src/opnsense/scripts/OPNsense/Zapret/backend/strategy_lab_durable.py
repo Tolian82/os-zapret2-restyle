@@ -355,7 +355,7 @@ def _bound_capture_input_images() -> tuple[bytes, bytes]:
 
 
 def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
-                               semantics, context, render, publish) -> bytes:
+                               semantics, context, render, publish, pristine_identity=None) -> bytes:
     """One existing durable capture, after selective derived Config CAS.
 
     All injected functions belong to the same locked native invocation.
@@ -371,7 +371,12 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
             'bound-capture-not-stopped')
     original_context = context()
     _valid_capture_context(original_context)
-    require(original_context['common_journal_sha256'] is not None, 'bound-capture-wal-required')
+    if pristine_identity is None:
+        require(original_context['common_journal_sha256'] is not None, 'bound-capture-wal-required')
+    else:
+        require(type(pristine_identity) is str and HEX64.fullmatch(pristine_identity) is not None and
+                original_context['common_journal_sha256'] is None and before[1] is None,
+                'pristine-capture-context')
     images = render(before[0], owner_xml=before[1])
 
     def attest():
@@ -388,6 +393,8 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
             final['effective_config_hash'] == _hash(images['zapret.conf']) and attest(),
             'bound-capture-semantic-drift')
     snapshot = {**final, **original_context}
+    if pristine_identity is not None:
+        snapshot['pristine_config_sha256'] = pristine_identity
     _valid_snapshot(snapshot)
     raw = _bytes(snapshot)
     with tempfile.TemporaryDirectory(prefix='zapret-lab-capture-') as tmp:
@@ -398,11 +405,127 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
             out.flush()
             os.fsync(out.fileno())
         require(attest(), 'bound-capture-before-durable-drift')
-        store.capture(kind, job, source)
+        if pristine_identity is None:
+            store.capture(kind, job, source)
+        else:
+            store._capture(kind, job, source, pristine=True)
     require(store.read_pending(kind, job) == raw and observe() == before and
             context() == original_context and semantics() == final,
             'bound-capture-durable-readback')
     return raw
+
+
+def native_capture_pristine_stopped(kind: str, job: str) -> bytes | None:
+    """Existing Config owner joins the FD9/FD4 child, without P2a creation."""
+    from shared_apply_operation import SharedApplyOperation
+    _allowed_job(kind, job)
+    _native_cold_scope()
+    durable = DurableStore()
+    store = SharedApplyOperation(owner=0)
+    require(store.read() is None and not durable.pending(), 'pristine-capture-owner')
+    result = subprocess.run(['/usr/local/bin/php',
+        '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+        'lab-pristine-stopped-capture', kind, job],
+        capture_output=True, check=False, pass_fds=(9,))
+    _native_cold_scope()
+    require(store.read() is None and not result.stderr, 'pristine-capture-joined-owner')
+    if result.returncode == 3:
+        require(not result.stdout and not durable.pending(), 'pristine-unselected-mutated')
+        return None
+    require(result.returncode == 0 and result.stdout and
+            durable.read_pending(kind, job) == result.stdout,
+            'pristine-capture-joined-receipt')
+    return result.stdout
+
+
+def native_capture_pristine_stopped_locked(kind: str, job: str) -> bytes | None:
+    """Select a pristine scope before any mutation; attest under FD9/FD4."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from config_projection_opnsense import (xml_snapshot, cold_saved_config_identity,
+                                            NativeProjectionError)
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+    from neutral_shared_apply_source_gate import _read
+    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from auto_detect_destination_commit import _target, _target_identity
+
+    _allowed_job(kind, job)
+    require(sys.platform.startswith('freebsd') and os.geteuid() == 0,
+            'pristine-native-required')
+    durable = DurableStore()
+    store = SharedApplyOperation(owner=0)
+    schema_path = Path('/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml')
+
+    def lock():
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        require(store.read() is None, 'pristine-capture-owner-drift')
+
+    def input_images():
+        lock()
+        saved = _read(CONFIG_PATH, CONFIG_PATH.parent.lstat().st_uid, MAX_XML)
+        schema = _read(schema_path, 0, 65536)
+        lock()
+        return saved, schema
+
+    lock()
+    require(not durable.pending(), 'pending-restoration')
+    saved, schema = input_images()
+    # Known non-pristine scopes retain their previous same-boot admission.
+    # In particular, enabled/legacy runtime or unmatched model metadata does
+    # not gain the new proof. A failed selected physical proof is never rc3.
+    try:
+        general = xml_snapshot(saved)['general']
+        identity = cold_saved_config_identity(saved, schema)
+    except NativeProjectionError:
+        # Unsupported XML identity is not a new cold authorization. Retain
+        # the historical same-boot route, before selecting or writing anything.
+        return None
+    if general.get('enabled') != '0':
+        return None
+    for path in (COMMON_ACTIVE, COMMON_ACTIVE.with_name('runtime-v2-backups'),
+                 PRODUCER_ROOT, EPOCH_ROOT, WORK):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+                not info.st_mode & 0o022, 'pristine-capture-root-untrusted')
+        if any(path.iterdir()):
+            return None
+
+    def list_images():
+        result = []
+        for name in ('hostlist.txt', 'hostlist-exclude.txt'):
+            path = Path(TARGETS[name])
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                result.append(None)
+                continue
+            data, info = _target(path, 0)
+            result.append((data, _target_identity(info)))
+        return tuple(result)
+
+    def observe():
+        before = input_images()
+        require(before == (saved, schema), 'pristine-capture-input-drift')
+        proof = native_pristine_stopped_evidence_locked()
+        require(proof['owner'] == 'absent' and proof['saved_xml_sha256'] == _hash(saved),
+                'pristine-capture-proof-drift')
+        semantic = dict(proof['semantics'])
+        semantic.pop('effective_config_hash')
+        lists = list_images()
+        require(input_images() == before, 'pristine-capture-input-drift')
+        # Only the derived Config hash is permitted to change at CAS.
+        return saved, None, schema, proof['kernel'], semantic, lists
+
+    return _capture_canonical_stopped(durable, kind, job, observe=observe,
+        semantics=_native_cold_semantics, context=native_capture_context,
+        render=canonical_rendered_images, publish=publish_canonical_config_locked,
+        pristine_identity=identity)
 
 
 def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
@@ -412,6 +535,8 @@ def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
     _allowed_job(kind, job)
     store = SharedApplyOperation(owner=0)
     record = store.read()
+    if record is None:
+        return native_capture_pristine_stopped(kind, job)
     owner = _bound_stopped_capture_owner(record)
     if owner is None:
         return None
@@ -531,6 +656,14 @@ def _valid_snapshot(s: dict) -> None:
     if {'kernel_boot_id', 'common_journal_sha256'} & s.keys():
         require(s['source'] == 'zapret_service', 'native-boot-context-required')
         _valid_capture_context(s)
+    if 'pristine_config_sha256' in s:
+        _valid_capture_context(s)
+        require(s['source'] == 'zapret_service' and s['state'] == 'STOPPED' and
+                s['common_journal_sha256'] is None and s.get('bound_auto') is None and
+                s.get('runtime_args_hash') == 'missing' and
+                type(s['pristine_config_sha256']) is str and
+                HEX64.fullmatch(s['pristine_config_sha256']) is not None,
+                'snapshot-pristine-proof')
     if s['source'] == 'legacy-status':
         require(s.get('child_running') is None and s.get('supervisor_running') is None,
                 'legacy-source')
@@ -796,13 +929,17 @@ class DurableStore:
                 _same_semantics(initial, final))
 
     def capture(self, kind: str, job: str, source: Path) -> None:
+        self._capture(kind, job, source, pristine=False)
+
+    def _capture(self, kind: str, job: str, source: Path, *, pristine: bool) -> None:
         _allowed_job(kind, job)
         existing = self.pending()
         require(not existing, 'pending-restoration')
         # Job-local file is read-only input; it is not durable recovery authority.
         initial = _object(self._file(source))
         _valid_snapshot(initial)
-        require(not {'lab_job_id', 'lab_kind', 'lab_origin_sha256'} & initial.keys(),
+        require(not {'lab_job_id', 'lab_kind', 'lab_origin_sha256'} & initial.keys() and
+                ('pristine_config_sha256' in initial) is pristine,
                 'reserved-snapshot-fields')
         raw = _bytes(initial)
         doc = {**initial, 'lab_job_id': job, 'lab_kind': kind,
@@ -1050,6 +1187,12 @@ def _cli(argv: list[str]) -> int:
             raw = native_capture_bound_stopped(argv[2], argv[3])
             if raw is None:
                 return 3  # Unselected scope, never a failed bound proof.
+            sys.stdout.buffer.write(raw)
+            return 0
+        if action == 'capture-pristine-stopped-locked' and len(argv) == 4:
+            raw = native_capture_pristine_stopped_locked(argv[2], argv[3])
+            if raw is None:
+                return 3
             sys.stdout.buffer.write(raw)
             return 0
         if action == 'capture-bound-stopped-locked' and len(argv) == 7:

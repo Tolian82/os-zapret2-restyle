@@ -395,6 +395,13 @@ def execute(*, pristine_only=False):
         need(CONFIG.read_bytes() == initial and not JOURNAL.exists() and not PID.exists(),
              'G08_PRISTINE_NATIVE_OBSERVATION_MUTATED')
         print('G08_PRISTINE_NATIVE=PASS_G05_G03_NO_ORDINARY_START', flush=True)
+        result = subprocess.run(['/bin/sh', '-c',
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"',
+            'c4-pristine-capture', '/usr/local/bin/python3',
+            str(ROOT / 'test-s13-c4-pristine-capture.py'), '--native'], check=False)
+        need(result.returncode == 0, 'G08_PRISTINE_PRODUCT_CAPTURE_REFUSED')
+        need(CONFIG.read_bytes() == initial and not JOURNAL.exists() and not PID.exists(),
+             'G08_PRISTINE_PRODUCT_CAPTURE_MUTATED_OWNER')
         return
 
     web = voice.GuestHttps()
