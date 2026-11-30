@@ -52,8 +52,8 @@ _S13_CI_KEYS = (
     ("GITHUB_ACTIONS", "true"),
     ("ZAPRET2_NATIVE_BUILD_CI", "1"),
     ("ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "1"),
-    ("ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL", "1"),
-    ("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE", "1"),
+    # Original service_action() deliberately STRIPS schema3 test/traffic
+    # authorization flags. Diagnosis must never reintroduce them.
     ("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC", "1"),
 )
 _S13_CHILD_MARKER = re.compile(
