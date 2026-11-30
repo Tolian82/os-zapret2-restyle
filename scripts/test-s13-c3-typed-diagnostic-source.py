@@ -44,6 +44,21 @@ def main() -> None:
                         "learning_checkpoint_pins_fourth_ctime"))
                 assert wrapped2 is not None and wrapped2.endswith(
                     ":learning_checkpoint_pins_fourth_ctime\n")
+                # End-to-end fixed grammar, not merely a source helper
+                # label. A previous native run suppressed p1first because
+                # numeric reasons are forbidden by both the Python and PHP
+                # diagnostic transports.
+                for category in (
+                    "postfirst_ctime_noatime", "postsecond_ctime_noatime",
+                    "postprior_ctime_noatime", "postfirst_ctime_atime",
+                    "foreign"):
+                    reason = "learning_checkpoint_" + category
+                    tagged = bridge._s13_ci_child_failure(
+                        bridge.V2OriginalConfigRefused(reason))
+                    assert tagged is not None and tagged.endswith(":" + reason + "\n")
+                    php_marker = tagged.replace(
+                        "S13C3PY:", "S13C3PHPFAIL:").encode("ascii")
+                    assert bridge._S13_CHILD_MARKER.fullmatch(php_marker)
             with patch.dict(os.environ, {
                     "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "3"}):
                 assert not bridge._s13_ci_diag_enabled()
@@ -88,17 +103,17 @@ def main() -> None:
     clocks = [(0, 0, 0, 6), (0, 0, 0, 6)]
     assert model._s13_c3_p1_ctime_boundary(
         {"youtube": ((1, 2, 3, 4, 5), 6)}, left, right, clocks
-    ) == "p1first_ctime_noatime"
+    ) == "postfirst_ctime_noatime"
     assert model._s13_c3_p1_ctime_boundary(
         {"youtube": ((1, 2, 8, 4, 5), 6)}, left, right, clocks
-    ) == "p1second_ctime_noatime"
+    ) == "postsecond_ctime_noatime"
     assert model._s13_c3_p1_ctime_boundary(
         {"youtube": ((1, 2, 1, 4, 5), 6)}, left, right, clocks
-    ) == "p1prior_ctime_noatime"
+    ) == "postprior_ctime_noatime"
     assert model._s13_c3_p1_ctime_boundary(
         {"youtube": ((1, 2, 3, 4, 5), 6)}, left, right,
         [(0, 0, 0, 6), (0, 0, 0, 7)]
-    ) == "p1first_ctime_atime"
+    ) == "postfirst_ctime_atime"
     assert model._s13_c3_p1_ctime_boundary(
         {"youtube": ((1, 9, 3, 4, 5), 6)}, left, right, clocks
     ) == "foreign"

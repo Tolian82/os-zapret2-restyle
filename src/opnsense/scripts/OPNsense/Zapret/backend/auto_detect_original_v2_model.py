@@ -4808,8 +4808,10 @@ def _s13_c3_p1_ctime_boundary(post, first, second, atimes) -> str:
         return "unknown"
     if pin[:2] != a[0][:2] or pin[3:] != a[0][3:]:
         return "foreign"
-    point = ("p1first" if pin[2] == a[0][2] else
-             "p1second" if pin[2] == b[0][2] else "p1prior")
+    # Strict original failure transport accepts ASCII letters and '_'
+    # only. Never put a digit, path, time or inode into a reason.
+    point = ("postfirst" if pin[2] == a[0][2] else
+             "postsecond" if pin[2] == b[0][2] else "postprior")
     access = ("atime" if (p_atime != atimes[0][3] or
                           atimes[0][3] != atimes[1][3]) else "noatime")
     return point + "_ctime_" + access
