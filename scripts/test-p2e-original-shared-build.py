@@ -809,6 +809,11 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "debug-cut-late-old"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_tz6v4_stopped_virgin_first_p1_ack(self):
+        """First-ever original STOPPED P1/ACK, NO previous ACK or warm minute."""
+        self.native_cycle_case = "stopped-virgin-first"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_stopped_owner_original_p1_cas(self):
         self.native_cycle_case = "stopped-cas"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -843,6 +848,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         managed = active / "managed"
         if (getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
                                                         "stopped-cas", "stopped-cas-drift",
+                                                        "stopped-virgin-first",
                                                         "checkpoint-projection", "finished-progress-projection",
                                                         "partial-progress-projection") or
                 getattr(self, "native_cycle_case", "").startswith("rebind-stage-")):
@@ -954,6 +960,22 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     model, "preview_live_known_after_readonly", live_preview):
                 case = getattr(self, "native_cycle_case", "ordinary")
                 root = writer.receipts.root / proof.generation / "cursor-chain-v2"
+                if case == "stopped-virgin-first":
+                    # No original cursor directory/slot/ACK exists before
+                    # the FIRST ever P1 event of this real source generation.
+                    self.assertFalse(root.exists())
+                    self.assertTrue(run(stopped=True))
+                    slot = root / "00000000"
+                    self.assertTrue((slot / "intent.json").is_file())
+                    self.assertTrue((slot / "destination/checkpoint.json").is_file())
+                    self.assertTrue((slot / "ack.json").is_file())
+                    self.assertIn(b"example.com\n",
+                                  writer.targets["youtube"].read_bytes())
+                    self.assertIn(b"example.com\n",
+                                  (managed / "hostlist-youtube.txt").read_bytes())
+                    self.assertEqual(youtube.read_bytes(), b"")
+                    self.assertFalse(run(stopped=True))
+                    return
                 if case == "partial":
                     from auto_detect_destination_commit import _replace, DestinationRefused
                     def crash_after_found(path, *args, **kwargs):
