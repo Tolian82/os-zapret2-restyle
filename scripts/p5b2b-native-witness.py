@@ -136,15 +136,18 @@ def preview_check(builder, label, candidate, expected_engine=None):
     return result, error
 
 
-def set_guest_lo0(target_mode=None):
+def set_guest_lo0(target_mode=None, *, youtube_domain=None):
     need(target_mode is None or target_mode in ('all', 'list', 'auto'),
          'invalid guest-only target mode')
+    need(youtube_domain is None or (target_mode is not None and youtube_domain == 'example.org'),
+         'invalid guest-only HOSTLIST fixture')
     # Native model save is setup, BEFORE the read-only RUNNING preview.
     php = '''require_once("script/load_phalcon.php");
 $c=\\OPNsense\\Core\\Config::getInstance();$c->lock();try{
 $m=new \\OPNsense\\Zapret\\Zapret();
 $strategy="--filter-tcp=6545\\n--filter-l7=http\\n<HOSTLIST:youtube>\\n--payload=http_req\\n--lua-desync=multisplit:pos=method+2\\n";
 if((isset($argv[1]) && !$m->setNodeByReference("hostlist.mode",$argv[1])) ||
+ (isset($argv[2]) && !$m->setNodeByReference("hostlist.youtubedomains",$argv[2])) ||
  !$m->setNodeByReference("general.enabled","1") ||
  !$m->setNodeByReference("general.waninterface","lo0") ||
  !$m->setNodeByReference("general.ports","6545") ||
@@ -154,6 +157,8 @@ if((isset($argv[1]) && !$m->setNodeByReference("hostlist.mode",$argv[1])) ||
 $c->save(["description"=>"P5b2b disposable lo0 setup"]);
 }finally{$c->unlock();}'''
     args = () if target_mode is None else (target_mode,)
+    if youtube_domain is not None:
+        args += (youtube_domain,)
     need(run('/usr/local/bin/php', '-r', php, *args, timeout=30).returncode == 0,
          'guest-only-model-save-failed')
 

@@ -390,7 +390,14 @@ def execute(*, pristine_only=False, committed=None):
         import shutil
         need(committed in ('unbound', 'bound'), 'G08_COMMITTED_SCOPE')
         # The same authentic G03 fixture supplies the ordinary lo0 Config.
-        runpy.run_path(str(ROOT / 'p5b2b-native-witness.py'))['set_guest_lo0'](target_mode='all')
+        # G05 intentionally leaves manual lists empty. The ordinary List
+        # fixture explicitly references a content-required YouTube target.
+        # Seed only the disposable native Model, not the derived HOSTLIST.
+        runpy.run_path(str(ROOT / 'p5b2b-native-witness.py'))['set_guest_lo0'](
+            target_mode='all', youtube_domain='example.org')
+        fixture_model = ET.fromstring(CONFIG.read_bytes()).find('./OPNsense/Zapret')
+        need(fixture_model.findtext('hostlist/youtubedomains') == 'example.org',
+             'G08_NONAUTO_REQUIRED_TARGET_NOT_SAVED')
         if committed == 'bound':
             # Reuse the already qualified native first-disabled coordinator;
             # no fabricated WAL, pins, queues or active release.
