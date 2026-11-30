@@ -146,11 +146,18 @@ class CaptureTests(unittest.TestCase):
 class ShellTests(unittest.TestCase):
     def test_stage10_selected_no_fallback_and_other_scope_unchanged(self):
         source = LIFECYCLE.read_text()
+        validator = source.index('strategy_lab_semantic_snapshot_valid()\n{')
+        validator_end = source.index('\nstrategy_lab_write_legacy_snapshot()', validator)
+        record = source.index('strategy_lab_record_json_field()\n{')
+        record_end = source.index('\nstrategy_lab_fetch_semantic_evidence()', record)
         start = source.index('strategy_lab_capture_initial_service_state()\n{')
         end = source.index('\nstrategy_lab_timed_service_action()', start)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'capture.sh').write_text(source[start:end])
+            # Keep the actual validator and GUI projection writer: replacing
+            # the former with a stub hid a global shell variable collision.
+            (root / 'capture.sh').write_text(source[validator:validator_end] + '\n' +
+                                            source[record:record_end] + '\n' + source[start:end])
             script = r'''
 set -eu
 JOB_ID=job.ABCD
@@ -164,33 +171,57 @@ cat > "$ROOT/python_runtime.sh" <<'EOF'
 printf '%s\n' '{"kernel_boot_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","common_journal_sha256":null}'
 EOF
 chmod +x "$ROOT/python_runtime.sh"
-. "$ROOT/capture.sh"
+. "$CAPTURE_SH"
 strategy_lab_service_status_code(){ return 1; }
 strategy_lab_lifecycle_snapshot_file(){ printf '%s/lifecycle-snapshot.json\n' "$ROOT"; }
-strategy_lab_semantic_snapshot_valid(){ test -s "$1" && test "$2" = STOPPED; }
-strategy_lab_record_json_field(){ printf '%s\n' project >> "$ROOT/calls"; }
-strategy_lab_fetch_semantic_evidence(){ printf '%s\n' legacy >> "$ROOT/calls"; printf '%s\n' '{"state":"STOPPED"}' > "$1"; }
+strategy_lab_status_file(){ printf '%s/%s\n' "$ROOT" "$STATUS"; }
+strategy_lab_set_json_field(){
+    [ "$1" = "$JOB_ID" ] && [ "$2" = lifecycle_snapshot ] &&
+    [ "$3" = "$ROOT/lifecycle-snapshot.json" ] || return 1
+    jq --slurpfile v "$3" '.lifecycle_snapshot=$v[0]' "$ROOT/$STATUS" > "$ROOT/new-status.json"
+    mv "$ROOT/new-status.json" "$ROOT/$STATUS"
+}
+semantic(){
+    printf '%s\n' '{"schema":1,"state":"STOPPED","source":"zapret_service","effective_config_hash":"abc","runtime_args_hash":"missing","normal_firewall_hash":"empty","child_running":false,"supervisor_running":false,"bound_auto":null}'
+}
+strategy_lab_fetch_semantic_evidence(){ printf '%s\n' legacy >> "$ROOT/calls"; semantic > "$1"; }
 strategy_lab_durable_command(){
     printf '%s\n' "$1" >> "$ROOT/calls"
     if [ "$1" = capture-bound-stopped ]; then
-        [ "$MODE" = 0 ] || return "$MODE"
-        printf '%s\n' '{"state":"STOPPED","source":"zapret_service"}'
+        case "$MODE" in
+            0) semantic ;;
+            invalid) printf '%s\n' '{"state":"STOPPED","child_running":true}' ;;
+            *) return "$MODE" ;;
+        esac
     fi
 }
 case "$MODE" in
-    0) strategy_lab_capture_initial_service_state ;;
-    3) strategy_lab_capture_initial_service_state ;;
-    69) if strategy_lab_capture_initial_service_state; then exit 9; fi
+    0|3) strategy_lab_capture_initial_service_state ;;
+    69|invalid) if strategy_lab_capture_initial_service_state; then exit 9; fi
         [ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = INCOMPLETE ] ;;
 esac
 '''
-            for mode, expected in [('0', ['capture-bound-stopped', 'project']),
-                                   ('3', ['capture-bound-stopped', 'legacy', 'capture', 'project']),
-                                   ('69', ['capture-bound-stopped'])]:
-                with self.subTest(mode=mode):
-                    (root / 'calls').write_text('')
-                    subprocess.run(['sh', '-c', script], env={**os.environ, 'ROOT': tmp, 'MODE': mode}, check=True)
-                    self.assertEqual((root / 'calls').read_text().splitlines(), expected)
+            for status in ('status.json', 'state.json'):
+                for mode, expected in [('0', ['capture-bound-stopped']),
+                                       ('3', ['capture-bound-stopped', 'legacy', 'capture']),
+                                       ('69', ['capture-bound-stopped']),
+                                       ('invalid', ['capture-bound-stopped'])]:
+                    with self.subTest(status=status, mode=mode), tempfile.TemporaryDirectory(dir=root) as job:
+                        folder = Path(job)
+                        (folder / 'calls').write_text('')
+                        (folder / status).write_text('{}\n')
+                        subprocess.run(['sh', '-c', script], env={**os.environ, 'ROOT': job,
+                            'CAPTURE_SH': str(root / 'capture.sh'), 'MODE': mode, 'STATUS': status}, check=True)
+                        self.assertEqual((folder / 'calls').read_text().splitlines(), expected)
+                        snapshot = folder / 'lifecycle-snapshot.json'
+                        projection = json.loads((folder / status).read_text())
+                        if mode in ('0', '3'):
+                            self.assertTrue(snapshot.is_file(), 'canonical projection filename missing')
+                            self.assertEqual(json.loads(snapshot.read_text()), projection['lifecycle_snapshot'])
+                        else:
+                            self.assertFalse(snapshot.exists())
+                            self.assertEqual(projection, {})
+                        self.assertEqual(list(folder.glob('.bound-capture.*')), [])
 
 
 if __name__ == '__main__':

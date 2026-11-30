@@ -130,16 +130,18 @@ strategy_lab_fetch_semantic_evidence()
 
 strategy_lab_semantic_snapshot_valid()
 {
-    _strategy_lab_snapshot="$1"; _strategy_lab_expected_state="$2"
+    # This read-only helper must not overwrite the caller's snapshot path.
+    # The bound Stage10 route validates a temporary file before publishing
+    # it to lifecycle-snapshot.json. Use positional arguments directly.
     # Genuine RUNNING with zero ordinary/Voice rules has firewall_hash=empty.
     # Native service status remains authoritative for the actual owner.
-    "${STRATEGY_LAB_JQ}" -e --arg state "${_strategy_lab_expected_state}" '
+    "${STRATEGY_LAB_JQ}" -e --arg state "$2" '
         .state==$state and .effective_config_hash!="missing" and
         (if $state=="RUNNING" then
             .child_running==true and .supervisor_running==true and .runtime_args_hash!="missing" and
             .normal_firewall_hash!="missing"
          else .child_running==false and .supervisor_running==false and .normal_firewall_hash=="empty" end)
-    ' "${_strategy_lab_snapshot}" >/dev/null
+    ' "$1" >/dev/null
 }
 
 strategy_lab_write_legacy_snapshot()
