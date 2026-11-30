@@ -33,8 +33,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           python3.13 -m py_compile \
+            scripts/s13_c4_config_path_diagnostic.py \
+            scripts/test-s13-c4-config-path-diagnostic.py \
             scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
+          python3.13 scripts/test-s13-c4-config-path-diagnostic.py -v
           python3.13 scripts/test-strategy-lab-durable.py -v
           python3.13 scripts/test-tz6v5-s13-c4-cold-stopped-boot.py -v
           if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \

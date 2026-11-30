@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from s13_c4_config_path_diagnostic import inventory as model_path_inventory, changes as model_path_changes
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -340,7 +341,8 @@ def before_reboot():
                "initial_semantic_sha256": hashlib.sha256(
                    durable._bytes(initial)).hexdigest(),
                "journal_image_sha256": sha(JOURNAL),
-               **config_semantic_fingerprints(Path("/conf/config.xml").read_bytes())}
+               **config_semantic_fingerprints(Path("/conf/config.xml").read_bytes()),
+               "model_path_inventory": model_path_inventory(Path("/conf/config.xml").read_bytes())}
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -359,7 +361,7 @@ def after_reboot():
         "schema", "source_sha", "job", "kernel_boot_id",
         "common_journal_sha256", "initial_semantic_sha256",
         "journal_image_sha256", "revisionless_config_sha256",
-        "zapret_model_sha256"} and
+        "zapret_model_sha256", "model_path_inventory"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -387,6 +389,15 @@ def after_reboot():
         print("S13_C4_REBOOT_" + category.upper() + "=" +
               ("MATCH" if current_fingerprints[category] == witness[category]
                else "DRIFT"), flush=True)
+    # The existing cold gate remains strict and may refuse. This is a
+    # disposable diagnostic only: no Config value or SHA is logged, and this
+    # comparison can NEVER authorize recovery or weaken _same_semantics.
+    changed_paths = model_path_changes(
+        witness["model_path_inventory"],
+        model_path_inventory(Path("/conf/config.xml").read_bytes()))
+    print("S13_C4_REBOOT_MODEL_PATH_DELTA=" +
+          json.dumps(changed_paths, sort_keys=True, separators=(",", ":")),
+          flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
