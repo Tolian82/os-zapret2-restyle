@@ -2646,6 +2646,75 @@ def _native_bound_terminal_acked_tree(
     return first[0]
 
 
+def native_bound_terminal_stop_noop(operation: str) -> None:
+    """Explicit operator STOPPED -> STOPPED, after the ORIGINAL terminal ACK.
+
+    This is read-only admission, not an alternative Stop, P1/ACK, Config,
+    journal, process or firewall writer. Reuse the original completed
+    physical archive and entire managed-tree projection; an ordinary old
+    sealed release alone does not describe a legitimate post-P1 HOSTLIST.
+    """
+    from auto_detect_owner import attest_learning_stopped_generation
+    from neutral_root_stage import (
+        verify_original_operation_pins, _verify_original_pinned_root)
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import (
+        require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest)
+    from voice_firewall_transaction import verify_prior_state
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("original terminal Stop no-op scope required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            "found" in record or "failure" in record or
+            "stop_force" in record or "stop_cleanup" in record or
+            type(record.get("manifest")) is not dict or
+            record["manifest"].get("schema") != 2 or
+            type(record.get("detail")) is not dict or
+            record["detail"].get("id") != operation or
+            record["detail"].get("page") != "strategies"):
+        raise SharedOperationError("original terminal Stop no-op owner required")
+    detail = record["detail"]
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    root = json.loads(_verify_original_pinned_root(
+        detail=detail, binding=record["manifest"], parent=WORK, owner_uid=0))
+    if (root["service"]["enabled"] is not True or
+            root["service"]["target_mode"] != "auto"):
+        raise SharedOperationError("original terminal Stop no-op Auto owner required")
+    proof = attest_learning_stopped_generation()
+    if (proof.operation_id != operation or proof.generation != operation or
+            proof.owner_candidate_sha256 != detail["candidate"]):
+        raise SharedOperationError("original terminal Stop no-op epoch changed")
+    work = WORK / operation
+    manifest = shared_release_manifest(work / "release")
+    adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
+    empty = {"rule_base": manifest["rule_base"],
+             "rule_max": manifest["rule_max"], "rules": {}, "tables": {}}
+
+    def observe():
+        require_lifecycle_lock()
+        if (store.read() != record or
+                attest_learning_stopped_generation() != proof):
+            raise SharedOperationError("original terminal Stop no-op owner raced")
+        full_tree = _native_bound_terminal_acked_tree(
+            operation, detail["candidate"], work, COMMON_ACTIVE, 0)
+        # No plugin-owned rule/table may survive a completed physical Stop.
+        # This is the existing read-only exact native kernel verifier.
+        verify_prior_state(adapter, empty, empty)
+        if (store.read() != record or
+                attest_learning_stopped_generation() != proof):
+            raise SharedOperationError("original terminal Stop no-op owner raced")
+        return full_tree
+
+    first = observe()
+    if observe() != first:
+        raise SharedOperationError("original terminal Stop no-op tree raced")
+
+
 def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                                finalization: bool = False,
                                cleanup: bool = False,
@@ -3522,6 +3591,10 @@ def main(argv: list[str]) -> int:
     bound_auto_stop_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_stop_noop_request = (
+        len(argv) == 4 and
+        argv[1:3] == ["native-gate", "common-bound-auto-stop-terminal-noop"] and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_stop_continuation_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop-continuation"] and
         bool(OP_ID.fullmatch(argv[3])))
@@ -3598,7 +3671,7 @@ def main(argv: list[str]) -> int:
     cold_restore = (len(argv) == 4 or cold_bound_only) and argv[1] in (
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
-    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or
+    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
@@ -3645,6 +3718,9 @@ def main(argv: list[str]) -> int:
             print("first-restored-archived=" + argv[2])
         elif bound_auto_stop_request:
             native_bound_auto_stop_gate(argv[3])
+        elif bound_stop_noop_request:
+            native_bound_terminal_stop_noop(argv[3])
+            print("native-common-stop-noop=qualified")
         elif bound_stop_continuation_request:
             native_bound_auto_stop_gate(argv[3], continuation=True)
             print("native-common-stop-continuation=qualified")

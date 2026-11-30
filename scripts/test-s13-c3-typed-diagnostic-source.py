@@ -139,6 +139,34 @@ def main() -> None:
         "original terminal ACK Found postimage changed",
     ):
         assert needle in shared_code, needle
+    # No terminal no-op can be authorized by a portable/synthetic caller.
+    with patch.object(shared.sys, "platform", "linux"):
+        try:
+            shared.native_bound_terminal_stop_noop("a" * 32)
+        except shared.SharedOperationError as exc:
+            assert str(exc) == "original terminal Stop no-op scope required"
+        else:
+            raise AssertionError("terminal STOPPED no-op bypassed FreeBSD")
+    shell_code = (ROOT /
+        "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+    ).read_text()
+    assert "common-bound-auto-stop-terminal-noop" in shell_code
+    assert "native-common-stop-noop=qualified" in shell_code
+    assert '"$_shared_stop_operator" = 1' in shell_code
+    assert '"$_shared_stop_force" = 0' in shell_code
+    assert '"$_shared_stop_page" = strategies' in shell_code
+    for code in (
+        "def native_bound_terminal_stop_noop(",
+        "attest_learning_stopped_generation()",
+        "verify_original_operation_pins(",
+        "_native_bound_terminal_acked_tree(",
+        "verify_prior_state(adapter, empty, empty)",
+        '"stop_cleanup" in record',
+        '"stop_force" in record',
+        "bound_stop_noop_request",
+        'print("native-common-stop-noop=qualified")',
+    ):
+        assert code in shared_code, code
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

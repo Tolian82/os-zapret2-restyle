@@ -1230,6 +1230,24 @@ shared_apply_stop_service()
     # This is read-only under the original FD9, NOT a new Config writer.
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
+    # Explicit idempotent operator Stop AFTER genuine original P1 + physical
+    # terminal ACK. The old sealed release differs only in proved managed
+    # HOSTLIST postimages; never skip full tree, Found, stopped PID/epoch,
+    # empty owned IPFW, complete N archive or original journal readbacks.
+    # This is a read-only POSITIVE gate under the inherited original FD9.
+    # Automatic Restart, callbacks, force, partial Stop and Voice cannot
+    # borrow this route. Refusal keeps their existing fail-closed behavior.
+    if [ "$_shared_stop_operator" = 1 ] &&
+       [ "$_shared_stop_force" = 0 ] &&
+       [ "$_shared_stop_page" = strategies ]; then
+        _shared_stop_noop=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-terminal-noop "$_shared_stop_id" 2>/dev/null) ||
+            _shared_stop_noop=
+        if [ "$_shared_stop_noop" = native-common-stop-noop=qualified ]; then
+            printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+            return 0
+        fi
+    fi
     # The public original explicit Stop cannot be fenced by common-apply
     # merely because its genuine active Auto owner has immutable schema2.
     # This read-only positive gate never replaces original Stop; all native
