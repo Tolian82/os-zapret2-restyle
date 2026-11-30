@@ -231,6 +231,9 @@ def config_scope_changes(first: dict, second: dict, limit: int = 24) -> dict:
 
 SAFE_ROOT_ATTR_KEYS = frozenset((
     "version", "uuid", "id", "name", "enabled", "schema", "revision",
+    # OPNsense stable/26.7 BaseModel::toXML explicitly writes these on
+    # versioned model roots, separate from all user Config fields.
+    "persisted_at", "description",
 ))
 
 

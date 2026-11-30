@@ -177,6 +177,29 @@ class Paths(unittest.TestCase):
         self.assertNotIn("CustomerSecretAttr", json.dumps(diff))
         self.assertNotIn("private", json.dumps(diff))
 
+    def test_opnsense_known_root_persistence_attribute_is_classified(self):
+        old = config('<general><enabled>1</enabled></general>').replace(
+            b' version="2.0.0"', b' version="2.0.0" persisted_at="100.00"')
+        new = old.replace(b'persisted_at="100.00"', b'persisted_at="200.00"')
+        delta = root_attribute_changes(zapret_root_attribute_index(old),
+                                       zapret_root_attribute_index(new))
+        self.assertEqual(delta["changes"], [
+            {"name": "persisted_at", "kind": "changed"}])
+        self.assertNotIn("100.00", json.dumps(delta))
+        self.assertNotIn("200.00", json.dumps(delta))
+
+    def test_opnsense_model_description_still_part_of_strict_data(self):
+        old = config('<general/>').replace(
+            b' version="2.0.0"', b' version="2.0.0" description="fixed-model"')
+        new = old.replace(b'description="fixed-model"',
+                          b'description="foreign-model"')
+        self.assertEqual(root_attribute_changes(
+            zapret_root_attribute_index(old),
+            zapret_root_attribute_index(new))["changes"], [
+                {"name": "description", "kind": "changed"}])
+        self.assertNotEqual(sorted_metadata_only_footprint(old),
+                            sorted_metadata_only_footprint(new))
+
     def test_full_canonical_digest_ignores_only_attribute_order_and_metadata(self):
         old = config('<general><enabled>1</enabled></general>').replace(
               b' version="2.0.0"', b' order1="a" order2="b" version="2.0.0"')
