@@ -828,6 +828,126 @@ def verify_native_c3_bound_observer(state, owner, expected, folder, *, refuse=Fa
     print("S13_C3_NATIVE_BOUND_OBSERVER_" + state + "=PASS", flush=True)
 
 
+def verify_crashed_running_lab(previous_id, previous_pid, install_overlay):
+    """Actual HTTP worker SIGKILL after completed Stage20, then normal Status recovery."""
+    native_preflight()
+    import hashlib
+    s03 = load("test-tz6v5-s03e3h-running-lab.py")
+    voice = load("stage2-opnsense-real-native-voice-http.py")
+    need(s03.current_owner() == previous_id and s03.engine_pids() == [previous_pid],
+         "CRASH_ORIGINAL_RUNNING_OWNER")
+    before_config, before_wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    before_owned, before_foreign = s03.ipfw()
+    need(bool(before_owned), "CRASH_ORIGINAL_RULES")
+    spec = importlib.util.spec_from_file_location(
+        "crash_installed_durable", SERVICE.parent / "backend/strategy_lab_durable.py")
+    need(spec is not None and spec.loader is not None, "CRASH_DURABLE_MODULE")
+    durable = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(durable)
+    store = durable.DurableStore()
+    need(not store.pending(), "CRASH_PREEXISTING_PENDING")
+    source = SERVICE.parent / "strategy_lab_py/orchestrator.py"
+    original = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py/orchestrator.py").read_bytes()
+    need(source.is_file() and not source.is_symlink() and source.read_bytes() == original,
+         "CRASH_ORIGINAL_WORKER_SOURCE")
+    # Disposable installed-source overlay ONLY: self-signal the actual
+    # orchestrator, after its synchronous original Stage20 has returned.
+    # No child PID guessing, signal to another process, fake receipt or
+    # substitution of any real service/cleanup/recovery function.
+    anchor = b'                if stage == "20":\n                    self.hold_after_stop()\n'
+    injected = (
+        b'                if stage == "20" and outcome is None:\n'
+        b'                    marker = self.job_dir / "s13-disposable-worker-crash"\n'
+        b'                    with marker.open("x", encoding="ascii") as output:\n'
+        b'                        output.write(str(os.getpid()) + "\\n")\n'
+        b'                        output.flush()\n'
+        b'                        os.fsync(output.fileno())\n'
+        b'                    os.kill(os.getpid(), signal.SIGKILL)\n'
+    )
+    need(original.count(anchor) == 1, "CRASH_WORKER_ANCHOR")
+    overlay = original.replace(anchor, injected + anchor)
+    compile(overlay, "<disposable-worker-crash>", "exec")
+    web = voice.GuestHttps()
+    voice.login(web)
+    need(web.api("POST", s03.LAB + "status", {"job_id": "@active"}).get("status") == "idle",
+         "CRASH_PREEXISTING_ACTIVE_JOB")
+    install_overlay(source, overlay, original)
+    try:
+        started = web.api("POST", s03.LAB + "start", {
+            "target": s03.TARGET, "mode": "standard", "language": "ru",
+            "enable_quic": "0", "ipv6_enabled": "0"})
+        job = started.get("job_id")
+        need(started.get("status") == "ok" and started.get("state") == "queued" and
+             isinstance(job, str) and JOB.fullmatch(job) is not None, "CRASH_HTTP_NOT_QUEUED")
+        folder = LAB_JOBS / job
+        marker = folder / "s13-disposable-worker-crash"
+        deadline = time.monotonic() + 180
+        while not marker.is_file() and time.monotonic() < deadline:
+            time.sleep(0.5)
+        need(marker.is_file() and not marker.is_symlink() and marker.stat().st_uid == 0,
+             "CRASH_BOUNDARY_NOT_REACHED")
+        worker = marker.read_text("ascii").strip()
+        need(re.fullmatch(r"[1-9][0-9]{0,8}", worker) is not None and int(worker) > 1,
+             "CRASH_WORKER_ID")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            query = subprocess.run(["/bin/ps", "-p", worker, "-o", "pid="],
+                                   capture_output=True, text=True, timeout=5, check=False)
+            if query.returncode == 1 and not query.stdout.strip() and not query.stderr:
+                break
+            time.sleep(0.2)
+        else:
+            raise Refused("S13_NATIVE_BOUND_LAB_CRASH_WORKER_STILL_PRESENT")
+    finally:
+        install_overlay(source, original, overlay)
+    need(source.read_bytes() == original, "CRASH_ORIGINAL_WORKER_NOT_RESTORED")
+    initial, raw = store._snapshot("automated", job)
+    path = store._jobdir("automated", job)
+    need(initial["state"] == "RUNNING" and initial["bound_auto"]["owner_id"] == previous_id and
+         store.pending() == [("automated", job)] and
+         store._check_intents("automated", job, initial, raw, path) == {"stop"} and
+         not (path / "lifecycle-final.json").exists() and
+         not (path / "lifecycle-restoration.json").exists(),
+         "CRASH_PENDING_SNAPSHOT_OR_INTENTS")
+    verify_native_pending_context({"schema": 1, "pending": {
+        "kind": "automated", "job": job, "initial_state": "RUNNING",
+        "origin_sha256": hashlib.sha256(raw).hexdigest(), "intents": ["stop"]}})
+    status = subprocess.run([str(SERVICE), "status"], capture_output=True, timeout=30, check=False)
+    need(status.returncode == 1 and not s03.engine_pids() and s03.ipfw() == ([], before_foreign) and
+         CONFIG.read_bytes() == before_config and JOURNAL.read_bytes() == before_wal,
+         "CRASH_STOPPED_PREIMAGE")
+    print("S13_C6_REAL_WORKER_CRASH_AFTER_STOP=PASS", flush=True)
+    # The ordinary authenticated Status action must discover the absent
+    # worker, run the stock recovery under FD9 and finalize the GUI result.
+    # No explicit repair command or retry from the test.
+    terminal = web.api("POST", s03.LAB + "status", {"job_id": job})
+    need(terminal.get("job_id") == job and terminal.get("state") == "error",
+         "CRASH_GUI_TERMINAL_STATE")
+    result = web.api("POST", s03.LAB + "result", {"job_id": job})
+    report = s03.summarize(result)
+    need(report["stage_statuses"]["20"] == "PASS" and report["stage90"] == "PASS" and
+         report["stage99"] == "FAIL" and report["outcome_class"] == "ERROR" and
+         report["restoration_verified"] and report["temporary_runtime_clean"] and
+         report["job_terminal"], "CRASH_GUI_RECOVERY_RESULT")
+    new_id, pids = s03.current_owner(), s03.engine_pids()
+    final = read_lab_snapshot(job, "lifecycle-final.json")
+    status = subprocess.run([str(SERVICE), "status"], capture_output=True, timeout=30, check=False)
+    need(status.returncode == 0 and type(new_id) is str and GEN.fullmatch(new_id) is not None and
+         new_id != previous_id and len(pids) == 1 and pids[0] != previous_pid and
+         final["bound_auto"]["owner_id"] == new_id and
+         final["bound_auto"]["previous_id"] == previous_id and
+         durable._same_semantics(initial, final) and s03.ipfw() == (before_owned, before_foreign) and
+         CONFIG.read_bytes() == before_config, "CRASH_RESTORED_SUCCESSOR")
+    verify_durable_receipt(job, "RUNNING")
+    verify_native_pending_context({"schema": 1, "pending": None})
+    # Repeated result/status are observations, not another Start.
+    observed = web.api("POST", s03.LAB + "status", {"job_id": job})
+    need(observed.get("state") == "error" and s03.current_owner() == new_id and
+         s03.engine_pids() == pids and not store.pending(), "CRASH_RECOVERY_REPLAY")
+    print("S13_C6_REAL_WORKER_STATUS_RECOVERY=PASS", flush=True)
+    return new_id, pids[0]
+
+
 def verify_negative_running_lab(previous_id, previous_pid, install_overlay):
     return verify_negative_lab(previous_id, previous_pid, install_overlay, "RUNNING")
 

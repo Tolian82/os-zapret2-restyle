@@ -916,6 +916,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             prior_lab_id, prior_lab_pid, _install_disposable_retirement_overlay)
         stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
         learning, debug_inode = schema3_receipts(ident, first_pid)
+        # C6: real worker death, not another simulation of cleanup refusal.
+        prior_lab_id, prior_lab_pid = ident, first_pid
+        prior_lab_learning, prior_lab_debug = learning, debug_inode
+        ident, first_pid = bound_lab.verify_crashed_running_lab(
+            prior_lab_id, prior_lab_pid, _install_disposable_retirement_overlay)
+        stopped_receipts(prior_lab_id, prior_lab_learning, prior_lab_debug)
+        learning, debug_inode = schema3_receipts(ident, first_pid)
 
     if start_preflight or start_physical:
         # Exercise operator Start independently of the linked Apply/Boot RED

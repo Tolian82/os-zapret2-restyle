@@ -1,4 +1,14 @@
-## Current handoff — 30 November 2026: S13 C4-B1 qualified committed STOPPED Native GO; C4-B2 next
+## Current handoff — 30 November 2026: S13 C4-B2 / C5 qualified cold RUNNING Native GO; C6 next
+
+**Owner policy:** product-first delivery and minimum sufficient verification (DEV-047/DEV-061). Do not repeat accepted scenarios absent a specific defect. No specification or critical safety gate is waived.
+
+**Accepted:** [CI #46468574785](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46468574785) at `16d0d915` source and actual installed OPNsense 26.7 STOPPED + bound Auto RUNNING two-kernel jobs SUCCESS; durable source [#46468577952](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46468577952) SUCCESS. RUNNING markers: `S13_C4_RUNNING_INITIAL_RENDER=STALE`, `S13_C4_RUNNING_PREPARED=PASS_ACTUAL_STAGE10_AND_ORIGINAL_STOP`, `S13_C4_RUNNING_DISTINCT_KERNEL=PASS`, `S13_C4_RUNNING_NATIVE=PASS_REAL_BOOT_DIRECT_SUCCESSOR_AND_RECEIPT`. Passive postboot verifier (19 receipt wait polls), no manual repair, direct new linked successor, identical canonical strategy/Config semantics and physical state, original durable stop/start intents and receipt. Production dispatcher `c2e24083`, canonical RUNNING Stage10 `7bfd0cd6`, original queue qualification `16d0d915`. The latter uses exact attested live N source names in original P2a validator, not a bypass. C4-B1 prior qualified pristine, committed List and Auto STOPPED results retained. C4-B2/C5 qualified bound Auto cold RUNNING GO; no blanket claim for other RUNNING owner classes, abrupt power loss, all crash windows or independent All permutation.
+
+**Next R3:** C6 actual worker interruption matrix. Reuse existing authenticated HTTP native canary, inject disposable-only self-SIGKILL after synchronous original Stage20 PASS, before experiments; verify original pending snapshot/stop intent, ordinary STOPPED and preserved Config/WAL/foreign IPFW, then let original HTTP Status invoke guarded recovery and require one direct linked successor, durable receipt, honest job ERROR with Stage90 PASS, repeated read without new Start. No manual repair or product crash hook. Other interruption boundaries, full HTTPS G08, retention/update/uninstall/purge and remaining S13 callers/decision engine remain OPEN. Final S14 G2 merge and owner live acceptance OPEN. Candidate `v0.6.5_242`, main `f4d05929` unchanged. Evidence [#1365](https://github.com/Tolian82/os-zapret2-restyle/issues/1365).
+
+---
+
+## Historical handoff — 30 November 2026: S13 C4-B1 qualified committed STOPPED Native GO; C4-B2 next
 
 **Owner policy:** product-first delivery, minimum sufficient risk-based acceptance per DEV-047/DEV-061; reuse existing tests, no test-count goals or repeated accepted blocks without a concrete defect. No specification or critical safety gate is waived.
 
