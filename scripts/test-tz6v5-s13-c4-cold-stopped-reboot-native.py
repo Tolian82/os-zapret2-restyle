@@ -107,6 +107,42 @@ def write_witness(payload: dict):
     fsync_dir(ROOT)
 
 
+def config_semantic_fingerprints(raw: bytes) -> dict:
+    """Conservative, fixture-only native Config fingerprints.
+
+    Match the existing native stopped-upgrade contract: strip exactly one
+    OPNsense root <revision> node and serialization whitespace, preserving
+    every other Config subtree/value. Report digest equality only.
+    """
+    import copy
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(raw)
+    need(root.tag == "opnsense" and len(root.findall("revision")) <= 1,
+         "CONFIG_CANONICALIZATION_UNQUALIFIED")
+    zapret = root.findall("./OPNsense/Zapret")
+    need(len(zapret) == 1, "CONFIG_ZAPRET_SCOPE_NOT_UNIQUE")
+    model = copy.deepcopy(zapret[0])
+    copy_root = copy.deepcopy(root)
+    for revision in copy_root.findall("revision"):
+        copy_root.remove(revision)
+
+    def strip_whitespace(node):
+        if not (node.text or "").strip():
+            node.text = None
+        node.tail = None
+        for child in node:
+            strip_whitespace(child)
+
+    strip_whitespace(copy_root)
+    strip_whitespace(model)
+    return {
+        "revisionless_config_sha256":
+            hashlib.sha256(ET.tostring(copy_root, encoding="utf-8")).hexdigest(),
+        "zapret_model_sha256":
+            hashlib.sha256(ET.tostring(model, encoding="utf-8")).hexdigest(),
+    }
+
+
 def install_passive_boot_observers():
     """Test-only hooks bracketing original 20-zapret, no service actions.
 
@@ -303,7 +339,8 @@ def before_reboot():
                "common_journal_sha256": context["common_journal_sha256"],
                "initial_semantic_sha256": hashlib.sha256(
                    durable._bytes(initial)).hexdigest(),
-               "journal_image_sha256": sha(JOURNAL)}
+               "journal_image_sha256": sha(JOURNAL),
+               **config_semantic_fingerprints(Path("/conf/config.xml").read_bytes())}
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -321,7 +358,8 @@ def after_reboot():
     need(set(witness) == {
         "schema", "source_sha", "job", "kernel_boot_id",
         "common_journal_sha256", "initial_semantic_sha256",
-        "journal_image_sha256"} and
+        "journal_image_sha256", "revisionless_config_sha256",
+        "zapret_model_sha256"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -343,6 +381,12 @@ def after_reboot():
     # snapshot and WAL attestations above. No automatic manual recovery.
     if store.pending():
         passive_boot_diagnostics(initial)
+    current_fingerprints = config_semantic_fingerprints(
+        Path("/conf/config.xml").read_bytes())
+    for category in ("revisionless_config_sha256", "zapret_model_sha256"):
+        print("S13_C4_REBOOT_" + category.upper() + "=" +
+              ("MATCH" if current_fingerprints[category] == witness[category]
+               else "DRIFT"), flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
