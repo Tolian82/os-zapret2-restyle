@@ -215,6 +215,19 @@ def main() -> None:
     ).read_text()
     assert 'def snapshot_only_service_environment(canary)' in native_source
     assert 'env["ZAPRET2_S13_C3_TYPED_DIAGNOSTIC"] = "2"' in native_source
+    # PHP owns the original Config FD4 and explicitly creates a minimal
+    # child environment: it must transfer the authenticated exact CI
+    # snapshot-only mode 2, not drop or silently force it back to mode 1.
+    php_bridge = (ROOT /
+        "src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php"
+    ).read_text()
+    assert ("in_array(getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC'),"
+            " ['1', '2'], true)") in php_bridge
+    assert ("'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' =>"
+            "\n                                (string)getenv("
+            "'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC')") in php_bridge
+    assert "'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' => '1'" not in php_bridge
+    assert "getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC') === '1'" not in php_bridge
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

@@ -44,7 +44,7 @@ final class AutoDetectConfigSnapshot
             getenv('ZAPRET2_STAGE2_REAL_CLEAN_INSTALL') === '1' &&
             // These two test authorization flags are intentionally removed
             // by the real service boundary. Never pass them to Stop.
-            getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC') === '1';
+            in_array(getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC'), ['1', '2'], true);
     }
 
     /**
@@ -408,7 +408,8 @@ final class AutoDetectConfigSnapshot
                             'GITHUB_ACTIONS' => 'true',
                             'ZAPRET2_NATIVE_BUILD_CI' => '1',
                             'ZAPRET2_STAGE2_REAL_CLEAN_INSTALL' => '1',
-                            'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' => '1',
+                            'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' =>
+                                (string)getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC'),
                         ];
                     }
                     $pipes = [];
