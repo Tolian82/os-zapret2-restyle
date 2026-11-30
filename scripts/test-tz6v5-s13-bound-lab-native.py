@@ -173,13 +173,16 @@ S11_SAVED_BIND_SOURCE_REASON=PRIVATE.example
 ERROR: engine-start-no-live-pid
 S13_LAB_RESTORE_START_RC=999
 S11_SAVED_BIND_REFUSED=private.example
+S13_LAB_DURABLE_COMPLETE_REFUSED=completion-readback
+S13_LAB_DURABLE_COMPLETE_REFUSED=/private/config.xml
 ERROR: shared Apply operation cannot advance: bound-start-preflight:private.example
 """
     report = classify_restore_log(sample)
     need(report == {"cleanup_evidence": ["absent:absent:absent"], "before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
                     "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
                     "bind_source_reasons": ["ORIGINAL_INPUT_CHANGED_DURING_CHECK"],
-                    "physical_causes": ["engine-start-no-live-pid"]},
+                    "physical_causes": ["engine-start-no-live-pid"],
+                    "durable_complete_refusals": ["completion-readback"]},
          "RESTORE_DIAGNOSTIC_CLASSIFIER_INVALID")
     def mock_ipfw(argv, **kw):
         if argv[:2] == ["/sbin/ipfw", "-q"]:
