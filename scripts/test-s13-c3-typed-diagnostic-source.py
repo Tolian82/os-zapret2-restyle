@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend"))
 import auto_detect_original_lock_handoff as bridge
 import auto_detect_original_v2_model as model
 from auto_detect_cursor_chain import CursorChain
+from auto_detect_fd import probe_stopped_learning_pending_fd
 import inspect
 
 
@@ -72,6 +73,8 @@ def main() -> None:
     assert model._s13_c3_ctime_phase([]) == "unknown"
     assert "_s13_ci_step" in inspect.signature(
         CursorChain.attest_learning_cycle_prefix).parameters
+    assert "_s13_ci_step" in inspect.signature(
+        probe_stopped_learning_pending_fd).parameters
     e = [[(name, 100, (100, 33188, 0, 0, 1)) for name in
           ("entry", "queue", "tip", "checkpoint", "prefix_entry",
            "prefix_epoch", "prefix_scan_pre", "prefix_scan_read",
@@ -83,6 +86,17 @@ def main() -> None:
         label = e[1][i][0]
         e[1][i] = (label, 102, (100, 33188, 0, 0, 1))
     assert model._s13_c3_ctime_phase(e) == "prefix_scan_fd_pre_prefix_scan_fd"
+    f = [[(name, 100, (100, 33188, 0, 0, 1)) for name in (
+          "entry", "tip", "checkpoint", "prefix_entry",
+          "prefix_scan_fd_pre", "fd_open_pre", "fd_open", "fd_owner_pre",
+          "fd_owner", "fd_census_pre", "fd_census", "fd_owner2_pre",
+          "fd_owner2", "fd_inode", "prefix_scan_fd", "prefix_done",
+          "prefix", "pins", "return")] for _ in range(2)]
+    f[1][10] = ("fd_census", 101, (100, 33188, 0, 0, 1))
+    for i in range(11, len(f[1])):
+        tag = f[1][i][0]
+        f[1][i] = (tag, 101, (100, 33188, 0, 0, 1))
+    assert model._s13_c3_ctime_phase(f) == "fd_census_pre_fd_census"
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

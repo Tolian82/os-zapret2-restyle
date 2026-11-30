@@ -4789,7 +4789,9 @@ def _s13_c3_ctime_phase(samples: list) -> str:
              "prefix_source", "prefix_records", "prefix_owner",
              "prefix_scan", "prefix_scan_pre", "prefix_scan_read",
              "prefix_scan_fd_pre", "prefix_scan_fd", "prefix_scan_owner",
-             "prefix_correlate", "prefix_done"}
+             "prefix_correlate", "prefix_done", "fd_open_pre", "fd_open",
+             "fd_owner_pre", "fd_owner", "fd_census_pre", "fd_census",
+             "fd_owner2_pre", "fd_owner2", "fd_inode"}
     if (type(samples) is not list or len(samples) != 2 or
             any(type(group) is not list or not 9 <= len(group) <= 96
                 for group in samples)):

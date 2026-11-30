@@ -97,7 +97,7 @@ def _probe_original_inode(segment: Path, device_id: int, inode: int, *,
                      owner: OwnerToken, runner=subprocess.run,
                      platform: str | None = None,
                      writer_gid: int | None = None,
-                     attest_owner=None) -> FDState:
+                     attest_owner=None, _s13_ci_step=None) -> FDState:
     """Verify exact pending inode and ALL global FreeBSD open descriptors.
 
     Running and stopped lifecycle owners supply separate, strictly defined
@@ -113,12 +113,13 @@ def _probe_original_inode(segment: Path, device_id: int, inode: int, *,
         return FDState.UNKNOWN
     return _probe_attested_original_inode(segment, device_id, inode,
         runner=runner, platform=platform, writer_gid=writer_gid,
-        attest_owner=attest_owner)
+        attest_owner=attest_owner, _s13_ci_step=_s13_ci_step)
 
 
 def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
         runner=subprocess.run, platform: str | None = None,
-        writer_gid: int | None = None, attest_owner=None) -> FDState:
+        writer_gid: int | None = None, attest_owner=None,
+        _s13_ci_step=None) -> FDState:
     """Same read-only census; private callers must independently attest ownership.
 
     First unsaved Auto has no published stopped epoch or recoverable OwnerToken.
@@ -136,9 +137,14 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
         return FDState.UNKNOWN
     path = Path(segment)
     fd = None
+    def observe(tag):
+        if _s13_ci_step is not None:
+            _s13_ci_step(tag)
     try:
+        observe("fd_open_pre")
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
         before = os.fstat(fd)
+        observe("fd_open")
         if (not stat.S_ISREG(before.st_mode) or before.st_dev != device_id or
                 before.st_ino != inode or before.st_nlink != 1 or before.st_uid != 0):
             return FDState.UNKNOWN
@@ -149,17 +155,23 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
               before.st_gid != writer_gid or
               stat.S_IMODE(before.st_mode) != 0o660):
             return FDState.UNKNOWN
+        observe("fd_owner_pre")
         if not attest_owner():
             return FDState.UNKNOWN
+        observe("fd_owner")
         # -m includes memory maps; -n produces a native hex dev_t (0x...).
         # Crucially NO -p filter: an older engine/child with a retained FD
         # is not the current P2c process, yet it can still append after ACK.
+        observe("fd_census_pre")
         evidence = _command(["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
                             runner)
+        observe("fd_census")
         state = _all_rows(evidence, before.st_dev, inode,
                           inspector_pid=os.getpid(), inspector_fd=fd)
+        observe("fd_owner2_pre")
         if state == FDState.UNKNOWN or not attest_owner():
             return FDState.UNKNOWN
+        observe("fd_owner2")
         after = os.fstat(fd)
         pathname = path.lstat()
         if (after.st_dev, after.st_ino, after.st_nlink, after.st_size,
@@ -169,6 +181,7 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
         if (pathname.st_dev, pathname.st_ino, pathname.st_nlink) != (
                 before.st_dev, before.st_ino, 1):
             return FDState.UNKNOWN
+        observe("fd_inode")
         return state
     except (OSError, ValueError, RuntimeError, TypeError,
             subprocess.SubprocessError, UnicodeError):
@@ -213,7 +226,8 @@ def probe_stopped_learning_pending_fd(
         segment: Path, device_id: int, inode: int, *,
         owner: OwnerToken, runner=subprocess.run,
         platform: str | None = None,
-        writer_gid: int | None = None) -> FDState:
+        writer_gid: int | None = None,
+        _s13_ci_step=None) -> FDState:
     """Exact schema3 STOPPED owner around the SAME global P2b FD census.
 
     Schema2's old stopped attester intentionally rejects native-N schema3.
@@ -228,7 +242,8 @@ def probe_stopped_learning_pending_fd(
     return _probe_original_inode(
         segment, device_id, inode, owner=owner, runner=runner,
         platform=platform, writer_gid=writer_gid,
-        attest_owner=learning_owner_still_quiescent)
+        attest_owner=learning_owner_still_quiescent,
+        _s13_ci_step=_s13_ci_step)
 
 
 def probe_retiring_learning_pending_fd(

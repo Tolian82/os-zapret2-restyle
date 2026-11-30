@@ -2105,8 +2105,15 @@ class CursorChain:
                 _learning_prefix(cursor, st, data)
                 snapshots[str(path)] = (st, data)
                 observe("prefix_scan_fd_pre")
-                if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
-                           writer_gid=self.queue.writer_gid) is not FDState.DRAINED:
+                # This keyword is present ONLY in the guarded C3 native
+                # diagnostic path and forwards to the unchanged global FD
+                # census. Injected portable source inspectors see no change.
+                inspect_args = dict(owner=proof.owner,
+                                    writer_gid=self.queue.writer_gid)
+                if _s13_ci_step is not None:
+                    inspect_args["_s13_ci_step"] = observe
+                if inspect(path, st.st_dev, st.st_ino,
+                           **inspect_args) is not FDState.DRAINED:
                     raise CursorChainRefused("learning_cycle_sealed_native_busy")
                 observe("prefix_scan_fd")
             if attest() != proof:
