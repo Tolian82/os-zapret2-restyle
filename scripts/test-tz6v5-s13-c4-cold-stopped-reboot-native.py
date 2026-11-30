@@ -107,6 +107,68 @@ def write_witness(payload: dict):
     fsync_dir(ROOT)
 
 
+def install_passive_boot_observers():
+    """Test-only hooks bracketing original 20-zapret, no service actions.
+
+    Both observers only write one fixed marker to plugin-owned persistent
+    storage. They cannot complete a Lab receipt, inspect Config or open FD9.
+    They distinguish a missing startup syshook invocation from a failed 20.
+    """
+    for slot, label in ((19, "before"), (21, "after")):
+        path = Path(f"/usr/local/etc/rc.syshook.d/start/{slot}-zapret-c4-disposable-observer")
+        marker = ROOT / f"s13-c4-boot-{label}.done"
+        need(not path.exists() and not path.is_symlink() and
+             not marker.exists() and not marker.is_symlink(),
+             "FOREIGN_PASSIVE_BOOT_OBSERVER")
+        contents = (
+            "#!/bin/sh\n"
+            "# Disposable CI-only witness. No Start, Stop, Config or IPFW.\n"
+            "umask 077\n"
+            f"printf '{label}\n' > '{marker}'\n"
+            "exit 0\n"
+        ).encode("ascii")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600)
+        try:
+            os.fchmod(fd, 0o755)
+            with os.fdopen(fd, "wb", closefd=False) as output:
+                output.write(contents)
+                output.flush()
+                os.fsync(output.fileno())
+        finally:
+            os.close(fd)
+        fsync_dir(path.parent)
+        need(path.is_file() and not path.is_symlink() and
+             stat.S_IMODE(path.stat().st_mode) == 0o755 and
+             path.read_bytes() == contents, "PASSIVE_BOOT_INSTALL_NOT_ATTESTED")
+
+
+def passive_boot_diagnostics(initial: dict):
+    for label in ("before", "after"):
+        marker = ROOT / f"s13-c4-boot-{label}.done"
+        present = (marker.is_file() and not marker.is_symlink() and
+                   marker.stat().st_uid == 0 and marker.stat().st_nlink == 1 and
+                   marker.read_bytes() == (label + "\n").encode("ascii"))
+        print(f"S13_C4_REBOOT_PASSIVE_{label.upper()}=" +
+              ("PRESENT" if present else "ABSENT"), flush=True)
+    # This observer runs only on a failed boot receipt, under original FD9.
+    # It is *read-only*: never treat its successful result as a restoration,
+    # never call the physical actuator and never create a missing receipt.
+    try:
+        current = durable.native_cold_stopped_evidence()
+        durable._valid_snapshot(current)
+        print("S13_C4_REBOOT_READONLY_ELIGIBILITY=" +
+              ("SEMANTIC_MATCH" if durable._same_semantics(initial, current)
+               else "SEMANTIC_DRIFT"), flush=True)
+    except RuntimeError as error:
+        reason = str(error)
+        if not re.fullmatch(r"[a-z][a-z0-9-]{2,64}", reason):
+            reason = "unclassified"
+        print("S13_C4_REBOOT_READONLY_REFUSAL=" + reason, flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("S13_C4_REBOOT_READONLY_REFUSAL=unclassified-observer", flush=True)
+
+
 def seed_real_stopped():
     """Installed original Apply then clean Stop; do not inject a P1 event.
 
@@ -234,6 +296,7 @@ def before_reboot():
                    durable._bytes(initial)).hexdigest(),
                "journal_image_sha256": sha(JOURNAL)}
     write_witness(witness)
+    install_passive_boot_observers()
     os.sync()
     print("S13_C4_REBOOT_PREPARED=REAL_INSTALLED_STOPPED_PERSISTED_LAB_SNAPSHOT",
           flush=True)
@@ -267,6 +330,10 @@ def after_reboot():
          })).hexdigest() == witness["initial_semantic_sha256"] and
          sha(JOURNAL) == witness["journal_image_sha256"],
          "ORIGINAL_SNAPSHOT_OR_WAL_DRIFT")
+    # Passive diagnostics only after the actual distinct-kernel, original
+    # snapshot and WAL attestations above. No automatic manual recovery.
+    if store.pending():
+        passive_boot_diagnostics(initial)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
