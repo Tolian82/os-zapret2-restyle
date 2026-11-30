@@ -149,6 +149,114 @@ def canonical_rendered_images(saved_xml: bytes, *, owner_xml: bytes | None = Non
     return saved
 
 
+def _publish_canonical_config(directory: Path, images: dict[str, bytes], *,
+                              owner: int, attest) -> str:
+    """Selective publication of ONE derived Config, not an XML/list writer.
+
+    Import-only filesystem seam. The native wrapper supplies the fixed
+    directory and the original inherited FD9/FD4 checks. Reuse the original
+    fsynced same-directory CAS; do not modify any other generated target.
+    A failure after rename is uncertain: never publish a Lab snapshot from
+    this result, never attempt to roll back Config or blindly retry.
+    """
+    from auto_detect_destination_commit import _target, _target_identity, _replace, MAX_TARGET
+
+    if (type(images) is not dict or set(images) != set(TARGETS) or
+            any(type(data) is not bytes or len(data) > MAX_TARGET for data in images.values()) or
+            not images['zapret.conf'] or not callable(attest)):
+        raise NativeDetachedRenderError('canonical publication input refused')
+    for data in images.values():
+        data.decode('utf-8')
+    directory = Path(directory)
+    target = directory / 'zapret.conf'
+    expected = images['zapret.conf']
+
+    def parent_identity():
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022):
+            raise NativeDetachedRenderError('untrusted canonical target directory')
+        return info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode
+
+    parent = parent_identity()
+
+    def observe(name):
+        path = directory / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if name == 'zapret.conf':
+                raise NativeDetachedRenderError('original rendered Config missing') from None
+            return None
+        data, info = _target(path, owner)
+        return data, _target_identity(info)
+
+    def observe_all():
+        if parent_identity() != parent:
+            raise NativeDetachedRenderError('canonical target directory changed')
+        result = {name: observe(name) for name in TARGETS}
+        if parent_identity() != parent:
+            raise NativeDetachedRenderError('canonical target directory changed')
+        return result
+
+    def guard():
+        if attest() is not True:
+            raise NativeDetachedRenderError('canonical publication authority refused')
+
+    guard()
+    if any(directory.glob('.auto-detect-*.tmp')):
+        raise NativeDetachedRenderError('unresolved original atomic scratch')
+    before = observe_all()
+    guard()
+    if observe_all() != before:
+        raise NativeDetachedRenderError('canonical publication preimage changed')
+    current, identity = before['zapret.conf']
+    if current == expected:
+        return 'already-canonical'
+
+    installed = None
+
+    def checkpoint(stage, path, data, info):
+        nonlocal installed
+        guard()
+        observed = observe_all()
+        if any(observed[name] != before[name] for name in TARGETS if name != 'zapret.conf'):
+            raise NativeDetachedRenderError('canonical publication list drift')
+        if stage == 'ready':
+            if observed['zapret.conf'] != before['zapret.conf']:
+                raise NativeDetachedRenderError('canonical publication preimage changed')
+        elif stage == 'installed':
+            if (path != target or data != expected or
+                    observed['zapret.conf'] != (expected, _target_identity(info))):
+                raise NativeDetachedRenderError('canonical publication readback refused')
+            installed = observed
+        else:
+            raise NativeDetachedRenderError('unknown canonical publication checkpoint')
+
+    _replace(target, current, expected, owner, stage_fn=checkpoint,
+             expected_identity=identity)
+    guard()
+    if installed is None or observe_all() != installed:
+        raise NativeDetachedRenderError('canonical publication final readback refused')
+    return 'canonicalized'
+
+
+def publish_canonical_config_locked(images: dict[str, bytes], *, attest) -> str:
+    """Native derived Config only; no lock acquisition or snapshot authority."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    def locked_attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        qualified = attest()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        require_lifecycle_lock()
+        return qualified
+
+    return _publish_canonical_config(Path(TARGETS['zapret.conf']).parent, images,
+                                     owner=0, attest=locked_attest)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[1] != "render" or not OPERATION.fullmatch(argv[2]):
         print("usage: shared_apply_render.py render OPERATION_ID", file=sys.stderr)
