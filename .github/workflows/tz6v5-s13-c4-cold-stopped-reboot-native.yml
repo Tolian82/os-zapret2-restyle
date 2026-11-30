@@ -6,6 +6,8 @@ on:
     paths:
       - scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py
       - scripts/test-s13-c4-canonical-stopped-preimage.py
+      - scripts/test-s13-c4-canonical-render.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_render.py
       - scripts/s13_c4_config_path_diagnostic.py
       - scripts/s13_c4_runtime_config_diagnostic.py
       - scripts/test-s13-c4-runtime-config-diagnostic.py
@@ -48,6 +50,7 @@ jobs:
           python3.13 scripts/test-s13-c4-config-path-diagnostic.py -v
           python3.13 scripts/test-s13-c4-runtime-config-diagnostic.py -v
           python3.13 scripts/test-s13-c4-canonical-stopped-preimage.py -v
+          python3.13 scripts/test-s13-c4-canonical-render.py -v
           python3.13 scripts/test-strategy-lab-durable.py -v
           python3.13 scripts/test-tz6v5-s13-c4-cold-stopped-boot.py -v
           if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
@@ -96,6 +99,9 @@ jobs:
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_S13_C4_COLD_STOPPED_VM=1
             /usr/local/bin/python3 scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --seed
+            /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
+              c4-render /usr/local/bin/python3 \
+              scripts/test-s13-c4-canonical-render.py --native
             /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
               c4-snapshot /usr/local/bin/python3 \
               scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --prepare

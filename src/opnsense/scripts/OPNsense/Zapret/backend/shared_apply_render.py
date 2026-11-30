@@ -114,6 +114,41 @@ def render_detached(
         os.umask(mode)
 
 
+def canonical_rendered_images(saved_xml: bytes, *, owner_xml: bytes | None = None,
+                              template_factory=None, config_factory=None) -> dict[str, bytes]:
+    """Reproduce native outputs from already attested XML images, in scratch only.
+
+    The caller owns FD9/Config and authenticates any immutable owner image.
+    Cached shared-work templates are not inputs or authority. With an owner,
+    require all three generated outputs to agree, not only zapret.conf.
+    No live-file write, lock acquisition, snapshot or transition is authorized.
+    """
+    import tempfile
+
+    def render(image: bytes) -> dict[str, bytes]:
+        if type(image) is not bytes or not 0 < len(image) <= MAX_XML:
+            raise NativeDetachedRenderError("invalid canonical Config image")
+        with tempfile.TemporaryDirectory(prefix="zapret-render-") as directory:
+            root = Path(directory)
+            candidate = root / "candidate.xml"
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as writer:
+                writer.write(image)
+            output = root / "templates"
+            render_detached(candidate, output, template_factory=template_factory,
+                            config_factory=config_factory)
+            images = {name: (output / path.lstrip("/")).read_bytes()
+                      for name, path in TARGETS.items()}
+            if not images["zapret.conf"]:
+                raise NativeDetachedRenderError("empty canonical rendered Config")
+            return images
+
+    saved = render(saved_xml)
+    if owner_xml is not None and render(owner_xml) != saved:
+        raise NativeDetachedRenderError("saved and immutable owner templates differ")
+    return saved
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[1] != "render" or not OPERATION.fullmatch(argv[2]):
         print("usage: shared_apply_render.py render OPERATION_ID", file=sys.stderr)
