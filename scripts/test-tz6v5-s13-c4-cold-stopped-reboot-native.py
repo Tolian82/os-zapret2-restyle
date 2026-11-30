@@ -795,6 +795,57 @@ def observer_refusal(error):
     return 'S13_C4_REBOOT_OBSERVER_DIAG=' + kind + ':' + str(code) + ':' + ','.join(frames[-6:])
 
 
+def stage10_failure_diagnostic(result):
+    """Fixed source-owned points only, never raw native stderr or paths."""
+    report = {"returncode": result.returncode, "phase": "unknown",
+              "stop_failure": "unknown", "epoch_points": [], "durable_points": []}
+    phases = {"capture", "initial-state", "stop", "done"}
+    epoch = {"unclassified", "partial-owner", "state", "running-owner",
+             "restored-owner", "stopped-owner", "retired-ready",
+             "epoch-identity", "force-state", "inert-producer"}
+    durable_points = {
+        "native-error", "bound-capture-original-preflight",
+        "bound-capture-before-config-lock", "bound-capture-joined-receipt",
+        "bound-capture-queue-owner", "bound-capture-queue-generation",
+        "bound-capture-lock-input", "bound-capture-owner-drift",
+        "bound-capture-config-wal-drift", "bound-capture-candidate-drift",
+        "bound-capture-running-owner", "bound-capture-ipfw-evidence",
+        "bound-capture-config-owner", "bound-capture-config-raced",
+        "bound-capture-not-stopped", "bound-capture-wal-required",
+        "bound-capture-preimage-drift", "bound-capture-canonical-publication",
+        "bound-capture-semantic-drift", "bound-capture-before-durable-drift",
+        "bound-capture-durable-readback", "foreign-pending-transaction",
+        "cold-lab-residue", "cold-semantic-evidence", "pending-restoration",
+        "kernel-boot-id-unavailable", "cold-recovery-required",
+        "invalid-action", "not-unresolved", "transition-not-authorized",
+        "invalid-transition-intent", "transition-already-attempted",
+        "start-without-stop-intent", "stop-after-transition",
+        "transition-readback", "nonpersistent-storage"}
+    for row in result.stderr[-65536:].splitlines():
+        # Reject malformed or non-ASCII lines, and never emit unknown values.
+        try:
+            line = row.decode("ascii")
+        except UnicodeError:
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if key == "S13_C4_STAGE10_EXIT":
+            phase, _, rc = value.partition(":")
+            if phase in phases and rc == str(result.returncode):
+                report["phase"] = phase
+        elif key == "S13_C4_STAGE10_STOP_FAILURE":
+            if re.fullmatch(r"(?:status|command):(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])", value):
+                report["stop_failure"] = value
+        elif key == "S11_EPOCH_REFUSAL_POINT" and value in epoch:
+            if value not in report["epoch_points"]:
+                report["epoch_points"].append(value)
+        elif key in ("S13_LAB_DURABLE_CAPTURE_REFUSED", "S13_LAB_DURABLE_AUTHORIZE_REFUSED") and value in durable_points:
+            if value not in report["durable_points"]:
+                report["durable_points"].append(value)
+    return report
+
+
 def before_running_reboot():
     """Actual Stage10 and original guarded Stop; no recovery before reboot."""
     preflight()
@@ -824,14 +875,24 @@ strategy_lab_set_json_field(){
     cp "$3" "$JOB_DIR/status-projection.json"
 }
 . "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
+# Keep the original errexit behavior; do not wrap the real functions
+# in a conditional that changes shell failure semantics.
+_c4_phase=capture
+trap '_c4_rc=$?; printf "S13_C4_STAGE10_EXIT=%s:%s\n" "$_c4_phase" "$_c4_rc" >&2; printf "S13_C4_STAGE10_STOP_FAILURE=%s\n" "${STRATEGY_LAB_STOP_FAILURE:-unknown}" >&2' EXIT
 strategy_lab_capture_initial_service_state
+_c4_phase=initial-state
 [ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = RUNNING ]
 [ "$STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE" = zapret_service ]
+_c4_phase=stop
 strategy_lab_stop_normal_service
+_c4_phase=done
 '''
     with tempfile.TemporaryDirectory(prefix='s13-c4-running-', dir='/var/tmp') as directory:
         result = subprocess.run(['/bin/sh', '-c', script, 'c4-running', job, directory],
                                 pass_fds=(9,), capture_output=True, check=False)
+        if result.returncode != 0:
+            print("S13_C4_RUNNING_STAGE10_DIAGNOSTIC=" +
+                  json.dumps(stage10_failure_diagnostic(result), sort_keys=True), flush=True)
         need(result.returncode == 0, "RUNNING_ACTUAL_STAGE10_STOP_REFUSED")
         raw = store.read_pending('automated', job)
         need(raw is not None and raw == (Path(directory) / 'lifecycle-snapshot.json').read_bytes() ==

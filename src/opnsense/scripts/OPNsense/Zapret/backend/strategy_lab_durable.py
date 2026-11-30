@@ -1806,6 +1806,52 @@ def _cli(argv: list[str]) -> int:
         print('lab-durable=' + ('published' if action == 'capture' else action + '-verified'))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if locals().get('action') in ('capture-bound-running', 'capture-bound-stopped',
+                                      'capture-bound-running-locked', 'capture-bound-stopped-locked',
+                                      'authorize'):
+            # Fixed source-owned refusal, not an extra observer or a
+            # change to the original durable transition policy.
+            reason = str(error) if isinstance(error, DurableError) else ''
+            if reason not in {
+                'bound-capture-original-preflight',
+                'bound-capture-before-config-lock',
+                'bound-capture-joined-receipt',
+                'bound-capture-queue-owner',
+                'bound-capture-queue-generation',
+                'bound-capture-lock-input',
+                'bound-capture-owner-drift',
+                'bound-capture-config-wal-drift',
+                'bound-capture-candidate-drift',
+                'bound-capture-running-owner',
+                'bound-capture-ipfw-evidence',
+                'bound-capture-config-owner',
+                'bound-capture-config-raced',
+                'bound-capture-not-stopped',
+                'bound-capture-wal-required',
+                'bound-capture-preimage-drift',
+                'bound-capture-canonical-publication',
+                'bound-capture-semantic-drift',
+                'bound-capture-before-durable-drift',
+                'bound-capture-durable-readback',
+                'foreign-pending-transaction',
+                'cold-lab-residue',
+                'cold-semantic-evidence',
+                'pending-restoration',
+                'kernel-boot-id-unavailable',
+                'cold-recovery-required',
+                'invalid-action',
+                'not-unresolved',
+                'transition-not-authorized',
+                'invalid-transition-intent',
+                'transition-already-attempted',
+                'start-without-stop-intent',
+                'stop-after-transition',
+                'transition-readback',
+                'nonpersistent-storage',
+            }:
+                reason = 'native-error'
+            label = 'AUTHORIZE' if action == 'authorize' else 'CAPTURE'
+            print('S13_LAB_DURABLE_' + label + '_REFUSED=' + reason, file=sys.stderr)
         if locals().get('action') == 'complete':
             reason = str(error) if isinstance(error, DurableError) else ''
             if not re.fullmatch(r'[a-z][a-z0-9-]{0,80}', reason):

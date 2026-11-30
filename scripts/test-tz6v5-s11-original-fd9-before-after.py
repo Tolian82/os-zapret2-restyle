@@ -50,10 +50,17 @@ def main() -> None:
     # Only the existing common FD9 owner invokes these call sites. An inert
     # two-argument helper stays backward compatible for legacy source tests.
     for arg in ('_service_complete_rc', '_service_pythonless_rc',
-                '_service_common_rc', '_service_dispatch_rc'):
+                '_service_dispatch_rc'):
         require('service_api_terminal_receipt "$_service_receipt_action" "$' +
                 arg + '" "$_service_before_state"' in source,
                 'CALLER_DOES_NOT_PASS_ORIGINAL_BEFORE_' + arg)
+    # The common Stop now goes through the same terminal handler as
+    # Restart. Keep the BEFORE-state requirement at the real shared
+    # handler and verify the actual caller instead of a removed rc alias.
+    require('shared_apply_stop_service "$_shared_owner" operator-stop || return $?\n'
+            '                            service_api_complete 0\n'
+            '                            return $?' in source,
+            'COMMON_STOP_NOT_WIRED_TO_TERMINAL_HANDLER')
     marker = 'zapret-api-lifecycle-before-v1:'
     require(marker in terminal, 'BEFORE_MARKER_NOT_TIED_TO_TERMINAL')
     samples = [(0, 'zapret is running', 'RUNNING'),
