@@ -4983,6 +4983,13 @@ EOF_FIRST
             fi
             return 75
         fi
+        # Package hooks need a read-only pending-obligation check even when
+        # ordinary Status reports STOPPED. No Stop or restart intent here.
+        if [ "${1:-}" = strategy-lab-package-check ]; then
+            [ "$#" -eq 1 ] || return 64
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" pending
+            return $?
+        fi
         if [ "${1:-}" = strategy-lab-cold-boot ]; then
             [ "$#" -eq 1 ] || return 64
             strategy_lab_cold_boot_service
@@ -5452,7 +5459,7 @@ case "${1:-}" in
     strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
         ;;
-    strategy-lab-cold-boot|strategy-lab-cold-stopped)
+    strategy-lab-package-check|strategy-lab-cold-boot|strategy-lab-cold-stopped)
         # Native boot-only completion: acquired original FD9, no nested lock.
         # No owner or filename comes from argv or caller environment.
         [ "$#" -eq 1 ] || exit 64
