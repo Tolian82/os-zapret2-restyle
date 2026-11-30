@@ -54,6 +54,17 @@ def main() -> None:
     d[0] = {"state": ("changed",)}
     assert model._s13_c3_checkpoint_drift(a, tuple(d)) == "tip_state"
     assert model._s13_c3_checkpoint_drift(a, a) == "unknown"
+    writer_source = (ROOT /
+        "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
+    ).read_text()
+    # The same original writer must fsync the staged inode both BEFORE and
+    # AFTER the final rename, and still sync the destination directory.
+    before = writer_source.index("        os.fsync(fd)\n        written = os.fstat(fd)")
+    after = writer_source.index(
+        "        os.replace(temp, path)\n"
+        "        # The original staged OFD remains open after the final pathname")
+    post = writer_source.index("        os.fsync(fd)\n        _sync(path.parent)", after)
+    assert before < after < post
     print("S13_C3_TYPED_FAILURE_SOURCE_GUARD=PASS")
 
 
