@@ -850,6 +850,12 @@ def render_worker_crash(original, boundary):
         stage = "10" if boundary == "before-stop" else "20"
         prefix = '                if stage == "%s" and outcome is None:\n' % stage
         indent = '                    '
+    elif boundary == "after-start":
+        # Actual AdaptiveBudgetOrchestrator inherits this override from
+        # late_containment. The base _restore is not the installed route.
+        anchor = b'        if result.kind == "pass":\n            key = {\n'
+        prefix = '        if (self.job_dir / "s13-disposable-after-start-ready").is_file():\n'
+        indent = '            '
     else:
         raise ValueError("unsupported worker crash boundary")
     body = (
@@ -858,7 +864,7 @@ def render_worker_crash(original, boundary):
         '    output.write(str(os.getpid()) + "\\n")\n',
         '    output.flush()\n',
         '    os.fsync(output.fileno())\n',
-        'os.kill(os.getpid(), signal.SIGKILL)\n',
+        'os.kill(os.getpid(), __import__("signal").SIGKILL)\n',
     )
     need(original.count(anchor) == 1, "CRASH_WORKER_ANCHOR")
     overlay = original.replace(anchor, (prefix + ''.join(indent + line for line in body)).encode() + anchor)
@@ -867,28 +873,75 @@ def render_worker_crash(original, boundary):
 
 
 def render_after_start_boundary(original):
-    """Kill the real adapter parent at the exact disposable receipt handoff."""
+    """Stop only the disposable receipt handoff after real Start and final proof."""
     anchor = b'        if ! strategy_lab_durable_command complete '
     need(original.count(anchor) == 1, "CRASH_RECEIPT_ANCHOR")
-    # The real orchestrator passes its PID to its direct exec'ed shell child.
-    # Validate that relationship and the exact job argv BEFORE signaling.
-    # The daemon PID file belongs to the outer FD9 wrapper, not this child.
-    # No production hook, no arbitrary PID, no timeout-based guess.
-    injected = (
-        b'        case "${STRATEGY_LAB_WORKER_PID:-}" in ""|*[!0-9]*) return 1 ;; esac\n'
-        b'        [ "${STRATEGY_LAB_WORKER_PID}" -gt 1 ] || return 1\n'
-        b'        _s13_parent=$(/bin/ps -p "$$" -o ppid= | /usr/bin/awk \'NF == 1 {print $1}\') || return 1\n'
-        b'        [ "${_s13_parent}" = "${STRATEGY_LAB_WORKER_PID}" ] || return 1\n'
-        b'        _s13_parent_command=$(/bin/ps -ww -p "${_s13_parent}" -o command=) || return 1\n'
-        b'        case "${_s13_parent_command}" in *"${SCRIPT_DIR}/strategy_lab_python.py orchestrate ${JOB_ID}") ;; *) return 1 ;; esac\n'
+    return original.replace(anchor,
         b'        : > "${JOB_DIR}/s13-disposable-after-start-ready" || return 1\n'
-        b'        kill -KILL "${_s13_parent}" || return 1\n'
-        b'        printf "%s\\n" "${_s13_parent}" > "${JOB_DIR}/.s13-crash-pending" || exit 1\n'
-        b'        mv "${JOB_DIR}/.s13-crash-pending" "${JOB_DIR}/s13-disposable-worker-crash" || exit 1\n'
-        b'        exit 1\n'
-    )
-    return original.replace(anchor, injected + anchor)
+        b'        return 1\n' + anchor)
 
+
+def actual_restore_dispatch_self_test(source, overlay):
+    """Call the actually selected installed class in an isolated child.
+
+    Stub only physical adapter and presentation I/O: the exact override and
+    subclass selection are real. Require actual SIGKILL, not a raised error.
+    """
+    import signal
+    with tempfile.TemporaryDirectory(prefix="s13-c6-dispatch-") as tmp:
+        folder = Path(tmp)
+        replacement = folder / "late_containment.py"
+        replacement.write_bytes(overlay)
+        runner = r'''
+import os, sys
+from pathlib import Path
+from unittest.mock import Mock
+sys.path.insert(0, sys.argv[1])
+from strategy_lab_py import adaptive_budget, late_containment
+original = late_containment.ContainedOrchestrator._restore
+assert adaptive_budget.AdaptiveBudgetOrchestrator._restore is original
+# Execute the actual overlaid module in its original package context, then
+# assign only its restored method to the already imported production class.
+old_class = late_containment.ContainedOrchestrator
+overlay = Path(sys.argv[2])
+scope = dict(vars(late_containment))
+exec(compile(overlay.read_bytes(), str(overlay), "exec"), scope)
+old_class._restore = scope["ContainedOrchestrator"]._restore
+cls = adaptive_budget.AdaptiveBudgetOrchestrator
+assert cls._restore is old_class._restore
+job = cls.__new__(cls)
+job.job_id = "job.ABCD"
+job.job_dir = Path(sys.argv[3])
+job.state_path = job.job_dir / "status.json"
+job.events_path = job.job_dir / "events.ndjson"
+job.language = "en"
+late_containment.state_persistence.update_stage = Mock()
+late_containment.state_persistence.append_event = Mock()
+job._run_adapter = Mock(return_value=late_containment.base_orchestrator.AdapterResult("error", ""))
+job._update_stage = Mock()
+assert job._restore("TARGET_ACCESSIBLE") == "RESTORE_FAILED"
+job._run_adapter.assert_called_once()
+assert job._update_stage.call_args.args[:2] == ("90", "FAIL")
+'''
+        base = [sys.executable, "-c", runner, str(source.parent.parent),
+                str(replacement), str(folder)]
+        ordinary = subprocess.run(base, capture_output=True, timeout=30, check=False)
+        need(ordinary.returncode == 0, "CRASH_ACTUAL_RESTORE_NEGATIVE:" +
+             ordinary.stderr.decode("utf-8", "replace")[-500:])
+        marker = folder / "s13-disposable-worker-crash"
+        need(not marker.exists(), "CRASH_WITHOUT_BOUNDARY")
+        (folder / "s13-disposable-after-start-ready").touch()
+        child = subprocess.Popen(base, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            stdout, stderr = child.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            raise
+        need(child.returncode == -signal.SIGKILL and marker.is_file() and
+             marker.read_text("ascii").strip() == str(child.pid),
+             "CRASH_ACTUAL_RESTORE_SIGNAL:" + stderr.decode("utf-8", "replace")[-500:])
+    print("S13_C6_ACTUAL_RESTORE_DISPATCH_SOURCE=PASS", flush=True)
 
 def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, boundary="after-stop"):
     """Actual HTTP worker SIGKILL and guarded recovery at a selected boundary."""
@@ -908,11 +961,12 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
     spec.loader.exec_module(durable)
     store = durable.DurableStore()
     need(not store.pending(), "CRASH_PREEXISTING_PENDING")
-    source = SERVICE.parent / "strategy_lab_py/orchestrator.py"
-    original = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py/orchestrator.py").read_bytes()
+    module_name = "late_containment.py" if boundary == "after-start" else "orchestrator.py"
+    source = SERVICE.parent / "strategy_lab_py" / module_name
+    original = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py" / module_name).read_bytes()
     need(source.is_file() and not source.is_symlink() and source.read_bytes() == original,
          "CRASH_ORIGINAL_WORKER_SOURCE")
-    overlay = None if boundary == "after-start" else render_worker_crash(original, boundary)
+    overlay = render_worker_crash(original, boundary)
     lifecycle = source.parent.parent / "strategy_lab/lifecycle.sh"
     lifecycle_original = None
     lifecycle_overlay = None
@@ -931,9 +985,8 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
         if lifecycle_overlay is not None:
             install_overlay(lifecycle, lifecycle_overlay, lifecycle_original)
             overlays.callback(install_overlay, lifecycle, lifecycle_original, lifecycle_overlay)
-        if overlay is not None:
-            install_overlay(source, overlay, original)
-            overlays.callback(install_overlay, source, original, overlay)
+        install_overlay(source, overlay, original)
+        overlays.callback(install_overlay, source, original, overlay)
         started = web.api("POST", s03.LAB + "start", {
             "target": s03.TARGET, "mode": "standard", "language": "ru",
             "enable_quic": "0", "ipv6_enabled": "0"})
@@ -1270,9 +1323,13 @@ def self_test():
     shell = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh").read_bytes()
     for boundary in ("before-stop", "after-stop"):
         overlay = render_worker_crash(worker, boundary)
-        need(overlay.count(b"os.kill(os.getpid(), signal.SIGKILL)") ==
-             worker.count(b"os.kill(os.getpid(), signal.SIGKILL)") + 1,
+        need(overlay.count(b'os.kill(os.getpid(), __import__("signal").SIGKILL)') ==
+             worker.count(b'os.kill(os.getpid(), __import__("signal").SIGKILL)') + 1,
              "CRASH_SELF_SIGNAL_NOT_UNIQUE")
+    actual_source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py/late_containment.py"
+    actual = actual_source.read_bytes()
+    actual_overlay = render_worker_crash(actual, "after-start")
+    actual_restore_dispatch_self_test(actual_source, actual_overlay)
     checked = subprocess.run(["/bin/sh", "-n"], input=render_after_start_boundary(shell),
                              capture_output=True, check=False)
     need(checked.returncode == 0, "CRASH_RECEIPT_OVERLAY_SYNTAX")
