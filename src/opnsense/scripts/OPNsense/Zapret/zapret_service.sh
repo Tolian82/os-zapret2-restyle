@@ -398,6 +398,18 @@ strategy_lab_cold_running_service()
         complete-cold-running || return 70
 }
 
+# C4: seal the existing single-use Lab intent only at the admitted physical
+# transition boundary, under the same inherited FD9. Preflight refusal must
+# not consume an intent for a Stop/Start that could never be attempted.
+strategy_lab_authorize_transition_service()
+{
+    case "${1:-}" in stop|start) ;; *) return 64 ;; esac
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" authorize \
+            "${STRATEGY_LAB_DURABLE_KIND:-}" "${JOB_ID:-}" "$1" >/dev/null || return 69
+    fi
+}
+
 strategy_lab_internal_dispatch()
 {
     : "${PKG_UPDATE_RECORD:=/var/db/zapret2/pkg-update/operation.json}"
@@ -411,18 +423,6 @@ strategy_lab_internal_dispatch()
         case "${1:-}" in strategy-lab-status|strategy-lab-evidence) ;;
             *) echo "ERROR: protected package update requires review" >&2
                return 69 ;;
-        esac
-    fi
-
-    # The original native Lab worker must publish a single-use intent
-    # before the EXISTING physical executor. Extra Resources and older
-    # non-Lab internal callers retain their separate original ownership.
-    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
-        case "${1:-}" in
-            strategy-lab-stop|strategy-lab-start)
-                "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" authorize \
-                    "${STRATEGY_LAB_DURABLE_KIND:-}" "${JOB_ID:-}" "${1#strategy-lab-}" >/dev/null || return 69
-                ;;
         esac
     fi
 
@@ -443,6 +443,7 @@ strategy_lab_internal_dispatch()
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
+                        strategy_lab_authorize_transition_service stop || return $?
                         shared_apply_stop_service "$_lab_owner"
                         return $?
                         ;;
@@ -451,6 +452,7 @@ strategy_lab_internal_dispatch()
                 esac
             fi
             preflight_shared_apply_journal || return 69
+            strategy_lab_authorize_transition_service stop || return $?
             stop_service
             ;;
         extra-resources-native-recover-prepared)
@@ -494,6 +496,7 @@ strategy_lab_internal_dispatch()
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
+                        strategy_lab_authorize_transition_service start || return $?
                         # Reuse verified saved Start for bound Strategies Auto.
                         # Voice and older Common Boot keep their existing route.
                         case "$_lab_owner" in
@@ -508,6 +511,7 @@ strategy_lab_internal_dispatch()
                 esac
             fi
             preflight_shared_apply_journal || return 69
+            strategy_lab_authorize_transition_service start || return $?
             start_service
             ;;
         *)
