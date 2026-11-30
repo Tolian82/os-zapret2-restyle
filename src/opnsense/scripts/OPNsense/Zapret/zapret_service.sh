@@ -2762,14 +2762,10 @@ shared_apply_auto_restart_tick_service()
     _auto_restart_due="$1"
     # Config is always the authority, never a cron argument or environment.
     # An absent/stopped common owner means no involuntary engine startup.
-    if ! shared_apply_has_record_service; then
-        printf '%s\n' auto-restart=inactive
-        return 0
-    fi
-    _auto_restart_owner=$(shared_apply_inspect_service) || return 69
+    _auto_restart_owner=$(ordinary_service_owner_service terminal) || return 69
     case "$_auto_restart_owner" in
         committed\ *) ;;
-        none|restored)
+        legacy)
             printf '%s\n' auto-restart=inactive
             return 0
             ;;
@@ -2808,19 +2804,11 @@ shared_apply_auto_restart_tick_service()
     # WAN-first BEFORE the scheduled stop: never tear down a working
     # service only to discover that its selected WAN cannot be started.
     wan_first_service require || return $?
-    # S13: schedule is an owner-authorized ordinary Restart, NEVER --force.
-    # A bound Strategies Auto owner must use the very same accepted
-    # physical Stop -> saved Start + joined epoch/rollback as operator
-    # Restart under this original FD9. Do not re-enter the public CLI.
-    # Voice migration remains separate: retain its existing native
-    # Stop/Boot branch until its complete bound counterpart is accepted.
+    # Schedule and operator share the ordinary Restart dispatcher. This
+    # caller never supplies force or re-enters the public CLI.
     case "$_auto_restart_owner" in
-        committed\ *\ strategies)
-            shared_apply_restart_bound_service "$_auto_restart_owner" || return 70
-            ;;
-        committed\ *\ voice)
-            shared_apply_stop_service "$_auto_restart_owner" || return 70
-            shared_apply_boot_service "$_auto_restart_owner" || return 70
+        committed\ *\ strategies|committed\ *\ voice)
+            shared_apply_restart_service "$_auto_restart_owner" || return 70
             ;;
         *) return 69 ;;
     esac
@@ -3101,6 +3089,102 @@ shared_apply_start_force_bound_service()
     [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
     shared_apply_saved_start_public_service "$_s11_force_old"
 }
+# Unbound All/List Restart must preserve the old RUNNING preimage, rather
+# than making a cold Boot whose rollback can only restore STOPPED.
+shared_apply_restart_unchanged_service()
+{
+    [ "$#" -eq 3 ] || return 64
+    _restart_unchanged_owner="$1"
+    _restart_unchanged_release="$2"
+    _restart_unchanged_digest="$3"
+    case "$_restart_unchanged_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_restart_unchanged_digest}" -eq 64 ] || return 69
+    _restart_unchanged_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_restart_unchanged_stage" in
+        prepared-id=*) _restart_unchanged_id=${_restart_unchanged_stage#prepared-id=} ;;
+        *) return 69 ;;
+    esac
+    case "$_restart_unchanged_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_restart_unchanged_id}" -eq 32 ] || return 69
+    case "$_restart_unchanged_owner" in "committed $_restart_unchanged_id "*) return 69 ;; esac
+    # Keep the original generator scalars in this FD9 shell. The new
+    # operation uses the existing Apply journal and its RUNNING preimage.
+    shared_apply_prepare_service "$_restart_unchanged_id" >/dev/null || return 69
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_restart_unchanged_id" ] || return 69
+    shared_apply_bundle_service verify "$_restart_unchanged_id" || return 69
+    _restart_unchanged_work=$(shared_apply_workspace "$_restart_unchanged_id") || return 69
+    atomic_verify_tree "$_restart_unchanged_release" "$_restart_unchanged_work/release" || return 69
+    _restart_unchanged_preview=$(shared_apply_native_config preflight \
+        "$_restart_unchanged_id" strategies) || return 69
+    _restart_unchanged_proof=$(printf '%s\n' "$_restart_unchanged_preview" | shared_apply_json_field '
+        select(.result=="prepared" and .enabled=="1" and .changes==0 and
+               .fields==[] and .base==.candidate and .snapshot==.candidate) | .candidate') || return 69
+    [ "$_restart_unchanged_proof" = "$_restart_unchanged_digest" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$_restart_unchanged_owner" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    atomic_verify_tree "$_restart_unchanged_release" "$ACTIVE_DIR" || return 69
+    # No preliminary Stop: the original transactional Apply records the
+    # previous RUNNING state and owns Stop, activation and rollback. Never
+    # try a second executor on a failed or uncertain Apply receipt.
+    _restart_unchanged_result=$(shared_apply_execute_service "$_restart_unchanged_id" strategies) || return 70
+    shared_apply_boot_receipt_verified_service "$_restart_unchanged_result" "$_restart_unchanged_id" || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $_restart_unchanged_id strategies" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf '%s\n' "$_restart_unchanged_result"
+}
+
+# One original FD9 Restart policy for operator and scheduler.
+shared_apply_restart_service()
+{
+    case "$#:${2:-}" in 1:|2:operator-force) ;; *) return 64 ;; esac
+    case "$1" in committed\ *\ strategies|committed\ *\ voice) ;; *) return 69 ;; esac
+    _ordinary_restart_id=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    _ordinary_restart_page=$(printf '%s\n' "$1" | cut -d ' ' -f 3)
+    case "$_ordinary_restart_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_ordinary_restart_id}" -eq 32 ] || return 69
+    [ "$1" = "committed $_ordinary_restart_id $_ordinary_restart_page" ] || return 69
+    # Bound and explicit force retain the exact original qualified route.
+    # Never choose legacy Boot after any failed bound operation.
+    if [ "$#" -eq 2 ] || ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        shared_apply_restart_bound_service "$@"
+        return $?
+    fi
+    # Ordinary Restart is not Start. Verify the saved ON intent and exact
+    # RUNNING owner before any physical stop, including scheduled callers.
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    _ordinary_restart_saved=$(shared_apply_native_config saved \
+        "$_ordinary_restart_id" "$_ordinary_restart_page") || return 69
+    [ "$(printf '%s\n' "$_ordinary_restart_saved" | \
+        shared_apply_json_field '.enabled | select(.=="1")')" = 1 ] || return 69
+    [ "$(printf '%s\n' "$_ordinary_restart_saved" | \
+        shared_apply_json_field '.result | select(.=="committed")')" = committed ] || return 69
+    wan_first_service require || return $?
+    shared_apply_bundle_service verify "$_ordinary_restart_id" || return 69
+    _ordinary_restart_work=$(shared_apply_workspace "$_ordinary_restart_id") || return 69
+    _ordinary_restart_mode=$(shared_apply_json_field \
+        '.candidate.hostlist.mode | select(.=="all" or .=="list" or .=="auto")' \
+        < "$_ordinary_restart_work/plan.json") || return 69
+    case "$_ordinary_restart_mode" in
+        all|list)
+            _ordinary_restart_digest=$(printf '%s\n' "$_ordinary_restart_saved" | \
+                shared_apply_json_field '.snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+            shared_apply_restart_unchanged_service "$1" "$_ordinary_restart_work/release" \
+                "$_ordinary_restart_digest"
+            return $?
+            ;;
+        auto) ;;
+        *) return 69 ;;
+    esac
+    # Preserve the existing unbound Auto retirement path. The generic
+    # non-Auto rollback cannot recreate a retired producer epoch.
+    shared_apply_stop_service "$1" || return $?
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_boot_service "$1" || return $?
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+}
+
 # S12: full operator Restart for the qualified bound Strategies Auto owner.
 # The original FD9 dispatcher already owns the lock. Only the accepted
 # physical Stop and public saved Start may mutate runtime on this route.
@@ -5366,7 +5450,7 @@ EOF_FIRST
                         # No fallback, recovery-as-Restart, or old Boot. The
                         # existing bound helper admits only exact RUNNING.
                         _shared_owner=$(ordinary_service_owner_service committed) || return 69
-                        shared_apply_restart_bound_service "$_shared_owner" operator-force
+                        shared_apply_restart_service "$_shared_owner" operator-force
                         return $?
                     fi
                 fi
@@ -5377,34 +5461,25 @@ EOF_FIRST
                 if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
-                            if [ "${1:-}" = restart ] &&
-                               ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
-                                # Bound owners must not fall through to old
-                                # Boot or the legacy runtime on any failure.
-                                shared_apply_restart_bound_service "$_shared_owner"
+                            if [ "${1:-}" = restart ]; then
+                                shared_apply_restart_service "$_shared_owner"
                                 service_api_complete "$?"
                                 return $?
                             fi
-                            if [ "${1:-}" = stop ]; then
-                                shared_apply_stop_service "$_shared_owner" operator-stop || return $?
-                            else
-                                shared_apply_stop_service "$_shared_owner" || return $?
-                            fi
-                            _service_common_rc=0
-                            if [ "${1:-}" = restart ]; then
-                                shared_apply_boot_service "$_shared_owner"
-                                _service_common_rc=$?
-                            fi
-                            if [ -n "$_service_receipt_action" ]; then
-                                service_api_terminal_receipt "$_service_receipt_action" "$_service_common_rc" "$_service_before_state"
-                                return $?
-                            fi
-                            return "$_service_common_rc"
+                            shared_apply_stop_service "$_shared_owner" operator-stop || return $?
+                            service_api_complete 0
+                            return $?
                             ;;
                         *) return 69 ;;
                     esac
                 fi
                 preflight_shared_apply_journal || return 69
+                # Legacy compatibility reconfigure may only replace a
+                # verified RUNNING owner for an explicit Restart. A saved
+                # Enabled value is not evidence that the service is running.
+                if [ "${1:-}" = restart ]; then
+                    shared_apply_status_service >/dev/null 2>&1 || return 69
+                fi
                 ;;
             runtime-failure)
                 # Common committed runtime must NOT execute the old blind

@@ -140,6 +140,7 @@ jobs:
           python3.13 scripts/test-protected-pkg-update.py -q
           python3.13 scripts/test-auto-restart-policy.py
           python3.13 scripts/test-tz6v5-s13-auto-restart-bound.py
+          python3.13 scripts/test-tz6v5-s13-restart-unchanged.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-start.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-gate.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-native.py --self-test

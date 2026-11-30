@@ -166,11 +166,11 @@ shared_apply_status_observe_service() {{
 
     restart = extract(source, 'shared_apply_restart_bound_service()\n{',
                       '\n# One FD9 operation now stages')
-    require('shared_apply_restart_bound_service "$_shared_owner"\n'
+    require('shared_apply_restart_service "$_shared_owner"\n'
             '                                service_api_complete "$?"\n'
             '                                return $?' in source,
             'BOUND_RESTART_NOT_WIRED_TO_ORIGINAL_DISPATCH')
-    require('shared_apply_restart_bound_service "$_shared_owner" operator-force\n'
+    require('shared_apply_restart_service "$_shared_owner" operator-force\n'
             '                        return $?' in source,
             'BOUND_FORCE_RESTART_NOT_WIRED_TO_ORIGINAL_DISPATCH')
     with tempfile.TemporaryDirectory() as directory:

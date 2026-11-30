@@ -227,6 +227,7 @@ grep -Fq 'shared_apply_boot_service "$_shared_owner"' "$SOURCE" || fail "common 
 # FD9 dispatcher; the WAN decision itself remains the test's existing stub.
 sed -n '/^service_wan_first_private()$/,/^}$/p' "$SOURCE" > "$ROOT/lifecycle.sh"
 sed -n '/^ordinary_service_owner_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/lifecycle.sh"
+sed -n '/^shared_apply_restart_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/lifecycle.sh"
 sed -n '/^service_with_lifecycle_lock()$/,/^}$/p' "$SOURCE" >> "$ROOT/lifecycle.sh"
 sh -n "$ROOT/lifecycle.sh" || fail "lifecycle shell syntax"
 . "$ROOT/lifecycle.sh"
@@ -268,7 +269,27 @@ shared_apply_recover_activating_parked_service() {
     [ "$PARKED_OK" = 0 ] || return 69
     OWNER="committed $PREVIOUS voice"
 }
-shared_apply_boot_service() { echo "common:$1" >> "$LOG"; }
+shared_apply_status_service() { return "$LEGACY_STATUS_RC"; }
+shared_apply_status_observe_service() { cat "$RESTART_STATE_FILE"; }
+# The route harness does not run the real transaction (covered by the
+# shared Apply runtime fixture). It verifies that Restart selects it
+# instead of issuing a preliminary Stop.
+shared_apply_restart_unchanged_service() {
+    echo "unchanged:$1" >> "$LOG"
+    [ "$STOP_OK" = 0 ] || return 70
+}
+shared_apply_json_field() {
+    cat >/dev/null
+    case "$1" in
+        *'.enabled'*) echo "$BOOT_ENABLED" ;;
+        *'.result'*) echo committed ;;
+        *'.snapshot'*) printf '%064d\n' 0 ;;
+        *'.candidate.hostlist.mode'*) echo list ;;
+        *) return 1 ;;
+    esac
+}
+printf '{}\n' > "$ROOT/work/plan.json"
+shared_apply_boot_service() { echo "common:$1" >> "$LOG"; printf 'ready\n' > "$RESTART_STATE_FILE"; }
 shared_apply_stop_service() {
     if [ "$#" -eq 3 ]; then
         echo "common-failure-stop:$1:$2:$3" >> "$LOG"
@@ -276,8 +297,9 @@ shared_apply_stop_service() {
         echo "common-stop:$1" >> "$LOG"
     fi
     [ "$STOP_OK" = 0 ] || return 70
+    printf 'stopped\n' > "$RESTART_STATE_FILE"
 }
-preflight_shared_apply_journal() { echo "shared-guard" >> "$LOG"; }
+preflight_shared_apply_journal() { [ "${1:-}" = common-apply ] || echo "shared-guard" >> "$LOG"; }
 service_dispatch() { echo "legacy:$1" >> "$LOG"; }
 extra_resources_block_pending_start_service() { [ "${PENDING:-0}" = 0 ]; }
 
@@ -290,6 +312,9 @@ check_route() {
     set -e
     [ "$result" = "$expected" ] || fail "lifecycle returned $result instead of $expected"
 }
+RESTART_STATE_FILE="$ROOT/restart-state"
+printf 'ready\n' > "$RESTART_STATE_FILE"
+LEGACY_STATUS_RC=0
 RECOVER=0 RECOVER_OWNER=- SAVED_OK=0 STOP_OK=0 PRISTINE_OK=0 COLD_OK=0 PARKED_OK=1
 COLD_NATIVE_OK=0 COLD_NO_ADVANCE=0
 PREVIOUS=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -308,8 +333,13 @@ check_route 0 reconfigure
     fail "committed reconfigure fell through to legacy runtime"
 check_route 0 stop
 [ "$(cat "$LOG")" = "common-stop:committed $ID voice" ] || fail "stop dropped to legacy"
+# STOPPED must not become RUNNING through Restart.
+check_route 69 restart
+[ ! -s "$LOG" ] || fail "stopped common restart mutated runtime"
+printf 'ready\n' > "$RESTART_STATE_FILE"
+BOOT_ENABLED=1 CONFIG=0
 check_route 0 restart
-[ "$(tr '\n' ' ' < "$LOG")" = "common-stop:committed $ID voice common:committed $ID voice " ] || fail "restart did not keep native owner"
+[ "$(tr '\n' ' ' < "$LOG")" = "config:saved seal:verify unchanged:committed $ID voice " ] || fail "restart did not keep native owner"
 # Ordinary Start/Restart must not reactivate a trial/cached release while
 # the original resource transaction has not been fully reconciled.
 PENDING=1
@@ -320,7 +350,7 @@ done
 PENDING=0
 STOP_OK=1
 check_route 70 restart
-[ "$(cat "$LOG")" = "common-stop:committed $ID voice" ] || fail "failed stop started replacement"
+[ "$(tr '\n' ' ' < "$LOG")" = "config:saved seal:verify unchanged:committed $ID voice " ] || fail "failed stop started replacement"
 STOP_OK=0
 OWNER="committed $ID voice"
 check_route 0 runtime-failure "exited" 542 777
@@ -412,6 +442,13 @@ check_route 69 reconfigure
 HAS_RECORD=0 OWNER_OK=1
 check_route 0 stop
 [ "$(tr '\n' ' ' < "$LOG")" = 'shared-guard legacy:stop ' ] || fail "legacy stop lost"
+LEGACY_STATUS_RC=1
+check_route 69 restart
+[ "$(cat "$LOG")" = shared-guard ] || fail "stopped legacy restart reached runtime"
+LEGACY_STATUS_RC=2
+check_route 69 restart
+[ "$(cat "$LOG")" = shared-guard ] || fail "unknown legacy restart reached runtime"
+LEGACY_STATUS_RC=0
 check_route 0 restart
 [ "$(tr '\n' ' ' < "$LOG")" = 'shared-guard legacy:restart ' ] || fail "legacy restart lost"
 check_route 0 start
