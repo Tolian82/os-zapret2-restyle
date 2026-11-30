@@ -19,13 +19,19 @@ def need(ok, label):
 
 def main():
     source = SERVICE.read_text()
-    beginning = "strategy_lab_internal_dispatch()\n{"
+    # Extract both real production functions. The C4 transition-admission
+    # helper is not a stub and must not disappear from this inert dispatcher.
+    beginning = "strategy_lab_authorize_transition_service()\n{"
     ending = "\nrun_strategy_lab_worker()"
-    need(source.count(beginning) == 1 and source.count(ending) == 1, "NO_ORIGINAL_DISPATCH")
+    need(source.count(beginning) == 1 and source.count(ending) == 1 and
+         source.count("strategy_lab_internal_dispatch()\n{") == 1,
+         "NO_ORIGINAL_DISPATCH_OR_C4_INTENT_HELPER")
     body = beginning + source.split(beginning, 1)[1].split(ending, 1)[0]
     need(body.rstrip().endswith("}") and
          'shared_apply_stop_service "$_lab_owner"' in body and
-         "preflight_shared_apply_journal strategy-lab-native" in body,
+         "preflight_shared_apply_journal strategy-lab-native" in body and
+         'strategy_lab_authorize_transition_service start || return $?' in body and
+         'strategy_lab_durable.py" authorize' in body,
          "LAB_ORIGINAL_FD9_OR_GUARDS_MISSING")
     stubs = r'''
 strategy_lab_lock_owner_valid() { [ "$LOCK" = 1 ]; }
