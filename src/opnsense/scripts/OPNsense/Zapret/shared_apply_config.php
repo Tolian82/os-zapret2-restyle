@@ -1013,7 +1013,8 @@ final class SharedApplyConfigWorker
     /** STOPPED capture or cold completion: original FD9, optional borrowed P2a, native Config. */
     private static function labStoppedCapture(array $argv): int
     {
-        $nonauto = in_array($argv[1], ['lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete'], true);
+        $nonauto = in_array($argv[1], ['lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete',
+            'lab-nonauto-running-capture', 'lab-nonauto-stopped-observe', 'lab-nonauto-running-observe'], true);
         $complete = in_array($argv[1], ['lab-pristine-stopped-complete', 'lab-nonauto-stopped-complete'], true);
         $pristine = in_array($argv[1], ['lab-pristine-stopped-capture', 'lab-pristine-stopped-complete'], true);
         if (count($argv) !== ($pristine ? 4 : 8) ||
@@ -1048,7 +1049,13 @@ final class SharedApplyConfigWorker
                 $command = [
                     '/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh',
                     '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py',
-                    $nonauto ? ($complete ? 'complete-cold-nonauto-locked' : 'capture-nonauto-stopped-locked') :
+                    $nonauto ? ([
+                        'lab-nonauto-stopped-capture' => 'capture-nonauto-stopped-locked',
+                        'lab-nonauto-running-capture' => 'capture-nonauto-running-locked',
+                        'lab-nonauto-stopped-observe' => 'observe-nonauto-stopped-locked',
+                        'lab-nonauto-running-observe' => 'observe-nonauto-running-locked',
+                        'lab-nonauto-stopped-complete' => 'complete-cold-nonauto-locked'
+                    ][$argv[1]]) :
                         ($complete ? 'complete-cold-pristine-locked' :
                         ($pristine ? 'capture-pristine-stopped-locked' :
                             ($argv[1] === 'lab-bound-running-capture' ? 'capture-bound-running-locked' : 'capture-bound-stopped-locked'))),
@@ -1108,7 +1115,8 @@ final class SharedApplyConfigWorker
     public static function main(array $argv): int
     {
         if (in_array(($argv[1] ?? ''), ['lab-bound-stopped-capture', 'lab-bound-running-capture', 'lab-pristine-stopped-capture', 'lab-pristine-stopped-complete',
-            'lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete'], true)) {
+            'lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete',
+            'lab-nonauto-running-capture', 'lab-nonauto-stopped-observe', 'lab-nonauto-running-observe'], true)) {
             return self::labStoppedCapture($argv);
         }
         if (count($argv) === 2 && $argv[1] === 'auto-restart') {

@@ -356,7 +356,7 @@ def _bound_capture_input_images() -> tuple[bytes, bytes]:
 
 def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
                                semantics, context, render, publish, pristine_identity=None,
-                               running=False) -> bytes:
+                               running=False, nonauto_owner=None) -> bytes:
     """One existing durable capture, after selective derived Config CAS.
 
     All injected functions belong to the same locked native invocation.
@@ -370,7 +370,9 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
     _valid_snapshot(initial)
     require(initial['state'] == ('RUNNING' if running else 'STOPPED') and
             initial['source'] == 'zapret_service' and
-            (not running or (pristine_identity is None and type(initial.get('bound_auto')) is dict)),
+            (nonauto_owner is None or (running and initial.get('bound_auto') is None)) and
+            (not running or (pristine_identity is None and
+             (type(initial.get('bound_auto')) is dict or nonauto_owner is not None))),
             'bound-capture-not-stopped')
     original_context = context()
     _valid_capture_context(original_context)
@@ -396,6 +398,8 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
             final['effective_config_hash'] == _hash(images['zapret.conf']) and attest(),
             'bound-capture-semantic-drift')
     snapshot = {**final, **original_context}
+    if nonauto_owner is not None:
+        snapshot['nonauto_owner'] = nonauto_owner
     if pristine_identity is not None:
         snapshot['pristine_config_sha256'] = pristine_identity
     _valid_snapshot(snapshot)
@@ -576,10 +580,12 @@ def _native_nonauto_preflight(record, saved):
     return owner
 
 
-def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> bytes | None:
+def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False,
+                           running=False, probe=False) -> bytes | None:
     """Join original FD9 -> existing-only optional P2a -> native Config FD4."""
     from contextlib import nullcontext
     from shared_apply_operation import SharedApplyOperation, committed_manifest
+    from config_projection_opnsense import xml_snapshot
     from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer, _verify_idle_producer
     from auto_detect_post_drop import _original_epoch_queue
     _allowed_job(kind, job)
@@ -595,10 +601,20 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> by
     owner = _nonauto_stopped_owner(record, before[0])
     if owner is None:
         return None
+    require(not (complete and (running or probe)), 'nonauto-action-scope')
+    if running or probe:
+        # Only the existing unbound ordinary Common Start/Stop is qualified.
+        # A schema1 disabled pinned owner must not fall through that executor.
+        require(pin is None and xml_snapshot(before[0])['general']['enabled'] == '1',
+                'nonauto-running-owner-required')
     durable = DurableStore()
-    raw = durable.read_pending(kind, job) if complete else None
-    require(durable.pending() == ([(kind, job)] if complete else []) and
-            (not complete or raw is not None), 'nonauto-pending-scope')
+    pending = complete or probe
+    raw = durable.read_pending(kind, job) if pending else None
+    require(durable.pending() == ([(kind, job)] if pending else []) and
+            (not pending or raw is not None), 'nonauto-pending-scope')
+    if probe:
+        require(_object(raw).get('nonauto_owner') == {k: owner[k] for k in ('id', 'page', 'candidate')},
+                'nonauto-probe-owner')
     require(_native_nonauto_preflight(record, before[0]) == owner and
             common.read() == record and _bound_capture_input_images() == before,
             'nonauto-preflight-drift')
@@ -612,7 +628,8 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> by
         fd = queue.locked_fd if queue is not None else 0
         result = subprocess.run(['/usr/local/bin/php',
             '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
-            'lab-nonauto-stopped-complete' if complete else 'lab-nonauto-stopped-capture',
+            ('lab-nonauto-stopped-complete' if complete else
+             'lab-nonauto-' + ('running' if running else 'stopped') + ('-observe' if probe else '-capture')),
             kind, job, owner['id'], _hash(before[0]), _hash(before[1]), str(fd)],
             capture_output=True, check=False, pass_fds=(9, fd) if fd else (9,))
         _native_cold_scope()
@@ -627,6 +644,9 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> by
                     after == raw and not durable.pending() and
                     receipt.get('cold_recovery_boot_id') == kernel_boot_id() and
                     durable._resolved(kind, job, initial, raw, final, receipt), 'nonauto-joined-readback')
+        elif probe:
+            require(result.stdout and durable.read_pending(kind, job) == raw,
+                    'nonauto-probe-readback')
         else:
             require(result.stdout and durable.read_pending(kind, job) == result.stdout,
                     'nonauto-capture-readback')
@@ -635,7 +655,7 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> by
 
 def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_digest: str,
                                   wal_digest: str, saved_digest: str, borrowed: str, *,
-                                  complete: bool = False) -> bytes:
+                                  complete: bool = False, running=False, probe=False) -> bytes:
     """Same Stage10/C4-B1 coordinator; native Config digest comes from PHP under FD4."""
     from contextlib import nullcontext
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
@@ -651,7 +671,8 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
     from shared_apply_operation import SharedApplyOperation, committed_manifest
     from shared_apply_seal import WORK, verify_seal
     from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
-    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent
+    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent, examine_shared
+    from config_projection_opnsense import xml_snapshot
     _allowed_job(kind, job)
     require(HEX32.fullmatch(operation) is not None and all(HEX64.fullmatch(v) is not None
             for v in (config_digest, wal_digest, saved_digest)) and borrowed in ('0', '3'),
@@ -664,6 +685,11 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
     owner = _nonauto_stopped_owner(record, saved)
     require(owner is not None and owner['id'] == operation and owner['candidate'] == saved_digest and
             _hash(saved) == config_digest and _hash(wal) == wal_digest, 'nonauto-owner-drift')
+    require(not (complete and (running or probe)), 'nonauto-action-scope')
+    witness = {k: owner[k] for k in ('id', 'page', 'candidate')}
+    if running or probe:
+        require(committed_manifest(record) is None and xml_snapshot(saved)['general']['enabled'] == '1',
+                'nonauto-running-owner-required')
     work = WORK / operation
     queue, receipts = _original_epoch_queue() if borrowed == '3' else (None, None)
     durable = DurableStore()
@@ -690,9 +716,16 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         require(inspect_inert_release(work / 'release', owner_uid=0) == 'inactive',
                 'nonauto-active-learner')
-        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
-        kernel = _empty_kernel(work / 'release')
         full = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        if running:
+            state = examine_shared(record)
+            require(type(state) is dict and state.get('source') == 'native-common' and
+                    state.get('state') == 'ready' and state.get('config_digest') == owner['candidate'],
+                    'nonauto-running-physical-owner')
+            kernel = 'native-kernel-running'
+        else:
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            kernel = _empty_kernel(work / 'release')
         if queue is None:
             _safe_empty_directory(PRODUCER_ROOT, 0)
             idle = None
@@ -709,10 +742,25 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
                 image('hostlist.txt'), image('hostlist-exclude.txt'))
 
     with queue.inherited_exclusive(3) if queue is not None else nullcontext():
+        if probe:
+            raw = durable.read_pending(kind, job)
+            require(raw is not None and _object(raw).get('nonauto_owner') == witness,
+                    'nonauto-probe-owner')
+            before = observe()
+            derived = image('zapret.conf')
+            final = _native_cold_semantics()
+            _valid_snapshot(final)
+            require(derived is not None and derived[0] == canonical_rendered_images(saved, owner_xml=before[1])['zapret.conf'] and
+                    final['effective_config_hash'] == _hash(derived[0]) and
+                    final['bound_auto'] is None and final['state'] == ('RUNNING' if running else 'STOPPED') and
+                    observe() == before and image('zapret.conf') == derived and
+                    durable.read_pending(kind, job) == raw, 'nonauto-cold-observation-drift')
+            return _bytes({'owner': operation, 'semantics': {**final, **({'nonauto_owner': witness} if running else {})}})
         if not complete:
             return _capture_canonical_stopped(durable, kind, job, observe=observe,
                 semantics=_native_cold_semantics, context=native_capture_context,
-                render=canonical_rendered_images, publish=publish_canonical_config_locked)
+                render=canonical_rendered_images, publish=publish_canonical_config_locked,
+                running=running, nonauto_owner=witness if running else None)
         require(durable.pending() == [(kind, job)], 'nonauto-cold-pending-scope')
         baseline = observe()
         derived = image('zapret.conf')
@@ -732,6 +780,19 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
         context()
         require(not durable.pending(), 'nonauto-cold-readback')
         return b'lab-durable=cold-nonauto-verified\n'
+
+
+def native_nonauto_cold_running_evidence(state: str) -> tuple[str, dict]:
+    """The same original FD9/optional FD3/FD4 readback, never a new executor."""
+    require(state in ('RUNNING', 'STOPPED'), 'nonauto-observation-state')
+    store = DurableStore()
+    pending = store.pending()
+    require(len(pending) == 1, 'nonauto-cold-owner-required')
+    raw = native_nonauto_stopped(*pending[0], running=state == 'RUNNING', probe=True)
+    require(raw is not None, 'nonauto-cold-owner-required')
+    result = _object(raw)
+    require(set(result) == {'owner', 'semantics'}, 'nonauto-observation-shape')
+    return result['owner'], result['semantics']
 
 
 def _bound_capture_queue(owner, *, running):
@@ -758,7 +819,7 @@ def native_capture_bound_stopped(kind: str, job: str, *, running=False) -> bytes
         return None if running else native_capture_pristine_stopped(kind, job)
     owner = _bound_stopped_capture_owner(record)
     if owner is None:
-        return None if running else native_nonauto_stopped(kind, job)
+        return native_nonauto_stopped(kind, job, running=running)
     _native_cold_scope()
     durable = DurableStore()
     require(not durable.pending(), 'pending-restoration')
@@ -908,6 +969,14 @@ def _valid_snapshot(s: dict) -> None:
             s['normal_firewall_hash'] == 'empty', 'snapshot-firewall')
     require(s['runtime_args_hash'] != 'missing' if running else True, 'snapshot-args')
     witness = s.get('bound_auto')
+    if 'nonauto_owner' in s:
+        owner = s['nonauto_owner']
+        require(running and witness is None and type(owner) is dict and
+                set(owner) == {'id', 'page', 'candidate'} and
+                type(owner['id']) is str and HEX32.fullmatch(owner['id']) is not None and
+                owner['page'] in ('strategies', 'voice') and
+                type(owner['candidate']) is str and HEX64.fullmatch(owner['candidate']) is not None,
+                'snapshot-nonauto-owner')
     if witness is not None:
         require(running, 'stopped-with-live-witness')
         require(type(witness) is dict and witness.get('schema') == 1 and
@@ -1313,7 +1382,8 @@ class DurableStore:
         if 'cold_recovery_boot_id' in receipt:
             boot = receipt['cold_recovery_boot_id']
             if not (initial['source'] == 'zapret_service' and
-                    (initial['state'] == 'STOPPED' or _cold_direct_successor(initial, final)) and
+                    (initial['state'] == 'STOPPED' or _cold_direct_successor(initial, final) or
+                     (type(initial.get('nonauto_owner')) is dict and initial.get('nonauto_owner') == final.get('nonauto_owner'))) and
                     initial.get('kernel_boot_id') and
                     (initial.get('common_journal_sha256') or
                      (pristine is not None and pristine == initial.get('pristine_config_sha256'))) and
@@ -1465,25 +1535,27 @@ class DurableStore:
         require(initial['source'] == 'zapret_service', 'native-evidence-required')
         if initial['state'] == 'STOPPED':
             return 'stopped'  # The existing STOPPED completion reattests.
-        found = self._cold_running_context(context_reader)
+        nonauto = 'nonauto_owner' in initial
+        found = self._cold_running_context(context_reader, nonauto=nonauto)
         require(found is not None, 'cold-running-owner-required')
         kind, job, initial, raw, context, folder, intents = found
         self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
         if intents == {'stop'}:
             require(initial['common_journal_sha256'] == context['common_journal_sha256'],
                     'cold-journal-drift')
-            return 'running-start'
+            return 'running-nonauto-start' if nonauto else 'running-start'
         require(intents == {'stop', 'start'}, 'cold-running-intents')
-        return 'running-receipt'  # Observation only; never retry a Start.
+        return 'running-nonauto-receipt' if nonauto else 'running-receipt'  # Observation only; never retry a Start.
 
-    def _cold_running_context(self, context_reader):
+    def _cold_running_context(self, context_reader, *, nonauto=False):
         pending = self.pending()
         if not pending:
             return None
         kind, job = pending[0]
         initial, raw = self._snapshot(kind, job)
         require(initial['source'] == 'zapret_service' and initial['state'] == 'RUNNING' and
-                type(initial.get('bound_auto')) is dict, 'cold-running-bound-required')
+                (type(initial.get('nonauto_owner')) is dict if nonauto else
+                 type(initial.get('bound_auto')) is dict), 'cold-running-bound-required')
         _valid_capture_context(initial)
         context = context_reader()
         _valid_capture_context(context)
@@ -1531,14 +1603,14 @@ class DurableStore:
         require(not final_path.exists() and not final_path.is_symlink(), 'cold-final-already-present')
         return True
 
-    def authorize_cold_running(self, context_reader, stopped_reader) -> str | None:
+    def authorize_cold_running(self, context_reader, stopped_reader, *, nonauto=False) -> str | None:
         """C3A: one original Start intent after proven completed Stop.
 
         Before Stop or after any Start intent there is no action authority.
         Only the original service may consume the returned owner immediately
         under the same FD9. A crash leaves the intent, never a replay token.
         """
-        found = self._cold_running_context(context_reader)
+        found = self._cold_running_context(context_reader, nonauto=nonauto)
         if found is None:
             return None
         kind, job, initial, raw, context, folder, intents = found
@@ -1549,7 +1621,7 @@ class DurableStore:
         require(not final_path.exists() and not final_path.is_symlink(), 'cold-final-already-present')
         owner, stopped = stopped_reader()
         _valid_snapshot(stopped)
-        require(owner == initial['bound_auto']['owner_id'] and
+        require(owner == (initial['nonauto_owner']['id'] if nonauto else initial['bound_auto']['owner_id']) and
                 stopped['source'] == 'zapret_service' and stopped['state'] == 'STOPPED' and
                 stopped['effective_config_hash'] == initial['effective_config_hash'] and
                 stopped['runtime_args_hash'] == initial['runtime_args_hash'],
@@ -1558,19 +1630,25 @@ class DurableStore:
         self.authorize(kind, job, 'start')
         return owner
 
-    def complete_cold_running(self, context_reader, running_reader) -> bool:
+    def complete_cold_running(self, context_reader, running_reader, *, nonauto=False) -> bool:
         """Observe an already live direct successor; never invoke Start here."""
-        found = self._cold_running_context(context_reader)
+        found = self._cold_running_context(context_reader, nonauto=nonauto)
         if found is None:
             return False
         kind, job, initial, raw, context, folder, intents = found
         require(intents == {'stop', 'start'}, 'cold-running-intents')
         owner, final = running_reader()
         _valid_snapshot(final)
-        require(_cold_direct_successor(initial, final) and
-                final['bound_auto']['owner_id'] == owner and
-                initial['common_journal_sha256'] != context['common_journal_sha256'],
-                'cold-running-successor-drift')
+        if nonauto:
+            require(initial['nonauto_owner'] == final.get('nonauto_owner') and
+                    owner == initial['nonauto_owner']['id'] and
+                    initial['common_journal_sha256'] == context['common_journal_sha256'] and
+                    _same_semantics(initial, final), 'cold-nonauto-running-owner-drift')
+        else:
+            require(_cold_direct_successor(initial, final) and
+                    final['bound_auto']['owner_id'] == owner and
+                    initial['common_journal_sha256'] != context['common_journal_sha256'],
+                    'cold-running-successor-drift')
         self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
         receipt = {'verified': True, 'source': 'zapret_service', 'initial_state': 'RUNNING',
                    'final_state': 'RUNNING', 'strategy_unchanged': True,
@@ -1635,8 +1713,12 @@ def _cli(argv: list[str]) -> int:
             raw = native_capture_bound_stopped_locked(*argv[2:], running=action == 'capture-bound-running-locked')
             sys.stdout.buffer.write(raw)
             return 0
-        if action in ('capture-nonauto-stopped-locked', 'complete-cold-nonauto-locked') and len(argv) == 9:
-            raw = native_nonauto_stopped_locked(*argv[2:], complete=action == 'complete-cold-nonauto-locked')
+        if action in ('capture-nonauto-stopped-locked', 'capture-nonauto-running-locked',
+                      'observe-nonauto-stopped-locked', 'observe-nonauto-running-locked',
+                      'complete-cold-nonauto-locked') and len(argv) == 9:
+            raw = native_nonauto_stopped_locked(*argv[2:], complete=action == 'complete-cold-nonauto-locked',
+                running=action in ('capture-nonauto-running-locked', 'observe-nonauto-running-locked'),
+                probe=action.startswith('observe-'))
             sys.stdout.buffer.write(raw)
             return 0
         if action == 'capture-context' and len(argv) == 2:
@@ -1650,16 +1732,20 @@ def _cli(argv: list[str]) -> int:
                 return 3
             print('lab-durable=cold-retirement-verified')
             return 0
-        if action == 'authorize-cold-running' and len(argv) == 2:
+        if action in ('authorize-cold-running', 'authorize-cold-nonauto') and len(argv) == 2:
+            nonauto = action == 'authorize-cold-nonauto'
+            observer = native_nonauto_cold_running_evidence if nonauto else native_cold_bound_evidence
             owner = store.authorize_cold_running(native_capture_context,
-                lambda: native_cold_bound_evidence('STOPPED'))
+                lambda: observer('STOPPED'), nonauto=nonauto)
             if owner is None:
                 return 3
             print(owner)
             return 0
-        if action == 'complete-cold-running' and len(argv) == 2:
+        if action in ('complete-cold-running', 'complete-cold-nonauto-running') and len(argv) == 2:
+            nonauto = action == 'complete-cold-nonauto-running'
+            observer = native_nonauto_cold_running_evidence if nonauto else native_cold_bound_evidence
             if not store.complete_cold_running(native_capture_context,
-                    lambda: native_cold_bound_evidence('RUNNING')):
+                    lambda: observer('RUNNING'), nonauto=nonauto):
                 return 3
             print('lab-durable=cold-running-verified')
             return 0
@@ -1719,7 +1805,12 @@ def _cli(argv: list[str]) -> int:
             return 64
         print('lab-durable=' + ('published' if action == 'capture' else action + '-verified'))
         return 0
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if locals().get('action') == 'complete':
+            reason = str(error) if isinstance(error, DurableError) else ''
+            if not re.fullmatch(r'[a-z][a-z0-9-]{0,80}', reason):
+                reason = 'native-error'
+            print('S13_LAB_DURABLE_COMPLETE_REFUSED=' + reason, file=sys.stderr)
         print('ERROR: STRATEGY_LAB_DURABLE_UNVERIFIED', file=sys.stderr)
         return 69
 

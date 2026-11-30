@@ -474,7 +474,9 @@ def native_nonauto_boot(scope, *, prepare):
     from shared_apply_operation import SharedApplyOperation, committed_manifest, native_lifecycle_gate
     from shared_apply_seal import WORK
     from shared_apply_render import TARGETS, canonical_rendered_images
-    need(scope in ('unbound', 'bound'), 'NONAUTO_FIXTURE_SCOPE')
+    need(scope in ('unbound', 'bound', 'unbound-running'), 'NONAUTO_FIXTURE_SCOPE')
+    running = scope == 'unbound-running'
+    expected_state = 'RUNNING' if running else 'STOPPED'
     job = native_boot_scope().replace('C4PRIS', 'C4NON')
     store = durable.DurableStore()
     record = SharedApplyOperation(owner=0).read()
@@ -482,13 +484,13 @@ def native_nonauto_boot(scope, *, prepare):
     saved = config.read_bytes()
     owner = durable._nonauto_stopped_owner(record, saved)
     pin = committed_manifest(record)
-    need(owner is not None and (pin is None if scope == 'unbound' else
+    need(owner is not None and (pin is None if scope in ('unbound', 'unbound-running') else
          type(pin) is dict and pin.get('schema') == 1), 'NONAUTO_GENUINE_OWNER_REQUIRED')
     target = Path(TARGETS['zapret.conf'])
     canonical = canonical_rendered_images(saved, owner_xml=(WORK / owner['id'] / 'candidate.xml').read_bytes())['zapret.conf']
     context = durable.native_capture_context()
     semantic = durable._native_cold_semantics()
-    need(semantic['state'] == 'STOPPED' and semantic['bound_auto'] is None, 'NONAUTO_STOPPED_REQUIRED')
+    need(semantic['state'] == expected_state and semantic['bound_auto'] is None, 'NONAUTO_STOPPED_REQUIRED')
     witness = store.root.parent / 's13-c4-nonauto-preboot.json'
     if prepare:
         for name in ('backend/strategy_lab_durable.py', 'backend/shared_apply_operation.py',
@@ -531,23 +533,37 @@ strategy_lab_set_json_field(){
 }
 . "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
 strategy_lab_capture_initial_service_state
-[ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = STOPPED ]
+[ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = "$3" ]
 [ "$STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE" = zapret_service ]
 '''
-            result = subprocess.run(['/bin/sh', '-c', script, 'c4-nonauto', job, folder],
+            result = subprocess.run(['/bin/sh', '-c', script, 'c4-nonauto', job, folder, expected_state],
                                     pass_fds=(9,), capture_output=True, check=False)
             need(result.returncode == 0, 'NONAUTO_ACTUAL_STAGE10_REFUSED')
             raw = store.read_pending('automated', job)
             need(raw is not None and raw == (Path(folder) / 'lifecycle-snapshot.json').read_bytes() ==
                  (Path(folder) / 'status-projection.json').read_bytes(), 'NONAUTO_STAGE10_READBACK')
         final = durable._native_cold_semantics()
-        need(json.loads(raw) == {**final, **context} and target.read_bytes() == canonical and
+        expected = {**final, **context}
+        if running:
+            expected['nonauto_owner'] = {k: owner[k] for k in ('id','page','candidate')}
+        need(json.loads(raw) == expected and target.read_bytes() == canonical and
              final['effective_config_hash'] == durable._hash(canonical) and
              {k: v for k, v in final.items() if k != 'effective_config_hash'} ==
              {k: v for k, v in semantic.items() if k != 'effective_config_hash'} and
              config.read_bytes() == saved and protected == (journal.read_bytes(), tuple(map(list_image, lists))) and
              firewall() == rules and durable.native_capture_context() == context,
              'NONAUTO_STAGE10_PROTECTED_STATE_DRIFT')
+        if running:
+            # Same original Stage20, under the same inherited FD9.
+            script = script[:script.index('strategy_lab_capture_initial_service_state\n')] + 'strategy_lab_stop_normal_service\n'
+            with tempfile.TemporaryDirectory(prefix='c4-nonauto-stop-', dir='/var/tmp') as folder:
+                (Path(folder)/'lifecycle-snapshot.json').write_bytes(raw)
+                stop = subprocess.run(['/bin/sh','-c',script,'c4-nonauto',job,folder,expected_state],
+                    pass_fds=(9,), capture_output=True, check=False)
+                need(stop.returncode == 0, 'NONAUTO_ACTUAL_STOP_REFUSED')
+            need(durable._native_cold_semantics()['state'] == 'STOPPED' and
+                 store.pending_context()['pending']['intents'] == ['stop'] and
+                 durable.native_capture_context() == context, 'NONAUTO_STOP_PREIMAGE')
         store._write(witness, durable._bytes({'scope': scope, 'job': job,
             'source_sha': os.environ['ZAPRET2_NATIVE_PROJECT_SHA'], 'origin': durable._hash(raw)}))
         print('S13_C4_NONAUTO_STAGE10=PASS_' + scope.upper(), flush=True)
@@ -562,9 +578,10 @@ strategy_lab_capture_initial_service_state
          not store.pending() and target.read_bytes() == canonical, 'NONAUTO_BOOT_HOOK_UNVERIFIED')
     final = durable._object(store._file(folder / 'lifecycle-final.json'))
     receipt = durable._object(store._file(folder / 'lifecycle-restoration.json'))
-    need(final == semantic and receipt.get('cold_recovery_boot_id') == context['kernel_boot_id'] and
+    observed = {**semantic, **({'nonauto_owner': {k: owner[k] for k in ('id','page','candidate')}} if running else {})}
+    need(final == observed and receipt.get('cold_recovery_boot_id') == context['kernel_boot_id'] and
          store._resolved('automated', job, initial, raw, final, receipt) and
-         not store._check_intents('automated', job, initial, raw, folder), 'NONAUTO_BOOT_RECEIPT_DRIFT')
+         store._check_intents('automated', job, initial, raw, folder) == ({'stop','start'} if running else set()), 'NONAUTO_BOOT_RECEIPT_DRIFT')
     print('S13_C4_NONAUTO_COLD=PASS_REAL_BOOT_' + scope.upper(), flush=True)
 
 

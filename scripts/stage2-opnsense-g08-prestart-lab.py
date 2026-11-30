@@ -388,7 +388,7 @@ def execute(*, pristine_only=False, committed=None):
         import base64
         import runpy
         import shutil
-        need(committed in ('unbound', 'bound'), 'G08_COMMITTED_SCOPE')
+        need(committed in ('unbound', 'bound', 'unbound-running'), 'G08_COMMITTED_SCOPE')
         # The same authentic G03 fixture supplies the ordinary lo0 Config.
         # G05 intentionally leaves manual lists empty. The ordinary List
         # fixture explicitly references a content-required YouTube target.
@@ -428,11 +428,14 @@ def execute(*, pristine_only=False, committed=None):
             print(f'G08_NONAUTO_APPLY=rc:{result.returncode};status:{current.returncode};phase:{phase};receipt:{detail}', flush=True)
             need(result.returncode == 0 and phase == 'committed' and 'manifest' not in observed and
                  current.returncode in (0, 1), 'G08_NONAUTO_NATIVE_APPLY_REFUSED')
-            if current.returncode == 0:
+            if committed == 'unbound-running':
+                need(current.returncode == 0, 'G08_NONAUTO_GENUINE_RUNNING_REQUIRED')
+            elif current.returncode == 0:
                 need(command(str(SERVICE), 'stop', timeout=180).returncode == 0, 'G08_NONAUTO_NATIVE_STOP_REFUSED')
         record = json.loads(JOURNAL.read_bytes())
-        need(record.get('phase') == 'committed' and command(str(SERVICE), 'status').returncode == 1 and
-             not PID.exists(), 'G08_NONAUTO_GENUINE_STOPPED_REQUIRED')
+        running = committed == 'unbound-running'
+        need(record.get('phase') == 'committed' and command(str(SERVICE), 'status').returncode == (0 if running else 1) and
+             PID.exists() == running, 'G08_NONAUTO_GENUINE_OWNER_REQUIRED')
         result = subprocess.run(['/bin/sh', '-c',
             'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"',
             'c4-nonauto', '/usr/local/bin/python3', str(ROOT / 'test-s13-c4-pristine-capture.py'),
@@ -501,7 +504,7 @@ def main():
             execute()
         elif sys.argv[1:] == ["pristine"]:
             execute(pristine_only=True)
-        elif sys.argv[1:] in (["nonauto-unbound"], ["nonauto-bound"]):
+        elif sys.argv[1:] in (["nonauto-unbound"], ["nonauto-bound"], ["nonauto-unbound-running"]):
             execute(committed=sys.argv[1].removeprefix("nonauto-"))
         else:
             raise Refusal("G08_SELF_TEST_OR_RUN_REQUIRED")

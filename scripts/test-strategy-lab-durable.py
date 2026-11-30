@@ -457,6 +457,34 @@ class DurableTests(unittest.TestCase):
         self.cold_running_fixture(linked=False, state='STOPPED')
         self.assertEqual(self.store.cold_boot_route(self.fail), 'stopped')
 
+    def test_cold_nonauto_running_single_start_and_same_owner_receipt(self):
+        owner = {'id': '1'*32, 'page': 'strategies', 'candidate': '2'*64}
+        first = {**snap(), 'nonauto_owner': owner,
+                 'kernel_boot_id': '1'*32, 'common_journal_sha256': 'a'*64}
+        current = {'kernel_boot_id':'2'*32, 'common_journal_sha256':'a'*64}
+        self.write(self.source, first)
+        self.store.capture('automated', 'job.ABCD', self.source)
+        with self.assertRaises(DurableError):
+            self.store.cold_boot_route(lambda: current)
+        self.store.authorize('automated', 'job.ABCD', 'stop')
+        self.assertEqual(self.store.cold_boot_route(lambda: current), 'running-nonauto-start')
+        stopped = snap('STOPPED')
+        self.assertEqual(self.store.authorize_cold_running(lambda: current,
+                         lambda: (owner['id'], stopped), nonauto=True), owner['id'])
+        self.assertEqual(self.store.cold_boot_route(lambda: current), 'running-nonauto-receipt')
+        with self.assertRaises(DurableError):
+            self.store.authorize_cold_running(lambda: current, self.fail, nonauto=True)
+        final = {**snap(), 'nonauto_owner': owner}
+        with self.assertRaises(DurableError):
+            self.store.complete_cold_running(lambda: {**current, 'common_journal_sha256':'b'*64},
+                lambda: (owner['id'], final), nonauto=True)
+        with self.assertRaises(DurableError):
+            self.store.complete_cold_running(lambda: current,
+                lambda: ('3'*32, final), nonauto=True)
+        self.assertTrue(self.store.complete_cold_running(lambda: current,
+                         lambda: (owner['id'], final), nonauto=True))
+        self.assertEqual(self.store.pending(), [])
+
     def test_cold_running_single_start_then_complete_both_namespaces(self):
         for kind in ('automated','circular'):
             with self.subTest(kind=kind):

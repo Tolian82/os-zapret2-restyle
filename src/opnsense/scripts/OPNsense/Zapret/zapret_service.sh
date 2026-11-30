@@ -423,6 +423,27 @@ strategy_lab_cold_boot_service()
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
                 complete-cold-running || return 70
             ;;
+        running-nonauto-start)
+            wan_first_service require || return $?
+            _lab_nonauto_id=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                authorize-cold-nonauto) || return 69
+            case "$_lab_nonauto_id" in ''|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_lab_nonauto_id}" -eq 32 ] || return 69
+            _lab_nonauto_owner=$(shared_apply_inspect_service) || return 69
+            case "$_lab_nonauto_owner" in
+                "committed $_lab_nonauto_id strategies"|"committed $_lab_nonauto_id voice") ;;
+                *) return 69 ;;
+            esac
+            # Reuse the already guarded ordinary unbound Common Start.
+            # No Auto retirement or alternate physical executor.
+            shared_apply_boot_service "$_lab_nonauto_owner" start || return 70
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-nonauto-running || return 70
+            ;;
+        running-nonauto-receipt)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-nonauto-running || return 70
+            ;;
         *) return 69 ;;
     esac
     return 0

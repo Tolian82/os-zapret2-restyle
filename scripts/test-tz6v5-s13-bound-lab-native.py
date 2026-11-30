@@ -78,6 +78,8 @@ def classify_restore_log(data):
         "bind_source_reasons": sorted({m[1].decode("ascii") for line in lines if
             (m := re.fullmatch(rb"S11_SAVED_BIND_SOURCE_REASON=([A-Z0-9_]{1,64})", line))}),
         "physical_causes": [s.decode("ascii") for s in (b"engine-start-no-live-pid", b"engine-start-stability-unverified", b"ipfw-attach-failed") if b"ERROR: " + s in lines],
+        "durable_complete_refusals": sorted({m[1].decode("ascii") for line in lines if
+            (m := re.fullmatch(rb"S13_LAB_DURABLE_COMPLETE_REFUSED=([a-z][a-z0-9-]{0,80})", line))}),
     }
 
 
@@ -529,6 +531,15 @@ def verify_bound_stopped_lab(previous_id: str) -> None:
         print("S13_NATIVE_BOUND_LAB_STOPPED_IPFW_CENSUS=" +
               json.dumps(native_ipfw_readonly_diagnostic(), sort_keys=True), flush=True)
     need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "STOPPED_CLEANUP_UNVERIFIED")
+    if not all(v is True for v in witnesses.values()):
+        folder = Path("/var/db/zapret2-restyle/strategy-lab/automated") / job
+        print("S13_NATIVE_BOUND_LAB_STOPPED_RECEIPT_DIAGNOSTIC=" + json.dumps({
+            "initial_projection_present": initial is not None, "final_projection_present": final is not None,
+            "durable_snapshot_present": (folder/"lifecycle-snapshot.json").is_file(),
+            "durable_final_present": (folder/"lifecycle-final.json").is_file(),
+            "durable_receipt_present": (folder/"lifecycle-restoration.json").is_file(),
+            "volatile_receipt_present": (LAB_JOBS/job/"lifecycle-restoration.json").is_file(),
+        }, sort_keys=True), flush=True)
     need(all(v is True for v in witnesses.values()), "STOPPED_RESTORATION_FAILED")
     verify_durable_receipt(job, "STOPPED")
     print("S13_NATIVE_BOUND_LAB_STOPPED_RESTORED=PASS", flush=True)

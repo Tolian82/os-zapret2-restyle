@@ -83,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        owner: [unbound, bound]
+        owner: [unbound-running]
     name: G05/G03 actual ${{ matrix.owner }} All/List Stage10 then installed boot hook
     runs-on: ubuntu-latest
     timeout-minutes: 85
