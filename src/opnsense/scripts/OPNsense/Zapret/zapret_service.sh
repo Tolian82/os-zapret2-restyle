@@ -43,6 +43,20 @@ case "${1:-}" in
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
                 esac
                 ;;
+            reload)
+                case "$#:${2:-}:${3:-}" in
+                    1::) echo 'ERROR: RELOAD_NOT_SUPPORTED' >&2; exit 69 ;;
+                    2:--check:) _reload_format=plain ;;
+                    3:--check:--json) _reload_format=json ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+            status)
+                case "$#:${2:-}" in
+                    1:|2:--json) ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
         esac
         ;;
 esac
@@ -461,6 +475,36 @@ strategy_lab_authorize_transition_service()
     fi
 }
 
+ordinary_service_owner_service()
+{
+    # Selection only: callers still hold original FD9 and their own admission,
+    # recovery and receipt checks. A failed inspect never becomes legacy.
+    case "$#:${1:-}" in
+        1:terminal|1:package|1:committed|1:recovery) ;;
+        *) return 64 ;;
+    esac
+    if ! shared_apply_has_record_service; then
+        [ "$1" != committed ] || return 69
+        printf '%s\n' legacy
+        return 0
+    fi
+    _ordinary_selected=$(shared_apply_inspect_service) || return 69
+    case "$_ordinary_selected" in
+        committed\ *) printf '%s\n' "$_ordinary_selected" ;;
+        none|restored)
+            case "$1" in
+                terminal) printf '%s\n' legacy ;;
+                recovery) printf '%s\n' "$_ordinary_selected" ;;
+                *) return 69 ;;
+            esac
+            ;;
+        *)
+            [ "$1" = recovery ] || return 69
+            printf '%s\n' "$_ordinary_selected"
+            ;;
+    esac
+}
+
 strategy_lab_internal_dispatch()
 {
     : "${PKG_UPDATE_RECORD:=/var/db/zapret2/pkg-update/operation.json}"
@@ -489,8 +533,8 @@ strategy_lab_internal_dispatch()
             strategy_lab_semantic_evidence
             ;;
         strategy-lab-stop)
-            if shared_apply_has_record_service; then
-                _lab_owner=$(shared_apply_inspect_service) || return 69
+            _lab_owner=$(ordinary_service_owner_service terminal) || return 69
+            if [ "$_lab_owner" != legacy ]; then
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
@@ -498,7 +542,6 @@ strategy_lab_internal_dispatch()
                         shared_apply_stop_service "$_lab_owner"
                         return $?
                         ;;
-                    none|restored) ;;
                     *) return 69 ;;
                 esac
             fi
@@ -542,8 +585,8 @@ strategy_lab_internal_dispatch()
             # not bypass the external launcher WAN-first gate before ANY
             # common/legacy engine or IPFW owner restoration.
             wan_first_service require || return $?
-            if shared_apply_has_record_service; then
-                _lab_owner=$(shared_apply_inspect_service) || return 69
+            _lab_owner=$(ordinary_service_owner_service terminal) || return 69
+            if [ "$_lab_owner" != legacy ]; then
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
@@ -557,7 +600,6 @@ strategy_lab_internal_dispatch()
                         esac
                         return $?
                         ;;
-                    none|restored) ;;
                     *) return 69 ;;
                 esac
             fi
@@ -4312,8 +4354,8 @@ pkg_update_prepare_service()
     if [ "${_pkg_prev_running}" = running ]; then
         # The live original common/Voice generation has its own complete
         # owner, observer retirement and IPFW proof. Never call legacy Stop.
-        if shared_apply_has_record_service; then
-            _pkg_current_owner=$(shared_apply_inspect_service) || return 69
+        _pkg_current_owner=$(ordinary_service_owner_service package) || return 69
+        if [ "$_pkg_current_owner" != legacy ]; then
             case "${_pkg_current_owner}" in
                 committed\ *) shared_apply_stop_service "${_pkg_current_owner}" || return 70 ;;
                 *) return 69 ;;
@@ -4385,8 +4427,8 @@ pkg_update_finish_service()
         # Restore uses the same WAN-first rule as ordinary Start.
         wan_first_service require || return 69
         extra_resources_block_pending_start_service || return 69
-        if shared_apply_has_record_service; then
-            _pkg_new_owner=$(shared_apply_inspect_service) || return 69
+        _pkg_new_owner=$(ordinary_service_owner_service package) || return 69
+        if [ "$_pkg_new_owner" != legacy ]; then
             case "${_pkg_new_owner}" in
                 committed\ *) shared_apply_boot_service "${_pkg_new_owner}" start || {
                     # Original Start-mode gate is mandatory for bound Auto:
@@ -5185,7 +5227,7 @@ EOF_FIRST
                             *) return 70 ;;
                         esac
                     fi
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    _shared_owner=$(ordinary_service_owner_service recovery) || return 69
                     case "$_shared_owner" in
                         committed\ *)
                             shared_apply_boot_service "$_shared_owner" "$1"
@@ -5287,8 +5329,7 @@ EOF_FIRST
                 if [ "$_service_force_stop" = 1 ]; then
                     # No legacy, unbound, pending-package or callback fallback.
                     [ ! -e "$PKG_UPDATE_RECORD" ] && [ ! -L "$PKG_UPDATE_RECORD" ] || return 69
-                    shared_apply_has_record_service || return 69
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    _shared_owner=$(ordinary_service_owner_service committed) || return 69
                     case "$_shared_owner" in
                         committed\ *) shared_apply_stop_service "$_shared_owner" operator-force; return $? ;;
                         *) return 69 ;;
@@ -5308,8 +5349,8 @@ EOF_FIRST
                 # A committed common owner has the same native stop/restart
                 # behavior whether it was applied now or restored at boot.
                 # A pending record never falls through to the legacy engine.
-                if shared_apply_has_record_service; then
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                _shared_owner=$(ordinary_service_owner_service terminal) || return 69
+                if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
                             if [ "${1:-}" = restart ] &&
@@ -5336,7 +5377,6 @@ EOF_FIRST
                             fi
                             return "$_service_common_rc"
                             ;;
-                        none|restored) ;;
                         *) return 69 ;;
                     esac
                 fi
@@ -5346,8 +5386,8 @@ EOF_FIRST
                 # Common committed runtime must NOT execute the old blind
                 # orchestrator cleanup. Bind the callback to its original
                 # child PID; stale callbacks after a new Apply are rejected.
-                if shared_apply_has_record_service; then
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                _shared_owner=$(ordinary_service_owner_service terminal) || return 69
+                if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
                             [ "$#" -eq 4 ] || return 69
@@ -5360,7 +5400,6 @@ EOF_FIRST
                                 runtime-exit-record "$_exit_owner_id" >/dev/null || return 70
                             return 0
                             ;;
-                        none|restored) ;;
                         *) return 69 ;;
                     esac
                 fi
@@ -5396,13 +5435,12 @@ EOF_FIRST
                 # Under the inherited FD9, a committed native owner can be
                 # temporarily stopped/restored only by native common service
                 # actions. Pending or foreign owners remain fail-closed.
-                if shared_apply_has_record_service; then
-                    _lab_launch_owner=$(shared_apply_inspect_service) || return 69
+                _lab_launch_owner=$(ordinary_service_owner_service terminal) || return 69
+                if [ "$_lab_launch_owner" != legacy ]; then
                     case "$_lab_launch_owner" in
                         committed\ *)
                             preflight_shared_apply_journal strategy-lab-launch || return 69
                             ;;
-                        none|restored) preflight_shared_apply_journal || return 69 ;;
                         *) return 69 ;;
                     esac
                 else
@@ -5437,18 +5475,7 @@ case "${1:-}" in
     reload)
         # S05f1: observational only. S08/S09 semantic diff and sealed refs
         # are not available yet: never infer RELOAD_SAFE or perform a restart.
-        if [ "$#" -eq 1 ]; then
-            echo 'ERROR: RELOAD_NOT_SUPPORTED' >&2
-            exit 69
-        fi
-        if [ "$#" -eq 2 ] && [ "$2" = --check ]; then
-            _reload_format=plain
-        elif [ "$#" -eq 3 ] && [ "$2" = --check ] && [ "$3" = --json ]; then
-            _reload_format=json
-        else
-            echo 'ERROR: INVALID_ARGUMENT' >&2
-            exit 64
-        fi
+        # Public grammar was resolved before backend imports.
         [ -r "${BACKEND_DIR}/reload_check_readonly.py" ] || {
             echo 'ERROR: RELOAD_CHECK_UNAVAILABLE' >&2
             exit 69
@@ -5468,20 +5495,12 @@ case "${1:-}" in
         case "$#" in
             1) service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@" ;;
             2)
-                [ "$2" = --json ] || {
-                    echo "ERROR: INVALID_ARGUMENT" >&2
-                    exit 64
-                }
                 [ -r "${BACKEND_DIR}/status_readonly.py" ] || {
                     echo "ERROR: STATUS_UNAVAILABLE" >&2
                     exit 69
                 }
                 PYTHONDONTWRITEBYTECODE=1 "${PYTHON_RUNTIME}" "${BACKEND_DIR}/status_readonly.py"
                 exit $?
-                ;;
-            *)
-                echo "ERROR: INVALID_ARGUMENT" >&2
-                exit 64
                 ;;
         esac
         ;;

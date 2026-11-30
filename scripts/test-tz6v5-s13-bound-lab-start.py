@@ -40,7 +40,8 @@ shared_apply_inspect_service() {
     case "$MODE" in
         strategies) printf 'committed %s strategies\n' "$GEN" ;;
         voice) printf 'committed %s voice\n' "$GEN" ;;
-        none) printf 'none\n' ;;
+        none|restored) printf '%s\n' "$MODE" ;;
+        broken) printf 'committed partial\n'; return 69 ;;
         invalid) printf 'activating %s strategies\n' "$GEN" ;;
         *) return 69 ;;
     esac
@@ -82,6 +83,9 @@ start_service() {
          ["wan", "gate:", "legacy-start"], ["native-legacy-start=1"]),
         ("none", 1, "", False, 0,
          ["wan", "gate:", "legacy-start"], ["native-legacy-start=1"]),
+        ("restored", 1, "", False, 0, ["wan", "gate:", "legacy-start"],
+         ["native-legacy-start=1"]),
+        ("broken", 1, "", False, 69, ["wan"], []),
         ("invalid", 1, "", False, 69, ["wan"], []),
         ("strategies", 1, "wan", False, 1, ["wan"], []),
         ("strategies", 1, "gate", False, 69,

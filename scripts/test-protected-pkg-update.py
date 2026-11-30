@@ -174,6 +174,10 @@ class ProtectedPkgUpdate(unittest.TestCase):
             r"(?ms)^pkg_update_finish_service\(\)\n\{.*?^\}",
             SERVICE.read_text())
         self.assertIsNotNone(match)
+        selector = re.search(
+            r"(?ms)^ordinary_service_owner_service\(\)\n\{.*?^\}",
+            SERVICE.read_text())
+        self.assertIsNotNone(selector)
         with tempfile.TemporaryDirectory() as temp:
             runtime = Path(temp) / "runtime.sh"
             runtime.write_text(
@@ -184,7 +188,7 @@ class ProtectedPkgUpdate(unittest.TestCase):
                 ' *) exit 69 ;;\n'
                 'esac\n')
             runtime.chmod(0o755)
-            harness = match.group() + """
+            harness = selector.group() + "\n" + match.group() + """
 status_calls=0
 shared_apply_status_service() {
     status_calls=$((status_calls + 1))

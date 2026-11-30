@@ -204,6 +204,30 @@ class ReadonlyLifecycleResult(unittest.TestCase):
                 result._readonly_result(action, "RUNNING", "terminal", 0,
                                         "RUNNING", "verified")
 
+    def test_public_option_errors_precede_backend_import(self):
+        service = ROOT / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "must-not-create-fd9"
+            env = {**os.environ, "BACKEND_DIR": str(Path(tmp) / "missing"),
+                   "LIFECYCLE_LOCK_FILE": str(lock)}
+            for args, rc, error in (
+                (["reload"], 69, "RELOAD_NOT_SUPPORTED"),
+                (["reload", "--force"], 64, "INVALID_ARGUMENT"),
+                (["reload", "--json", "--check"], 64, "INVALID_ARGUMENT"),
+                (["reload", "--check", "--json", "extra"], 64, "INVALID_ARGUMENT"),
+                (["status", "--force"], 64, "INVALID_ARGUMENT"),
+                (["status", "--json", "--help"], 64, "INVALID_ARGUMENT"),
+                (["start", "--force", "--help"], 64, "INVALID_ARGUMENT"),
+            ):
+                with self.subTest(args=args):
+                    proc = subprocess.run(["/bin/sh", str(service), *args],
+                                          env=env, capture_output=True, text=True,
+                                          timeout=8)
+                    self.assertEqual(proc.returncode, rc, proc.stderr)
+                    self.assertIn("ERROR: " + error, proc.stderr)
+                    self.assertNotIn("backend module", proc.stderr)
+                    self.assertFalse(lock.exists())
+
     def test_json_shell_entrypoints_do_not_create_fd9_and_preserve_rc(self):
         service = ROOT / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
         with tempfile.TemporaryDirectory() as tmp:
