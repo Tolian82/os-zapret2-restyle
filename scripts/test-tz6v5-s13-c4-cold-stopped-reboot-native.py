@@ -103,6 +103,91 @@ def write_witness(payload: dict):
     fsync_dir(ROOT)
 
 
+def seed_real_stopped():
+    """Installed original Apply then clean Stop; do not inject a P1 event.
+
+    The independent C3 native-P1 stimulus is already accepted separately.
+    This C4 preimage must not depend on its deliberately hostile checkpoint.
+    """
+    need(os.geteuid() == 0 and
+         all(os.environ.get(k) == v for k, v in REQUIRED.items()) and
+         re.fullmatch(r"[0-9a-f]{40}", SHA) is not None,
+         "REAL_STOPPED_SEED_DISPOSABLE_ONLY")
+    import importlib.util
+    import xml.etree.ElementTree as ET
+    def load(filename):
+        spec = importlib.util.spec_from_file_location(
+            "s13_c4_" + filename.replace("-", "_").replace(".", "_"), HERE / filename)
+        need(spec is not None and spec.loader is not None,
+             "REAL_STOPPED_SOURCE_UNAVAILABLE")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    canary = load("stage2-opnsense-schema3-native-lifecycle.py")
+    canary.native_root()
+    g04 = load("stage2-opnsense-g04-native-config.py")
+    g04.verify_native_pkg_and_first_config()
+    need(not ENGINE.exists() and not JOURNAL.exists() and not PID.exists(),
+         "REAL_STOPPED_NOT_CLEAN_INSTALL")
+    runtime = load("stage2-opnsense-g04-native-runtime.py")
+    cache = load("stage5-native-protected-update.py")
+    cache.seed_qualified_stable_tag_for_disposable_guest(
+        load("stage2-opnsense-g03-first-install.py"), schema3_canary=True)
+    original_config = Path("/conf/config.xml").read_bytes()
+    installed_digest = runtime.setup_upstream()
+    need(ENGINE.is_file() and not ENGINE.is_symlink() and
+         sha(ENGINE) == installed_digest and
+         Path("/conf/config.xml").read_bytes() == original_config and
+         not JOURNAL.exists() and not PID.exists(),
+         "REAL_STOPPED_UPSTREAM_INSTALL_DRIFT")
+    default = ET.fromstring(original_config).find("./OPNsense/Zapret")
+    need(default is not None and default.findtext("general/enabled") == "0" and
+         (default.findtext("general/waninterface") or "") == "" and
+         default.findtext("hostlist/mode") == "list",
+         "REAL_STOPPED_DEFAULT_STRATEGY_NOT_ATTESTED")
+    baseline_code = (
+        "require_once('script/load_phalcon.php');"
+        "$m=new \\OPNsense\\Zapret\\Zapret();"
+        "$n=$m->getNodes();"
+        "echo json_encode($n['hostlist']['telegramips']??null, JSON_THROW_ON_ERROR);"
+    )
+    baseline = subprocess.run(["/usr/local/bin/php", "-r", baseline_code],
+                              capture_output=True, text=True, timeout=30, check=False)
+    need(baseline.returncode == 0 and not baseline.stderr,
+         "REAL_STOPPED_PHP_BASELINE_REFUSED")
+    saved = json.loads(baseline.stdout)
+    need(type(saved) is str, "REAL_STOPPED_BASELINE_INVALID")
+    request = canary.envelope(
+        {"general": {"waninterface": "lo0", "enabled": "1"},
+         "hostlist": {"mode": "auto"}}, saved)
+    applied = subprocess.run([str(SERVICE), "shared-apply-run", "strategies", request],
+                             env=canary.owner_service_environment(),
+                             capture_output=True, text=True, timeout=420, check=False)
+    need(applied.returncode == 0 and
+         re.search(r"(?m)^applied-id=[0-9a-f]{32}$", applied.stdout),
+         "REAL_STOPPED_NATIVE_APPLY_REFUSED")
+    generation = canary.committed_id()
+    child = canary.check_process(True)
+    learning, debug_inode = canary.schema3_receipts(generation, child)
+    config_image = Path("/conf/config.xml").read_bytes()
+    stop = subprocess.run([str(SERVICE), "stop", "--configd-receipt"],
+                          env=canary.owner_service_environment(),
+                          capture_output=True, text=True, timeout=180, check=False)
+    need(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
+         "zapret-api-lifecycle-before-v1:stop:RUNNING",
+         "zapret-api-lifecycle-v1:stop:stopped"] and
+         "native-common-stop-continuation=qualified" in stop.stdout.splitlines(),
+         "REAL_STOPPED_ORIGINAL_FD9_STOP_REFUSED")
+    canary.check_process(False)
+    canary.stopped_receipts(generation, learning, debug_inode)
+    need(canary.committed_id() == generation and
+         Path("/conf/config.xml").read_bytes() == config_image and
+         not runtime.owned_rules(), "REAL_STOPPED_OWNER_OR_IPFW_DRIFT")
+    print("S13_C4_REBOOT_REAL_STOPPED_PREP=PASS_ORIGINAL_FD9_CLEAN_NO_P1_INJECTION",
+          flush=True)
+
+
 def before_reboot():
     preflight()
     store = durable.DurableStore()
@@ -210,7 +295,9 @@ def after_reboot():
 
 def main():
     need(len(sys.argv) == 2, "ARGS")
-    if sys.argv[1] == "--prepare":
+    if sys.argv[1] == "--seed":
+        seed_real_stopped()
+    elif sys.argv[1] == "--prepare":
         before_reboot()
     elif sys.argv[1] == "--verify":
         after_reboot()

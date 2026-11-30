@@ -64,7 +64,6 @@ jobs:
           cpu: 2
           mem: 4096
           cache-after-prepare: true
-          cache-after-prepare-key-suffix: c4-original-stopped-${{ github.sha }}
           prepare: |
             set -eu
             test "$(uname -s)" = FreeBSD
@@ -83,7 +82,7 @@ jobs:
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_S13_C4_COLD_STOPPED_VM=1
-            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-p2c
+            /usr/local/bin/python3 scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --seed
             /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
               c4-snapshot /usr/local/bin/python3 \
               scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --prepare
