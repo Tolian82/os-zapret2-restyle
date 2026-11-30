@@ -156,12 +156,21 @@ class CanonicalStoppedTests(unittest.TestCase):
             self.call(self.before)
 
     def test_preboot_snapshot_is_after_qualification(self):
-        self.assertIn(
-            "initial = canonicalize_clean_stopped_fixture(evidence())", raw)
-        self.assertLess(raw.index('need(not store.pending()'),
-                        raw.index("initial = canonicalize_clean_stopped_fixture(evidence())"))
-        self.assertLess(raw.index("initial = canonicalize_clean_stopped_fixture(evidence())"),
-                        raw.index('snapshot = {**initial, **context}'))
+        capture = next(x for x in tree.body if isinstance(x, ast.FunctionDef)
+                       and x.name == 'before_reboot')
+        stage10 = next(x for x in tree.body if isinstance(x, ast.FunctionDef)
+                       and x.name == 'capture_product_stage10')
+        capture_source = ast.get_source_segment(raw, capture)
+        stage10_source = ast.get_source_segment(raw, stage10)
+        call = 'initial = capture_product_stage10(job, store, evidence())'
+        self.assertIn(call, capture_source)
+        self.assertLess(capture_source.index('need(not store.pending()'), capture_source.index(call))
+        self.assertLess(capture_source.index(call), capture_source.index('pending = store.pending_context()'))
+        self.assertNotIn('canonicalize_clean_stopped_fixture(', capture_source)
+        self.assertNotIn('store.capture(', capture_source)
+        self.assertIn('strategy_lab_capture_initial_service_state', stage10_source)
+        self.assertNotIn('store.capture(', stage10_source)
+        self.assertNotIn('"template", "reload"', stage10_source)
 
 
 if __name__ == "__main__":
