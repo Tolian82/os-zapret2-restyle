@@ -398,7 +398,8 @@ def execute(*, pristine_only=False, committed=None):
             fixture = Path('/root/g03-native-prepared.php')
             shutil.copyfile(source, fixture)
             fixture.chmod(0o600)
-            os.environ.update(ZAPRET2_G03_FIRST_DISABLED='1', ZAPRET2_G03_BOUND_FOUND='1')
+            os.environ.update(ZAPRET2_G03_FIRST_DISABLED='1', ZAPRET2_G03_BOUND_FOUND='1',
+                              ZAPRET2_G03_PRISTINE_FIRST_COMMIT='1', ZAPRET2_G03_PRISTINE_COLD='1')
             module('stage2-opnsense-g03-native-prepared.py').bound_manifest_main(cold=True, first_commit=True)
         else:
             model = ET.fromstring(CONFIG.read_bytes()).find('./OPNsense/Zapret')
@@ -406,9 +407,22 @@ def execute(*, pristine_only=False, committed=None):
                        'sync': {'telegramips_baseline': model.findtext('hostlist/telegramips') or ''}}
             token = base64.urlsafe_b64encode(json.dumps(request, separators=(',', ':')).encode()).decode().rstrip('=')
             result = command('/usr/local/sbin/configctl', 'zapret', 'shared_apply', 'strategies', token, timeout=180)
-            need(result.returncode == 0 and command(str(SERVICE), 'status').returncode == 0,
-                 'G08_NONAUTO_NATIVE_APPLY_REFUSED')
-            need(command(str(SERVICE), 'stop', timeout=180).returncode == 0, 'G08_NONAUTO_NATIVE_STOP_REFUSED')
+            current = command(str(SERVICE), 'status')
+            observed = json.loads(JOURNAL.read_bytes()) if JOURNAL.is_file() else {}
+            receipt = result.stdout.strip()
+            if re.fullmatch(r'preflight-rejected=[a-z0-9-]{1,80}', receipt):
+                detail = receipt
+            elif re.fullmatch(r'applied-id=[a-f0-9]{32}', receipt):
+                detail = 'applied-id'
+            else:
+                detail = 'unclassified'
+            phase = observed.get('phase')
+            phase = phase if phase in ('committed', 'prepared', 'restored', 'requires-review') else 'other-or-absent'
+            print(f'G08_NONAUTO_APPLY=rc:{result.returncode};status:{current.returncode};phase:{phase};receipt:{detail}', flush=True)
+            need(result.returncode == 0 and phase == 'committed' and 'manifest' not in observed and
+                 current.returncode in (0, 1), 'G08_NONAUTO_NATIVE_APPLY_REFUSED')
+            if current.returncode == 0:
+                need(command(str(SERVICE), 'stop', timeout=180).returncode == 0, 'G08_NONAUTO_NATIVE_STOP_REFUSED')
         record = json.loads(JOURNAL.read_bytes())
         need(record.get('phase') == 'committed' and command(str(SERVICE), 'status').returncode == 1 and
              not PID.exists(), 'G08_NONAUTO_GENUINE_STOPPED_REQUIRED')
