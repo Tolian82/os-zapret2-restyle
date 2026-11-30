@@ -217,8 +217,42 @@ def authenticated_first_apply(traffic, domains):
          same_gui_multiline(loaded.get("hostlist", {}).get("youtubedomains"), domains),
          "G04_HTTPS_FRESH_GET_DID_NOT_READ_PERSISTED_APPLY:" +
          gui_model_diff_label(loaded, traffic, domains))
+    # S13.3: one genuine unchanged Strategies Apply through the SAME
+    # authenticated endpoint, with the original live unbound List owner.
+    # Neither a successful HTTP response alone nor a PID-only test suffices.
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def stable_file(path):
+        need(path.is_file() and not path.is_symlink(),
+             "G04_NO_CHANGE_WITNESS_MISSING")
+        meta = path.stat()
+        return (path.read_bytes(), meta.st_dev, meta.st_ino, meta.st_size,
+                meta.st_mtime_ns, meta.st_ctime_ns)
+    def live_image():
+        live = call([str(SERVICE), "status"], timeout=30)
+        need(live.returncode == 0 and "zapret is running" in live.stdout,
+             "G04_NO_CHANGE_RUNNING_WITNESS_REFUSED")
+        files = tuple(stable_file(path) for path in (CONFIG, journal, PID, monitor))
+        child = files[2][0].decode("ascii").strip()
+        supervisor = files[3][0].decode("ascii").strip()
+        need(child.isdecimal() and supervisor.isdecimal() and child != supervisor,
+             "G04_NO_CHANGE_PROCESS_WITNESS_INVALID")
+        processes = tuple(required(["/bin/ps", "-p", ident, "-o", "lstart=",
+                                    "-o", "command="],
+                                   "G04_NO_CHANGE_PROCESS_MISSING").stdout
+                          for ident in (child, supervisor))
+        kernel = required(["/sbin/ipfw", "-q", "list"],
+                          "G04_NO_CHANGE_IPFW_UNREADABLE").stdout
+        return files, processes, kernel
+    before_repeat = live_image()
+    repeat = web.api("POST", "/api/zapret/settings/apply", g04_http_form(loaded))
+    need(repeat.get("result") == "saved" and repeat.get("status") == "ok" and
+         repeat.get("apply_decision") == "NO_CHANGE" and live_image() == before_repeat,
+         "G04_NO_CHANGE_REPEAT_APPLY_MUTATED_OR_REFUSED")
+    print("S13_NATIVE_UNBOUND_LIST_NO_CHANGE=PASS", flush=True)
     return {"authenticated": True, "csrf": True, "negative_no_write": True,
-            "positive_native_apply": True, "fresh_gui_get": True}
+            "positive_native_apply": True, "fresh_gui_get": True,
+            "unchanged_apply_preserves_live_owner": True}
 
 
 def self_test():

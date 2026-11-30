@@ -402,6 +402,7 @@ class SettingsController extends ApiMutableModelControllerBase
                     ),
                 ];
             }
+            $decision = SharedApplyEnvelope::decisionFromReceipt($response);
             return [
                 'result' => 'saved',
                 'status' => 'ok',
@@ -409,7 +410,7 @@ class SettingsController extends ApiMutableModelControllerBase
                 'normalized' => !empty($summary),
                 'normalization' => $summary,
                 static::$internalModelName => $plan['candidate'],
-            ];
+            ] + ($decision === null ? [] : ['apply_decision' => $decision]);
         } catch (\InvalidArgumentException $error) {
             if ($nativeApplyDispatched) {
                 return [

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
 from shared_apply_operation import (
     _saved_start_plan_scope, SharedOperationError,
     native_bound_saved_start_build_gate, native_bound_saved_start_sealed_gate,
-    native_bound_saved_start_record_prepared)
+    native_bound_saved_start_record_prepared, native_bound_no_change_gate)
 
 digest = "b" * 64
 candidate = {"general": {"enabled": "1"}, "hostlist": {"mode": "auto"}}
@@ -38,6 +38,13 @@ for item in bad:
         continue
     raise AssertionError("S11 SAVED START ACCEPTED INVALID DETACHED PLAN")
 with patch("shared_apply_operation.sys.platform", "linux"):
+    for operation, sealed in ((None, False), ("a" * 32, False), ("a" * 32, True)):
+        try:
+            native_bound_no_change_gate(operation, sealed=sealed)
+        except SharedOperationError:
+            pass
+        else:
+            raise AssertionError("S13 nonnative unchanged Apply was allowed")
     try:
         native_bound_saved_start_build_gate("a" * 32)
     except SharedOperationError:

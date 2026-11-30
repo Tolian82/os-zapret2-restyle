@@ -413,13 +413,14 @@ class VoiceController extends ApiControllerBase
                     true
                 );
             }
-            // Persisted snapshot was rechecked in native Config after save.
+            // The native receipt confirms either commit or an exact unchanged owner.
+            $decision = SharedApplyEnvelope::decisionFromReceipt($output);
             return [
                 'result' => 'saved',
                 'applied' => true,
                 'change_count' => count($plan['changed_fields']),
                 'snapshot' => VoiceSettingsSnapshot::digest($plan['candidate']),
-            ];
+            ] + ($decision === null ? [] : ['apply_decision' => $decision]);
         } catch (\InvalidArgumentException $error) {
             if ($nativeApplyDispatched) {
                 return $failed(

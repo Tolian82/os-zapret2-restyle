@@ -31,6 +31,18 @@ foreach (['voice','strategies'] as $page) {
     must($decoded === ['page'=>$page,'fields'=>$fields,'sync'=>$sync],
          'Native root did not decode precisely the GUI page fields');
 }
+$applyId = str_repeat('a',32);
+must(Envelope::decisionFromReceipt("apply-decision=NO_CHANGE\napplied-id=".$applyId) === 'NO_CHANGE',
+     'Exact typed NO_CHANGE receipt refused');
+must(Envelope::decisionFromReceipt("applied-id=".$applyId) === null &&
+     Envelope::decisionFromReceipt("wan-saved=".str_repeat('a',64)) === null,
+     'Legacy receipt was silently reclassified');
+foreach (["apply-decision=RESTART\napplied-id=".$applyId,
+          "apply-decision=NO_CHANGE", "apply-decision=NO_CHANGE\napplied-id=bad",
+          "unexpected\napply-decision=NO_CHANGE\napplied-id=".$applyId,
+          "apply-decision=NO_CHANGE\napply-decision=NO_CHANGE\napplied-id=".$applyId] as $badReceipt) {
+    invalid(fn()=>Envelope::decisionFromReceipt($badReceipt));
+}
 invalid(fn()=>Envelope::encode('unknown',[],['snapshot'=>'x']));
 invalid(fn()=>Envelope::encode('voice',[],['telegramips_baseline'=>'old']));
 invalid(fn()=>Envelope::encode('strategies',[],['snapshot'=>'bad']));

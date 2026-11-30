@@ -2820,6 +2820,68 @@ shared_apply_auto_restart_tick_service()
 # Apply buttons: stage → installed native template → full release →
 # seal → native Config/runtime/IPFW transaction, all under the same lock.
 # Both operations still revalidate native Config and bundle content.
+shared_apply_no_change_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 64 ;; esac
+    [ "${#1}" -eq 32 ] || return 64
+    case "$2" in strategies|voice) ;; *) return 64 ;; esac
+    # Only the combined GUI Apply calls this before any PREPARED record.
+    # rc=3 selects the existing Apply for other scopes, never a retry.
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] || return 69
+    shared_apply_has_record_service || return 3
+    preflight_shared_apply_journal common-apply >/dev/null 2>&1 || return 3
+    _nc_owner=$(ordinary_service_owner_service terminal) || return 69
+    case "$_nc_owner" in legacy) return 3 ;; committed\ *) ;; *) return 69 ;; esac
+    _nc_id=$(printf '%s\n' "$_nc_owner" | cut -d ' ' -f 2)
+    _nc_page=$(printf '%s\n' "$_nc_owner" | cut -d ' ' -f 3)
+    case "$_nc_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_nc_id}" -eq 32 ] && [ "$_nc_id" != "$1" ] || return 69
+    case "$_nc_page" in strategies|voice) ;; *) return 69 ;; esac
+    [ "$_nc_owner" = "committed $_nc_id $_nc_page" ] || return 69
+    _nc_new=$(shared_apply_workspace "$1") || return 69
+    _nc_old=$(shared_apply_workspace "$_nc_id") || return 69
+    shared_apply_unbound_root_preflight_service "$_nc_new" || return 69
+    shared_apply_bundle_service verify "$1" || return 69
+    [ "$(shared_apply_json_field '.page' < "$_nc_new/plan.json")" = "$2" ] || return 69
+    _nc_scope=$(shared_apply_json_field '
+        if has("found_intent") or has("found_batch") or .changed_fields != []
+        then "other" else "unchanged" end' < "$_nc_new/plan.json") || return 69
+    case "$_nc_scope" in other) return 3 ;; unchanged) ;; *) return 69 ;; esac
+    # Native OptionField may be a selected-option dictionary. Use the same
+    # original generator scalar that is verified against the sealed release.
+    case "${HOSTLIST_MODE:-}" in all|list) ;; *) return 3 ;; esac
+    _nc_preview=$(shared_apply_native_config preflight "$1" "$2") || return 69
+    _nc_digest=$(printf '%s\n' "$_nc_preview" | shared_apply_json_field '
+        select(.result=="prepared" and .changes==0 and .fields==[] and
+               .base==.candidate and .snapshot==.candidate and
+               (.enabled=="0" or .enabled=="1")) |
+        .candidate | select(test("^[a-f0-9]{64}$"))') || return 69
+    _nc_enabled=$(printf '%s\n' "$_nc_preview" | shared_apply_json_field '.enabled') || return 69
+    # TZ6v5 5.2: OFF must select STOP/SAVE_ONLY, never NO_CHANGE.
+    [ "$_nc_enabled" = 1 ] || return 3
+    shared_apply_original_source_gate "$1" --sealed || return 69
+    shared_apply_bundle_service verify "$_nc_id" || return 69
+    _nc_saved=$(shared_apply_native_config saved "$_nc_id" "$_nc_page") || return 69
+    _nc_saved_digest=$(printf '%s\n' "$_nc_saved" | shared_apply_json_field '
+        select(.result=="committed" and (.enabled=="0" or .enabled=="1")) |
+        .snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+    [ "$_nc_digest" = "$_nc_saved_digest" ] || return 69
+    # A byte-different detached release may contain real list changes even
+    # when Config fields are unchanged. Keep the existing Apply decision.
+    atomic_verify_tree "$_nc_old/release" "$_nc_new/release" || return 3
+    _nc_state=$(shared_apply_status_observe_service) || return 69
+    # STOPPED + Enabled ON selects START in the existing Apply executor.
+    case "$_nc_state" in ready) ;; stopped) return 3 ;; *) return 69 ;; esac
+    atomic_verify_tree "$_nc_old/release" "$ACTIVE_DIR" || return 69
+    [ "$(shared_apply_inspect_service)" = "$_nc_owner" ] || return 69
+    [ "$(shared_apply_native_config saved "$_nc_id" "$_nc_page")" = "$_nc_saved" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = "$_nc_state" ] || return 69
+    # Retain the original committed ID. No Config save, WAL replacement,
+    # active tree mutation, engine signal or IPFW change.
+    printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$_nc_id"
+}
+
 shared_apply_run_service()
 {
     [ "$#" -eq 2 ] || return 64
@@ -2841,6 +2903,7 @@ shared_apply_run_service()
         fi
     fi
     _shared_run_retry=
+    _shared_run_bound_no_change=
     if [ "$_shared_run_page" = strategies ] && shared_apply_has_record_service &&
        [ "$(shared_apply_inspect_service)" = restored ]; then
         _shared_retry_old=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" first-retry-context) || return 69
@@ -2858,13 +2921,21 @@ shared_apply_run_service()
     if [ "$_shared_run_retry" = first-retry ]; then
         preflight_shared_apply_journal common-first-retry-stage || return 69
     else
-        preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
-            preflight_shared_apply_journal common-bound-stopped-stage || return 69
+        if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+            :
+        elif preflight_shared_apply_journal common-bound-stopped-stage >/dev/null 2>&1; then
+            :
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-no-change-stage >/dev/null; then
+            _shared_run_bound_no_change=bound-no-change
+        else
+            return 69
+        fi
     fi
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} >/dev/null || return $?
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -2879,6 +2950,29 @@ shared_apply_run_service()
     _shared_run_id="${_shared_run_receipt#prepared-id=}"
     case "$_shared_run_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_run_id}" -eq 32 ] || return 69
+    if [ "$_shared_run_bound_no_change" = bound-no-change ]; then
+        # The detached build has no physical authority; do not fall back
+        # to an executor on a failed or changed bound candidate.
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        _shared_nc_receipt=$(preflight_shared_apply_journal common-bound-no-change-sealed "$_shared_run_id") || return 69
+        _shared_nc_old="${_shared_nc_receipt#bound-no-change-owner=}"
+        [ "$_shared_nc_receipt" = "bound-no-change-owner=$_shared_nc_old" ] || return 69
+        case "$_shared_nc_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_nc_old}" -eq 32 ] && [ "$_shared_nc_old" != "$_shared_run_id" ] || return 69
+        printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$_shared_nc_old"
+        return 0
+    fi
+    # Only ordinary GUI Apply may select NO_CHANGE. Explicit Restart,
+    # first retry, Found recovery and standalone execute keep their routes.
+    if [ -z "$_shared_run_retry" ]; then
+        _shared_no_change_rc=0
+        shared_apply_no_change_service "$_shared_run_id" "$_shared_run_page" || _shared_no_change_rc=$?
+        case "$_shared_no_change_rc" in
+            0) return 0 ;;
+            3) ;;
+            *) return "$_shared_no_change_rc" ;;
+        esac
+    fi
     # The root PHP worker verifies plan.page against the requested page
     # BEFORE checking the candidate snapshot, and again before Config::save.
     shared_apply_execute_service "$_shared_run_id" "$_shared_run_page" ${_shared_run_retry:+first-retry}
@@ -3214,7 +3308,7 @@ shared_apply_build_service()
 {
     _shared_build_receipt=
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = first-retry ]; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
@@ -3222,6 +3316,9 @@ shared_apply_build_service()
     if [ "${2:-}" = first-retry ]; then
         preflight_shared_apply_journal common-first-retry-stage || return 69
         _shared_stage_action=stage-first-retry
+    elif [ "${2:-}" = bound-no-change ]; then
+        preflight_shared_apply_journal common-bound-no-change-stage >/dev/null || return 69
+        _shared_stage_action=stage
     else
         preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
             preflight_shared_apply_journal common-bound-stopped-stage || return 69
@@ -3243,7 +3340,7 @@ shared_apply_build_service()
         *[!a-f0-9]*|"") return 69 ;;
     esac
     [ "${#_shared_stage_id}" -eq 32 ] || return 69
-    shared_apply_prepare_service "$_shared_stage_id" ${2:+first-retry} >/dev/null || return $?
+    shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || return $?
     case "${_shared_prepare_receipt:-}" in
         preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
             _shared_build_receipt="$_shared_prepare_receipt"
@@ -3306,7 +3403,7 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = first-retry ]; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ]; }; } || return 64
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -3318,6 +3415,8 @@ shared_apply_prepare_service()
     _shared_saved_start_build=0
     if [ "${2:-}" = first-retry ]; then
         preflight_shared_apply_journal common-first-retry-prepare "$1" || return 69
+    elif [ "${2:-}" = bound-no-change ]; then
+        preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
     elif preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         :
     elif preflight_shared_apply_journal common-bound-prepare "$1" >/dev/null 2>&1; then

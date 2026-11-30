@@ -6,17 +6,28 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 SOURCE="$ROOT/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
-sed -n '/^shared_apply_run_service()$/,/^}$/p' "$SOURCE" > "$TMP/runner.sh"
+sed -n '/^shared_apply_no_change_service()$/,/^}$/p' "$SOURCE" > "$TMP/runner.sh"
+sed -n '/^shared_apply_run_service()$/,/^}$/p' "$SOURCE" >> "$TMP/runner.sh"
 sh -n "$TMP/runner.sh" || fail "native runner syntax"
 . "$TMP/runner.sh"
 LOG="$TMP/log"
 ID=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 preflight_shared_apply_journal() {
     echo "guard:$1" >> "$LOG"
+    if [ "${BOUND_NC:-0}" = 1 ]; then
+        case "$1" in
+            common-bound-no-change-stage) return 0 ;;
+            common-bound-no-change-sealed)
+                [ "${SEALED_OK:-1}" = 1 ] || return 69
+                printf 'bound-no-change-owner=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                return 0 ;;
+            *) return 69 ;;
+        esac
+    fi
     [ "$GUARD_OK" = 1 ]
 }
 shared_apply_build_service() {
-    echo "build:$1" >> "$LOG"
+    echo "build:$1${2:+:$2}" >> "$LOG"
     _shared_build_receipt=
     [ "$BUILD_OK" = 1 ] || return 69
     if [ "${BUILD_REFUSED:-0}" = 1 ]; then
@@ -68,7 +79,19 @@ check 0 strategies c2FmZQ
     fail "Strategies used foreign page"
 GUARD_OK=0
 check 69 voice c2FmZQ
-[ "$(cat "$LOG")" = "guard:common-apply" ] || fail "busy lock mutated"
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage " ] || fail "busy lock mutated"
+BOUND_NC=1
+check 0 strategies c2FmZQ
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-no-change-stage build:c2FmZQ:bound-no-change guard:common-bound-no-change-sealed " ] ||
+    fail "bound NO_CHANGE must not dispatch executor"
+[ "$(cat "$TMP/response")" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" ] ||
+    fail "bound NO_CHANGE did not retain original owner"
+SEALED_OK=0
+check 69 strategies c2FmZQ
+! grep -q '^execute:' "$LOG" || fail "bound refusal fell through to executor"
+check 69 voice c2FmZQ
+! grep -q '^build:' "$LOG" || fail "bound Strategies admission leaked to Voice"
+BOUND_NC=0; SEALED_OK=1
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ
 [ "$(cat "$TMP/response")" = 'preflight-rejected=candidate' ] ||

@@ -2073,7 +2073,19 @@
                     fiveHostlistReady = false;
                     reloadSettings().then(loadFiveHostlists).done(function() {
                         if (!fiveHostlistReady) needsReview();
-                        if (data.normalized && Array.isArray(data.normalization)) {
+                        if (fiveHostlistReady && data.apply_decision === 'NO_CHANGE') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Изменений нет' : 'No changes',
+                                message: isRussian
+                                    ? 'Настройки не изменились. Служба не перезапускалась.'
+                                    : 'Settings are unchanged. The service was not restarted.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
+                        } else if (data.normalized && Array.isArray(data.normalization)) {
                             BootstrapDialog.show({
                                 type: BootstrapDialog.TYPE_INFO,
                                 title: isRussian ? 'Настройки нормализованы' : '{{ lang._("Settings normalized") }}',

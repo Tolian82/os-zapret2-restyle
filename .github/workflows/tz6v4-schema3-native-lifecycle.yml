@@ -41,6 +41,7 @@ on:
       - scripts/test-voice-common-apply-runtime.sh
       - scripts/test-tz6v5-s11-original-fd9-before-after.py
       - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-no-change.py
       - scripts/test-tz6v5-s13-auto-restart-bound.py
       - scripts/test-auto-restart-policy.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
@@ -86,6 +87,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - scripts/test-tz6v5-s11-original-fd9-before-after.py
       - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-no-change.py
       - scripts/test-tz6v5-s13-auto-restart-bound.py
       - scripts/test-auto-restart-policy.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
@@ -147,6 +149,7 @@ jobs:
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           sh scripts/test-shared-apply-stop.sh
+          sh scripts/test-shared-apply-run.sh
           sh scripts/test-voice-common-apply-runtime.sh
           sh scripts/test-voice-common-engine-census.sh
           python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
@@ -156,6 +159,12 @@ jobs:
           python3.13 scripts/test-auto-restart-policy.py
           python3.13 scripts/test-tz6v5-s13-auto-restart-bound.py
           python3.13 scripts/test-tz6v5-s13-restart-unchanged.py
+          python3.13 scripts/test-tz6v5-s13-no-change.py
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SettingsController.php
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/VoiceController.php
+          php scripts/test-shared-apply-envelope.php
+          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-runtime.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-start.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-gate.py
           python3.13 scripts/test-tz6v5-s13-bound-lab-native.py --self-test

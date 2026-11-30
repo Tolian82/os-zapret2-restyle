@@ -3211,6 +3211,94 @@ def _saved_start_plan_scope(plan: object, saved_digest: str) -> None:
         raise SharedOperationError("saved Start requires unchanged enabled Auto")
 
 
+def native_bound_no_change_gate(operation: str | None = None, *, sealed: bool = False) -> str:
+    """Original FD9 detached unchanged Auto Apply; never physical authority."""
+    from auto_detect_origin_map import verify_learning_start_successor
+    from neutral_schema3_saved_wan_preimage import _native_preflight
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            (operation is not None and
+             (type(operation) is not str or not OP_ID.fullmatch(operation))) or
+            (sealed and operation is None)):
+        raise SharedOperationError("unchanged Apply requires native FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    prior, pin = committed_owner(record), committed_manifest(record)
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            {"found", "failure", "stop_force", "stop_cleanup"} & record.keys() or
+            type(prior) is not dict or type(pin) is not dict or
+            pin.get("schema") != 2 or prior["page"] != "strategies" or
+            (operation is not None and operation in
+             (prior["id"], (record.get("previous") or {}).get("id")))):
+        raise SharedOperationError("unchanged Apply requires committed Auto owner")
+
+    def running():
+        require_lifecycle_lock()
+        if (store.read() != record or
+                native_bound_start_preflight(prior["id"], "strategies") != "running" or
+                store.read() != record):
+            raise SharedOperationError("unchanged Apply running owner changed")
+
+    running()
+    if operation is None:
+        return prior["id"]
+    work = WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("unchanged Apply owner changed")
+        regular(WORK, 0, directory=True)
+        regular(work, 0, directory=True)
+        if not sealed and set(os.listdir(work)) != {"candidate.xml", "plan.json"}:
+            raise SharedOperationError("unchanged Apply requires detached original files")
+        def image(name, limit):
+            path = work / name
+            before = regular(path, 0)
+            if before.st_size > limit:
+                raise SharedOperationError("unchanged Apply input too large")
+            raw = path.read_bytes()
+            after = regular(path, 0)
+            def identity(info):
+                return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                        info.st_ctime_ns, info.st_mode, info.st_uid, info.st_nlink)
+            if identity(before) != identity(after) or len(raw) != before.st_size:
+                raise SharedOperationError("unchanged Apply detached input changed")
+            return raw, identity(before)
+        plan, xml = image("plan.json", 65536), image("candidate.xml", 16777216)
+        _saved_start_plan_scope(json.loads(plan[0]), prior["candidate"])
+        config = _native_preflight(operation, "strategies")
+        if (type(config) is not dict or config.get("result") != "prepared" or
+                config.get("base") != prior["candidate"] or
+                config.get("candidate") != prior["candidate"] or
+                config.get("snapshot") != prior["candidate"] or
+                config.get("fields") != [] or config.get("changes") != 0 or
+                config.get("enabled") != "1"):
+            raise SharedOperationError("unchanged Apply native Config drift")
+        signature = None
+        if sealed:
+            signature = verify_seal(work, owner=0)
+            if signature["sha256"]["plan.json"] != hashlib.sha256(plan[0]).hexdigest():
+                raise SharedOperationError("unchanged Apply seal plan drift")
+            verify_learning_start_successor(WORK / prior["id"], work, prior["candidate"])
+            if verify_seal(work, owner=0) != signature:
+                raise SharedOperationError("unchanged Apply seal changed")
+        if (image("plan.json", 65536) != plan or
+                image("candidate.xml", 16777216) != xml or store.read() != record):
+            raise SharedOperationError("unchanged Apply input changed")
+        return plan, xml, config, signature
+
+    before = observe()
+    if observe() != before:
+        raise SharedOperationError("unchanged Apply preimage raced")
+    running()
+    return prior["id"]
+
+
 def native_bound_saved_start_build_gate(operation: str) -> None:
     """Read-only original FD9 admission of PHP saved-unchanged Start candidate.
 
@@ -3628,6 +3716,11 @@ def native_lifecycle_gate(action: str | None = None, *,
 def main(argv: list[str]) -> int:
     inspection = len(argv) == 2 and argv[1] == "inspect"
     found_pending = len(argv) == 2 and argv[1] == "found-pending"
+    bound_no_change_stage = argv[1:] == ["native-gate", "common-bound-no-change-stage"]
+    bound_no_change_work = (len(argv) == 4 and argv[1] == "native-gate" and
+                            argv[2] in ("common-bound-no-change-build",
+                                        "common-bound-no-change-sealed") and
+                            bool(OP_ID.fullmatch(argv[3])))
     bound_prepare_request = (len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-prepare"] and
                              bool(OP_ID.fullmatch(argv[3])))
     bound_saved_start_build_request = (
@@ -3723,7 +3816,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
-            bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
+            bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3789,6 +3882,10 @@ def main(argv: list[str]) -> int:
             force = argv[2] == "common-bound-force-start"
             print(("bound-force-start=" if force else "bound-start=") +
                   native_bound_start_preflight(argv[3], argv[4], force=force))
+        elif bound_no_change_stage or bound_no_change_work:
+            old_id = native_bound_no_change_gate(None if bound_no_change_stage else argv[3],
+                sealed=bound_no_change_work and argv[2] == "common-bound-no-change-sealed")
+            print("bound-no-change-owner=" + old_id)
         elif bound_prepare_request:
             native_bound_prepare_gate(argv[3])
         elif bound_saved_start_build_request:
