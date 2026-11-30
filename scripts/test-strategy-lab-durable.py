@@ -664,6 +664,91 @@ class DurableTests(unittest.TestCase):
         self.store.capture('circular','job.XYZ12',self.source)
         self.assertEqual(self.store.pending(),[('circular','job.XYZ12')])
 
+    def test_capture_durability_boundaries_fail_before_stop_authority(self):
+        """Actual filesystem capture; interrupt every publication barrier once.
+
+        No product hook, no native physical mutation. A refused capture cannot
+        return the Stage10 success required by the existing Stop dispatcher.
+        Once rename succeeds, preserve the unresolved record for re-attestation
+        instead of deleting it or pretending that an action took place.
+        """
+        import stat
+        from unittest.mock import patch
+
+        original = snap(linked=True)
+        self.write(self.source, original)
+        real_fsync, real_replace = os.fsync, os.replace
+        for kind in ('automated', 'circular'):
+            for failure in ('root-sync', 'namespace-sync', 'job-sync',
+                            'file-fsync', 'rename', 'record-dir-sync',
+                            'record-readback', 'capture-readback'):
+                with self.subTest(kind=kind, failure=failure):
+                    store = DurableStore(self.home / (kind + '-' + failure), uid=os.getuid())
+                    folder = store.root / kind / 'job.ABCD'
+                    snapshot = folder / 'lifecycle-snapshot.json'
+                    real_sync, real_file, real_verify = store._sync, store._file, store.verify
+                    fired = []
+                    def fail():
+                        fired.append(failure)
+                        raise OSError('injected-' + failure)
+
+                    def sync(path):
+                        if ((failure == 'root-sync' and path == store.root.parent) or
+                            (failure == 'namespace-sync' and path == store.root) or
+                            (failure == 'job-sync' and path == folder.parent) or
+                            (failure == 'record-dir-sync' and path == folder)):
+                            fail()
+                        return real_sync(path)
+
+                    def fsync(fd):
+                        if failure == 'file-fsync' and stat.S_ISREG(os.fstat(fd).st_mode):
+                            fail()
+                        return real_fsync(fd)
+
+                    def replace(source, target):
+                        if failure == 'rename' and Path(target) == snapshot:
+                            fail()
+                        return real_replace(source, target)
+
+                    def read(path):
+                        if failure == 'record-readback' and path == snapshot:
+                            fail()
+                        return real_file(path)
+
+                    def verify(*args):
+                        if failure == 'capture-readback':
+                            fail()
+                        return real_verify(*args)
+
+                    with patch.object(store, '_sync', side_effect=sync), \
+                         patch('strategy_lab_durable.os.fsync', side_effect=fsync), \
+                         patch('strategy_lab_durable.os.replace', side_effect=replace), \
+                         patch.object(store, '_file', side_effect=read), \
+                         patch.object(store, 'verify', side_effect=verify):
+                        with self.assertRaisesRegex(OSError, 'injected-' + failure):
+                            store.capture(kind, 'job.ABCD', self.source)
+                    self.assertEqual(fired, [failure])
+                    self.assertEqual(self.source.read_bytes(), _bytes(original))
+                    # Inspect with a new store after removing the injected failure.
+                    # Neither Stop nor Start intent nor a completion is invented.
+                    observed = DurableStore(store.root, uid=os.getuid())
+                    for name in ('lifecycle-stop-intent.json', 'lifecycle-start-intent.json',
+                                 'lifecycle-final.json', 'lifecycle-restoration.json'):
+                        self.assertFalse((folder / name).exists())
+                    self.assertFalse(any(folder.glob('.lab-durable-*')))
+                    if failure in ('record-dir-sync', 'record-readback', 'capture-readback'):
+                        self.assertEqual(observed.pending(), [(kind, 'job.ABCD')])
+                        self.assertEqual(observed.read_pending(kind, 'job.ABCD'), _bytes(original))
+                        before = snapshot.read_bytes()
+                        with self.assertRaises(DurableError):
+                            observed.capture(kind, 'job.ABCD', self.source)
+                        self.assertEqual(snapshot.read_bytes(), before)
+                    else:
+                        self.assertFalse(snapshot.exists())
+                        self.assertEqual(observed.pending(), [])
+                        with self.assertRaises(DurableError):
+                            observed.authorize(kind, 'job.ABCD', 'stop')
+
     def test_mutated_projection_refused(self):
         self.publish()
         self.write(self.source,snap('STOPPED'))
