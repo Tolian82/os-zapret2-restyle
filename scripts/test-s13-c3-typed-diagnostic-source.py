@@ -281,6 +281,11 @@ def main() -> None:
     assert 's13_postimage[name] = (_file_identity(installed),' in writer_source
     assert 'installed.st_atime_ns)' in writer_source
     assert 'if s13_diag or s13_p1:' in model_source
+    # Mode 2 populates existing atimes too. Never let the old mode 1
+    # per-phase branch eat mode 2, which has ZERO extra phase lstat.
+    assert ('if (category == "pins_fourth_ctime" and s13_diag and'
+            in model_source)
+    assert 'elif category == "pins_fourth_ctime" and s13_p1:' in model_source
     assert 'category = _s13_c3_checkpoint_drift(first, second)' in model_source
     assert 'if second != first:' in model_source
     # The post-rename fsync experiment failed on native FreeBSD; do not

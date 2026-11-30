@@ -5004,7 +5004,7 @@ def preview_original_checkpointed_learning_tree_locked(
         from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
         if _s13_ci_diag_enabled():
             category = _s13_c3_checkpoint_drift(first, second)
-            if (category == "pins_fourth_ctime" and
+            if (category == "pins_fourth_ctime" and s13_diag and
                     len(s13_atime_pins) == 2 and
                     all(len(x) >= 4 for x in s13_atime_pins)):
                 phase = _s13_c3_ctime_phase(s13_phases)
