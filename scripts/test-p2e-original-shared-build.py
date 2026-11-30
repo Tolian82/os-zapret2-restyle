@@ -6647,6 +6647,7 @@ if __name__ == "__main__":
         from voice_ipfw_adapter import require_lifecycle_lock
         require_lifecycle_lock()
         sys.argv = [sys.argv[0]] + [
+            "OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack",
             "OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas",
             "OriginalSharedGeneration.test_tz6v4_stopped_owner_refuses_foreign_managed_preimage",
             "OriginalSharedGeneration.test_tz6v4_acked_projection",
