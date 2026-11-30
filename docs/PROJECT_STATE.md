@@ -1,3 +1,9 @@
+## 30 November 2026 — S13 C3 native failure isolation, no safety relaxation (candidate)
+
+Exact original source and installed disposable OPNsense [8928cb28 / #46346942325](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46346942325): source SUCCESS, native **FAIL**. Real bound Auto native event and P1 permanent Found+managed succeeded, but original Stop rc70 stopped before physical ACK with typed `learning_checkpoint_ctime_fd_census_pre_fd_census`; original checkpoint/progress readback remains source-qualified, ACK and retirement not granted, retry rc69. Other native runs reached genuine ACK/retirement but still failed Stop finalization (before the later terminal-tree correction was qualified); those are a distinct unclosed failure boundary. See [S13 #1365 exact evidence](https://github.com/Tolian82/os-zapret2-restyle/issues/1365#issuecomment-7268956834).
+
+This diagnostic-only candidate samples atime/mtime/size alongside ctime from the **same existing native-gated lstat**, classifies the earliest original checkpoint ctime mismatch as `ctime_only`/`atime`/`mtime`/`size`/`foreign` without disclosing identities/values, and widens only the fixed allowlist for exact original post-ACK cleanup errors in the disposable native fixture. The original FD9/P2b/Config/P1/CAS/WAL, double-read ctime comparison, physical Stop/IPFW, production paths, refusal and ACK decisions are unchanged. No new writer, no retry-to-pass and no authority from diagnostics. Native exact-head source+FreeBSD test is **OPEN**; C3 native NO-GO, C4/C5/C6 and S14 OPEN, candidate _242 and main unchanged.
+
 ## 30 November 2026 — C3B2b3c3b STOPPED preflight boundary hardening (candidate)
 
 Exact [ded41c1a #46311944738](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46311944738) source SUCCESS: 37/37 durable, 11/11 seal, 10/10 original P1/WAL integrations. Original STOPPED now attests before P1 preparation and again before physical ACK; RUNNING untouched.

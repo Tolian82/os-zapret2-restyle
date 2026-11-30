@@ -98,6 +98,27 @@ def main() -> None:
         tag = f[1][i][0]
         f[1][i] = (tag, 101, (100, 33188, 0, 0, 1))
     assert model._s13_c3_ctime_phase(f) == "fd_census_pre_fd_census"
+    # The new native-only eight-field observation uses the same lstat.
+    # Only fixed metadata categories may leave the disposable VM.
+    for suffix, physical in (
+        ("ctime_only", (100, 33188, 0, 0, 1, 8, 9, 10)),
+        ("atime", (100, 33188, 0, 0, 1, 11, 9, 10)),
+        ("mtime", (100, 33188, 0, 0, 1, 8, 11, 10)),
+        ("size", (100, 33188, 0, 0, 1, 8, 9, 11)),
+        ("foreign", (101, 33188, 0, 0, 1, 8, 9, 10)),
+    ):
+        first = [(name, 100, (100, 33188, 0, 0, 1, 8, 9, 10))
+                 for name in stages]
+        last = first.copy()
+        for position in range(3, len(stages)):
+            last[position] = (stages[position], 102, physical)
+        reason = model._s13_c3_ctime_phase([first, last])
+        assert reason == "tip_checkpoint_" + suffix, reason
+        assert "/never/" not in reason and len(reason) <= 85
+    assert model._s13_c3_ctime_phase([
+        [(name, 100, (1, 2, 3, 4, 5, 6, 7, 8)) for name in stages],
+        [(name, 100, (1, 2, 3, 4, 5, 6, 7, 8)) for name in stages],
+    ]) == "unknown"
     try:
         shared._native_bound_terminal_acked_tree(
             "a" * 32, "b" * 64, Path("/tmp/untrusted-work"),

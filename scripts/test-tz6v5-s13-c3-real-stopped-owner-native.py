@@ -219,6 +219,17 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "original schema2 Stop runtime not verified",
             "original Stop cleanup intent missing",
             "original Stop cleanup requires protected recovery",
+            "original Stop cleanup owner changed after IPFW",
+            "original terminal ACK full-tree scope required",
+            "original terminal ACK predecessor changed",
+            "original terminal ACK writer gid invalid",
+            "original terminal ACK owner raced",
+            "original terminal ACK projection incomplete",
+            "original terminal ACK foreign Found target",
+            "original terminal ACK Found postimage changed",
+            "original terminal ACK sealed owner changed",
+            "original terminal ACK full-tree observation raced",
+            "original terminal ACK owner after release changed",
         }
         for line in stop.stderr.splitlines():
             prefix = "ERROR: shared Apply operation cannot advance: "

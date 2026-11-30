@@ -4779,10 +4779,11 @@ def _s13_c3_checkpoint_drift(first: tuple, second: tuple) -> str:
 
 
 def _s13_c3_ctime_phase(samples: list) -> str:
-    """CI-only bounded read-only checkpoint ctime phase classifier.
+    """CI-only read-only ctime transition classifier, never an ACK permit.
 
-    Never include paths, content, timestamp values or metadata identities.
-    No authority is derived from a match or from a stable subsequent sample.
+    Sample additional atime/mtime/size from the SAME original lstat. No
+    additional IO, file changes, paths, timestamps, or identities are emitted.
+    The production double-read still refuses on every physical mismatch.
     """
     names = {"entry", "queue", "tip", "checkpoint", "prefix", "found",
              "projection", "pins", "return", "prefix_entry", "prefix_epoch",
@@ -4800,7 +4801,8 @@ def _s13_c3_ctime_phase(samples: list) -> str:
     if any(type(sample) is not tuple or len(sample) != 3 or
            sample[0] not in names or
            type(sample[1]) is not int or type(sample[2]) is not tuple or
-           len(sample[2]) != 5
+           len(sample[2]) not in (5, 8) or
+           any(type(field) is not int for field in sample[2])
            for sample in ordered):
         return "unknown"
     for i in range(1, len(ordered)):
@@ -4808,11 +4810,17 @@ def _s13_c3_ctime_phase(samples: list) -> str:
             from_label = ordered[i - 1][0]
             to_label = ordered[i][0]
             name = from_label + "_" + to_label
-            # Coarsely indicate a metadata-only update (e.g. timestamp
-            # normalization), or a security/ownership/identity mutation.
-            # Metadata changes STILL always cause the original refusal.
-            if ordered[i - 1][2] != ordered[i][2]:
+            before, after = ordered[i - 1][2], ordered[i][2]
+            if before[:5] != after[:5]:
                 return name + "_foreign"
+            if len(before) == len(after) == 8:
+                if before[7] != after[7]:
+                    return name + "_size"
+                if before[6] != after[6]:
+                    return name + "_mtime"
+                if before[5] != after[5]:
+                    return name + "_atime"
+                return name + "_ctime_only"
             return name
     return "unknown"
 
@@ -4855,7 +4863,8 @@ def preview_original_checkpointed_learning_tree_locked(
             st = (COMMON_ACTIVE / "managed" /
                   "hostlist-youtube.txt").lstat()
             phases.append((label, st.st_ctime_ns, (
-                st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink)))
+                st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink,
+                st.st_atime_ns, st.st_mtime_ns, st.st_size)))
         s13_phase("entry")
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
