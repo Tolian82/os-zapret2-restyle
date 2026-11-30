@@ -177,8 +177,6 @@ def _publish_canonical_config(directory: Path, images: dict[str, bytes], *,
             raise NativeDetachedRenderError('untrusted canonical target directory')
         return info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode
 
-    parent = parent_identity()
-
     def observe(name):
         path = directory / name
         try:
@@ -203,6 +201,7 @@ def _publish_canonical_config(directory: Path, images: dict[str, bytes], *,
             raise NativeDetachedRenderError('canonical publication authority refused')
 
     guard()
+    parent = parent_identity()
     if any(directory.glob('.auto-detect-*.tmp')):
         raise NativeDetachedRenderError('unresolved original atomic scratch')
     before = observe_all()
