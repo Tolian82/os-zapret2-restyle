@@ -34,6 +34,19 @@ final class AutoDetectConfigSnapshot
     private const FINAL_READER = '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owned_sources.py';
     private const FD_COMMIT = '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py';
 
+    /** Only the original disposable FreeBSD CI runner may see typed failures. */
+    private static function s13CiDiagnostic(): bool
+    {
+        return PHP_OS_FAMILY === 'BSD' && PHP_SAPI === 'cli' &&
+            self::nativeRootAllowed() &&
+            getenv('GITHUB_ACTIONS') === 'true' &&
+            getenv('ZAPRET2_NATIVE_BUILD_CI') === '1' &&
+            getenv('ZAPRET2_STAGE2_REAL_CLEAN_INSTALL') === '1' &&
+            getenv('ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL') === '1' &&
+            getenv('ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE') === '1' &&
+            getenv('ZAPRET2_S13_C3_TYPED_DIAGNOSTIC') === '1';
+    }
+
     /**
      * Extract exactly the MANUAL HOSTLIST owners currently registered by the
      * original native registry.sh: youtube and user. IPSETs are not HOSTLISTs.
@@ -335,9 +348,10 @@ final class AutoDetectConfigSnapshot
             array_filter($pythonCommand, static fn($arg) => !is_string($arg) || $arg === '')) {
             throw new \RuntimeException('Unqualified original queue/Config bridge');
         }
+        $s13Diagnostic = $learning && self::s13CiDiagnostic();
         return self::withLockedOriginalModel(
             $config, $modelFactory,
-            static function (array $source) use ($config, $queueFd, $queuePath, $configPath, $pythonCommand, $retired, $learning): array {
+            static function (array $source) use ($config, $queueFd, $queuePath, $configPath, $pythonCommand, $retired, $learning, $s13Diagnostic): array {
                 // Both descriptors come from their ORIGINAL owners. The
                 // child receives duped open-file descriptions, not newly
                 // opened paths or guessed flock ownership.
@@ -385,10 +399,24 @@ final class AutoDetectConfigSnapshot
                     if ($retired || $learning) {
                         $descriptors[9] = $lifecycle;
                     }
+                    $childEnvironment = ['LC_ALL' => 'C'];
+                    if ($s13Diagnostic) {
+                        // Keep the ordinary child environment exactly as
+                        // before; only the authenticated CI invocation
+                        // receives the bounded diagnostic switch.
+                        $childEnvironment += [
+                            'GITHUB_ACTIONS' => 'true',
+                            'ZAPRET2_NATIVE_BUILD_CI' => '1',
+                            'ZAPRET2_STAGE2_REAL_CLEAN_INSTALL' => '1',
+                            'ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL' => '1',
+                            'ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE' => '1',
+                            'ZAPRET2_S13_C3_TYPED_DIAGNOSTIC' => '1',
+                        ];
+                    }
                     $pipes = [];
                     $process = @proc_open(
                         $pythonCommand, $descriptors,
-                        $pipes, null, ['LC_ALL' => 'C']
+                        $pipes, null, $childEnvironment
                     );
                     if (!is_resource($process)) {
                         if (is_resource($lifecycle)) {
@@ -441,6 +469,19 @@ final class AutoDetectConfigSnapshot
                         $exit = proc_close($process);
                         $process = null;
                         if ($exit !== 0 || $reply === '' || strlen($reply) > 16384) {
+                            if ($s13Diagnostic && $exit !== 0) {
+                                // NEVER forward untrusted stdout, traceback,
+                                // domains or Config. Only this exact grammar.
+                                $tag = 'unknown:unknown:0:unclassified';
+                                if (preg_match(
+                                    '/^S13C3PY:(v2|cursor|original|queue|receipt|destination|runtime|value|os|type|key|unknown):(v2|cursor|bridge|queue|receipt|destination|owner|history|fd|unknown):[0-9]{1,5}:[a-z_]{3,85}\n$/D',
+                                    $reply
+                                ) === 1) {
+                                    $tag = substr($reply, strlen('S13C3PY:'));
+                                    $tag = rtrim($tag, "\n");
+                                }
+                                fwrite(STDOUT, "S13C3PHPFAIL:" . $tag . "\n");
+                            }
                             throw new \RuntimeException('Original locked child refused');
                         }
                         $value = json_decode($reply, true, 8, JSON_THROW_ON_ERROR);

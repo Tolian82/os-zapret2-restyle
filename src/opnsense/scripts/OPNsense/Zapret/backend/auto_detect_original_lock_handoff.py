@@ -45,6 +45,75 @@ class OriginalLockRefused(RuntimeError):
     """Refuse the batch without deleting pending or exposing domain content."""
 
 
+# The only extra information on an original failure is a bounded type,
+# source location and fixed reason for ONE disposable native CI VM.
+# It cannot authorize Config, process ownership, ACK or any file mutation.
+_S13_CI_KEYS = (
+    ("GITHUB_ACTIONS", "true"),
+    ("ZAPRET2_NATIVE_BUILD_CI", "1"),
+    ("ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "1"),
+    ("ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL", "1"),
+    ("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE", "1"),
+    ("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC", "1"),
+)
+_S13_CHILD_MARKER = re.compile(
+    rb"S13C3PHPFAIL:(?:v2|cursor|original|queue|receipt|destination|"
+    rb"runtime|value|os|type|key|unknown):"
+    rb"(?:v2|cursor|bridge|queue|receipt|destination|owner|history|fd|unknown):"
+    rb"[0-9]{1,5}:[a-z_]{3,85}\n\Z"
+)
+
+
+def _s13_ci_diag_enabled() -> bool:
+    return (sys.platform.startswith("freebsd") and os.geteuid() == 0 and
+            all(os.environ.get(k) == v for k, v in _S13_CI_KEYS))
+
+
+def _s13_ci_child_failure(exc: BaseException) -> str | None:
+    if not _s13_ci_diag_enabled():
+        return None
+    kinds = {
+        "V2OriginalConfigRefused": "v2",
+        "CursorChainRefused": "cursor",
+        "OriginalLockRefused": "original",
+        "QueueSafetyError": "queue",
+        "ReceiptRefused": "receipt",
+        "DestinationRefused": "destination",
+        "RuntimeError": "runtime",
+        "ValueError": "value",
+        "OSError": "os",
+        "TypeError": "type",
+        "KeyError": "key",
+    }
+    kind = kinds.get(type(exc).__name__, "unknown")
+    sources = {
+        "auto_detect_original_v2_model.py": "v2",
+        "auto_detect_cursor_chain.py": "cursor",
+        "auto_detect_original_lock_handoff.py": "bridge",
+        "auto_detect_queue.py": "queue",
+        "auto_detect_epoch_receipts.py": "receipt",
+        "auto_detect_destination_commit.py": "destination",
+        "auto_detect_owner.py": "owner",
+        "auto_detect_original_history.py": "history",
+        "auto_detect_fd.py": "fd",
+    }
+    location, line = "unknown", 0
+    trace = exc.__traceback__
+    while trace is not None:
+        tag = sources.get(Path(trace.tb_frame.f_code.co_filename).name)
+        if tag is not None and 0 < trace.tb_lineno <= 99999:
+            location, line = tag, trace.tb_lineno
+        trace = trace.tb_next
+    value = str(exc)
+    fixed_prefixes = ("learning_", "original_", "native_", "cursor_", "unsafe_",
+                      "stopped_", "destination_", "invalid_", "untrusted_",
+                      "writer_", "foreign_", "missing_", "old_", "queue_")
+    reason = (value if len(value) <= 85 and
+              re.fullmatch("[a-z_]{3,85}", value) and
+              value.startswith(fixed_prefixes) else "unclassified")
+    return f"S13C3PY:{kind}:{location}:{line}:{reason}\n"
+
+
 def assert_inherited_config_fd(fd: int, path: Path, *, owner_uid: int | None = 0) -> None:
     """Prove same original locked Config inode/open description, not a token."""
     if (type(fd) is not int or fd < 3 or not Path(path).is_absolute() or
@@ -158,6 +227,13 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
         raise OriginalLockRefused('original_config_owner_unavailable') from exc
     if result.returncode != 0:
         if result.returncode == 69:
+            # Only expose an exact bounded diagnostic in the disposable VM.
+            # The original refusal/status and pending retention are unchanged.
+            if (_s13_ci_diag_enabled() and
+                    _S13_CHILD_MARKER.fullmatch(result.stdout or b"")):
+                print("S13_C3_NATIVE_ORIGINAL_CHILD_GUARD=" +
+                      result.stdout.decode("ascii").strip().split(":", 1)[1],
+                      file=sys.stderr, flush=True)
             raise OriginalLockRefused('original_config_child_rc69')
         raise OriginalLockRefused('original_config_child_refused')
     if not result.stdout or len(result.stdout) > 16384:
@@ -407,7 +483,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OriginalLockRefused, V2OriginalConfigRefused,
             CursorChainRefused, OriginalV2PrepareRefused,
             QueueSafetyError, ValueError, OSError, TypeError, KeyError,
-            RuntimeError):
+            RuntimeError) as exc:
+        marker = _s13_ci_child_failure(exc)
+        if marker is not None:
+            # Original PHP validates a fixed grammar; production remains
+            # silent on this failure, without the exception's contents.
+            sys.stdout.write(marker)
         return 69
 
 

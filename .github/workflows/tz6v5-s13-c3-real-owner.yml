@@ -33,7 +33,12 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           python3.13 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py \
-            scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py
+            scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+          if command -v php >/dev/null 2>&1; then
+            php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+          fi
+          python3.13 scripts/test-s13-c3-typed-diagnostic-source.py
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
           python3.13 scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py --self-test
           if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
@@ -78,6 +83,7 @@ jobs:
             export ZAPRET2_G04_RUNTIME_NATIVE=1
             export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_S13_C3_TYPED_DIAGNOSTIC=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-p2c

@@ -198,7 +198,16 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "zapret-api-lifecycle-v1:stop:stopped",
         }
         typed_guards = []
+        original_child = []
         for line in stop.stderr.splitlines():
+            if re.fullmatch(
+                    r"S13_C3_NATIVE_ORIGINAL_CHILD_GUARD="
+                    r"(?:v2|cursor|original|queue|receipt|destination|"
+                    r"runtime|value|os|type|key|unknown):"
+                    r"(?:v2|cursor|bridge|queue|receipt|destination|"
+                    r"owner|history|fd|unknown):[0-9]{1,5}:[a-z_]{3,85}",
+                    line):
+                original_child.append(line)
             if re.fullmatch(
                     r"auto-detect-retire-(?:guard|original-guard|refused)="
                     r"[A-Za-z0-9_-]{1,90}", line):
@@ -226,6 +235,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
         diagnostic = {
             "stop_rc": stop.returncode,
             "typed_retire_guards": typed_guards[:8],
+            "original_typed_child": original_child[:2],
             "stderr_lines": len(stop.stderr.splitlines()),
             "fixed_stop_receipts": [
                 line for line in stop.stdout.splitlines()
