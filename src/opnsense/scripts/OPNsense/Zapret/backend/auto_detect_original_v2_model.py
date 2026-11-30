@@ -4718,6 +4718,66 @@ def preview_original_partial_learning_tree_locked(
                 remaining_found=qualified["remaining_found"])
 
 
+def _s13_c3_checkpoint_drift(first: tuple, second: tuple) -> str:
+    """Fixed category only: never print mutable paths, bytes, hashes or IDs.
+
+    The caller MUST still REFUSE on every mismatch. This cannot become an
+    authorization to retry a snapshot or a replacement for exact equality.
+    """
+    if (type(first) is not tuple or type(second) is not tuple or
+            len(first) != 6 or len(second) != 6):
+        return "unknown"
+    kinds = ("tip", "checkpoint", "checkpointbytes", "plan",
+             "projection", "pins")
+    for index, kind in enumerate(kinds):
+        left, right = first[index], second[index]
+        if left == right:
+            continue
+        if kind in ("tip", "plan", "projection"):
+            if type(left) is dict and type(right) is dict:
+                allowed = (
+                    ("state", "intent", "slot", "sequence", "cycle",
+                     "acked_plans", "debug", "root", "previous_ack_sha256")
+                    if kind == "tip" else
+                    ("live", "writes", "source_intent_sha256")
+                    if kind == "plan" else
+                    ("tree_sha256", "installed_live", "remaining_live"))
+                for field in allowed:
+                    if left.get(field) != right.get(field):
+                        return kind + "_" + field
+            return kind + "_other"
+        if kind == "pins":
+            if type(left) is not dict or type(right) is not dict:
+                return "pins_other"
+            if set(left) != set(right):
+                return "pins_names"
+            # The original writer orders auto, youtube, user, then exactly
+            # two installed managed images. Never emit actual file paths.
+            ordinal = ("first", "second", "third", "fourth", "fifth")
+            for pos, path in enumerate(left):
+                if left[path] == right[path]:
+                    continue
+                if pos >= len(ordinal):
+                    return "pins_other"
+                a, b = left[path], right[path]
+                field = "other"
+                if (type(a) is tuple and type(b) is tuple and
+                        len(a) == len(b) == 2):
+                    if a[1] != b[1]:
+                        field = "hash"
+                    elif (type(a[0]) is tuple and type(b[0]) is tuple and
+                          len(a[0]) == len(b[0]) == 5):
+                        for n, key in enumerate(("device", "inode", "ctime",
+                                                 "mtime", "size")):
+                            if a[0][n] != b[0][n]:
+                                field = key
+                                break
+                return "pins_" + ordinal[pos] + "_" + field
+            return "pins_other"
+        return kind
+    return "unknown"
+
+
 def preview_original_checkpointed_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         attest, inspect=probe_pending_fd):
@@ -4815,7 +4875,15 @@ def preview_original_checkpointed_learning_tree_locked(
         return tip, cp, cp_raw, plan, projected, pins
 
     first = snapshot()
-    if snapshot() != first:
+    second = snapshot()
+    if second != first:
+        # Preserve the SAME fail-closed double-read test. Only a disposable
+        # one-use native VM may disambiguate a component by a static label.
+        from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+        if _s13_ci_diag_enabled():
+            raise V2OriginalConfigRefused(
+                "learning_checkpoint_projection_changed_" +
+                _s13_c3_checkpoint_drift(first, second))
         raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
     tip, cp, cp_raw, _, projected, _ = first
     return dict(tree_sha256=projected["tree_sha256"],

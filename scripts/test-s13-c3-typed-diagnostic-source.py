@@ -10,6 +10,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend"))
 import auto_detect_original_lock_handoff as bridge
+import auto_detect_original_v2_model as model
 
 
 def main() -> None:
@@ -36,6 +37,23 @@ def main() -> None:
                 b"S13C3PHPFAIL:v2:v2:1:learning_test\nleak")
             assert not bridge._S13_CHILD_MARKER.fullmatch(
                 b"S13C3PHPFAIL:v2:v2:1:/conf/config.xml\n")
+    def records():
+        return ({"state": ("unchanged",)}, {}, b"", {},
+                {"tree_sha256": "unchanged"},
+                {"/never/expose/private/path": ((1, 2, 3, 4, 5), "sha")})
+    a = records()
+    b = list(a)
+    b[5] = {"/never/expose/private/path": ((1, 2, 99, 4, 5), "sha")}
+    result = model._s13_c3_checkpoint_drift(a, tuple(b))
+    assert result == "pins_first_ctime"
+    assert "/never/" not in result and "99" not in result
+    c = list(a)
+    c[4] = {"tree_sha256": "changed"}
+    assert model._s13_c3_checkpoint_drift(a, tuple(c)) == "projection_tree_sha256"
+    d = list(a)
+    d[0] = {"state": ("changed",)}
+    assert model._s13_c3_checkpoint_drift(a, tuple(d)) == "tip_state"
+    assert model._s13_c3_checkpoint_drift(a, a) == "unknown"
     print("S13_C3_TYPED_FAILURE_SOURCE_GUARD=PASS")
 
 

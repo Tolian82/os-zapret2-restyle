@@ -260,6 +260,24 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
         print("S13_C3_NATIVE_CHECKPOINT_SOURCE_PROBE=" +
               json.dumps(run_original_checkpoint_readonly_probe(generation),
                          sort_keys=True), flush=True)
+        # A retry uses ONLY the same installed public Stop after FD9 is
+        # released. It is a disposable recovery observation, never an
+        # alternative P1/ACK writer and NEVER makes first Stop pass.
+        retry = subprocess.run(
+            [str(canary.SERVICE), "stop", "--configd-receipt"],
+            env=canary.owner_service_environment(),
+            capture_output=True, text=True, timeout=180, check=False)
+        chain_after_retry = ack_files(generation)
+        print("S13_C3_NATIVE_ORIGINAL_STOP_RETRY_OBSERVATION=" +
+              json.dumps({
+                  "retry_rc": retry.returncode,
+                  "ack_count": len(chain_after_retry),
+                  "config_unchanged": identity(CONFIG) == config_before,
+                  "foreign_ipfw_unchanged": foreign_rules() == rules_before,
+                  "engine_pidfile_present": canary.PID.is_file(),
+                  "retirement_ready": (EPOCHS / generation /
+                                       "learning-retirement/ready.json").is_file(),
+              }, sort_keys=True), flush=True)
     require(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
                 "zapret-api-lifecycle-before-v1:stop:RUNNING",
                 "zapret-api-lifecycle-v1:stop:stopped"] and
