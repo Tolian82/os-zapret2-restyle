@@ -155,7 +155,8 @@ def read_saved(*, config: Path = CONFIG, registry: Path = REGISTRY_SOURCE,
         raise NativeProjectionError("UNQUALIFIED_SAVED_CONFIG") from exc
 
 
-def cold_saved_config_identity(raw: bytes, schema: bytes) -> str:
+def cold_saved_config_identity(raw: bytes, schema: bytes, *,
+                               pristine_zero_version: bool = False) -> str:
     """Strict full Config identity across one boot of the SAME model schema.
 
     This is only an identity, not ownership or recovery authority. Ignore
@@ -207,7 +208,13 @@ def cold_saved_config_identity(raw: bytes, schema: bytes) -> str:
         raise NativeProjectionError('COLD_CONFIG_UNIQUE_SCOPE')
     target = models[0]
     attrs = target.attrib
-    if (attrs.get('version', version) != version or
+    # OPNsense BaseModel initializes a new mount at 0.0.0 and serializes
+    # that value until the default migration. Only a separately qualified
+    # pristine owner with the exact current schema may use this exception.
+    versions = {version}
+    if pristine_zero_version is True and version == '2.0.0':
+        versions.add('0.0.0')
+    if (attrs.get('version', version) not in versions or
             attrs.get('description', description) != description or
             ('persisted_at' in attrs and
              (not re.fullmatch(r'[0-9]{9,12}\.[0-9]{2}', attrs['persisted_at']) or

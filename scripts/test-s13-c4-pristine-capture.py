@@ -138,7 +138,7 @@ def need(ok, token):
 def native_probe():
     from voice_ipfw_adapter import require_lifecycle_lock
     from shared_apply_operation import DEFAULT_ROOT, SharedApplyOperation
-    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT, _safe_empty_directory
     from shared_apply_seal import WORK
     from voice_live_inspect import COMMON_ACTIVE
     from shared_apply_render import TARGETS, canonical_rendered_images
@@ -161,7 +161,14 @@ def native_probe():
     schema = Path('/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml')
     target = Path(TARGETS['zapret.conf'])
     saved, model = config.read_bytes(), schema.read_bytes()
-    identity = cold_saved_config_identity(saved, model)
+    import xml.etree.ElementTree as ET
+    version = ET.fromstring(saved).find('./OPNsense/Zapret').get('version')
+    declared = ET.fromstring(model).findtext('version')
+    category = ('INITIAL_ZERO' if version == '0.0.0' else 'DECLARED' if version == declared
+                else 'ABSENT' if version is None else 'OTHER')
+    print('S13_C4_PRISTINE_CAPTURE_MODEL_VERSION=' + category, flush=True)
+    _safe_empty_directory(schema.parent / 'Migrations', 0)
+    identity = cold_saved_config_identity(saved, model, pristine_zero_version=True)
     print('S13_C4_PRISTINE_CAPTURE_CHECKPOINT=CONFIG_IDENTITY_ATTESTED', flush=True)
     canonical = canonical_rendered_images(saved)['zapret.conf']
     paths = (DEFAULT_ROOT, WORK, PRODUCER_ROOT, EPOCH_ROOT, COMMON_ACTIVE,

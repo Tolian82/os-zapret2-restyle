@@ -79,6 +79,24 @@ class IdentityTests(unittest.TestCase):
             with self.subTest(raw=raw[:80]), self.assertRaises(NativeProjectionError):
                 self.digest(raw)
 
+    def test_initial_zero_version_requires_explicit_pristine_scope(self):
+        initial = xml(' version="0.0.0"')
+        with self.assertRaises(NativeProjectionError):
+            self.digest(initial)
+        current = xml(' version="2.0.0"')
+        self.assertEqual(cold_saved_config_identity(initial, SCHEMA, pristine_zero_version=True),
+                         cold_saved_config_identity(current, SCHEMA, pristine_zero_version=True))
+        self.assertNotEqual(cold_saved_config_identity(initial, SCHEMA, pristine_zero_version=True),
+                            cold_saved_config_identity(xml(' version="2.0.0"', wan='opt1'), SCHEMA,
+                                                       pristine_zero_version=True))
+        for value in ('0.0.1', '1.0.0', '3.0.0'):
+            with self.subTest(value=value), self.assertRaises(NativeProjectionError):
+                cold_saved_config_identity(xml(f' version="{value}"'), SCHEMA,
+                                           pristine_zero_version=True)
+        with self.assertRaises(NativeProjectionError):
+            cold_saved_config_identity(initial, SCHEMA.replace(b'2.0.0', b'3.0.0'),
+                                       pristine_zero_version=True)
+
     def test_namespace_declarations_refused_not_erased(self):
         for extra in ('<unknown xmlns:x="urn:first">x:value</unknown>',
                       '<unknown xmlns:x="urn:second">x:value</unknown>',

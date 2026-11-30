@@ -443,7 +443,8 @@ def native_capture_pristine_stopped_locked(kind: str, job: str) -> bytes | None:
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from config_projection_opnsense import (xml_snapshot, cold_saved_config_identity,
                                             NativeProjectionError)
-    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+    from neutral_schema3_quiescent_preimage import (PRODUCER_ROOT, EPOCH_ROOT,
+        _safe_empty_directory, QuiescentPreimageRefused)
     from neutral_shared_apply_source_gate import _read
     from shared_apply_operation import SharedApplyOperation
     from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
@@ -478,8 +479,9 @@ def native_capture_pristine_stopped_locked(kind: str, job: str) -> bytes | None:
     # not gain the new proof. A failed selected physical proof is never rc3.
     try:
         general = xml_snapshot(saved)['general']
-        identity = cold_saved_config_identity(saved, schema)
-    except NativeProjectionError:
+        _safe_empty_directory(schema_path.parent / 'Migrations', 0)
+        identity = cold_saved_config_identity(saved, schema, pristine_zero_version=True)
+    except (NativeProjectionError, QuiescentPreimageRefused):
         # Unsupported XML identity is not a new cold authorization. Retain
         # the historical same-boot route, before selecting or writing anything.
         return None
@@ -511,6 +513,7 @@ def native_capture_pristine_stopped_locked(kind: str, job: str) -> bytes | None:
 
     def observe():
         before = input_images()
+        _safe_empty_directory(schema_path.parent / 'Migrations', 0)
         require(before == (saved, schema), 'pristine-capture-input-drift')
         proof = native_pristine_stopped_evidence_locked()
         require(proof['owner'] == 'absent' and proof['saved_xml_sha256'] == _hash(saved),
