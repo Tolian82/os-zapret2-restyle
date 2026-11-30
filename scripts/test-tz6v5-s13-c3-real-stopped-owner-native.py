@@ -129,9 +129,16 @@ def original_ufs_private_ctime_probe() -> dict:
     diagnostic only and has no authority to authorize Stop/P1/N/ACK.
     """
     native_root()
-    from auto_detect_destination_commit import _replace, _target, _file_identity
-
+    # This canary is invoked from scripts/ by the installed packaging
+    # driver, unlike original Python workers that already have backend
+    # on sys.path. The fixed installed backend path is root-owned.
+    sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/Zapret/backend")
     outcome = {"status": "unavailable"}
+    try:
+        from auto_detect_destination_commit import (
+            _replace, _target, _file_identity)
+    except (ImportError, OSError):
+        return outcome
     # Only the native installed active directory's filesystem is relevant.
     # Do not create probe objects inside the sealed active release.
     try:

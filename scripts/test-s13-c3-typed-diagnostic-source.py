@@ -233,6 +233,9 @@ def main() -> None:
     ).read_text()
     assert "def original_ufs_private_ctime_probe() -> dict:" in private_test
     assert "native_root()" in private_test
+    assert ('sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/'
+            'Zapret/backend")') in private_test
+    assert "except (ImportError, OSError):" in private_test
     assert 'prefix=".s13-c3-private-ufs-", dir=str(parent)' in private_test
     assert "managed_stat.st_dev != parent_stat.st_dev" in private_test
     assert "fs.stdout.strip() != \"ufs\"" in private_test
