@@ -10,7 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s13_c4_config_path_diagnostic import (inventory, changes, InventoryRefused,
     version_metadata_only_footprint, root_version_matches_declared_schema,
     config_scope_inventory, config_scope_changes, zapret_root_attribute_index,
-    root_attribute_changes, sorted_metadata_only_footprint)
+    root_attribute_changes, sorted_metadata_only_footprint,
+    bounded_boot_metadata_digest)
 
 
 def config(model, revision='<revision><time>100</time></revision>'):
@@ -222,6 +223,56 @@ class Paths(unittest.TestCase):
             with self.subTest():
                 self.assertNotEqual(sorted_metadata_only_footprint(old),
                                     sorted_metadata_only_footprint(new))
+
+    def test_stable_267_basemodel_metadata_only_roundtrip(self):
+        model = (b'<model><description>Zapret2 DPI Bypass Configuration</description>'
+                 b'<version>2.0.0</version></model>')
+        before = config('<general><enabled>1</enabled><waninterface>lo0</waninterface></general>').replace(
+            b' version="2.0.0"', b'')
+        after = before.replace(
+            b'<Zapret>', b'<Zapret version="2.0.0" persisted_at="1796041101.45" '
+                         b'description="Zapret2 DPI Bypass Configuration">')
+        self.assertEqual(bounded_boot_metadata_digest(before, model),
+                         bounded_boot_metadata_digest(after, model))
+        self.assertNotEqual(hashlib.sha256(before).hexdigest(),
+                            hashlib.sha256(after).hexdigest())
+
+    def test_bounded_boot_metadata_preserves_all_foreign_and_user_fields(self):
+        model = b'<model><description>Plugin name</description><version>2.0.0</version></model>'
+        old = config('<general><enabled>1</enabled></general>')
+        base_digest = bounded_boot_metadata_digest(old, model)
+        for modified in (
+            old.replace(b'<enabled>1</enabled>', b'<enabled>0</enabled>'),
+            old.replace(b'</opnsense>', b'<foreign>secret</foreign></opnsense>'),
+            old.replace(b'version="2.0.0"', b'version="2.0.0" unknown="secret"'),
+            old.replace(b'version="2.0.0"', b'version="2.0.0" description="altered"'),
+            old.replace(b'version="2.0.0"', b'version="2.0.0" persisted_at="bad"'),
+            old.replace(b'version="2.0.0"', b'version="99.0.0"'),
+        ):
+            with self.subTest(changed=modified[:25]):
+                try:
+                    digest = bounded_boot_metadata_digest(modified, model)
+                except InventoryRefused:
+                    pass
+                else:
+                    self.assertNotEqual(digest, base_digest)
+
+    def test_bounded_boot_metadata_ignores_only_root_revision_and_serialization(self):
+        model = b'<model><description>Plugin name</description><version>2.0.0</version></model>'
+        before = config('<general><enabled>1</enabled></general>')
+        after = before.replace(
+            b' version="2.0.0"',
+            b' persisted_at="1796041101.45" version="2.0.0" description="Plugin name"'
+        ).replace(b'<revision><time>100</time></revision>',
+                  b'<revision><time>200</time></revision>')
+        self.assertEqual(bounded_boot_metadata_digest(before, model),
+                         bounded_boot_metadata_digest(after, model))
+
+    def test_bounded_boot_metadata_rejects_model_migration_version_downgrade(self):
+        old = config('<general/>').replace(b'version="2.0.0"', b'version="3.0.0"')
+        model = b'<model><description>Plugin name</description><version>2.0.0</version></model>'
+        with self.assertRaises(InventoryRefused):
+            bounded_boot_metadata_digest(old, model)
 
     def test_duplicate_and_unknown_positions_are_stable(self):
         a = inventory(config('<general><enabled>1</enabled><enabled>0</enabled></general>'))

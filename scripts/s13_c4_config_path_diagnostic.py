@@ -314,6 +314,72 @@ def sorted_metadata_only_footprint(raw_xml: bytes) -> str:
     return hashlib.sha256(ET.tostring(root, encoding="utf-8")).hexdigest()
 
 
+
+def bounded_boot_metadata_digest(raw_xml: bytes, model_xml: bytes) -> str:
+    """Diagnostic only: strict config equality excluding verified BaseModel metadata.
+
+    The stable/26.7 BaseModel::toXML authoritatively emits version, persisted_at
+    and description on a versioned root. The declared model XML is required:
+    version and description must be valid *for this installed plugin*. Even
+    known but foreign values are refused. All other attribute/text/element
+    data including every non-Zapret subtree stays in this digest.
+    """
+    import copy
+    _need(type(raw_xml) is bytes and 0 < len(raw_xml) < 1048576 and
+          type(model_xml) is bytes and 0 < len(model_xml) < 65536,
+          "boot-metadata-xml-size")
+    _need(b"<!DOCTYPE" not in raw_xml.upper() and
+          b"<!ENTITY" not in raw_xml.upper(), "boot-metadata-dtd-refused")
+    try:
+        root = copy.deepcopy(ET.fromstring(raw_xml))
+        model = ET.fromstring(model_xml)
+    except (ET.ParseError, UnicodeError) as error:
+        raise InventoryRefused("boot-metadata-parse") from error
+    _need(root.tag == "opnsense" and len(root.findall("revision")) <= 1 and
+          model.tag == "model" and len(model.findall("version")) == 1 and
+          len(model.findall("description")) == 1, "boot-metadata-schema")
+    version, description = model.findtext("version"), model.findtext("description")
+    _need(version is not None and
+          re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None and
+          description is not None and len(description) <= 200,
+          "boot-metadata-declared-model")
+    found = root.findall("./OPNsense/Zapret")
+    _need(len(found) == 1, "boot-metadata-unique-model")
+    target = found[0]
+    original_version = target.attrib.get("version")
+    if original_version is not None:
+        _need(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", original_version)
+              is not None and
+              tuple(map(int, original_version.split("."))) <=
+              tuple(map(int, version.split("."))),
+              "boot-metadata-unqualified-version")
+    persisted_at = target.attrib.get("persisted_at")
+    if persisted_at is not None:
+        _need(re.fullmatch(r"[0-9]{9,12}\.[0-9]{2}", persisted_at) is not None
+              and int(persisted_at.split(".")[0]) > 946684800,
+              "boot-metadata-invalid-timestamp")
+    if "description" in target.attrib:
+        _need(target.attrib["description"] == description,
+              "boot-metadata-foreign-description")
+    for item in ("version", "persisted_at", "description"):
+        target.attrib.pop(item, None)
+    for revision in root.findall("revision"):
+        root.remove(revision)
+
+    def canon(node):
+        if not (node.text or "").strip():
+            node.text = None
+        node.tail = None
+        attrs = sorted(node.attrib.items())
+        node.attrib.clear()
+        node.attrib.update(attrs)
+        for child in node:
+            canon(child)
+
+    canon(root)
+    return hashlib.sha256(ET.tostring(root, encoding="utf-8")).hexdigest()
+
+
 def changes(before: dict, after: dict, limit: int = 32) -> dict:
     _need(type(limit) is int and 1 <= limit <= 256, "diff-limit")
     for snap in (before, after):

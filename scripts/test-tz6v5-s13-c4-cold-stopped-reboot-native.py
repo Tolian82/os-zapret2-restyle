@@ -24,7 +24,8 @@ from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
     changes as model_path_changes, version_metadata_only_footprint,
     root_version_matches_declared_schema, config_scope_inventory,
     config_scope_changes, InventoryRefused, zapret_root_attribute_index,
-    root_attribute_changes, sorted_metadata_only_footprint)
+    root_attribute_changes, sorted_metadata_only_footprint,
+    bounded_boot_metadata_digest)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -367,7 +368,9 @@ def before_reboot():
                "root_attribute_index": zapret_root_attribute_index(
                    Path("/conf/config.xml").read_bytes()),
                "sorted_metadata_config_sha256": sorted_metadata_only_footprint(
-                   Path("/conf/config.xml").read_bytes())}
+                   Path("/conf/config.xml").read_bytes()),
+               "bounded_metadata_config_sha256": bounded_boot_metadata_digest(
+                   Path("/conf/config.xml").read_bytes(), installed_model_schema())}
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -389,7 +392,8 @@ def after_reboot():
         "zapret_model_sha256", "model_path_inventory",
         "model_versionless_config_sha256", "preboot_version_matches_schema",
         "config_scope_inventory", "root_attribute_index",
-        "sorted_metadata_config_sha256"} and
+        "sorted_metadata_config_sha256",
+        "bounded_metadata_config_sha256"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -451,6 +455,17 @@ def after_reboot():
     print("S13_C4_REBOOT_SORTED_METADATA_CONFIG=" +
           ("MATCH" if sorted_metadata_only_footprint(full_after) ==
            witness["sorted_metadata_config_sha256"] else "DRIFT"), flush=True)
+    try:
+        metadata_digest = bounded_boot_metadata_digest(full_after, model_after)
+        print("S13_C4_REBOOT_BOUNDED_BOOT_METADATA_CONFIG=" +
+              ("MATCH" if metadata_digest ==
+               witness["bounded_metadata_config_sha256"] else "DRIFT"),
+              flush=True)
+    except InventoryRefused as reason:
+        code = str(reason)
+        if not re.fullmatch(r"[a-z][a-z0-9-]{2,64}", code):
+            code = "unclassified"
+        print("S13_C4_REBOOT_BOUNDED_BOOT_METADATA_REFUSED=" + code, flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
