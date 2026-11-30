@@ -312,6 +312,19 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, KeyError, ValueError, subprocess.SubprocessError):
+    except RuntimeError as error:
+        # Native CI may report only a bounded, fixed classification. Never
+        # echo raw Config/WAL, Python exception context, shell argv or paths.
+        code = str(error)
+        if re.fullmatch(r"S13_C4_REBOOT_REFUSED=[A-Z0-9_]{3,96}", code):
+            print(code, flush=True)
+        elif re.fullmatch(r"[a-z][a-z0-9-]{2,64}", code):
+            print("S13_C4_REBOOT_DURABLE_REASON=" + code, flush=True)
+        else:
+            print("S13_C4_REBOOT_REFUSED=UNCLASSIFIED_RUNTIME", flush=True)
+        print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
+        sys.exit(1)
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+        print("S13_C4_REBOOT_REFUSED=UNCLASSIFIED_OBSERVER", flush=True)
         print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
         sys.exit(1)
