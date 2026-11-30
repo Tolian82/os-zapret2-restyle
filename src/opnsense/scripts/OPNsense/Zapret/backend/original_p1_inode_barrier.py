@@ -22,7 +22,6 @@ from auto_detect_epoch_receipts import _canonical, _read, _sync, _write_once
 from managed_inode_barrier import (
     ManagedBarrierRefused, _validate_pin,
     seed as barrier_seed, finish as barrier_finish,
-    recover as barrier_recover,
 )
 
 class P1BarrierRefused(RuntimeError):
@@ -157,7 +156,6 @@ def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
     """
     from auto_detect_destination_commit import (
         _replace, _target, _target_identity, _file_identity)
-    from managed_inode_barrier import _name
     path = Path(row["path"])
     root = _relative_target(name, path)
     states = load(journal, plan, plan_raw, uid)
@@ -248,7 +246,7 @@ def _finish(journal, path, root, name, row, after, uid, state):
     if not _scratch_exists(root, token):
         raise P1BarrierRefused("p1_barrier_scratch_absent_before_finish")
     try:
-        barrier_recover(root, path.parent, token, uid, seeded["barrier"])
+        barrier_finish(root, path.parent, token, uid, seeded["barrier"])
     except (ManagedBarrierRefused, OSError) as exc:
         raise P1BarrierRefused("p1_barrier_recovery_or_finish_refused") from exc
     current, st = _target(path, uid)
