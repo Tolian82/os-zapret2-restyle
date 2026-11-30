@@ -7,6 +7,9 @@ on:
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py
       - scripts/test-s13-c3-typed-diagnostic-source.py
+      - scripts/test-original-p1-inode-barrier.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/managed_inode_barrier.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
@@ -50,7 +53,10 @@ jobs:
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py \
-            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py \
+            scripts/test-original-p1-inode-barrier.py
+          python3.13 scripts/test-original-p1-inode-barrier.py -v
           python3.13 scripts/test-p2e-original-shared-build.py \
             OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack \
             OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas
