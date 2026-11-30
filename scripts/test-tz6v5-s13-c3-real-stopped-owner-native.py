@@ -347,6 +347,39 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                 points[i][6] != points[i+1][1]
                 for i in range(len(points)-1)),
         }
+        # Independent idle-phase UFS observation: run precisely the same
+        # read-only global fstat CLI, but after the original Stop has fully
+        # returned. No FD9/ACK/GUI/Config authority is borrowed or acquired.
+        # Do not print fstat output (it contains host process paths).
+        fstat_probe = native if native.is_file() else debug
+        require(fstat_probe.is_file() and fstat_probe.parent == PRODUCERS,
+                "S13_C3_DISPOSABLE_FSTAT_SOURCE_UNAVAILABLE")
+        fstat_checks = []
+        for _ in range(3):
+            st_a = managed.lstat()
+            probe_result = subprocess.run(
+                ["/usr/bin/fstat", "-n", "-v", "-m", str(fstat_probe)],
+                capture_output=True, text=True, timeout=20, check=False)
+            st_b = managed.lstat()
+            fstat_checks.append({
+                "rc_zero": probe_result.returncode == 0,
+                "ctime_changed": st_a.st_ctime_ns != st_b.st_ctime_ns,
+                "mtime_changed": st_a.st_mtime_ns != st_b.st_mtime_ns,
+                "atime_changed": st_a.st_atime_ns != st_b.st_atime_ns,
+                "identity_changed": (
+                    st_a.st_dev, st_a.st_ino, st_a.st_mode,
+                    st_a.st_uid, st_a.st_gid, st_a.st_nlink, st_a.st_size) != (
+                    st_b.st_dev, st_b.st_ino, st_b.st_mode,
+                    st_b.st_uid, st_b.st_gid, st_b.st_nlink, st_b.st_size),
+            })
+        diagnostic["idle_original_fstat_probe"] = {
+            "n": len(fstat_checks),
+            "all_rc_zero": all(x["rc_zero"] for x in fstat_checks),
+            "any_ctime_changed": any(x["ctime_changed"] for x in fstat_checks),
+            "any_mtime_changed": any(x["mtime_changed"] for x in fstat_checks),
+            "any_atime_changed": any(x["atime_changed"] for x in fstat_checks),
+            "any_identity_changed": any(x["identity_changed"] for x in fstat_checks),
+        }
         print("S13_C3_NATIVE_STOP_REFUSAL_DIAGNOSTIC=" +
               json.dumps(diagnostic, sort_keys=True), flush=True)
         # A completed original chain cannot be retested as an *open*
