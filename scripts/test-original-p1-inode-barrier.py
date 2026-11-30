@@ -108,7 +108,7 @@ class OriginalP1Barrier(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.before)
 
     def test_after_rename_before_finish_is_recovered_exact_once(self):
-        with patch.object(barrier, "barrier_recover",
+        with patch.object(barrier, "barrier_finish",
                           side_effect=OSError("crash-after-rename")):
             with self.assertRaises(barrier.P1BarrierRefused):
                 self.apply()
@@ -139,7 +139,7 @@ class OriginalP1Barrier(unittest.TestCase):
             self.state(checkpoint=True)
 
     def test_foreign_scratch_replacement_refuses_without_ack(self):
-        with patch.object(barrier, "barrier_recover",
+        with patch.object(barrier, "barrier_finish",
                           side_effect=OSError("crash-after-rename")):
             with self.assertRaises(barrier.P1BarrierRefused):
                 self.apply()
