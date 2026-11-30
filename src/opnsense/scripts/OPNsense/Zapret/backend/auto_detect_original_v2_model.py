@@ -4969,6 +4969,11 @@ def preview_original_checkpointed_learning_tree_locked(
                     all(len(x) >= 4 for x in s13_atime_pins)):
                 phase = _s13_c3_ctime_phase(s13_phases)
                 category = "learning_checkpoint_ctime_" + phase
+            elif category != "unknown":
+                # Publish only namespaced, fixed source-derived categories.
+                # Raw "pins_*" must not expand the original diagnostic
+                # allowlist. Classification cannot grant ACK or retry.
+                category = "learning_checkpoint_" + category
             raise V2OriginalConfigRefused(
                 "learning_checkpoint_projection_changed" if
                 category == "unknown" else category)

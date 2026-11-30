@@ -36,7 +36,14 @@ def main() -> None:
                 marker2 = bridge._s13_ci_child_failure(
                     bridge.V2OriginalConfigRefused("pins_fourth_ctime"))
                 assert marker2 is not None and marker2.endswith(
-                    ":pins_fourth_ctime\n")
+                    ":unclassified\n")
+                # Raw pins_* is intentionally NOT in the transport allowlist.
+                # The original double-snapshot caller namespaces fixed codes.
+                wrapped2 = bridge._s13_ci_child_failure(
+                    bridge.V2OriginalConfigRefused(
+                        "learning_checkpoint_pins_fourth_ctime"))
+                assert wrapped2 is not None and wrapped2.endswith(
+                    ":learning_checkpoint_pins_fourth_ctime\n")
             with patch.dict(os.environ, {
                     "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "3"}):
                 assert not bridge._s13_ci_diag_enabled()
@@ -202,6 +209,7 @@ def main() -> None:
     assert ('category = _s13_c3_checkpoint_drift(first, second)'
             in model_source)
     assert "if second != first:" in model_source
+    assert 'category = "learning_checkpoint_" + category' in model_source
     native_source = (ROOT /
         "scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py"
     ).read_text()
