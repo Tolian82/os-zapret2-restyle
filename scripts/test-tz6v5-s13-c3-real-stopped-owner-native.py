@@ -331,8 +331,20 @@ def original_checkpoint_readonly_probe(generation: str) -> int:
     from auto_detect_owned_sources import OWNED_ROOT
     from auto_detect_original_v2_model import (
         preview_original_checkpointed_learning_tree_locked,
+        _preflight_original_stopped_learning_resume_locked,
+    )
+    from auto_detect_cursor_chain import (
+        CursorChain, _learning_native_records, learning_cycle_checkpoint,
     )
     from auto_detect_fd import probe_stopped_learning_pending_fd
+    wire = sys.stdin.buffer.read((8 << 20) + 1)
+    model = json.loads(wire) if wire and len(wire) <= (8 << 20) else {}
+    manual = model.get("manual_hostlists") if type(model) is dict else None
+    exclude = model.get("global_exclude") if type(model) is dict else None
+    if (type(manual) is not dict or set(manual) != {"youtube", "user"} or
+            any(type(v) is not str for v in manual.values()) or
+            type(exclude) is not str):
+        manual, exclude = None, None
 
     def safe(exc: BaseException) -> dict:
         detail = str(exc)
@@ -377,6 +389,57 @@ def original_checkpoint_readonly_probe(generation: str) -> int:
                             view.get("commit_authorized") is True,
                         "ack_authorized": view.get("ack_authorized") is True,
                     }
+                    # Read only: qualify the unchanged original prepared
+                    # checkpoint/native receipts and the exact C3 preflight.
+                    try:
+                        chain = CursorChain(receipts, queue)
+                        tip = chain.learning_tip(
+                            proof, WORK / proof.operation_id,
+                            reclaim_unsealed=False,
+                            _projection_targets=writer.targets,
+                            _projection_open=True)
+                        slot, intent = tip["slot"], tip["intent"]
+                        require(slot is not None and intent is not None,
+                                "S13_C3_READONLY_ORIGINAL_INTENT_MISSING")
+                        checkpoint, _ = learning_cycle_checkpoint(
+                            slot, intent, receipts.uid, targets=writer.targets)
+                        native_rows = _learning_native_records(
+                            slot / "native", intent, receipts.uid)
+                        result["native_receipts"] = {
+                            "outcome": "PASS",
+                            "n_count": len(native_rows),
+                            "checkpoint_kind": (
+                                "destination-and-cursor-committed"
+                                if checkpoint.get("kind") ==
+                                    "destination-and-cursor-committed"
+                                else "other"),
+                        }
+                    except Exception as exc:
+                        result["native_receipts"] = {
+                            "outcome": "REFUSED", **safe(exc)}
+                    if manual is not None:
+                        try:
+                            mode = _preflight_original_stopped_learning_resume_locked(
+                                writer, proof, WORK / proof.operation_id,
+                                config_fd=fd, config_path=CONFIG,
+                                owned_root=OWNED_ROOT,
+                                manual_hostlists=manual,
+                                global_exclude=exclude,
+                                attest=attest_learning_stopped_generation,
+                                inspect=probe_stopped_learning_pending_fd,
+                                psl=None)
+                            result["preflight"] = {
+                                "outcome": "PASS",
+                                "state": mode if mode in {
+                                    "complete-ack-prefix", "prepared-intent",
+                                    "partial-p1", "checkpoint",
+                                    "empty-progress-before-first-action",
+                                    "progress", "rebind"} else "other"}
+                        except Exception as exc:
+                            result["preflight"] = {
+                                "outcome": "REFUSED", **safe(exc)}
+                    else:
+                        result["preflight"] = {"outcome": "MODEL_UNAVAILABLE"}
             finally:
                 os.close(fd)
     except Exception as exc:
@@ -397,8 +460,32 @@ def run_original_checkpoint_readonly_probe(generation: str) -> dict:
     ]
     env = os.environ.copy()
     env["ZAPRET2_S13_C3_READONLY_PROBE"] = "1"
-    result = subprocess.run(cmd, env=env, capture_output=True,
-                            text=True, timeout=45, check=False)
+    # The original PHP Model is read-only and itself locks Config. Pass
+    # only the two manual lists/exclusions in process memory; never log
+    # or persist them. This does not grant a second Config writer.
+    source_wire = "{}"
+    try:
+        capture = subprocess.run([
+            "/usr/local/bin/php",
+            "/usr/local/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php",
+            "read"], env=env, capture_output=True, text=True,
+            timeout=25, check=False)
+        if capture.returncode == 0 and len(capture.stdout) <= (8 << 20):
+            record = json.loads(capture.stdout)
+            if (type(record) is dict and
+                    record.get("status") == "read_only_unqualified" and
+                    type(record.get("manual_hostlists")) is dict and
+                    type(record.get("global_exclude")) is str and
+                    set(record["manual_hostlists"]) == {"youtube", "user"}):
+                source_wire = json.dumps({
+                    "manual_hostlists": record["manual_hostlists"],
+                    "global_exclude": record["global_exclude"],
+                }, separators=(",", ":"))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass
+    result = subprocess.run(cmd, env=env, input=source_wire,
+                            capture_output=True, text=True, timeout=45,
+                            check=False)
     markers = [line.removeprefix("S13_C3_CHECKPOINT_READONLY=")
                for line in result.stdout.splitlines()
                if line.startswith("S13_C3_CHECKPOINT_READONLY=")]
