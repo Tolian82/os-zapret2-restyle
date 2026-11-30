@@ -106,6 +106,19 @@ def foreign_rules() -> tuple[str, ...]:
     return tuple(rows)
 
 
+def uninstrumented_service_environment(canary) -> dict:
+    """Run the real product Stop, not the extra CI ctime lstat probes.
+
+    The diagnostic flag adds many read-only lstat calls between original
+    production checkpoint snapshots. This bounded A/B run removes only
+    that flag from the child service environment: no FD9/Config/ACK,
+    process, firewall, or original double-read behavior is disabled.
+    """
+    env = canary.owner_service_environment().copy()
+    env.pop("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC", None)
+    return env
+
+
 def native_root() -> None:
     require(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
             os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -185,7 +198,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
     # Do NOT import/call P1 or pass a synthetic owner to this test.
     stop = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
-                          env=canary.owner_service_environment(),
+                          env=uninstrumented_service_environment(canary),
                           capture_output=True, text=True, timeout=180,
                           check=False)
     if stop.returncode != 0:
@@ -513,7 +526,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     found_after = found.read_bytes()
     managed_after = managed.read_bytes()
     repeated = subprocess.run([str(canary.SERVICE), "stop"],
-                              env=canary.owner_service_environment(),
+                              env=uninstrumented_service_environment(canary),
                               capture_output=True, text=True, timeout=180,
                               check=False)
     repeat_readback = {
@@ -854,6 +867,13 @@ def main() -> int:
     if len(sys.argv) == 3 and sys.argv[1] == "--checkpoint-probe":
         return original_checkpoint_readonly_probe(sys.argv[2])
     if sys.argv[1:] == ["--self-test"]:
+        class Dummy:
+            @staticmethod
+            def owner_service_environment():
+                return {"TEST_TOKEN": "unchanged",
+                        "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "1"}
+        assert uninstrumented_service_environment(Dummy()) == {
+            "TEST_TOKEN": "unchanged"}
         expected = PRODUCERS / "learning-" / "bad.txt"
         try:
             event(0, HOST, expected)
