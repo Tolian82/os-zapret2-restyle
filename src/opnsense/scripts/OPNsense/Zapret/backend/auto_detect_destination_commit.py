@@ -848,7 +848,8 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
     journal = folder / "destination"
     _directory(journal, uid)
     names = set(os.listdir(journal))
-    if names - {"plan.json", "checkpoint.json"} or "plan.json" not in names:
+    from original_p1_inode_barrier import RECEIPTS
+    if names - ({"plan.json", "checkpoint.json"} | RECEIPTS) or "plan.json" not in names:
         raise DestinationRefused("missing_or_foreign_destination_plan")
     plan_raw = _read(journal / "plan.json", uid)
     try:
@@ -856,9 +857,13 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
     except (ValueError, UnicodeError) as exc:
         raise DestinationRefused("corrupt_destination_plan") from exc
     expected = _original_source_plan_fields(folder, intent, uid)
+    permitted = (set(expected) | {"writes"}, set(expected) | {"writes", "live"},
+                 set(expected) | {"writes", "live", "barrier_v1"})
     if (not isinstance(plan, dict) or
-            set(plan) not in (set(expected) | {"writes"},
-                             set(expected) | {"writes", "live"}) or
+            set(plan) not in permitted or
+            ("barrier_v1" in plan and
+             (plan["barrier_v1"] is not True or plan.get("schema") != 3 or
+              not plan.get("live"))) or
             any(plan.get(k) != v for k, v in expected.items()) or
             not isinstance(plan.get("writes"), dict) or
             len(plan["writes"]) > 16 or
@@ -926,6 +931,15 @@ def qualified_destination_plan(folder: Path, intent: dict, uid: int,
                         any(row["before_" + key] != before[key] for key in (
                             "device", "inode", "ctime_ns", "mtime_ns", "size"))):
                     raise DestinationRefused("running_late_plan_preimage_not_original_source")
+    # The only optional extra records are write-once phases *inside* this
+    # original destination WAL. Their inode and source bindings are checked
+    # on every plan/ACK reader; foreign receipts cannot silently pass.
+    from original_p1_inode_barrier import load as p1_barrier_load, P1BarrierRefused
+    try:
+        p1_barrier_load(journal, plan, plan_raw, uid,
+                        checkpoint="checkpoint.json" in names)
+    except P1BarrierRefused as exc:
+        raise DestinationRefused("original_p1_barrier_wal_invalid") from exc
     return plan, plan_raw
 
 
@@ -1004,7 +1018,8 @@ class DestinationCommit:
             _sync(folder)
         _directory(journal, self.receipts.uid)
         names = set(os.listdir(journal))
-        if names - {"plan.json", "checkpoint.json"}:
+        from original_p1_inode_barrier import RECEIPTS
+        if names - ({"plan.json", "checkpoint.json"} | RECEIPTS):
             raise DestinationRefused("foreign_destination_receipts")
         plan_path, checkpoint_path = journal / "plan.json", journal / "checkpoint.json"
         if "plan.json" not in names:
@@ -1043,6 +1058,11 @@ class DestinationCommit:
             plan = {**source, "writes": writes}
             if live is not None:
                 plan["live"] = live_rows
+                if source["schema"] == 3 and live_rows:
+                    # Durable original plan BEFORE any staged inode/scratch.
+                    # Old completed schema-3 checkpoints stay readable;
+                    # incomplete old plans cannot gain an unpinned barrier.
+                    plan["barrier_v1"] = True
             _write_once(journal, "plan.json", _canonical(plan), self.receipts.uid)
         plan, plan_raw = qualified_destination_plan(
             folder, intent, self.receipts.uid, targets=self.targets)
@@ -1114,9 +1134,26 @@ class DestinationCommit:
         for path, current, new, identity in todo:
             _replace(path, current, new, self.receipts.uid,
                      expected_identity=identity)
-        for path, current, new, identity in live_todo:
-            _replace(path, current, new, self.receipts.uid,
-                     expected_identity=identity)
+        if plan.get("barrier_v1") is True:
+            from original_p1_inode_barrier import apply as p1_barrier_apply, P1BarrierRefused
+            before_rows = {str(path): current for path, current, _, _ in live_todo}
+            for name, row in sorted(sealed_live.items()):
+                if live is None or name not in live:
+                    raise DestinationRefused("original_p1_barrier_live_after_missing")
+                try:
+                    p1_barrier_apply(journal, plan, plan_raw, name, row,
+                                     before_rows.get(row["path"]), live[name]["after"],
+                                     self.receipts.uid)
+                except (P1BarrierRefused, OSError) as exc:
+                    raise DestinationRefused("original_p1_barrier_refused") from exc
+        else:
+            if source["schema"] == 3 and sealed_live:
+                # A pre-upgrade incomplete original P1 has no durable ready
+                # barrier pin: never silently reinterpret it or issue ACK.
+                raise DestinationRefused("original_p1_unbound_legacy_partial")
+            for path, current, new, identity in live_todo:
+                _replace(path, current, new, self.receipts.uid,
+                         expected_identity=identity)
         s13_postimage = {}
         for name, row in sealed_live.items():
             current, installed = _target(Path(row["path"]), self.receipts.uid)
