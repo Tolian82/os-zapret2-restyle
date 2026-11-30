@@ -89,8 +89,9 @@ def _checkpoint(slot: Path, intent: dict, uid: int, *,
         return None
     _directory(journal, uid)
     names = set(os.listdir(journal))
-    if names - {"plan.json", "checkpoint.json"} or "checkpoint.json" not in names:
-        if names - {"plan.json", "checkpoint.json"}:
+    from original_p1_inode_barrier import RECEIPTS
+    if names - ({"plan.json", "checkpoint.json"} | RECEIPTS) or "checkpoint.json" not in names:
+        if names - ({"plan.json", "checkpoint.json"} | RECEIPTS):
             raise CursorChainRefused("foreign_cursor_destination_artifact")
         return None
     if "plan.json" not in names:
@@ -313,7 +314,8 @@ class CursorChain:
                 if entry.name == "destination":
                     _directory(entry, self.receipts.uid)
                     for child in list(entry.iterdir()):
-                        if child.name not in {"plan.json", "checkpoint.json"}:
+                        from original_p1_inode_barrier import RECEIPTS
+                        if child.name not in ({"plan.json", "checkpoint.json"} | RECEIPTS):
                             raise CursorChainRefused("foreign_old_destination_entry")
                         self._check_old_file(child)
                         child.unlink()
@@ -1125,7 +1127,8 @@ class CursorChain:
                     journal = slot / "destination"
                     _directory(journal, self.receipts.uid)
                     files = set(os.listdir(journal))
-                    if (not files.issubset({"plan.json", "checkpoint.json"}) or
+                    from original_p1_inode_barrier import RECEIPTS
+                    if (not files.issubset({"plan.json", "checkpoint.json"} | RECEIPTS) or
                             "checkpoint.json" in files and
                             "plan.json" not in files):
                         raise CursorChainRefused("learning_first_slot_foreign_plan")
