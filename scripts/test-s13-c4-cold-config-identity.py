@@ -79,6 +79,14 @@ class IdentityTests(unittest.TestCase):
             with self.subTest(raw=raw[:80]), self.assertRaises(NativeProjectionError):
                 self.digest(raw)
 
+    def test_namespace_declarations_refused_not_erased(self):
+        for extra in ('<unknown xmlns:x="urn:first">x:value</unknown>',
+                      '<unknown xmlns:x="urn:second">x:value</unknown>',
+                      '<unknown xmlns="urn:other"/>'):
+            with self.subTest(extra=extra), self.assertRaisesRegex(
+                    NativeProjectionError, 'COLD_CONFIG_NAMESPACE_UNQUALIFIED'):
+                self.digest(xml(extra=extra))
+
     def test_bad_schema_refused(self):
         for schema in (b'', SCHEMA.replace(b'//OPNsense/Zapret', b'//other'),
                        SCHEMA.replace(b'2.0.0', b'x'),

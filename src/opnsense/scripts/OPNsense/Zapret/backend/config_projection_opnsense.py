@@ -178,7 +178,14 @@ def cold_saved_config_identity(raw: bytes, schema: bytes) -> str:
                     raise NativeProjectionError('COLD_CONFIG_XML_ENCODING')
         # Preserve internal comments and processing instructions too. Do not
         # drop arbitrary foreign nodes merely because the model ignores them.
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+        class StrictTree(ET.TreeBuilder):
+            def start_ns(self, prefix, uri):
+                # ElementTree can discard unused prefix declarations while
+                # they still affect QName-valued foreign text/attributes.
+                # Refuse that unqualified syntax instead of equating it.
+                raise NativeProjectionError('COLD_CONFIG_NAMESPACE_UNQUALIFIED')
+
+        parser = ET.XMLParser(target=StrictTree(insert_comments=True, insert_pis=True))
         root = ET.fromstring(raw.decode('utf-8'), parser=parser)
         declared = ET.fromstring(schema.decode('utf-8'))
     except (ET.ParseError, UnicodeError) as error:
