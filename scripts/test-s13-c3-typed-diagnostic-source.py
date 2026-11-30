@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend"))
 import auto_detect_original_lock_handoff as bridge
 import auto_detect_original_v2_model as model
+import shared_apply_operation as shared
 from auto_detect_cursor_chain import CursorChain
 from auto_detect_fd import probe_stopped_learning_pending_fd
 import inspect
@@ -97,6 +98,26 @@ def main() -> None:
         tag = f[1][i][0]
         f[1][i] = (tag, 101, (100, 33188, 0, 0, 1))
     assert model._s13_c3_ctime_phase(f) == "fd_census_pre_fd_census"
+    try:
+        shared._native_bound_terminal_acked_tree(
+            "a" * 32, "b" * 64, Path("/tmp/untrusted-work"),
+            Path("/tmp/untrusted-active"), 0)
+    except shared.SharedOperationError as exc:
+        assert str(exc) == "original terminal ACK full-tree scope required"
+    else:
+        raise AssertionError("terminal ACK accepted unqualified platform")
+    shared_code = (ROOT /
+        "src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py"
+    ).read_text()
+    for needle in (
+        "with queue.exclusive(existing_only=True):",
+        'with writer.exclusive_targets():',
+        "qualified_completed_learning(",
+        "_project_acked_learning_tree(",
+        'if finalization and cleanup and _exists(terminal_ready):',
+        "original terminal ACK Found postimage changed",
+    ):
+        assert needle in shared_code, needle
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

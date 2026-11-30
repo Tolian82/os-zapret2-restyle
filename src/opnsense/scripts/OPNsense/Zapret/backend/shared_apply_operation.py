@@ -2542,6 +2542,110 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         raise SharedOperationError("bound-start-preflight:" + stage) from None
 
 
+def _native_bound_terminal_acked_tree(
+        operation: str, candidate_sha256: str, old_work: Path,
+        active: Path, owner_uid: int) -> str:
+    """Original FD9-only terminal ACK/Found/managed full tree readback.
+
+    A legitimate original STOPPED P1 changes only two sealed managed
+    HOSTLISTs. Reuse the ORIGINAL P2a/GUI locks, canonical full ACK chain,
+    physical retired-N/archive proof and strict tree projection instead of
+    treating the old sealed release as though P1 never happened. No writer,
+    Config operation, ACK, Start, second journal or implicit recovery.
+    """
+    from auto_detect_owner import attest_retiring_learning_predecessor
+    from auto_detect_queue import DurableInbox
+    from auto_detect_storage import ROOT as QUEUE_ROOT, ENGINE_USER
+    from auto_detect_epoch_receipts import EpochReceipts
+    from auto_detect_cursor_chain import CursorChain
+    from auto_detect_learning_gc import qualified_completed_learning
+    from auto_detect_destination_commit import DestinationCommit, _target, _file_identity
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST, AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
+    from shared_apply_seal import WORK, _project_acked_learning_tree, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+    import pwd
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(owner_uid) is not int or owner_uid != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(candidate_sha256) is not str or
+            not DIGEST.fullmatch(candidate_sha256) or
+            old_work != WORK / operation or
+            active != Path("/usr/local/etc/zapret2/runtime-v2")):
+        raise SharedOperationError("original terminal ACK full-tree scope required")
+    require_lifecycle_lock()
+    proof = attest_retiring_learning_predecessor()
+    if (proof.generation != operation or proof.operation_id != operation or
+            proof.owner_candidate_sha256 != candidate_sha256):
+        raise SharedOperationError("original terminal ACK predecessor changed")
+    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    if gid <= 0:
+        raise SharedOperationError("original terminal ACK writer gid invalid")
+    queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
+    receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
+    targets = {"auto": AUTO_HOSTLIST}
+    targets.update({name: OWNED_ROOT / (name + ".txt")
+                    for name in KNOWN_HOSTLISTS})
+    writer = DestinationCommit(receipts, queue, targets, AUTO_LOCK)
+    with queue.exclusive(existing_only=True):
+        with writer.exclusive_targets():
+            def snapshot():
+                require_lifecycle_lock()
+                if attest_retiring_learning_predecessor() != proof:
+                    raise SharedOperationError("original terminal ACK owner raced")
+                qualified_completed_learning(
+                    receipts, queue, operation,
+                    expected_candidate=candidate_sha256)
+                tip = CursorChain(receipts, queue).learning_tip(
+                    proof, old_work, reclaim_unsealed=False,
+                    _projection_targets=writer.targets)
+                if (tip["cycle"] != 0 or tip["root"].parent.name != operation or
+                        tip["sequence"] > 512 or tip["slot"] is not None or
+                        tip["intent"] is not None or
+                        tip.get("debug_cut_pending") is not None or
+                        len(tip["acked_plans"]) != tip["sequence"] or
+                        queue.segments()):
+                    raise SharedOperationError(
+                        "original terminal ACK projection incomplete")
+                if tip["sequence"] == 0:
+                    from neutral_schema3_previous_physical import _full_prior_tree
+                    projected = _full_prior_tree(old_work, active, owner_uid)
+                else:
+                    projected = _project_acked_learning_tree(
+                        old_work, active, tip["acked_plans"], owner=owner_uid)
+                expected_found = {}
+                for plan in tip["acked_plans"]:
+                    for name, row in plan["writes"].items():
+                        if name not in writer.targets:
+                            raise SharedOperationError(
+                                "original terminal ACK foreign Found target")
+                        expected_found[name] = row["after"]
+                pins = []
+                for name, path in writer.targets.items():
+                    data, st = _target(path, owner_uid)
+                    digest = hashlib.sha256(data).hexdigest()
+                    if name in expected_found and digest != expected_found[name]:
+                        raise SharedOperationError(
+                            "original terminal ACK Found postimage changed")
+                    pins.append((name, _file_identity(st), digest))
+                seal = verify_seal(old_work, owner=owner_uid)
+                if (not isinstance(seal, dict) or
+                        seal.get("sha256", {}).get("release") is None or
+                        attest_retiring_learning_predecessor() != proof):
+                    raise SharedOperationError(
+                        "original terminal ACK sealed owner changed")
+                return projected, tip["sequence"], tip["previous_ack_sha256"], tuple(pins), seal
+            first = snapshot()
+            if snapshot() != first:
+                raise SharedOperationError(
+                    "original terminal ACK full-tree observation raced")
+    require_lifecycle_lock()
+    if attest_retiring_learning_predecessor() != proof:
+        raise SharedOperationError("original terminal ACK owner after release changed")
+    return first[0]
+
+
 def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                                finalization: bool = False,
                                cleanup: bool = False,
@@ -2598,7 +2702,16 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         if (root["service"]["enabled"] is not True or
                 root["service"]["target_mode"] != "auto"):
             raise SharedOperationError("original schema2 Auto root required")
-        physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+        terminal_ready = (Path("/var/db/zapret2/auto-detect-epochs") /
+                          operation / "learning-retirement" / "ready.json")
+        # This is the sole schema3 post-P1 Stop exception to raw full-tree
+        # equality. It STILL proves the entire tree and original full ACK;
+        # a forged, interrupted or foreign terminal always refuses.
+        if finalization and cleanup and _exists(terminal_ready):
+            physical = _native_bound_terminal_acked_tree(
+                operation, detail["candidate"], old_work, COMMON_ACTIVE, 0)
+        else:
+            physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
         if finalization:
             # No journaled cleanup checkpoint yet: only the COMPLETE
             # previous kernel image qualifies. Partial/empty external
