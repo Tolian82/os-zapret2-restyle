@@ -274,7 +274,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                 capture_output=True, text=True, timeout=10, check=False)
             if mounted.returncode == 0 and len(mounted.stdout) < 4096:
                 for candidate in ("ufs", "zfs", "tmpfs", "fusefs", "9p"):
-                    if re.search(r"\\b" + candidate + r"\\b",
+                    if re.search(r"\b" + candidate + r"\b",
                                  mounted.stdout.lower()):
                         fs_type = candidate
                         break

@@ -54,6 +54,20 @@ def main() -> None:
     d[0] = {"state": ("changed",)}
     assert model._s13_c3_checkpoint_drift(a, tuple(d)) == "tip_state"
     assert model._s13_c3_checkpoint_drift(a, a) == "unknown"
+    stages = ("entry", "queue", "tip", "checkpoint", "prefix",
+              "found", "projection", "pins", "return")
+    nochange = [[(label, 100, (100, 33188, 0, 0, 1))
+                 for label in stages] for _ in range(2)]
+    assert model._s13_c3_ctime_phase(nochange) == "unknown"
+    altered = [[(label, 100, (100, 33188, 0, 0, 1))
+                for label in stages] for _ in range(2)]
+    altered[1][3] = ("checkpoint", 102, (100, 33188, 0, 0, 1))
+    for index in range(4, len(stages)):
+        altered[1][index] = (stages[index], 102, (100, 33188, 0, 0, 1))
+    assert model._s13_c3_ctime_phase(altered) == "tip_checkpoint"
+    altered[1][3] = ("checkpoint", 102, (100, 33188, 0, 1, 1))
+    assert model._s13_c3_ctime_phase(altered) == "tip_checkpoint_foreign"
+    assert model._s13_c3_ctime_phase([]) == "unknown"
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

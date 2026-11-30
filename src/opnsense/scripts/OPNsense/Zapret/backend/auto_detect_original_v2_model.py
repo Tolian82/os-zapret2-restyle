@@ -4778,6 +4778,39 @@ def _s13_c3_checkpoint_drift(first: tuple, second: tuple) -> str:
     return "unknown"
 
 
+def _s13_c3_ctime_phase(samples: list) -> str:
+    """CI-only bounded read-only checkpoint ctime phase classifier.
+
+    Never include paths, content, timestamp values or metadata identities.
+    No authority is derived from a match or from a stable subsequent sample.
+    """
+    labels = ("entry", "queue", "tip", "checkpoint", "prefix",
+              "found", "projection", "pins", "return")
+    if (type(samples) is not list or len(samples) != 2 or
+            any(type(group) is not list or len(group) != len(labels)
+                for group in samples)):
+        return "unknown"
+    ordered = [sample for group in samples for sample in group]
+    if any(type(sample) is not tuple or len(sample) != 3 or
+           sample[0] != labels[i % len(labels)] or
+           type(sample[1]) is not int or type(sample[2]) is not tuple or
+           len(sample[2]) != 5
+           for i, sample in enumerate(ordered)):
+        return "unknown"
+    for i in range(1, len(ordered)):
+        if ordered[i][1] != ordered[i - 1][1]:
+            from_label = ordered[i - 1][0]
+            to_label = ordered[i][0]
+            name = from_label + "_" + to_label
+            # Coarsely indicate a metadata-only update (e.g. timestamp
+            # normalization), or a security/ownership/identity mutation.
+            # Metadata changes STILL always cause the original refusal.
+            if ordered[i - 1][2] != ordered[i][2]:
+                return name + "_foreign"
+            return name
+    return "unknown"
+
+
 def preview_original_checkpointed_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         attest, inspect=probe_pending_fd):
@@ -4801,7 +4834,23 @@ def preview_original_checkpointed_learning_tree_locked(
         raise V2OriginalConfigRefused("learning_checkpoint_original_targets_required")
 
     s13_atime_pins = []  # CI read-only observation, no authorization.
+    # Every phase reads only the same active managed-YouTube inode. This is
+    # temporary one-use native evidence; normal production does no extra IO.
+    from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+    s13_diag = _s13_ci_diag_enabled()
+    s13_phases = []
     def snapshot():
+        phases = []
+        if s13_diag:
+            s13_phases.append(phases)
+        def s13_phase(label):
+            if not s13_diag:
+                return
+            st = (COMMON_ACTIVE / "managed" /
+                  "hostlist-youtube.txt").lstat()
+            phases.append((label, st.st_ctime_ns, (
+                st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink)))
+        s13_phase("entry")
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
             from auto_detect_owner import attest_learning_stopped_generation
@@ -4811,11 +4860,13 @@ def preview_original_checkpointed_learning_tree_locked(
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
         queue._verify()
+        s13_phase("queue")
         held_fd = queue.locked_fd
         chain = CursorChain(writer.receipts, queue)
         tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
                                  _projection_targets=writer.targets,
                                  _projection_open=True)
+        s13_phase("tip")
         if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
                 len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
@@ -4839,10 +4890,12 @@ def preview_original_checkpointed_learning_tree_locked(
         cp, cp_raw, plan = learning_cycle_checkpoint(
             slot, intent, writer.receipts.uid, targets=writer.targets,
             _include_plan=True)
+        s13_phase("checkpoint")
         if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
             raise V2OriginalConfigRefused("learning_checkpoint_live_plan_required")
         prefix = chain.attest_learning_cycle_prefix(
             proof, workspace, slot, intent, attest=attest, inspect=inspect)
+        s13_phase("prefix")
         if (prefix.get("source_intent_sha256") != plan["source_intent_sha256"] or
                 prefix.get("p2b_drained") is not True or
                 prefix.get("commit_authorized") is not False or
@@ -4852,11 +4905,13 @@ def preview_original_checkpointed_learning_tree_locked(
             data, _ = _target(writer.targets[name], writer.receipts.uid)
             if hashlib.sha256(data).hexdigest() != row["after"]:
                 raise V2OriginalConfigRefused("learning_checkpoint_found_postimage_changed")
+        s13_phase("found")
         projected = _project_partial_learning_tree(
             workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
             owner=writer.receipts.uid, checkpointed=True)
         if projected["remaining_live"]:
             raise V2OriginalConfigRefused("learning_checkpoint_managed_not_complete")
+        s13_phase("projection")
         paths = list(writer.targets.values()) + [
             COMMON_ACTIVE / "managed" / ("hostlist-" + name + ".txt")
             for name in KNOWN_HOSTLISTS]
@@ -4869,10 +4924,9 @@ def preview_original_checkpointed_learning_tree_locked(
             pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
             atimes.append(st.st_atime_ns)
         # CI-only metadata readback, not a second pin or modified snapshot.
-        if sys.platform.startswith("freebsd"):
-            from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
-            if _s13_ci_diag_enabled():
-                s13_atime_pins.append(tuple(atimes))
+        if s13_diag:
+            s13_atime_pins.append(tuple(atimes))
+        s13_phase("pins")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         if queue.locked_fd != held_fd or queue.segments():
             raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
@@ -4880,6 +4934,7 @@ def preview_original_checkpointed_learning_tree_locked(
             require_lifecycle_lock()
             if attest_learning_stopped_generation() != proof:
                 raise V2OriginalConfigRefused("learning_checkpoint_stopped_owner_changed")
+        s13_phase("return")
         return tip, cp, cp_raw, plan, projected, pins
 
     first = snapshot()
@@ -4893,9 +4948,8 @@ def preview_original_checkpointed_learning_tree_locked(
             if (category == "pins_fourth_ctime" and
                     len(s13_atime_pins) == 2 and
                     all(len(x) >= 4 for x in s13_atime_pins)):
-                category += ("_atime_changed" if
-                             s13_atime_pins[0][3] != s13_atime_pins[1][3]
-                             else "_atime_stable")
+                phase = _s13_c3_ctime_phase(s13_phases)
+                category += "_" + phase
             raise V2OriginalConfigRefused(
                 "learning_checkpoint_projection_changed_" + category)
         raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
