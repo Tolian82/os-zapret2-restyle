@@ -850,10 +850,6 @@ def render_worker_crash(original, boundary):
         stage = "10" if boundary == "before-stop" else "20"
         prefix = '                if stage == "%s" and outcome is None:\n' % stage
         indent = '                    '
-    elif boundary == "after-start":
-        anchor = b'        if result.kind == "pass":\n            key = {"RUNNING": "restore_running", "STOPPED": "restore_stopped"}'
-        prefix = '        if (self.job_dir / "s13-disposable-after-start-ready").is_file():\n'
-        indent = '            '
     else:
         raise ValueError("unsupported worker crash boundary")
     body = (
@@ -871,13 +867,27 @@ def render_worker_crash(original, boundary):
 
 
 def render_after_start_boundary(original):
-    """Stop only the disposable receipt handoff, after real Start and final proof."""
+    """Kill the real adapter parent at the exact disposable receipt handoff."""
     anchor = b'        if ! strategy_lab_durable_command complete '
     need(original.count(anchor) == 1, "CRASH_RECEIPT_ANCHOR")
-    overlay = original.replace(anchor,
+    # The real orchestrator passes its PID to its direct exec'ed shell child.
+    # Validate that relationship and the exact job argv BEFORE signaling.
+    # The daemon PID file belongs to the outer FD9 wrapper, not this child.
+    # No production hook, no arbitrary PID, no timeout-based guess.
+    injected = (
+        b'        case "${STRATEGY_LAB_WORKER_PID:-}" in ""|*[!0-9]*) return 1 ;; esac\n'
+        b'        [ "${STRATEGY_LAB_WORKER_PID}" -gt 1 ] || return 1\n'
+        b'        _s13_parent=$(/bin/ps -p "$$" -o ppid= | /usr/bin/awk \'NF == 1 {print $1}\') || return 1\n'
+        b'        [ "${_s13_parent}" = "${STRATEGY_LAB_WORKER_PID}" ] || return 1\n'
+        b'        _s13_parent_command=$(/bin/ps -ww -p "${_s13_parent}" -o command=) || return 1\n'
+        b'        case "${_s13_parent_command}" in *"${SCRIPT_DIR}/strategy_lab_python.py orchestrate ${JOB_ID}") ;; *) return 1 ;; esac\n'
         b'        : > "${JOB_DIR}/s13-disposable-after-start-ready" || return 1\n'
-        b'        return 1\n' + anchor)
-    return overlay
+        b'        kill -KILL "${_s13_parent}" || return 1\n'
+        b'        printf "%s\\n" "${_s13_parent}" > "${JOB_DIR}/.s13-crash-pending" || exit 1\n'
+        b'        mv "${JOB_DIR}/.s13-crash-pending" "${JOB_DIR}/s13-disposable-worker-crash" || exit 1\n'
+        b'        exit 1\n'
+    )
+    return original.replace(anchor, injected + anchor)
 
 
 def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, boundary="after-stop"):
@@ -902,7 +912,7 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
     original = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py/orchestrator.py").read_bytes()
     need(source.is_file() and not source.is_symlink() and source.read_bytes() == original,
          "CRASH_ORIGINAL_WORKER_SOURCE")
-    overlay = render_worker_crash(original, boundary)
+    overlay = None if boundary == "after-start" else render_worker_crash(original, boundary)
     lifecycle = source.parent.parent / "strategy_lab/lifecycle.sh"
     lifecycle_original = None
     lifecycle_overlay = None
@@ -921,8 +931,9 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
         if lifecycle_overlay is not None:
             install_overlay(lifecycle, lifecycle_overlay, lifecycle_original)
             overlays.callback(install_overlay, lifecycle, lifecycle_original, lifecycle_overlay)
-        install_overlay(source, overlay, original)
-        overlays.callback(install_overlay, source, original, overlay)
+        if overlay is not None:
+            install_overlay(source, overlay, original)
+            overlays.callback(install_overlay, source, original, overlay)
         started = web.api("POST", s03.LAB + "start", {
             "target": s03.TARGET, "mode": "standard", "language": "ru",
             "enable_quic": "0", "ipv6_enabled": "0"})
@@ -978,9 +989,16 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
     need(initial["state"] == "RUNNING" and initial["bound_auto"]["owner_id"] == previous_id and
          store.pending() == [("automated", job)] and
          store._check_intents("automated", job, initial, raw, path) == expected_intents and
-         not (path / "lifecycle-final.json").exists() and
-         not (path / "lifecycle-restoration.json").exists(),
+         not (path / "lifecycle-restoration.json").exists() and
+         not (path / "lifecycle-restoration.json").is_symlink(),
          "CRASH_PENDING_SNAPSHOT_OR_INTENTS")
+    durable_final_path = path / "lifecycle-final.json"
+    durable_final_before = None
+    if durable_final_path.exists() or durable_final_path.is_symlink():
+        need(boundary == "after-start", "CRASH_PREMATURE_FINAL")
+        durable_final_before = store._file(durable_final_path)
+        need(durable._object(durable_final_before) ==
+             read_lab_snapshot(job, "lifecycle-final.json"), "CRASH_PERSISTED_FINAL_DRIFT")
     verify_native_pending_context({"schema": 1, "pending": {
         "kind": "automated", "job": job, "initial_state": "RUNNING",
         "origin_sha256": hashlib.sha256(raw).hexdigest(),
@@ -1037,7 +1055,10 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
              final["bound_auto"]["previous_id"] == previous_id, "CRASH_RESTORED_SUCCESSOR")
         if boundary == "after-start":
             need(new_id == observed_id and pids == observed_pids and
-                 JOURNAL.read_bytes() == observed_wal, "CRASH_AFTER_START_REPLAY")
+                 JOURNAL.read_bytes() == observed_wal and
+                 (durable_final_before is None or
+                  store._file(durable_final_path) == durable_final_before),
+                 "CRASH_AFTER_START_REPLAY")
     verify_durable_receipt(job, "RUNNING", final_intents)
     verify_native_pending_context({"schema": 1, "pending": None})
     # Repeated result/status are observations, not another Start.
@@ -1247,7 +1268,7 @@ def self_test():
     # Verify the exact installed-source injection anchors before provisioning.
     worker = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab_py/orchestrator.py").read_bytes()
     shell = (HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh").read_bytes()
-    for boundary in ("before-stop", "after-stop", "after-start"):
+    for boundary in ("before-stop", "after-stop"):
         overlay = render_worker_crash(worker, boundary)
         need(overlay.count(b"os.kill(os.getpid(), signal.SIGKILL)") ==
              worker.count(b"os.kill(os.getpid(), signal.SIGKILL)") + 1,
