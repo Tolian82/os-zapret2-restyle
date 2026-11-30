@@ -1,7 +1,7 @@
 # Development planning and functional-block execution
 
 **Status:** CANONICAL · MANDATORY LEVEL 1
-**Updated:** 2026-11-26
+**Updated:** 2026-11-30
 
 The normative home for general specification preparation, development planning, functional-block execution and progress. Existing DEV identifiers are preserved. See [PROJECT_PRINCIPLES.md](PROJECT_PRINCIPLES.md) for product architecture and safety, [TESTING_RULES.md](TESTING_RULES.md) for verification, [GITHUB_PUBLICATION.md](GITHUB_PUBLICATION.md) for delivery, [DOCUMENTATION_RULES.md](DOCUMENTATION_RULES.md) for documentation and [CHAT_RULES.md](CHAT_RULES.md) for owner communication.
 
@@ -22,6 +22,8 @@ Prepare a specification with purpose, observable behavior, constraints, interfac
 DEV-047. **Progress is measured by accepted functionality.** A user-facing feature is complete only after its approved acceptance criteria are evidenced at the required source, CI/package, and installed-appliance levels. Commit counts, revision increments, test volume, and speculative hardening do not substitute for end-to-end acceptance. Once a usable implementation exists, prioritize its qualified delivery and owner-observed verification over unrelated internal expansion.
 
 Measure progress by accepted functional blocks and outstanding acceptance criteria, not by internal implementation steps or test counts.
+
+**Owner decision 2026-11-30 — product over testing.** The goal is a finished, reliable and convenient Zapret2 plugin, not the world's most elaborate plugin testing system (owner: «Наша цель — законченный, надёжный и удобный плагин Zapret2, а не создание самой совершенной в мире системы тестирования плагина Zapret2»). Deliver the largest coherent functional block allowed by the approved plan and safety boundaries. No new micro-stages, test-only checkpoints, intermediate handoff documents or CI cycles merely to show progress. Reuse existing architecture and evidence; fix linked implementation defects together. A completed block, not a private helper, is the reporting and acceptance unit. Reconcile documentation once at the functional boundary; intermediate records only for a material blocker or safety decision. Do not reduce the approved specification, change stage order or weaken critical safeguards.
 
 DEV-049. **Model initiative improves the approved plan, but does not silently extend it.** The model shall identify and propose demonstrably useful changes to decisions, requirements, design, or priorities, explaining evidence, expected benefit, cost, and risk. New, unapproved research directions are outside the mandatory current delivery scope; an initiative becomes a required workstream only after owner agreement. The model continues to execute already approved work without unnecessary reapproval.
 
