@@ -6,6 +6,24 @@
 CONFIGCTL="${CONFIGCTL:-/usr/local/sbin/configctl}"
 DVTWS_BIN="${DVTWS_BIN:-/usr/local/etc/zapret2/binaries/my/dvtws2}"
 
+# The original Lab snapshot is durable in /var/db, not /var/run. Before
+# ordinary Boot/Start, finish only a previously verified STOPPED obligation
+# under zapret_service.sh's original FD9; successful cold STOPPED restoration
+# consumes this boot activation, even when Enabled remains true.
+# A missing Lab namespace preserves clean-install's original no-op path.
+# Symlinks/foreign records cannot bypass the backend's strict native checks.
+if [ -e /var/db/zapret2-restyle/strategy-lab ] ||
+   [ -L /var/db/zapret2-restyle/strategy-lab ] ||
+   [ -L /var/db/zapret2-restyle ]; then
+    /bin/sh /usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh strategy-lab-cold-stopped
+    _zapret_cold_status=$?
+    case "${_zapret_cold_status}" in
+        0) exit 0 ;;  # verified STOPPED: NEVER ordinary Start on this boot
+        3) ;;        # no unresolved Lab obligation: normal Boot may proceed
+        *) exit "${_zapret_cold_status}" ;;  # RUNNING/corrupt/unknown: fail closed
+    esac
+fi
+
 [ -x "${DVTWS_BIN}" ] || exit 0
 
 exec "${CONFIGCTL}" zapret start

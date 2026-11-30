@@ -4953,6 +4953,18 @@ EOF_FIRST
             fi
             return 75
         fi
+        # C4-B1: the installed boot hook can resolve only a genuine
+        # post-reboot STOPPED Lab obligation, with the SAME original FD9.
+        # The original durable backend independently verifies the new kernel,
+        # exact saved journal, zero Lab/ordinary residue and identical semantic
+        # STOPPED state before sealing its existing restoration receipt.
+        # No Start, Stop, Config or IPFW mutation is authorized here. A
+        # RUNNING, same-boot, corrupt or ambiguous obligation stays blocked.
+        if [ "${1:-}" = strategy-lab-cold-stopped ]; then
+            [ "$#" -eq 1 ] || return 64
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" complete-cold-stopped
+            return $?
+        fi
         # Original FD9 also protects unresolved Lab obligations. The
         # volatile active/latest pointers are not authority. With no durable
         # directory there is no new Python dependency on ordinary Stop.
@@ -5404,6 +5416,13 @@ case "${1:-}" in
         ;;
     strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
+        ;;
+    strategy-lab-cold-stopped)
+        # Native boot-only completion: acquired original FD9, no nested lock.
+        # No owner or filename comes from argv or caller environment.
+        [ "$#" -eq 1 ] || exit 64
+        service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
+        exit $?
         ;;
     strategy-lab|strategy-lab-circular|strategy-lab-recover)
         service_with_lifecycle_lock "${STRATEGY_LAB_LOCK_TIMEOUT}" "$@"
