@@ -74,6 +74,26 @@ def inventory(data: bytes) -> dict:
             'groups': {key: sha(bytes(value)) for key, value in groups.items()}}
 
 
+
+FIXTURE = {
+    'ZAPRET_ENABLED': b'ZAPRET_ENABLED="1"',
+    'WAN_IF': b'WAN_IF="lo0"',
+    'HOSTLIST_MODE': b'HOSTLIST_MODE="auto"',
+}
+
+
+def controlled_fixture_predicates(data: bytes) -> dict:
+    """Compare only the fixed, public disposable-VM inputs, never output data."""
+    need(type(data) is bytes and 0 < len(data) <= MAX, 'rendered-size')
+    lines = data.splitlines()
+    result = {}
+    for key, expected in FIXTURE.items():
+        prefix = key.encode('ascii') + b'='
+        entries = [row for row in lines if row.startswith(prefix)]
+        result[key] = len(entries) == 1 and entries[0] == expected
+    return result
+
+
 def changed(before: dict, after: dict) -> dict:
     for item in (before, after):
         need(type(item) is dict and set(item) == {

@@ -27,7 +27,8 @@ from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
     root_attribute_changes, sorted_metadata_only_footprint,
     bounded_boot_metadata_digest)
 from s13_c4_runtime_config_diagnostic import (
-    inventory as rendered_inventory, changed as rendered_changes)
+    inventory as rendered_inventory, changed as rendered_changes,
+    controlled_fixture_predicates)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -162,13 +163,18 @@ def install_passive_boot_observers():
     for slot, label in ((19, "before"), (21, "after")):
         path = Path(f"/usr/local/etc/rc.syshook.d/start/{slot}-zapret-c4-disposable-observer")
         marker = ROOT / f"s13-c4-boot-{label}.done"
+        rendered_hash = ROOT / f"s13-c4-boot-{label}.rendered-sha256"
         need(not path.exists() and not path.is_symlink() and
-             not marker.exists() and not marker.is_symlink(),
+             not marker.exists() and not marker.is_symlink() and
+             not rendered_hash.exists() and not rendered_hash.is_symlink(),
              "FOREIGN_PASSIVE_BOOT_OBSERVER")
         contents = (
             "#!/bin/sh\n"
             "# Disposable CI-only witness. No Start, Stop, Config or IPFW.\n"
             "umask 077\n"
+            f"if [ -f '{RENDERED}' ] && [ ! -L '{RENDERED}' ]; then\n"
+            f"    /sbin/sha256 -q '{RENDERED}' > '{rendered_hash}' 2>/dev/null || :\n"
+            "fi\n"
             f"printf '{label}\n' > '{marker}'\n"
             "exit 0\n"
         ).encode("ascii")
@@ -374,7 +380,9 @@ def before_reboot():
                    Path("/conf/config.xml").read_bytes()),
                "bounded_metadata_config_sha256": bounded_boot_metadata_digest(
                    Path("/conf/config.xml").read_bytes(), installed_model_schema()),
-               "rendered_config_inventory": rendered_inventory(RENDERED.read_bytes())}
+               "rendered_config_inventory": rendered_inventory(RENDERED.read_bytes()),
+               "rendered_expected_fixture": controlled_fixture_predicates(
+                   RENDERED.read_bytes())}
     need(witness["rendered_config_inventory"]["full_sha256"] ==
          initial["effective_config_hash"], "PREBOOT_RENDERED_CONFIG_HASH_NOT_SEALED")
     write_witness(witness)
@@ -399,7 +407,8 @@ def after_reboot():
         "model_versionless_config_sha256", "preboot_version_matches_schema",
         "config_scope_inventory", "root_attribute_index",
         "sorted_metadata_config_sha256",
-        "bounded_metadata_config_sha256", "rendered_config_inventory"} and
+        "bounded_metadata_config_sha256", "rendered_config_inventory",
+        "rendered_expected_fixture"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -472,7 +481,42 @@ def after_reboot():
         if not re.fullmatch(r"[a-z][a-z0-9-]{2,64}", code):
             code = "unclassified"
         print("S13_C4_REBOOT_BOUNDED_BOOT_METADATA_REFUSED=" + code, flush=True)
-    rendered_after = rendered_inventory(RENDERED.read_bytes())
+    rendered_after_bytes = RENDERED.read_bytes()
+    rendered_after = rendered_inventory(rendered_after_bytes)
+    expected_after = controlled_fixture_predicates(rendered_after_bytes)
+    print("S13_C4_REBOOT_CONTROLLED_RENDERED_EXPECTED=" +
+          json.dumps({"before": witness["rendered_expected_fixture"],
+                      "after": expected_after}, sort_keys=True,
+                     separators=(",", ":")), flush=True)
+    boot_runtime_hashes = {}
+    for label in ("before", "after"):
+        witness_path = ROOT / f"s13-c4-boot-{label}.rendered-sha256"
+        if (witness_path.is_file() and not witness_path.is_symlink() and
+            witness_path.stat().st_uid == 0 and
+            witness_path.stat().st_nlink == 1 and
+            stat.S_IMODE(witness_path.stat().st_mode) == 0o600):
+            value = witness_path.read_text("ascii").strip()
+            boot_runtime_hashes[label] = value if re.fullmatch(
+                r"[0-9a-f]{64}", value) else None
+        else:
+            boot_runtime_hashes[label] = None
+    preboot_digest = witness["rendered_config_inventory"]["full_sha256"]
+    phase = {
+        "before_equals_initial":
+            (boot_runtime_hashes["before"] == preboot_digest
+             if boot_runtime_hashes["before"] is not None else None),
+        "after_equals_initial":
+            (boot_runtime_hashes["after"] == preboot_digest
+             if boot_runtime_hashes["after"] is not None else None),
+        "before_equals_after":
+            (boot_runtime_hashes["before"] == boot_runtime_hashes["after"]
+             if all(boot_runtime_hashes.values()) else None),
+        "after_equals_observed":
+            (boot_runtime_hashes["after"] == rendered_after["full_sha256"]
+             if boot_runtime_hashes["after"] is not None else None)
+    }
+    print("S13_C4_REBOOT_RENDERED_BOOT_PHASE=" +
+          json.dumps(phase, sort_keys=True, separators=(",", ":")), flush=True)
     result = rendered_changes(witness["rendered_config_inventory"], rendered_after)
     print("S13_C4_REBOOT_RENDERED_CONFIG_DELTA=" +
           json.dumps(result, sort_keys=True, separators=(",", ":")), flush=True)

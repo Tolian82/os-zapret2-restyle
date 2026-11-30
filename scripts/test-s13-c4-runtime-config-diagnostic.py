@@ -8,6 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s13_c4_runtime_config_diagnostic import (
     inventory, changed, RenderedConfigRefused,
+    controlled_fixture_predicates,
 )
 
 OLD = (b'# Auto-generated, not editable\n'
@@ -27,6 +28,16 @@ OLD = (b'# Auto-generated, not editable\n'
 
 
 class RuntimeConfig(unittest.TestCase):
+    def test_controlled_disposable_fixture_reports_booleans_only(self):
+        found = controlled_fixture_predicates(OLD)
+        self.assertEqual(found, {"ZAPRET_ENABLED": True, "WAN_IF": True,
+                                 "HOSTLIST_MODE": True})
+        mismatch = controlled_fixture_predicates(
+            OLD.replace(b'WAN_IF="lo0"', b'WAN_IF="secret"'))
+        self.assertEqual(mismatch, {"ZAPRET_ENABLED": True, "WAN_IF": False,
+                                    "HOSTLIST_MODE": True})
+        self.assertNotIn("secret", json.dumps(mismatch))
+
     def test_identical_is_nonmutating(self):
         a = inventory(OLD)
         self.assertEqual(changed(a, a), {
