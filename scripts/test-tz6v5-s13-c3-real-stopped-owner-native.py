@@ -212,6 +212,47 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                     r"auto-detect-retire-(?:guard|original-guard|refused)="
                     r"[A-Za-z0-9_-]{1,90}", line):
                 typed_guards.append(line)
+        # Stage evidence MUST distinguish the original physical terminal
+        # from the outer shell/API return code. No second writer/owner.
+        journal_state = json.loads(JOURNAL.read_bytes())
+        require(type(journal_state) is dict,
+                "S13_C3_ORIGINAL_JOURNAL_SHAPE_UNAVAILABLE")
+        qualified_phase = journal_state.get("phase")
+        if qualified_phase not in (
+                "committed", "prepared", "activating", "restored"):
+            qualified_phase = "other"
+        native_stopped_line = "native-common-stopped=" + generation
+        status = subprocess.run(
+            [str(canary.SERVICE), "status"],
+            env=canary.owner_service_environment(),
+            capture_output=True, text=True, timeout=25, check=False)
+        status_text = status.stdout.strip()
+        if status_text not in (
+                "zapret is not running", "zapret is running",
+                "zapret is in an incomplete runtime state"):
+            status_text = "unclassified"
+        # Built-in read-only observer; never infer physical STOP success
+        # merely from a completed cursor-chain or a missing engine PID.
+        inspector = subprocess.run(
+            ["/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh",
+             "/usr/local/opnsense/scripts/OPNsense/Zapret/backend/voice_live_inspect.py"],
+            env=canary.owner_service_environment(),
+            capture_output=True, text=True, timeout=25, check=False)
+        inspector_state, inspector_runtime = "unclassified", "unclassified"
+        try:
+            inspected = json.loads(inspector.stdout)
+            if type(inspected) is dict:
+                if inspected.get("state") in (
+                        "stopped", "ready", "interrupted", "inspection-error",
+                        "foreign-or-modified-rules", "uninitialized"):
+                    inspector_state = inspected["state"]
+                observed_runtime = inspected.get("runtime")
+                if isinstance(observed_runtime, dict) and (
+                        observed_runtime.get("state") in (
+                        "stopped", "running", "partial", "unverified-release")):
+                    inspector_runtime = observed_runtime["state"]
+        except (ValueError, UnicodeError, TypeError):
+            pass
         slots = []
         folder = EPOCHS / generation / "cursor-chain-v2"
         if folder.is_dir() and not folder.is_symlink():
@@ -237,9 +278,24 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "typed_retire_guards": typed_guards[:8],
             "original_typed_child": original_child[:2],
             "stderr_lines": len(stop.stderr.splitlines()),
+            "stderr_classes": [
+                "error" if line.startswith("ERROR:") else
+                "warning" if line.startswith(("WARNING:", "WARN:")) else
+                "original_diagnostic" if line.startswith("S13_C3_NATIVE_") else
+                "unknown" for line in stop.stderr.splitlines()][:8],
+            "stdout_line_count": len(stop.stdout.splitlines()),
+            "stdout_native_common_stopped": native_stopped_line in stop.stdout.splitlines(),
             "fixed_stop_receipts": [
                 line for line in stop.stdout.splitlines()
                 if line in allowed_receipts][:8],
+            "journal_phase": qualified_phase,
+            "journal_stop_cleanup_pending": "stop_cleanup" in journal_state,
+            "journal_stop_force_pending": "stop_force" in journal_state,
+            "status_rc": status.returncode,
+            "status_fixed": status_text,
+            "observer_rc": inspector.returncode,
+            "observer_state": inspector_state,
+            "observer_runtime": inspector_runtime,
             "config_identical": identity(CONFIG) == config_before,
             "journal_identical": JOURNAL.read_bytes() == journal_before,
             "foreign_ipfw_identical": foreign_rules() == rules_before,
@@ -293,11 +349,31 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
         }
         print("S13_C3_NATIVE_STOP_REFUSAL_DIAGNOSTIC=" +
               json.dumps(diagnostic, sort_keys=True), flush=True)
-        # Read-only original source qualification, under fresh FD9/P2a and
-        # the real Config flock; never repair or replay P1 here.
-        print("S13_C3_NATIVE_CHECKPOINT_SOURCE_PROBE=" +
-              json.dumps(run_original_checkpoint_readonly_probe(generation),
-                         sort_keys=True), flush=True)
+        # A completed original chain cannot be retested as an *open*
+        # checkpoint: the pre-ACK inspector should rightly refuse it.
+        # Separately attest terminal inode/archive receipts READ-ONLY.
+        original_acks = ack_files(generation)
+        if original_acks and (retired / "ready.json").is_file():
+            terminal_readback = False
+            try:
+                canary.stopped_receipts(generation, learning, debug_inode)
+                terminal_readback = (
+                    identity(CONFIG) == config_before and
+                    foreign_rules() == rules_before and
+                    not canary.PID.is_file() and
+                    marker in found.read_bytes().splitlines(keepends=True) and
+                    marker in managed.read_bytes().splitlines(keepends=True))
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                terminal_readback = False
+            print("S13_C3_NATIVE_TERMINAL_AFTER_STOP_REFUSAL=" +
+                  ("ATTESTED" if terminal_readback else "REFUSED"),
+                  flush=True)
+        else:
+            # Read-only original source qualification, under fresh FD9/P2a
+            # and the real Config flock; no P1 or ACK call.
+            print("S13_C3_NATIVE_CHECKPOINT_SOURCE_PROBE=" +
+                  json.dumps(run_original_checkpoint_readonly_probe(generation),
+                             sort_keys=True), flush=True)
         # A retry uses ONLY the same installed public Stop after FD9 is
         # released. It is a disposable recovery observation, never an
         # alternative P1/ACK writer and NEVER makes first Stop pass.
