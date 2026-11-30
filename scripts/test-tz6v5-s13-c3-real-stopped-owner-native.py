@@ -199,7 +199,31 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
         }
         typed_guards = []
         original_child = []
+        cleanup_failure = []
+        # These are EXACT fixed source codes emitted by the existing
+        # shared_apply_operation.main() boundary. Unknown stderr stays
+        # private, never forward arbitrary strings, domains or Config.
+        known_cleanup_errors = {
+            "original Stop cleanup retirement incomplete",
+            "original Stop cleanup terminal owner changed",
+            "original Stop cleanup journal changed",
+            "original Stop cleanup checkpoint mismatch",
+            "original Stop cleanup owner raced",
+            "original Stop cleanup requires protected recovery",
+            "original Stop cleanup/force owner changed",
+            "original Stop cleanup terminal owner changed",
+            "original schema2 Stop owner raced",
+            "original schema2 committed Stop owner required",
+            "original exited Stop owner changed",
+            "original Stop finalization requires owned rules",
+            "original schema2 Stop runtime not verified",
+            "original Stop cleanup intent missing",
+            "original Stop cleanup requires protected recovery",
+        }
         for line in stop.stderr.splitlines():
+            prefix = "ERROR: shared Apply operation cannot advance: "
+            if line.startswith(prefix) and line[len(prefix):] in known_cleanup_errors:
+                cleanup_failure.append(line[len(prefix):])
             if re.fullmatch(
                     r"S13_C3_NATIVE_ORIGINAL_CHILD_GUARD="
                     r"(?:v2|cursor|original|queue|receipt|destination|"
@@ -277,6 +301,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "stop_rc": stop.returncode,
             "typed_retire_guards": typed_guards[:8],
             "original_typed_child": original_child[:2],
+            "original_cleanup_guards": cleanup_failure[:2],
             "stderr_lines": len(stop.stderr.splitlines()),
             "stderr_classes": [
                 "error" if line.startswith("ERROR:") else
@@ -441,8 +466,13 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "S13_C3_STOP_CHANGED_CONFIG_WAL_IPFW_OR_OWNER")
     canary.stopped_receipts(generation, learning, debug_inode)
     stopped_journal = JOURNAL.read_bytes()
-    require(stopped_journal != journal_before,
-            "S13_C3_REAL_STOP_MUST_HAVE_TRANSITIONED_JOURNAL")
+    final_record = json.loads(stopped_journal)
+    require(type(final_record) is dict and
+            final_record.get("phase") == "committed" and
+            final_record.get("detail", {}).get("id") == generation and
+            "stop_cleanup" not in final_record and
+            "stop_force" not in final_record,
+            "S13_C3_REAL_STOP_DID_NOT_CLOSE_ORIGINAL_WAL")
     require(marker in found.read_bytes().splitlines(keepends=True) and
             marker in managed.read_bytes().splitlines(keepends=True) and
             set(found.read_bytes().splitlines()) ==
