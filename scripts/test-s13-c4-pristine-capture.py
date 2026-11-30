@@ -17,7 +17,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLED = Path('/usr/local/opnsense/scripts/OPNsense/Zapret')
 CHECKOUT = ROOT / 'src/opnsense/scripts/OPNsense/Zapret'
-NATIVE = sys.argv[1:] in (['--native'], ['--prepare-boot'], ['--verify-boot'])
+NATIVE = (sys.argv[1:] in (['--native'], ['--prepare-boot'], ['--verify-boot']) or
+          (len(sys.argv) == 3 and sys.argv[1] in ('--prepare-nonauto-boot', '--verify-nonauto-boot')))
 sys.path.insert(0, str((INSTALLED if NATIVE else CHECKOUT) / 'backend'))
 import strategy_lab_durable as durable
 
@@ -60,6 +61,46 @@ class CaptureTests(unittest.TestCase):
         return durable._capture_canonical_stopped(self.store, self.kind, self.job,
             observe=lambda: self.before, semantics=self.semantic, context=lambda: self.context.copy(),
             render=self.render, publish=self.publish, pristine_identity=self.identity)
+
+    def test_nonauto_owner_selection_and_original_preflight(self):
+        import strategy_lab_durable as durable
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        owner = {'id': 'a' * 32, 'page': 'strategies', 'candidate': 'b' * 64}
+        record = {'phase': 'committed', 'detail': owner}
+        native = SimpleNamespace(committed_owner=lambda r: r['detail'],
+            committed_manifest=lambda r: r.get('manifest'),
+            native_lifecycle_gate=Mock(return_value={'safe_to_mutate': True}),
+            native_bound_stopped_gui_gate=Mock(return_value=1),
+            native_bound_start_preflight=Mock(return_value='stopped'))
+        class ProjectionError(ValueError):
+            pass
+        def project(raw):
+            if raw == b'unknown':
+                raise ProjectionError()
+            mode, enabled = raw.decode().split(':')
+            return {'hostlist': {'mode': mode}, 'general': {'enabled': enabled}}
+        projection = SimpleNamespace(xml_snapshot=project, NativeProjectionError=ProjectionError)
+        with patch.dict(sys.modules, {'shared_apply_operation': native,
+                                      'config_projection_opnsense': projection}), \
+             patch.object(durable, '_native_cold_scope'):
+            self.assertEqual(durable._native_nonauto_preflight(record, b'list:1'), owner)
+            bound = {**record, 'manifest': {'schema': 1}}
+            self.assertEqual(durable._native_nonauto_preflight(bound, b'all:0'), owner)
+            self.assertEqual(durable._native_nonauto_preflight(bound, b'list:1'), owner)
+            native.native_lifecycle_gate.assert_called_once_with('strategy-lab-native')
+            native.native_bound_stopped_gui_gate.assert_called_once_with()
+            native.native_bound_start_preflight.assert_called_once_with(owner['id'], 'strategies')
+            for row, raw in ((record, b'auto:1'), (record, b'unknown'),
+                             ({**record, 'manifest': {'schema': 2}}, b'list:1'),
+                             ({**record, 'phase': 'restored'}, b'list:1'),
+                             ({**record, 'stop_cleanup': {}}, b'list:1'),
+                             ({**record, 'found': {}}, b'list:0')):
+                with self.subTest(row=row, raw=raw):
+                    self.assertIsNone(durable._nonauto_stopped_owner(row, raw))
+            native.native_bound_start_preflight.return_value = 'running'
+            with self.assertRaisesRegex(durable.DurableError, 'nonauto-enabled-preflight'):
+                durable._native_nonauto_preflight(bound, b'all:1')
 
     def test_native_proof_sealed_after_canonical_publication(self):
         raw = self.capture()
@@ -428,10 +469,111 @@ def native_verify_boot():
     print('S13_C4_PRISTINE_COLD_NO_ORDINARY_START=PASS_NO_COMMON_OR_INTENTS', flush=True)
 
 
+def native_nonauto_boot(scope, *, prepare):
+    """One real committed owner, actual Stage10, then passive boot verification."""
+    from shared_apply_operation import SharedApplyOperation, committed_manifest, native_lifecycle_gate
+    from shared_apply_seal import WORK
+    from shared_apply_render import TARGETS, canonical_rendered_images
+    need(scope in ('unbound', 'bound'), 'NONAUTO_FIXTURE_SCOPE')
+    job = native_boot_scope().replace('C4PRIS', 'C4NON')
+    store = durable.DurableStore()
+    record = SharedApplyOperation(owner=0).read()
+    config = Path('/conf/config.xml')
+    saved = config.read_bytes()
+    owner = durable._nonauto_stopped_owner(record, saved)
+    pin = committed_manifest(record)
+    need(owner is not None and (pin is None if scope == 'unbound' else
+         type(pin) is dict and pin.get('schema') == 1), 'NONAUTO_GENUINE_OWNER_REQUIRED')
+    target = Path(TARGETS['zapret.conf'])
+    canonical = canonical_rendered_images(saved, owner_xml=(WORK / owner['id'] / 'candidate.xml').read_bytes())['zapret.conf']
+    context = durable.native_capture_context()
+    semantic = durable._native_cold_semantics()
+    need(semantic['state'] == 'STOPPED' and semantic['bound_auto'] is None, 'NONAUTO_STOPPED_REQUIRED')
+    witness = store.root.parent / 's13-c4-nonauto-preboot.json'
+    if prepare:
+        for name in ('backend/strategy_lab_durable.py', 'backend/shared_apply_operation.py',
+                     'shared_apply_config.php', 'strategy_lab/lifecycle.sh', 'zapret_service.sh'):
+            need((INSTALLED / name).read_bytes() == (CHECKOUT / name).read_bytes(), 'NONAUTO_INSTALLED_SOURCE_DRIFT')
+        need(not store.pending() and native_lifecycle_gate('strategy-lab-launch')['safe_to_mutate'] is True,
+             'NONAUTO_LAB_LAUNCH_REFUSED')
+        if scope == 'bound':
+            need(native_lifecycle_gate('strategy-lab-native')['safe_to_mutate'] is False,
+                 'NONAUTO_TRANSITION_GATE_WAS_RELAXED')
+        # Only the disposable derived Config is deliberately stale. Old
+        # Stage10 would publish that stale hash instead of canonicalizing.
+        target.write_bytes(canonical + b'\n# disposable C4 stale derived Config\n')
+        journal = Path('/var/db/zapret2/shared-apply/operation.json')
+        lists = [Path(TARGETS[k]) for k in ('hostlist.txt', 'hostlist-exclude.txt')]
+        def list_image(path):
+            if not path.exists():
+                return None
+            info = path.lstat()
+            return info.st_dev, info.st_ino, info.st_ctime_ns, path.read_bytes()
+        protected = (journal.read_bytes(), tuple(map(list_image, lists)))
+        def firewall():
+            result = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
+            return result.returncode, result.stdout, result.stderr
+        rules = firewall()
+        with tempfile.TemporaryDirectory(prefix='c4-nonauto-', dir='/var/tmp') as folder:
+            script = r'''
+set -eu
+SCRIPT_DIR=/usr/local/opnsense/scripts/OPNsense/Zapret
+STRATEGY_LAB_JQ=/usr/local/bin/jq
+STRATEGY_LAB_DURABLE_OWNER=1
+STRATEGY_LAB_LIFECYCLE_OWNER=1
+JOB_ID="$1"
+JOB_DIR="$2"
+export STRATEGY_LAB_DURABLE_OWNER STRATEGY_LAB_LIFECYCLE_OWNER JOB_ID JOB_DIR
+strategy_lab_status_file(){ printf '%s/status.json\n' "$JOB_DIR"; }
+strategy_lab_set_json_field(){
+    [ "$1" = "$JOB_ID" ] && [ "$2" = lifecycle_snapshot ] || return 1
+    cp "$3" "$JOB_DIR/status-projection.json"
+}
+. "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
+strategy_lab_capture_initial_service_state
+[ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = STOPPED ]
+[ "$STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE" = zapret_service ]
+'''
+            result = subprocess.run(['/bin/sh', '-c', script, 'c4-nonauto', job, folder],
+                                    pass_fds=(9,), capture_output=True, check=False)
+            need(result.returncode == 0, 'NONAUTO_ACTUAL_STAGE10_REFUSED')
+            raw = store.read_pending('automated', job)
+            need(raw is not None and raw == (Path(folder) / 'lifecycle-snapshot.json').read_bytes() ==
+                 (Path(folder) / 'status-projection.json').read_bytes(), 'NONAUTO_STAGE10_READBACK')
+        final = durable._native_cold_semantics()
+        need(json.loads(raw) == {**final, **context} and target.read_bytes() == canonical and
+             final['effective_config_hash'] == durable._hash(canonical) and
+             {k: v for k, v in final.items() if k != 'effective_config_hash'} ==
+             {k: v for k, v in semantic.items() if k != 'effective_config_hash'} and
+             config.read_bytes() == saved and protected == (journal.read_bytes(), tuple(map(list_image, lists))) and
+             firewall() == rules and durable.native_capture_context() == context,
+             'NONAUTO_STAGE10_PROTECTED_STATE_DRIFT')
+        store._write(witness, durable._bytes({'scope': scope, 'job': job,
+            'source_sha': os.environ['ZAPRET2_NATIVE_PROJECT_SHA'], 'origin': durable._hash(raw)}))
+        print('S13_C4_NONAUTO_STAGE10=PASS_' + scope.upper(), flush=True)
+        return
+    initial, raw = store._snapshot('automated', job)
+    need(durable._object(store._file(witness)) == {'scope': scope, 'job': job,
+         'source_sha': os.environ['ZAPRET2_NATIVE_PROJECT_SHA'], 'origin': durable._hash(raw)},
+         'NONAUTO_PREBOOT_WITNESS_DRIFT')
+    folder = store._jobdir('automated', job)
+    need(context['kernel_boot_id'] != initial['kernel_boot_id'] and
+         context['common_journal_sha256'] == initial['common_journal_sha256'] and
+         not store.pending() and target.read_bytes() == canonical, 'NONAUTO_BOOT_HOOK_UNVERIFIED')
+    final = durable._object(store._file(folder / 'lifecycle-final.json'))
+    receipt = durable._object(store._file(folder / 'lifecycle-restoration.json'))
+    need(final == semantic and receipt.get('cold_recovery_boot_id') == context['kernel_boot_id'] and
+         store._resolved('automated', job, initial, raw, final, receipt) and
+         not store._check_intents('automated', job, initial, raw, folder), 'NONAUTO_BOOT_RECEIPT_DRIFT')
+    print('S13_C4_NONAUTO_COLD=PASS_REAL_BOOT_' + scope.upper(), flush=True)
+
+
 if __name__ == '__main__':
     if NATIVE:
         try:
-            if sys.argv[1] == '--native':
+            if sys.argv[1] in ('--prepare-nonauto-boot', '--verify-nonauto-boot'):
+                native_nonauto_boot(sys.argv[2], prepare=sys.argv[1] == '--prepare-nonauto-boot')
+            elif sys.argv[1] == '--native':
                 native_probe()
             elif sys.argv[1] == '--prepare-boot':
                 native_prepare_boot()

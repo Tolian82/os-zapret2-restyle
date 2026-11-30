@@ -5329,7 +5329,7 @@ EOF_FIRST
                     _lab_launch_owner=$(shared_apply_inspect_service) || return 69
                     case "$_lab_launch_owner" in
                         committed\ *)
-                            preflight_shared_apply_journal strategy-lab-native || return 69
+                            preflight_shared_apply_journal strategy-lab-launch || return 69
                             ;;
                         none|restored) preflight_shared_apply_journal || return 69 ;;
                         *) return 69 ;;

@@ -3493,6 +3493,7 @@ def native_lifecycle_gate(action: str | None = None, *,
         "common-recover-reviewed-legacy": "requires-review",
         "common-recover-reviewed-native": "requires-review",
         "strategy-lab-native": "committed",
+        "strategy-lab-launch": "committed",
         "common-existing-unbound-auto": "committed",
     }
     if action is not None and action not in exceptions:
@@ -3503,6 +3504,16 @@ def native_lifecycle_gate(action: str | None = None, *,
                 "reason": ("original-stop-force-incomplete" if "stop_force" in record
                            else "original-stop-cleanup-incomplete"),
                 "phase": record["phase"], "safe_to_mutate": False}
+    if action == "strategy-lab-launch":
+        # Admission of an inert schema-1 owner is NOT a Stop/Start permit.
+        # Every other scope retains the exact original native Lab gate.
+        if (root == DEFAULT_ROOT and record is not None and
+                (committed_manifest(record) or {}).get("schema") == 1):
+            from strategy_lab_durable import _bound_capture_input_images, _native_nonauto_preflight
+            saved, _ = _bound_capture_input_images()
+            _native_nonauto_preflight(record, saved)
+            return {"state": "clear", "safe_to_mutate": True}
+        return native_lifecycle_gate("strategy-lab-native", root=root)
     if action == "common-existing-unbound-auto":
         # Preserve the existing pre-S10 ordinary Auto path only for an
         # actual committed unbound owner. This is NOT a bound-root fallback,
@@ -3629,7 +3640,7 @@ def main(argv: list[str]) -> int:
             "common-apply", "common-recover-saved",
             "common-recover-activating", "common-recover-activated",
             "common-recover-reviewed-legacy",
-            "common-recover-reviewed-native", "strategy-lab-native",
+            "common-recover-reviewed-native", "strategy-lab-native", "strategy-lab-launch",
             "common-existing-unbound-auto",
         )
     )

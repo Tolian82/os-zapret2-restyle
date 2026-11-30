@@ -350,7 +350,7 @@ def actual_g03_upstream_install_without_ordinary_start(g03):
     print("S03C2_G03_NATIVE_INSTALL_ONLY_BEFORE_FIRST_START=PASS", flush=True)
 
 
-def execute(*, pristine_only=False):
+def execute(*, pristine_only=False, committed=None):
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
          os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
          os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
@@ -383,6 +383,41 @@ def execute(*, pristine_only=False):
          not (model.findtext("hostlist/youtubedomains") or "") and
          not (model.findtext("hostlist/userdomains") or ""),
          "G08_LAB_DOES_NOT_START_WITH_TRULY_EMPTY_STOPPED_CONFIG")
+
+    if committed is not None:
+        import base64
+        import runpy
+        import shutil
+        need(committed in ('unbound', 'bound'), 'G08_COMMITTED_SCOPE')
+        # The same authentic G03 fixture supplies the ordinary lo0 Config.
+        runpy.run_path(str(ROOT / 'p5b2b-native-witness.py'))['set_guest_lo0'](target_mode='all')
+        if committed == 'bound':
+            # Reuse the already qualified native first-disabled coordinator;
+            # no fabricated WAL, pins, queues or active release.
+            source = ROOT / 'stage2-opnsense-g03-native-prepared.php'
+            fixture = Path('/root/g03-native-prepared.php')
+            shutil.copyfile(source, fixture)
+            fixture.chmod(0o600)
+            os.environ.update(ZAPRET2_G03_FIRST_DISABLED='1', ZAPRET2_G03_BOUND_FOUND='1')
+            module('stage2-opnsense-g03-native-prepared.py').bound_manifest_main(cold=True, first_commit=True)
+        else:
+            model = ET.fromstring(CONFIG.read_bytes()).find('./OPNsense/Zapret')
+            request = {'page': 'strategies', 'fields': {'hostlist': {'mode': 'list'}},
+                       'sync': {'telegramips_baseline': model.findtext('hostlist/telegramips') or ''}}
+            token = base64.urlsafe_b64encode(json.dumps(request, separators=(',', ':')).encode()).decode().rstrip('=')
+            result = command('/usr/local/sbin/configctl', 'zapret', 'shared_apply', 'strategies', token, timeout=180)
+            need(result.returncode == 0 and command(str(SERVICE), 'status').returncode == 0,
+                 'G08_NONAUTO_NATIVE_APPLY_REFUSED')
+            need(command(str(SERVICE), 'stop', timeout=180).returncode == 0, 'G08_NONAUTO_NATIVE_STOP_REFUSED')
+        record = json.loads(JOURNAL.read_bytes())
+        need(record.get('phase') == 'committed' and command(str(SERVICE), 'status').returncode == 1 and
+             not PID.exists(), 'G08_NONAUTO_GENUINE_STOPPED_REQUIRED')
+        result = subprocess.run(['/bin/sh', '-c',
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"',
+            'c4-nonauto', '/usr/local/bin/python3', str(ROOT / 'test-s13-c4-pristine-capture.py'),
+            '--prepare-nonauto-boot', committed], check=False)
+        need(result.returncode == 0, 'G08_NONAUTO_STAGE10_REFUSED')
+        return
 
     if pristine_only:
         # Reuse the authentic G05/G03 first-install setup, without ordinary
@@ -445,6 +480,8 @@ def main():
             execute()
         elif sys.argv[1:] == ["pristine"]:
             execute(pristine_only=True)
+        elif sys.argv[1:] in (["nonauto-unbound"], ["nonauto-bound"]):
+            execute(committed=sys.argv[1].removeprefix("nonauto-"))
         else:
             raise Refusal("G08_SELF_TEST_OR_RUN_REQUIRED")
     except (Refusal, OSError, ValueError, TypeError, KeyError,

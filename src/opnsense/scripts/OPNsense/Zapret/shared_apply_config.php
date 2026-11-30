@@ -1010,24 +1010,25 @@ final class SharedApplyConfigWorker
         }
     }
 
-    /** STOPPED capture or cold pristine completion: original FD9, optional borrowed P2a, native Config. */
+    /** STOPPED capture or cold completion: original FD9, optional borrowed P2a, native Config. */
     private static function labStoppedCapture(array $argv): int
     {
-        $complete = $argv[1] === 'lab-pristine-stopped-complete';
-        $pristine = $complete || $argv[1] === 'lab-pristine-stopped-capture';
+        $nonauto = in_array($argv[1], ['lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete'], true);
+        $complete = in_array($argv[1], ['lab-pristine-stopped-complete', 'lab-nonauto-stopped-complete'], true);
+        $pristine = in_array($argv[1], ['lab-pristine-stopped-capture', 'lab-pristine-stopped-complete'], true);
         if (count($argv) !== ($pristine ? 4 : 8) ||
             !in_array($argv[2], ['automated', 'circular'], true) ||
             !preg_match('/^job\.[A-Za-z0-9]{4,40}$/D', $argv[3]) ||
             (!$pristine && (!preg_match('/^[a-f0-9]{32}$/D', $argv[4]) ||
             !preg_match('/^[a-f0-9]{64}$/D', $argv[5]) ||
             !preg_match('/^[a-f0-9]{64}$/D', $argv[6]) ||
-            !preg_match('/^[1-9][0-9]{0,3}$/D', $argv[7])))) {
+            (!( $nonauto && $argv[7] === '0') && !preg_match('/^[1-9][0-9]{0,3}$/D', $argv[7]))))) {
             return 64;
         }
         $queue = null;
         try {
             SharedApplyLifecycleLock::assertHeld();
-            if (!$pristine) {
+            if (!$pristine && !($nonauto && $argv[7] === '0')) {
                 $queue = self::openOriginalFoundQueue((int)$argv[7]);
             }
             self::requireReadableConfig();
@@ -1047,15 +1048,24 @@ final class SharedApplyConfigWorker
                 $command = [
                     '/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh',
                     '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py',
-                    $complete ? 'complete-cold-pristine-locked' :
-                        ($pristine ? 'capture-pristine-stopped-locked' : 'capture-bound-stopped-locked'),
+                    $nonauto ? ($complete ? 'complete-cold-nonauto-locked' : 'capture-nonauto-stopped-locked') :
+                        ($complete ? 'complete-cold-pristine-locked' :
+                        ($pristine ? 'capture-pristine-stopped-locked' : 'capture-bound-stopped-locked')),
                     $argv[2], $argv[3]
                 ];
                 $descriptors = [0=>['file','/dev/null','r'], 1=>['pipe','w'],
                     2=>['file','/dev/null','a'], 4=>$handle, 9=>$fd9];
                 if (!$pristine) {
                     array_push($command, $argv[4], $argv[5], $argv[6]);
-                    $descriptors[3] = $queue;
+                    if (is_resource($queue)) {
+                        $descriptors[3] = $queue;
+                    }
+                }
+                if ($nonauto) {
+                    $planSha = null;
+                    $plan = self::readPlan($argv[4], self::ROOT, 0, $planSha);
+                    $saved = self::saved($plan, (new \OPNsense\Zapret\Zapret())->getNodes());
+                    array_push($command, $saved['snapshot'], is_resource($queue) ? '3' : '0');
                 }
                 $proc = @proc_open($command, $descriptors, $pipes, null,
                     ['LC_ALL'=>'C', 'PATH'=>'/usr/bin:/bin:/usr/local/bin']);
@@ -1065,6 +1075,14 @@ final class SharedApplyConfigWorker
                 [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes, 120.0);
                 self::requireReadableConfig();
                 SharedApplyLifecycleLock::assertHeld();
+                if ($nonauto) {
+                    $afterSha = null;
+                    if (self::readPlan($argv[4], self::ROOT, 0, $afterSha) !== $plan ||
+                        $afterSha !== $planSha ||
+                        self::saved($plan, (new \OPNsense\Zapret\Zapret())->getNodes()) !== $saved) {
+                        throw new \RuntimeException('Original Lab saved owner changed');
+                    }
+                }
                 if ($pristine && !$complete && !$failed && $code === 3 && $output === '') {
                     return 3; // Explicit unselected scope before any publication.
                 }
@@ -1088,7 +1106,8 @@ final class SharedApplyConfigWorker
 
     public static function main(array $argv): int
     {
-        if (in_array(($argv[1] ?? ''), ['lab-bound-stopped-capture', 'lab-pristine-stopped-capture', 'lab-pristine-stopped-complete'], true)) {
+        if (in_array(($argv[1] ?? ''), ['lab-bound-stopped-capture', 'lab-pristine-stopped-capture', 'lab-pristine-stopped-complete',
+            'lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete'], true)) {
             return self::labStoppedCapture($argv);
         }
         if (count($argv) === 2 && $argv[1] === 'auto-restart') {

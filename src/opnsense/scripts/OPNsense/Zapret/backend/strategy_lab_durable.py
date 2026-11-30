@@ -531,6 +531,206 @@ def native_capture_pristine_stopped_locked(kind: str, job: str) -> bytes | None:
         pristine_identity=identity)
 
 
+def _nonauto_stopped_owner(record, saved):
+    """Select only genuine committed inert All/List owners, never Auto fallback."""
+    from config_projection_opnsense import xml_snapshot, NativeProjectionError
+    from shared_apply_operation import committed_manifest, committed_owner
+    if (type(record) is not dict or record.get('phase') != 'committed' or
+            {'stop_force', 'stop_cleanup', 'found', 'failure'} & record.keys()):
+        return None
+    pin = committed_manifest(record)
+    if pin is not None and pin.get('schema') != 1:
+        return None
+    owner = committed_owner(record)
+    if type(owner) is not dict or owner.get('page') not in ('strategies', 'voice'):
+        return None
+    try:
+        model = xml_snapshot(saved)
+    except NativeProjectionError:
+        return None  # Unselected historical scope, before any publication.
+    if (model['hostlist'].get('mode') not in ('all', 'list') or
+            model['general'].get('enabled') not in ('0', '1')):
+        return None
+    return owner
+
+
+def _native_nonauto_preflight(record, saved):
+    """Before FD4: reuse existing bound physical admission or legacy policy."""
+    from config_projection_opnsense import xml_snapshot
+    from shared_apply_operation import (committed_manifest, native_lifecycle_gate,
+        native_bound_stopped_gui_gate, native_bound_start_preflight)
+    _native_cold_scope()
+    owner = _nonauto_stopped_owner(record, saved)
+    require(owner is not None, 'nonauto-stopped-owner-required')
+    if committed_manifest(record) is None:
+        require(native_lifecycle_gate('strategy-lab-native').get('safe_to_mutate') is True,
+                'nonauto-original-gate')
+    elif xml_snapshot(saved)['general']['enabled'] == '0':
+        require(native_bound_stopped_gui_gate() == 1, 'nonauto-disabled-preflight')
+    else:
+        require(native_bound_start_preflight(owner['id'], owner['page']) == 'stopped',
+                'nonauto-enabled-preflight')
+    return owner
+
+
+def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False) -> bytes | None:
+    """Join original FD9 -> existing-only optional P2a -> native Config FD4."""
+    from contextlib import nullcontext
+    from shared_apply_operation import SharedApplyOperation, committed_manifest
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer, _verify_idle_producer
+    from auto_detect_post_drop import _original_epoch_queue
+    _allowed_job(kind, job)
+    _native_cold_scope()
+    common = SharedApplyOperation(owner=0)
+    record = common.read()
+    if type(record) is not dict or record.get('phase') != 'committed':
+        return None
+    pin = committed_manifest(record)
+    if pin is not None and pin.get('schema') != 1:
+        return None
+    before = _bound_capture_input_images()
+    owner = _nonauto_stopped_owner(record, before[0])
+    if owner is None:
+        return None
+    durable = DurableStore()
+    raw = durable.read_pending(kind, job) if complete else None
+    require(durable.pending() == ([(kind, job)] if complete else []) and
+            (not complete or raw is not None), 'nonauto-pending-scope')
+    require(_native_nonauto_preflight(record, before[0]) == owner and
+            common.read() == record and _bound_capture_input_images() == before,
+            'nonauto-preflight-drift')
+    idle = _observe_idle_producer(PRODUCER_ROOT, 0)
+    queue, receipts = _original_epoch_queue() if idle is not None else (None, None)
+    with queue.exclusive(existing_only=True) if queue is not None else nullcontext():
+        if queue is not None:
+            require(_verify_idle_producer(queue, receipts) == idle, 'nonauto-idle-drift')
+        require(common.read() == record and _bound_capture_input_images() == before,
+                'nonauto-before-config-lock')
+        fd = queue.locked_fd if queue is not None else 0
+        result = subprocess.run(['/usr/local/bin/php',
+            '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+            'lab-nonauto-stopped-complete' if complete else 'lab-nonauto-stopped-capture',
+            kind, job, owner['id'], _hash(before[0]), _hash(before[1]), str(fd)],
+            capture_output=True, check=False, pass_fds=(9, fd) if fd else (9,))
+        _native_cold_scope()
+        require(result.returncode == 0 and not result.stderr and common.read() == record and
+                _bound_capture_input_images() == before, 'nonauto-joined-outcome')
+        if complete:
+            initial, after = durable._snapshot(kind, job)
+            folder = durable._jobdir(kind, job)
+            final = _object(durable._file(folder / 'lifecycle-final.json'))
+            receipt = _object(durable._file(folder / 'lifecycle-restoration.json'))
+            require(result.stdout == b'lab-durable=cold-nonauto-verified\n' and
+                    after == raw and not durable.pending() and
+                    receipt.get('cold_recovery_boot_id') == kernel_boot_id() and
+                    durable._resolved(kind, job, initial, raw, final, receipt), 'nonauto-joined-readback')
+        else:
+            require(result.stdout and durable.read_pending(kind, job) == result.stdout,
+                    'nonauto-capture-readback')
+        return result.stdout
+
+
+def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_digest: str,
+                                  wal_digest: str, saved_digest: str, borrowed: str, *,
+                                  complete: bool = False) -> bytes:
+    """Same Stage10/C4-B1 coordinator; native Config digest comes from PHP under FD4."""
+    from contextlib import nullcontext
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_minute import inspect_inert_release
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_destination_commit import _target, _target_identity
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_shared_apply_source_gate import _read
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_quiescent_preimage import (PRODUCER_ROOT, CHILD_PID, MONITOR_PID,
+        DAEMON_PID, _safe_empty_directory, _verify_idle_producer, _zero_processes,
+        _empty_kernel, _reject_cold_recovery_residue)
+    from shared_apply_operation import SharedApplyOperation, committed_manifest
+    from shared_apply_seal import WORK, verify_seal
+    from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
+    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent
+    _allowed_job(kind, job)
+    require(HEX32.fullmatch(operation) is not None and all(HEX64.fullmatch(v) is not None
+            for v in (config_digest, wal_digest, saved_digest)) and borrowed in ('0', '3'),
+            'nonauto-lock-input')
+    _native_cold_scope()
+    assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+    common = SharedApplyOperation(owner=0)
+    record = common.read()
+    saved, wal = _bound_capture_input_images()
+    owner = _nonauto_stopped_owner(record, saved)
+    require(owner is not None and owner['id'] == operation and owner['candidate'] == saved_digest and
+            _hash(saved) == config_digest and _hash(wal) == wal_digest, 'nonauto-owner-drift')
+    work = WORK / operation
+    queue, receipts = _original_epoch_queue() if borrowed == '3' else (None, None)
+    durable = DurableStore()
+
+    def image(name):
+        path = Path(TARGETS[name])
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return None
+        data, info = _target(path, 0)
+        return data, _target_identity(info)
+
+    def observe():
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        require(common.read() == record and _bound_capture_input_images() == (saved, wal),
+                'nonauto-config-wal-drift')
+        if committed_manifest(record) is not None:
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        seal = verify_seal(work, owner=0)
+        candidate = _read(work / 'candidate.xml', 0, MAX_XML)
+        require(_hash(candidate) == seal['sha256']['candidate.xml'], 'nonauto-candidate-drift')
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        require(inspect_inert_release(work / 'release', owner_uid=0) == 'inactive',
+                'nonauto-active-learner')
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        kernel = _empty_kernel(work / 'release')
+        full = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        if queue is None:
+            _safe_empty_directory(PRODUCER_ROOT, 0)
+            idle = None
+        else:
+            idle = _verify_idle_producer(queue, receipts)
+        fw = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
+        require((fw.returncode == 0 and not fw.stderr) or
+                (kernel == 'native-kernel-absent' and _ipfw_kernel_confirmed_absent()),
+                'nonauto-ipfw-evidence')
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+        require(common.read() == record and _bound_capture_input_images() == (saved, wal),
+                'nonauto-observation-drift')
+        return (saved, candidate, kernel, full, seal, idle, (fw.returncode, fw.stdout, fw.stderr),
+                image('hostlist.txt'), image('hostlist-exclude.txt'))
+
+    with queue.inherited_exclusive(3) if queue is not None else nullcontext():
+        if not complete:
+            return _capture_canonical_stopped(durable, kind, job, observe=observe,
+                semantics=_native_cold_semantics, context=native_capture_context,
+                render=canonical_rendered_images, publish=publish_canonical_config_locked)
+        require(durable.pending() == [(kind, job)], 'nonauto-cold-pending-scope')
+        baseline = observe()
+        derived = image('zapret.conf')
+        require(derived is not None and canonical_rendered_images(saved, owner_xml=baseline[1])['zapret.conf'] == derived[0],
+                'nonauto-cold-render-drift')
+
+        def context():
+            require(observe() == baseline and image('zapret.conf') == derived, 'nonauto-cold-preimage-drift')
+            return native_capture_context()
+
+        def evidence():
+            final = _native_cold_semantics()
+            require(final['effective_config_hash'] == _hash(derived[0]), 'nonauto-cold-semantics')
+            return final
+
+        require(durable.complete_cold_stopped(context, evidence), 'nonauto-cold-not-pending')
+        context()
+        require(not durable.pending(), 'nonauto-cold-readback')
+        return b'lab-durable=cold-nonauto-verified\n'
+
+
 def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
     """Outer original FD9 -> P2a -> existing PHP Config worker, joined."""
     from shared_apply_operation import SharedApplyOperation, native_bound_start_preflight
@@ -542,7 +742,7 @@ def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
         return native_capture_pristine_stopped(kind, job)
     owner = _bound_stopped_capture_owner(record)
     if owner is None:
-        return None
+        return native_nonauto_stopped(kind, job)
     _native_cold_scope()
     durable = DurableStore()
     require(not durable.pending(), 'pending-restoration')
@@ -1296,6 +1496,10 @@ def _cli(argv: list[str]) -> int:
             raw = native_capture_bound_stopped_locked(*argv[2:])
             sys.stdout.buffer.write(raw)
             return 0
+        if action in ('capture-nonauto-stopped-locked', 'complete-cold-nonauto-locked') and len(argv) == 9:
+            raw = native_nonauto_stopped_locked(*argv[2:], complete=action == 'complete-cold-nonauto-locked')
+            sys.stdout.buffer.write(raw)
+            return 0
         if action == 'capture-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(native_capture_context()))
             return 0
@@ -1328,6 +1532,9 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             if pending and 'pristine_config_sha256' in store._snapshot(*pending[0])[0]:
                 native_complete_pristine_stopped(*pending[0])
+                print('lab-durable=cold-stopped-verified')
+                return 0
+            if pending and native_nonauto_stopped(*pending[0], complete=True) is not None:
                 print('lab-durable=cold-stopped-verified')
                 return 0
             if not store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence):
