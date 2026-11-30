@@ -184,11 +184,16 @@ def _netstat_ports(text):
     return ports
 
 
-def socket_evidence(runner=subprocess.run, *, diagnostic=None):
+def socket_evidence(runner=subprocess.run, *, diagnostic=None, owned_ports=LAB_PORTS):
     def reject(reason, *counts):
         if diagnostic is not None:
             diagnostic(reason, *counts)
         return Evidence.UNKNOWN
+
+    if (type(owned_ports) is not frozenset or not LAB_PORTS <= owned_ports or
+            len(owned_ports) > 16 or
+            any(type(port) is not int or not 1 <= port <= 65535 for port in owned_ports)):
+        return reject('owned-port-scope')
 
     def envelope(data, prefix):
         return _pcb_envelope(data, None if diagnostic is None else
@@ -238,7 +243,7 @@ def socket_evidence(runner=subprocess.run, *, diagnostic=None):
         return Evidence.UNKNOWN
     if after != before:
         return reject('pcb-changed', before[0], after[0])
-    return Evidence.PRESENT if LAB_PORTS.intersection(ports) else Evidence.ABSENT
+    return Evidence.PRESENT if owned_ports.intersection(ports) else Evidence.ABSENT
 
 
 def _socket_ci_diagnostic(reason, *counts):

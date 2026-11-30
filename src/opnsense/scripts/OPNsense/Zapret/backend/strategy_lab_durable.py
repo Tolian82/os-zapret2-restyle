@@ -112,6 +112,119 @@ def _native_cold_semantics() -> dict:
     return _object(result.stdout)
 
 
+def _pristine_owner_files(store, active: Path, backups: Path, producer: Path,
+                          epochs: Path, work: Path, *, uid: int) -> tuple:
+    """Existing first-install filesystem proof, with exact within-call identity.
+
+    Absence of the WAL is not permission to overlook orphan work, old runtime,
+    producer/history or interrupted atomic install. Never initialize or clean.
+    """
+    from neutral_schema3_quiescent_preimage import _cold_files, _safe_empty_directory
+
+    def image(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and
+                not info.st_mode & 0o022, 'pristine-directory-untrusted')
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+                info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+
+    parents = tuple(dict.fromkeys((active.parent, producer.parent,
+                                  work.parent.parent, work.parent, epochs.parent)))
+    first = tuple(image(path) for path in parents)
+    require(first[0] is not None, 'pristine-active-parent-missing')
+    require(store.read() is None, 'pristine-common-owner-present')
+    _cold_files(active, backups, producer, epochs, uid)
+    _safe_empty_directory(work, uid)
+    require(not any(item.name.startswith(active.name + '.rollback-old.')
+                    for item in active.parent.iterdir()), 'pristine-rollback-residue')
+    roots = tuple(image(path) for path in (active, backups, producer, epochs, work))
+    require(tuple(image(path) for path in parents) == first and store.read() is None,
+            'pristine-files-drift')
+    return first, roots
+
+
+def native_pristine_stopped_evidence_locked() -> dict:
+    """Read-only qualification of never-started, disabled ordinary service.
+
+    Caller must own original FD9 and native Config FD4. This observer is
+    deliberately not an admission path: no queue, WAL, durable snapshot,
+    rendered target or recovery receipt may be created by it.
+    """
+    import strategy_lab_cleanup_evidence as cleanup
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from config_projection_opnsense import xml_snapshot
+    from neutral_schema3_quiescent_preimage import (PRODUCER_ROOT, EPOCH_ROOT,
+        CHILD_PID, MONITOR_PID, DAEMON_PID, _zero_processes)
+    from neutral_shared_apply_source_gate import _read
+    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_render import MAX_XML
+    from shared_apply_seal import WORK
+    from voice_firewall_transaction import verify_prior_state
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter
+    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent
+
+    require(sys.platform.startswith('freebsd') and os.geteuid() == 0,
+            'pristine-native-required')
+    store = SharedApplyOperation(owner=0)
+
+    def lock():
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+
+    def files():
+        return _pristine_owner_files(store, COMMON_ACTIVE,
+            COMMON_ACTIVE.with_name('runtime-v2-backups'), PRODUCER_ROOT,
+            EPOCH_ROOT, WORK, uid=0)
+
+    def saved_xml():
+        lock()
+        raw = _read(CONFIG_PATH, CONFIG_PATH.parent.lstat().st_uid, MAX_XML)
+        lock()
+        return raw
+
+    def observe():
+        lock()
+        preimage = files()
+        saved = saved_xml()
+        general = xml_snapshot(saved)['general']
+        require(general.get('enabled') == '0', 'pristine-disabled-required')
+        port = general.get('divertport', '989')
+        require(type(port) is str and re.fullmatch(r'[1-9][0-9]{0,4}', port) is not None
+                and int(port) <= 65535, 'pristine-divert-port-invalid')
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        # The existing empty-manifest comparison sees ALL ordinary/Voice
+        # rules and all active/staged managed tables, not only a selected rule.
+        if _ipfw_kernel_confirmed_absent():
+            kernel = 'native-kernel-absent'
+        else:
+            empty = {'rule_base': 19000, 'rule_max': 19099, 'rules': {}, 'tables': {}}
+            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
+            kernel = 'native-managed-kernel-empty'
+        # Extend only the scope of the existing PCB census: no separate
+        # parser or socket actuator. Include both configured and default port.
+        require(cleanup.socket_evidence(owned_ports=cleanup.LAB_PORTS | {989, int(port)})
+                is cleanup.Evidence.ABSENT, 'pristine-divert-residue')
+        final = _native_cold_semantics()
+        _valid_snapshot(final)
+        require(final['source'] == 'zapret_service' and final['state'] == 'STOPPED' and
+                final.get('bound_auto') is None and final['runtime_args_hash'] == 'missing' and
+                HEX64.fullmatch(final['effective_config_hash']) is not None,
+                'pristine-semantic-owner')
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        require(files() == preimage and saved_xml() == saved, 'pristine-preimage-drift')
+        lock()
+        return preimage, saved, kernel, final
+
+    first = observe()
+    require(observe() == first, 'pristine-observation-drift')
+    # Return only bounded evidence. The raw Config remains in this invocation.
+    return {'schema': 1, 'owner': 'absent', 'saved_xml_sha256': _hash(first[1]),
+            'kernel': first[2], 'semantics': first[3]}
+
+
 def native_cold_stopped_evidence() -> dict:
     """Use only original read-only native observers under inherited FD9."""
     from shared_apply_operation import (SharedApplyOperation, committed_owner,

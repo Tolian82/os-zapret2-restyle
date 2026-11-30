@@ -1,6 +1,11 @@
 name: G08 native Standard Extended Lab before first normal Start
 
 on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - scripts/test-s13-c4-pristine-stopped.py
+      - scripts/stage2-opnsense-g08-prestart-lab.py
   pull_request:
     branches: [main]
     paths:
@@ -31,17 +36,20 @@ jobs:
           set -eu
           python3.13 -m py_compile scripts/stage2-opnsense-g08-prestart-lab.py scripts/stage2-opnsense-g03-first-install.py scripts/stage2-opnsense-g05-wan-save.py scripts/stage5-native-protected-update.py
           python3.13 scripts/stage2-opnsense-g08-prestart-lab.py --self-test
+          python3.13 -m py_compile scripts/test-s13-c4-pristine-stopped.py src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_cleanup_evidence.py
+          python3.13 scripts/test-s13-c4-pristine-stopped.py -v
+          PYTHONPATH=src/opnsense/scripts/OPNsense/Zapret/backend python3.13 scripts/test-strategy-lab-cleanup-evidence.py -v
 
   native-g08:
     needs: fast-g08
-    name: One OPNsense 26.7 real G05 WAN G03 upstream two Lab jobs no ordinary Start
+    name: One OPNsense 26.7 real G05 WAN G03 upstream before ordinary Start
     runs-on: ubuntu-latest
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Two true pre-Start Lab jobs on one disposable G05/G03-qualified guest
+      - name: Authentic G05/G03 prestart guest (targeted proof on draft push, full G08 otherwise)
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
@@ -64,4 +72,9 @@ jobs:
             export ZAPRET2_G08_NATIVE_PRESTART=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py run
+            if [ "${{ github.event_name }}" = push ]; then
+              _g08_mode=pristine
+            else
+              _g08_mode=run
+            fi
+            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py "$_g08_mode"

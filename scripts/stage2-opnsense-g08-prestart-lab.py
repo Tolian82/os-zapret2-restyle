@@ -350,7 +350,7 @@ def actual_g03_upstream_install_without_ordinary_start(g03):
     print("S03C2_G03_NATIVE_INSTALL_ONLY_BEFORE_FIRST_START=PASS", flush=True)
 
 
-def execute():
+def execute(*, pristine_only=False):
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
          os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
          os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
@@ -383,6 +383,19 @@ def execute():
          not (model.findtext("hostlist/youtubedomains") or "") and
          not (model.findtext("hostlist/userdomains") or ""),
          "G08_LAB_DOES_NOT_START_WITH_TRULY_EMPTY_STOPPED_CONFIG")
+
+    if pristine_only:
+        # Reuse the authentic G05/G03 first-install setup, without ordinary
+        # Start, HTTP Lab traffic or any test-created runtime/queue/WAL.
+        result = subprocess.run(['/bin/sh', '-c',
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"',
+            'c4-pristine', '/usr/local/bin/python3',
+            str(ROOT / 'test-s13-c4-pristine-stopped.py'), '--native'], check=False)
+        need(result.returncode == 0, 'G08_PRISTINE_NATIVE_OBSERVATION_REFUSED')
+        need(CONFIG.read_bytes() == initial and not JOURNAL.exists() and not PID.exists(),
+             'G08_PRISTINE_NATIVE_OBSERVATION_MUTATED')
+        print('G08_PRISTINE_NATIVE=PASS_G05_G03_NO_ORDINARY_START', flush=True)
+        return
 
     web = voice.GuestHttps()
     voice.login(web)
@@ -423,6 +436,8 @@ def main():
             self_test()
         elif sys.argv[1:] == ["run"]:
             execute()
+        elif sys.argv[1:] == ["pristine"]:
+            execute(pristine_only=True)
         else:
             raise Refusal("G08_SELF_TEST_OR_RUN_REQUIRED")
     except (Refusal, OSError, ValueError, TypeError, KeyError,

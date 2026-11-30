@@ -169,6 +169,21 @@ class SocketTests(unittest.TestCase):
     def test_incomplete_listing_with_unbound_sockets(self):
         self.assertIs(socket_evidence(fixture((0,pcb(4,actual=2),b''),(0,listing(989),''))), E.UNKNOWN)
 
+    def test_pristine_scope_includes_normal_and_lab_ports(self):
+        owned = frozenset(range(9989, 9993)) | {989, 7777}
+        for port, expected in ((989, E.PRESENT), (7777, E.PRESENT), (9989, E.PRESENT), (12345, E.ABSENT)):
+            with self.subTest(port=port):
+                self.assertIs(socket_evidence(fixture((0,pcb(1),b''),(0,listing(port),''),(0,pcb(1),b'')),
+                    owned_ports=owned), expected)
+        self.assertIs(socket_evidence(fixture((0,pcb(1),b''),(0,listing(989),''),(0,pcb(1),b''))), E.ABSENT)
+
+    def test_pristine_scope_cannot_drop_lab_ports_or_accept_invalid_ports(self):
+        owned = frozenset(range(9989, 9993))
+        for bad in (set(owned), frozenset({989}), owned | {0}, owned | {65536},
+                    owned | {'989'}, owned | set(range(1, 25))):
+            with self.subTest(bad=bad):
+                self.assertIs(socket_evidence(fixture(), owned_ports=bad), E.UNKNOWN)
+
     def test_sysctl_timeout(self):
         self.assertIs(socket_evidence(fixture(subprocess.TimeoutExpired('sysctl',5))), E.UNKNOWN)
 
