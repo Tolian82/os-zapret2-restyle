@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""S13 C4-B1 real installed FreeBSD cold STOPPED boot-hook acceptance.
+
+First boot captures *real installed* STOPPED service semantic evidence and
+the original shared Apply journal under original FD9, writing exactly the
+existing Lab durable snapshot for a controlled job. The guest powers down
+and reboots with the persisted qcow2. The REAL 20-zapret boot syshook must
+then consume the proven STOPPED obligation without starting ordinary Zapret2.
+
+The snapshot is a deliberately controlled Lab input, not a crash of an
+actual HTTP Strategy Lab worker. Not sudden power-loss evidence.
+"""
+from __future__ import annotations
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
+ENV = ("GITHUB_ACTIONS", "ZAPRET2_NATIVE_BUILD_CI",
+       "ZAPRET2_S13_C4_COLD_STOPPED_VM")
+REQUIRED = {"GITHUB_ACTIONS": "true", "ZAPRET2_NATIVE_BUILD_CI": "1",
+            "ZAPRET2_S13_C4_COLD_STOPPED_VM": "1"}
+SERVICE = Path("/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh")
+BACKEND = SERVICE.parent / "backend"
+BOOT = Path("/usr/local/etc/rc.syshook.d/start/20-zapret")
+ROOT = Path("/var/db/zapret2-restyle")
+WITNESS = ROOT / "s13-c4-cold-boot-witness.json"
+JOURNAL = Path("/var/db/zapret2/shared-apply/operation.json")
+ENGINE = Path("/usr/local/etc/zapret2/binaries/my/dvtws2")
+PID = Path("/var/run/dvtws2.pid")
+
+if not sys.platform.startswith("freebsd"):
+    print("S13_C4_REBOOT_REFUSED=DISPOSABLE_FREEBSD_ONLY", flush=True)
+    sys.exit(2)
+
+sys.path.insert(0, str(BACKEND))
+import strategy_lab_durable as durable
+from voice_ipfw_adapter import require_lifecycle_lock
+
+
+def need(condition, message):
+    if not condition:
+        raise RuntimeError("S13_C4_REBOOT_REFUSED=" + message)
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def preflight():
+    need(os.geteuid() == 0 and
+         all(os.environ.get(k) == v for k, v in REQUIRED.items()) and
+         re.fullmatch(r"[0-9a-f]{40}", SHA) is not None,
+         "ROOT_DISPOSABLE_PIN_REQUIRED")
+    require_lifecycle_lock()
+    source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret"
+    need(SERVICE.is_file() and not SERVICE.is_symlink() and
+         sha(SERVICE) == sha(source / "zapret_service.sh") and
+         ENGINE.is_file() and not ENGINE.is_symlink(), "INSTALLED_SOURCE_DRIFT")
+    need(BOOT.is_file() and not BOOT.is_symlink() and
+         sha(BOOT) == sha(HERE.parent / "src/etc/rc.syshook.d/start/20-zapret"),
+         "INSTALLED_BOOT_HOOK_DRIFT")
+    need(JOURNAL.is_file() and not JOURNAL.is_symlink(), "MISSING_ORIGINAL_WAL")
+    need(ROOT.is_dir() and not ROOT.is_symlink(), "PERSISTENT_STORAGE_MISSING")
+
+
+def evidence():
+    env = dict(os.environ)
+    env["STRATEGY_LAB_LIFECYCLE_OWNER"] = "1"
+    result = subprocess.run([str(SERVICE), "strategy-lab-evidence"], env=env,
+                            pass_fds=(9,), capture_output=True, timeout=60,
+                            check=False)
+    need(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) < 65536,
+         "ORIGINAL_SEMANTIC_EVIDENCE_FAILED")
+    proof = json.loads(result.stdout)
+    durable._valid_snapshot(proof)
+    need(proof["source"] == "zapret_service", "WRONG_SEMANTIC_OWNER")
+    return proof
+
+
+def fsync_dir(path: Path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_witness(payload: dict):
+    need(not WITNESS.exists() and not WITNESS.is_symlink(), "FOREIGN_WITNESS")
+    with WITNESS.open("xb") as output:
+        os.fchmod(output.fileno(), 0o600)
+        output.write(durable._bytes(payload))
+        output.flush()
+        os.fsync(output.fileno())
+    fsync_dir(ROOT)
+
+
+def before_reboot():
+    preflight()
+    store = durable.DurableStore()
+    need(not store.pending(), "PREEXISTING_DURABLE_LAB_OBLIGATION")
+    initial = evidence()
+    need(initial["state"] == "STOPPED" and
+         initial["child_running"] is False and
+         initial["supervisor_running"] is False and
+         initial["normal_firewall_hash"] == "empty" and
+         initial.get("bound_auto") is None and
+         not PID.exists() and not PID.is_symlink(), "NOT_VERIFIED_STOPPED")
+    boot = durable.kernel_boot_id()
+    context = durable.native_capture_context()
+    need(context["kernel_boot_id"] == boot and
+         context["common_journal_sha256"] is not None,
+         "NOT_ORIGINAL_STOPPED_COMMON_JOURNAL")
+    snapshot = {**initial, **context}
+    durable._valid_snapshot(snapshot)
+    job = "job.C4STOP" + SHA[:12]
+    with tempfile.NamedTemporaryFile(prefix="s13-c4-cold-input-",
+                                     dir="/var/tmp", delete=False) as f:
+        source = Path(f.name)
+        os.fchmod(f.fileno(), 0o600)
+        f.write(durable._bytes(snapshot))
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        store.capture("automated", job, source)
+    finally:
+        source.unlink()
+    pending = store.pending_context()
+    need(pending.get("pending") == {
+         "kind": "automated", "job": job, "initial_state": "STOPPED",
+         "origin_sha256": hashlib.sha256(durable._bytes(snapshot)).hexdigest(),
+         "intents": []}, "PREBOOT_DURABLE_PENDING_DRIFT")
+    witness = {"schema": 1, "source_sha": SHA, "job": job,
+               "kernel_boot_id": boot,
+               "common_journal_sha256": context["common_journal_sha256"],
+               "initial_semantic_sha256": hashlib.sha256(
+                   durable._bytes(initial)).hexdigest(),
+               "journal_image_sha256": sha(JOURNAL)}
+    write_witness(witness)
+    os.sync()
+    print("S13_C4_REBOOT_PREPARED=REAL_INSTALLED_STOPPED_PERSISTED_LAB_SNAPSHOT",
+          flush=True)
+
+
+def after_reboot():
+    preflight()
+    need(WITNESS.is_file() and not WITNESS.is_symlink() and
+         WITNESS.stat().st_uid == 0 and WITNESS.stat().st_nlink == 1 and
+         stat.S_IMODE(WITNESS.stat().st_mode) == 0o600,
+         "PREBOOT_WITNESS_MISSING")
+    witness = durable._object(WITNESS.read_bytes())
+    need(set(witness) == {
+        "schema", "source_sha", "job", "kernel_boot_id",
+        "common_journal_sha256", "initial_semantic_sha256",
+        "journal_image_sha256"} and
+        witness["schema"] == 1 and witness["source_sha"] == SHA,
+        "WITNESS_DRIFT")
+    current_boot = durable.kernel_boot_id()
+    need(current_boot != witness["kernel_boot_id"],
+         "NEW_GUEST_BOOT_NOT_ATTESTED")
+    job = witness["job"]
+    store = durable.DurableStore()
+    initial, raw = store._snapshot("automated", job)
+    need(initial["state"] == "STOPPED" and
+         initial["kernel_boot_id"] == witness["kernel_boot_id"] and
+         initial["common_journal_sha256"] == witness["common_journal_sha256"] and
+         hashlib.sha256(durable._bytes({
+             key: val for key, val in initial.items()
+             if key not in ("kernel_boot_id", "common_journal_sha256")
+         })).hexdigest() == witness["initial_semantic_sha256"] and
+         sha(JOURNAL) == witness["journal_image_sha256"],
+         "ORIGINAL_SNAPSHOT_OR_WAL_DRIFT")
+    need(store.pending() == [] and
+         store.pending_context() == {"schema": 1, "pending": None},
+         "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
+    folder = store._jobdir("automated", job)
+    final = durable._object(store._file(folder / "lifecycle-final.json"))
+    receipt = durable._object(store._file(folder / "lifecycle-restoration.json"))
+    need(receipt.get("cold_recovery_boot_id") == current_boot and
+         receipt.get("verified") is True and
+         receipt.get("initial_state") == receipt.get("final_state") == "STOPPED" and
+         receipt.get("temporary_runtime_clean") is True and
+         receipt.get("strategy_unchanged") is True and
+         durable._same_semantics(initial, final) and
+         store._resolved("automated", job, initial, raw, final, receipt),
+         "COLD_STOPPED_RESTORATION_NOT_AUTHENTICATED")
+    observed = evidence()
+    need(observed["state"] == "STOPPED" and
+         observed["child_running"] is False and
+         observed["supervisor_running"] is False and
+         observed["normal_firewall_hash"] == "empty" and
+         not PID.exists() and not PID.is_symlink() and
+         durable._same_semantics(initial, observed) and
+         sha(JOURNAL) == witness["journal_image_sha256"],
+         "BOOT_UNAUTHORIZED_START_OR_DRIFT")
+    print("S13_C4_REBOOT_DISTINCT_KERNEL=PASS", flush=True)
+    print("S13_C4_REBOOT_DURABLE_STOPPED_RECEIPT=PASS", flush=True)
+    print("S13_C4_REBOOT_NO_ORDINARY_AUTO_START=PASS", flush=True)
+    print("S13_C4_REBOOT_NATIVE=PASS_REAL_INSTALLED_BOOT_HOOK_STOPPED_WAL",
+          flush=True)
+
+
+def main():
+    need(len(sys.argv) == 2, "ARGS")
+    if sys.argv[1] == "--prepare":
+        before_reboot()
+    elif sys.argv[1] == "--verify":
+        after_reboot()
+    else:
+        raise RuntimeError("S13_C4_REBOOT_REFUSED=ARGS")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, KeyError, ValueError, subprocess.SubprocessError):
+        print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
+        sys.exit(1)
