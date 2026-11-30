@@ -426,6 +426,9 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             print("S13_C3_NATIVE_TERMINAL_AFTER_STOP_REFUSAL=" +
                   ("ATTESTED" if terminal_readback else "REFUSED"),
                   flush=True)
+            print("S13_C3_NATIVE_TERMINAL_FULL_TREE_READONLY=" +
+                  json.dumps(run_original_terminal_readonly_probe(generation),
+                             sort_keys=True), flush=True)
         else:
             # Read-only original source qualification, under fresh FD9/P2a
             # and the real Config flock; no P1 or ACK call.
@@ -514,6 +517,121 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "S13_C3_REPEATED_STOP_NOT_IDEMPOTENT")
     print("S13_C3_NATIVE_REAL_STOPPED_SECOND_STOP_NOOP=PASS", flush=True)
 
+
+
+def original_terminal_readonly_probe(generation: str) -> int:
+    """Read only terminal original ACK projection, not P1/Stop/cleanup.
+
+    Strictly gated to the disposable native VM and the original lifecycle
+    FD9. No queue writer, Config owner, journal writer or mutation.
+    """
+    native_root()
+    require(os.environ.get("ZAPRET2_S13_C3_READONLY_PROBE") == "1" and
+            re.fullmatch(r"[0-9a-f]{32}", generation) is not None,
+            "S13_C3_TERMINAL_READONLY_UNQUALIFIED")
+    import contextlib
+    import io
+    sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/Zapret/backend")
+    from shared_apply_operation import (
+        SharedApplyOperation, _native_bound_terminal_acked_tree)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from auto_detect_minute import native_retired_ready
+
+    known_errors = {
+        "original terminal ACK full-tree scope required",
+        "original terminal ACK predecessor changed",
+        "original terminal ACK writer gid invalid",
+        "original terminal ACK owner raced",
+        "original terminal ACK projection incomplete",
+        "original terminal ACK Found postimage changed",
+        "original terminal ACK foreign Found target",
+        "original terminal ACK sealed owner changed",
+        "original terminal ACK full-tree observation raced",
+        "original terminal ACK owner after release changed",
+        "historical_learning_unfinished_rollover",
+        "historical_learning_unacknowledged_tip",
+        "historical_learning_candidate_changed",
+        "historical_learning_terminal_receipts_changed",
+        "learning_cycle_cursor_predecessor_changed",
+        "learning_cycle_ack_not_original_checkpoint",
+        "active tree differs from ACK projection",
+        "shared Config/release bundle changed after seal",
+        "PREVIOUS_FULL_ACTIVE_TREE_CHANGED",
+        "PREVIOUS_FULL_SEAL_INVALID",
+    }
+    try:
+        require_lifecycle_lock()
+        original = SharedApplyOperation(owner=0).read()
+        require(type(original) is dict and
+                original.get("phase") == "committed" and
+                original.get("detail", {}).get("id") == generation and
+                "stop_cleanup" in original and
+                "stop_force" not in original,
+                "S13_C3_TERMINAL_READONLY_JOURNAL_NOT_PENDING")
+        result = {"journal_stop_cleanup": True}
+        try:
+            full_tree = _native_bound_terminal_acked_tree(
+                generation, original["detail"]["candidate"],
+                WORK / generation, ACTIVE, 0)
+            result["tree"] = (
+                "PASS" if type(full_tree) is str and
+                re.fullmatch(r"[0-9a-f]{64}", full_tree) else "REFUSED")
+        except Exception as exc:
+            reason = str(exc)
+            result["tree"] = "REFUSED"
+            result["reason"] = (
+                reason if reason in known_errors else "unclassified")
+            name = type(exc).__name__
+            result["exception"] = (
+                name if re.fullmatch(r"[A-Za-z]{1,64}", name)
+                else "unclassified")
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(
+                    io.StringIO()):
+                ready_rc = native_retired_ready()
+            result["ready_rc"] = ready_rc
+            result["ready_receipt"] = (
+                out.getvalue() == "auto-detect-retire=ready\n")
+        except Exception:
+            result["ready_rc"] = -1
+            result["ready_receipt"] = False
+        require_lifecycle_lock()
+        require(SharedApplyOperation(owner=0).read() == original,
+                "S13_C3_TERMINAL_READONLY_MODIFIED_JOURNAL")
+    except Exception:
+        result = {"tree": "NOT_AVAILABLE"}
+    print("S13_C3_TERMINAL_READONLY=" + json.dumps(result, sort_keys=True),
+          flush=True)
+    return 0
+
+
+def run_original_terminal_readonly_probe(generation: str) -> dict:
+    # Same original lifecycle FD9 admission as existing checkpoint probe.
+    cmd = [
+        "/bin/sh", "-c",
+        'exec 9</var/run/zapret2-lifecycle.lock; '
+        '/usr/bin/lockf -s -t 8 9 && exec "$@"',
+        "s13-c3-terminal-readonly",
+        "/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh",
+        str(Path(__file__).resolve()), "--terminal-probe", generation,
+    ]
+    env = os.environ.copy()
+    env["ZAPRET2_S13_C3_READONLY_PROBE"] = "1"
+    run = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                         timeout=60, check=False)
+    markers = [line.removeprefix("S13_C3_TERMINAL_READONLY=")
+               for line in run.stdout.splitlines()
+               if line.startswith("S13_C3_TERMINAL_READONLY=")]
+    if run.returncode != 0 or len(markers) != 1:
+        return {"tree": "NOT_AVAILABLE", "probe_rc": run.returncode}
+    try:
+        value = json.loads(markers[0])
+        return value if type(value) is dict and value.get("tree") in (
+            "PASS", "REFUSED", "NOT_AVAILABLE") else {"tree": "INVALID"}
+    except (TypeError, ValueError):
+        return {"tree": "INVALID"}
 
 
 def original_checkpoint_readonly_probe(generation: str) -> int:
@@ -710,6 +828,8 @@ def run_original_checkpoint_readonly_probe(generation: str) -> dict:
 
 
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--terminal-probe":
+        return original_terminal_readonly_probe(sys.argv[2])
     if len(sys.argv) == 3 and sys.argv[1] == "--checkpoint-probe":
         return original_checkpoint_readonly_probe(sys.argv[2])
     if sys.argv[1:] == ["--self-test"]:
