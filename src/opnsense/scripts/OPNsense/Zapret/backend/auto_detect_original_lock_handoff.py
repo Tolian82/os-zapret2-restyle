@@ -65,8 +65,13 @@ _S13_CHILD_MARKER = re.compile(
 
 
 def _s13_ci_diag_enabled() -> bool:
+    # Mode 1: legacy CI-only per-phase extra lstat observations.
+    # Mode 2: ONLY classify the two already-read original checkpoint
+    # snapshots; never probe metadata between phases. Neither mode grants
+    # P1, Config, ACK, process, IPFW or any write authority.
     return (sys.platform.startswith("freebsd") and os.geteuid() == 0 and
-            all(os.environ.get(k) == v for k, v in _S13_CI_KEYS))
+            all(os.environ.get(k) == v for k, v in _S13_CI_KEYS[:-1]) and
+            os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") in ("1", "2"))
 
 
 def _s13_ci_child_failure(exc: BaseException) -> str | None:

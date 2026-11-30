@@ -106,16 +106,15 @@ def foreign_rules() -> tuple[str, ...]:
     return tuple(rows)
 
 
-def uninstrumented_service_environment(canary) -> dict:
-    """Run the real product Stop, not the extra CI ctime lstat probes.
+def snapshot_only_service_environment(canary) -> dict:
+    """Use only existing original snapshot evidence, with zero phase lstat.
 
-    The diagnostic flag adds many read-only lstat calls between original
-    production checkpoint snapshots. This bounded A/B run removes only
-    that flag from the child service environment: no FD9/Config/ACK,
-    process, firewall, or original double-read behavior is disabled.
+    Mode 2 retains typed *refusal* markers in the one-use native CI VM,
+    but never inserts the mode 1 extra phase probes. Normal original
+    FD9/P2b/Config/P1/strict ctime CAS and Stop remain unchanged.
     """
     env = canary.owner_service_environment().copy()
-    env.pop("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC", None)
+    env["ZAPRET2_S13_C3_TYPED_DIAGNOSTIC"] = "2"
     return env
 
 
@@ -198,7 +197,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
     # Do NOT import/call P1 or pass a synthetic owner to this test.
     stop = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
-                          env=uninstrumented_service_environment(canary),
+                          env=snapshot_only_service_environment(canary),
                           capture_output=True, text=True, timeout=180,
                           check=False)
     if stop.returncode != 0:
@@ -526,7 +525,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     found_after = found.read_bytes()
     managed_after = managed.read_bytes()
     repeated = subprocess.run([str(canary.SERVICE), "stop"],
-                              env=uninstrumented_service_environment(canary),
+                              env=snapshot_only_service_environment(canary),
                               capture_output=True, text=True, timeout=180,
                               check=False)
     repeat_readback = {
@@ -872,8 +871,9 @@ def main() -> int:
             def owner_service_environment():
                 return {"TEST_TOKEN": "unchanged",
                         "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "1"}
-        assert uninstrumented_service_environment(Dummy()) == {
-            "TEST_TOKEN": "unchanged"}
+        assert snapshot_only_service_environment(Dummy()) == {
+            "TEST_TOKEN": "unchanged",
+            "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "2"}
         expected = PRODUCERS / "learning-" / "bad.txt"
         try:
             event(0, HOST, expected)

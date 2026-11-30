@@ -28,6 +28,20 @@ def main() -> None:
         with patch.object(bridge.sys, "platform", "freebsd15"), patch.object(
                 bridge.os, "geteuid", return_value=0):
             assert bridge._s13_ci_diag_enabled()
+            # Snapshot-only mode must be accepted for fixed failure typing
+            # without enabling any additional checkpoint lstat phase.
+            with patch.dict(os.environ, {
+                    "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "2"}):
+                assert bridge._s13_ci_diag_enabled()
+                marker2 = bridge._s13_ci_child_failure(
+                    bridge.V2OriginalConfigRefused("pins_fourth_ctime"))
+                assert marker2 is not None and marker2.endswith(
+                    ":pins_fourth_ctime\n")
+            with patch.dict(os.environ, {
+                    "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "3"}):
+                assert not bridge._s13_ci_diag_enabled()
+                assert bridge._s13_ci_child_failure(
+                    bridge.V2OriginalConfigRefused("pins_fourth_ctime")) is None
             marker = bridge._s13_ci_child_failure(
                 bridge.V2OriginalConfigRefused("learning_cycle_test_guard"))
             assert marker is not None and marker.startswith("S13C3PY:v2:")
@@ -178,6 +192,21 @@ def main() -> None:
         'print("native-common-stop-noop=qualified")',
     ):
         assert code in shared_code, code
+    model_source = (ROOT /
+        "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py"
+    ).read_text()
+    assert ('os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "1"'
+            in model_source)
+    assert ('s13_diag = (_s13_ci_diag_enabled() and'
+            in model_source)
+    assert ('category = _s13_c3_checkpoint_drift(first, second)'
+            in model_source)
+    assert "if second != first:" in model_source
+    native_source = (ROOT /
+        "scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py"
+    ).read_text()
+    assert 'def snapshot_only_service_environment(canary)' in native_source
+    assert 'env["ZAPRET2_S13_C3_TYPED_DIAGNOSTIC"] = "2"' in native_source
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

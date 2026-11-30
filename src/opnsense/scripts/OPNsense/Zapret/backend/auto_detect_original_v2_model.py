@@ -4851,7 +4851,10 @@ def preview_original_checkpointed_learning_tree_locked(
     # Every phase reads only the same active managed-YouTube inode. This is
     # temporary one-use native evidence; normal production does no extra IO.
     from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
-    s13_diag = _s13_ci_diag_enabled()
+    # Only mode 1 adds extra lstat phase probes. Mode 2 reports an exact
+    # fixed mismatch category from existing authenticated snapshots alone.
+    s13_diag = (_s13_ci_diag_enabled() and
+                os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "1")
     s13_phases = []
     def snapshot():
         phases = []
