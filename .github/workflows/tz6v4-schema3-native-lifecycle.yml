@@ -37,6 +37,13 @@ on:
       - scripts/test-tz6v5-s13-lab-semantic-jq.py
       - scripts/test-strategy-lab-restoration-recovery.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
+      - scripts/test-voice-common-apply-runtime.sh
+      - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-auto-restart-bound.py
+      - scripts/test-auto-restart-policy.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_origin_map.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
@@ -77,6 +84,14 @@ on:
       - scripts/test-tz6v5-s13-lab-semantic-jq.py
       - scripts/test-strategy-lab-restoration-recovery.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+      - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-auto-restart-bound.py
+      - scripts/test-auto-restart-policy.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
+      - scripts/test-voice-common-apply-runtime.sh
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
