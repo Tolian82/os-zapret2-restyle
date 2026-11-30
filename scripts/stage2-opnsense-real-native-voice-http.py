@@ -295,8 +295,18 @@ class GuestHttps:
             headers['X-CSRFToken'] = self.csrf_token
         req = urllib.request.Request(ORIGIN + path, data=body, method=method,
                                      headers=headers)
+        # Lab Status/Result may synchronously reconcile a disappeared worker.
+        # Match the installed diagnostics.volt AJAX budget (200000 ms),
+        # above configd's 180 s and the PHP controller's 190 s. This is
+        # only a disposable HTTP-client wait, not a physical retry/timeout.
+        if path in ('/api/zapret/voice/apply', '/api/zapret/settings/apply'):
+            timeout = 640
+        elif path in ('/api/zapret/strategy_lab/status', '/api/zapret/strategy_lab/result'):
+            timeout = 200
+        else:
+            timeout = 30
         try:
-            with self.client.open(req, timeout=640 if path in ('/api/zapret/voice/apply', '/api/zapret/settings/apply') else 30) as res:
+            with self.client.open(req, timeout=timeout) as res:
                 code, data, final = res.status, res.read(2 * 1024 * 1024), res.geturl()
         except urllib.error.HTTPError as e:
             raise Refusal('GUI_HTTP_REJECTED_' + str(e.code) + ':' + path) from None

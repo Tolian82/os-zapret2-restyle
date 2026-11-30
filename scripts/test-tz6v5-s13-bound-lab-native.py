@@ -919,7 +919,8 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay):
     print("S13_C6_REAL_WORKER_CRASH_AFTER_STOP=PASS", flush=True)
     # The ordinary authenticated Status action must discover the absent
     # worker, run the stock recovery under FD9 and finalize the GUI result.
-    # No explicit repair command or retry from the test.
+    # No explicit repair command or retry from the test. The shared
+    # disposable HTTP client now waits the real GUI's bounded 200 seconds.
     terminal = web.api("POST", s03.LAB + "status", {"job_id": job})
     need(terminal.get("job_id") == job and terminal.get("state") == "error",
          "CRASH_GUI_TERMINAL_STATE")
