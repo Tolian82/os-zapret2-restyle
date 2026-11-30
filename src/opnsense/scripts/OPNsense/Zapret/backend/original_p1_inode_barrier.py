@@ -124,7 +124,7 @@ def load(journal: Path, plan: dict, plan_raw: bytes, uid: int,
                         item["seeded_sha256"] != _sha(prev) or
                         not _identity_ok(item["identity"], uid) or
                         item["identity"][0:2] != ready["stage"][0:2] or
-                        item["identity"][4:] != ready["stage"][4:]):
+                        item["identity"][3:] != ready["stage"][3:]):
                     raise P1BarrierRefused("p1_barrier_invalid_install")
             states[name][phase] = item
     if present - {_receipt(journal, name, phase).name
@@ -147,6 +147,38 @@ def _scratch_exists(root: Path, token: str):
         root / (".s10-managed-barrier-" + token[13:-4])).is_symlink()
 
 
+
+def _guard_foreign(root: Path, parent: Path, uid: int,
+                   states: dict, *, transient: str | None = None):
+    """Never interact with an unrelated staged file or scratch namespace.
+
+    A second target from the SAME original plan can legitimately have an
+    unfinished WAL-bound stage while the first is replayed. Admit only the
+    exact active-ready token(s) from this immutable source-bound plan; any
+    unjournaled or completed-stage residue blocks the original P1/ACK.
+    """
+    directory, managed = root.lstat(), parent.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or
+            not stat.S_ISDIR(managed.st_mode) or
+            directory.st_uid != uid or managed.st_uid != uid or
+            directory.st_dev != managed.st_dev or
+            directory.st_mode & 0o022 or managed.st_mode & 0o022):
+        raise P1BarrierRefused("p1_barrier_unsafe_volume_or_parent")
+    permitted = {state["ready"]["temp"] for state in states.values()
+                 if "ready" in state and "installed" not in state}
+    if transient is not None:
+        if type(transient) is not str or not TOKEN.fullmatch(transient):
+            raise P1BarrierRefused("p1_barrier_invalid_transient")
+        permitted.add(transient)
+    scratch = {".s10-managed-barrier-" + token[13:-4]
+               for token in permitted}
+    if (any(name.startswith(".auto-detect-") and name not in permitted
+            for name in os.listdir(parent)) or
+            any(name.startswith(".s10-managed-barrier-") and name not in scratch
+                for name in os.listdir(root))):
+        raise P1BarrierRefused("p1_barrier_foreign_scratch_or_stage")
+
+
 def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
           before: bytes | None, after: bytes, uid: int):
     """Single original P1 writer stage, or exact WAL-bound replay.
@@ -160,6 +192,7 @@ def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
     root = _relative_target(name, path)
     states = load(journal, plan, plan_raw, uid)
     state = states[name]
+    _guard_foreign(root, path.parent, uid, states)
     initial, initial_st = _target(path, uid)
     expected_pre = (row["before_device"], row["before_inode"],
                     row["before_ctime_ns"], row["before_mtime_ns"],
@@ -181,6 +214,7 @@ def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
         def stage(phase, item, data, st):
             nonlocal state
             if phase == "ready":
+                _guard_foreign(root, path.parent, uid, states, transient=item.name)
                 ready = {**_base(name, row, _sha(plan_raw)), "temp": item.name,
                          "stage": _identity(st)}
                 _write(journal, name, "ready", ready, uid)
@@ -194,6 +228,7 @@ def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
                 _write(journal, name, "seeded", seeded, uid)
                 state["seeded"] = seeded
             else:
+                _guard_foreign(root, path.parent, uid, states)
                 _finish(journal, path, root, name, row, after, uid, state)
         _replace(path, before, after, uid, stage_fn=stage,
                  expected_identity=expected_pre)
@@ -230,7 +265,7 @@ def apply(journal: Path, plan: dict, plan_raw: bytes, name: str, row: dict,
         current, info = _target(path, uid)
         if (current != after or _target_identity(info)[0:2] !=
                 tuple(ready["stage"][0:2]) or
-                _target_identity(info)[4:] != tuple(ready["stage"][4:]) or
+                _target_identity(info)[3:] != tuple(ready["stage"][3:]) or
                 staged.exists() or staged.is_symlink()):
             raise P1BarrierRefused("p1_barrier_postrename_not_original_inode")
     _finish(journal, path, root, name, row, after, uid, state)
@@ -253,7 +288,7 @@ def _finish(journal, path, root, name, row, after, uid, state):
     pin = _identity(st)
     if (current != after or _sha(current) != row["after"] or
             pin[0:2] != ready["stage"][0:2] or
-            pin[4:] != ready["stage"][4:]):
+            pin[3:] != ready["stage"][3:]):
         raise P1BarrierRefused("p1_barrier_postfinish_target_changed")
     installed = {"schema": 1,
                  "seeded_sha256": _sha(_canonical(seeded)),

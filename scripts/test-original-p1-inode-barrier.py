@@ -163,6 +163,55 @@ class OriginalP1Barrier(unittest.TestCase):
         with self.assertRaisesRegex(barrier.P1BarrierRefused, "invalid_ready"):
             barrier.load(self.journal, self.plan, other, self.uid)
 
+
+    def test_seeded_pre_rename_stage_recovered_exactly(self):
+        # Model SIGKILL after original durable seed; unlike a caught
+        # exception this retains the original staged inode for cold replay.
+        token = ".auto-detect-" + "a" * 32 + ".tmp"
+        staged = self.path.parent / token
+        staged.write_bytes(self.after)
+        staged.chmod(0o600)
+        ready = {**barrier._base("youtube", self.row, barrier._sha(self.raw)),
+                 "temp": token, "stage": barrier._identity(staged.lstat())}
+        barrier._write(self.journal, "youtube", "ready", ready, self.uid)
+        pin = barrier.barrier_seed(self.base, self.path.parent, token, self.uid)
+        seeded = {"schema": 1, "ready_sha256": barrier._sha(_canonical(ready)),
+                  "barrier": pin}
+        barrier._write(self.journal, "youtube", "seeded", seeded, self.uid)
+        before_inode = self.path.lstat().st_ino
+        self.apply()
+        self.assertNotEqual(before_inode, self.path.lstat().st_ino)
+        self.assertEqual(self.path.read_bytes(), self.after)
+        self.assertFalse(staged.exists())
+        self.assertEqual(set(self.state(checkpoint=True)),
+                         {"ready", "seeded", "installed"})
+
+    def test_foreign_unpinned_stage_and_scratch_refuse(self):
+        transient = self.path.parent / (".auto-detect-" + "b" * 32 + ".tmp")
+        transient.symlink_to(self.path)
+        with self.assertRaisesRegex(barrier.P1BarrierRefused,
+                                    "foreign_scratch_or_stage"):
+            self.apply()
+        self.assertFalse(list(self.journal.iterdir()))
+        transient.unlink()
+        foreign = self.base / (".s10-managed-barrier-" + "c" * 32)
+        foreign.mkdir(mode=0o700)
+        with self.assertRaisesRegex(barrier.P1BarrierRefused,
+                                    "foreign_scratch_or_stage"):
+            self.apply()
+        self.assertEqual(self.path.read_bytes(), self.before)
+
+    def test_installed_mtime_drift_receipt_rejected(self):
+        import json
+        self.apply()
+        installed = self.journal / "barrier-youtube-installed.json"
+        receipt = json.loads(installed.read_bytes())
+        receipt["identity"][3] += 1
+        installed.write_bytes(_canonical(receipt))
+        with self.assertRaisesRegex(barrier.P1BarrierRefused,
+                                    "p1_barrier_invalid_install"):
+            self.state(checkpoint=True)
+
     def test_wrong_fs_gate_and_no_unowned_scratch(self):
         from managed_inode_barrier import ManagedBarrierRefused
         with patch.object(barrier, "barrier_seed",
