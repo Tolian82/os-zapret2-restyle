@@ -363,11 +363,74 @@ def sealed_common_template_probe():
             "fixture": controlled_fixture_predicates(data)}
 
 
+def canonicalize_clean_stopped_fixture(initial: dict) -> dict:
+    """One original-FD9, test-only preimage qualification, before Lab capture.
+
+    The previous test deliberately captured a stale global rendered config
+    left by a successful Common Apply+Stop. The genuine boot regenerated the
+    *same* sealed immutable Common template, so the stale snapshot could not
+    truthfully satisfy the strict product Stage90 semantic comparison.
+
+    Exercise only the existing OPNsense template reload used by the original
+    service, with zero ordinary physical Start/Stop/Config save/IPFW mutation.
+    No recovery receipt can be written here. Require all original owner/WAL,
+    saved Config and process/IPFW invariants before accepting the fixture.
+    """
+    need(initial["source"] == "zapret_service" and
+         initial["state"] == "STOPPED" and
+         initial["child_running"] is False and
+         initial["supervisor_running"] is False and
+         initial["normal_firewall_hash"] == "empty" and
+         not PID.exists() and not PID.is_symlink(),
+         "CANONICAL_SEED_NOT_VERIFIED_STOPPED")
+    require_lifecycle_lock()
+    before_config_xml = sha(Path("/conf/config.xml"))
+    before_common_wal = sha(JOURNAL)
+    template = sealed_common_template_probe()
+    need(template["digest"] is not None and
+         template["fixture"] == {"ZAPRET_ENABLED": True,
+                                 "WAN_IF": True, "HOSTLIST_MODE": True},
+         "CANONICAL_SEED_NOT_ORIGINAL_SEALED_TEMPLATE")
+    before_foreign = subprocess.run(["/sbin/ipfw", "-q", "list"],
+                                    capture_output=True, timeout=30, check=False)
+    old_rendered = sha(RENDERED)
+    was_stale = old_rendered != template["digest"]
+    if was_stale:
+        result = subprocess.run(["/usr/local/sbin/configctl", "template", "reload",
+                                 "OPNsense/Zapret"], capture_output=True,
+                                timeout=120, check=False)
+        need(result.returncode == 0,
+             "CANONICAL_SEED_ORIGINAL_TEMPLATE_RELOAD_REFUSED")
+    observed = evidence()
+    after_foreign = subprocess.run(["/sbin/ipfw", "-q", "list"],
+                                   capture_output=True, timeout=30, check=False)
+    after_template = sealed_common_template_probe()
+    need(after_template == template and
+         observed["effective_config_hash"] == template["digest"] and
+         sha(RENDERED) == template["digest"],
+         "CANONICAL_SEED_RENDERED_NOT_SEALED_TEMPLATE")
+    need({key: value for key, value in initial.items()
+          if key != "effective_config_hash"} ==
+         {key: value for key, value in observed.items()
+          if key != "effective_config_hash"} and
+         sha(Path("/conf/config.xml")) == before_config_xml and
+         sha(JOURNAL) == before_common_wal and
+         before_foreign.returncode == after_foreign.returncode and
+         before_foreign.stdout == after_foreign.stdout and
+         before_foreign.stderr == after_foreign.stderr and
+         not PID.exists() and not PID.is_symlink(),
+         "CANONICAL_SEED_MODIFIED_ORIGINAL_STATE")
+    print("S13_C4_REBOOT_CANONICAL_STOPPED_PREIMAGE=" +
+          ("PASS_STALE_RENDERED_REPAIRED" if was_stale else
+           "PASS_ALREADY_ORIGINAL_SEALED_TEMPLATE"), flush=True)
+    return observed
+
+
 def before_reboot():
     preflight()
     store = durable.DurableStore()
     need(not store.pending(), "PREEXISTING_DURABLE_LAB_OBLIGATION")
-    initial = evidence()
+    initial = canonicalize_clean_stopped_fixture(evidence())
     need(initial["state"] == "STOPPED" and
          initial["child_running"] is False and
          initial["supervisor_running"] is False and
