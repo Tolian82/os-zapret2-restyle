@@ -325,6 +325,44 @@ def seed_real_stopped():
           flush=True)
 
 
+def sealed_common_template_probe():
+    """Inspect only the existing sealed private Common Apply template.
+
+    No global Config writer and no new engine; private digest never logged.
+    """
+    from shared_apply_operation import SharedApplyOperation, committed_owner, committed_manifest
+    from shared_apply_seal import WORK
+    require_lifecycle_lock()
+    operation = SharedApplyOperation(owner=0).read()
+    need(type(operation) is dict and operation.get("phase") == "committed" and
+         not {"found", "failure", "stop_force", "stop_cleanup"} & operation.keys(),
+         "SEALED_COMMON_OWNER_MISSING")
+    owner = committed_owner(operation)
+    pin = committed_manifest(operation)
+    need(type(owner) is dict and owner.get("page") == "strategies" and
+         type(owner.get("id")) is str and
+         re.fullmatch(r"[0-9a-f]{32}", owner["id"]) is not None and
+         type(pin) is dict, "SEALED_COMMON_OWNER_UNQUALIFIED")
+    folder = WORK / owner["id"] / "templates"
+    path = folder / "usr/local/etc/zapret2/zapret.conf"
+    if not path.exists() and not path.is_symlink():
+        return {"owner_id": owner["id"], "digest": None, "fixture": None}
+    info = path.lstat()
+    need(path.is_file() and not path.is_symlink() and
+         info.st_uid == 0 and info.st_nlink == 1 and
+         not (stat.S_IMODE(info.st_mode) & 0o022) and
+         0 < info.st_size <= 1048576 and
+         folder.is_dir() and not folder.is_symlink(),
+         "SEALED_COMMON_TEMPLATE_UNQUALIFIED")
+    data = path.read_bytes()
+    need(path.lstat().st_ino == info.st_ino and
+         path.lstat().st_mtime_ns == info.st_mtime_ns and
+         len(data) == info.st_size, "SEALED_COMMON_TEMPLATE_DRIFT")
+    return {"owner_id": owner["id"],
+            "digest": hashlib.sha256(data).hexdigest(),
+            "fixture": controlled_fixture_predicates(data)}
+
+
 def before_reboot():
     preflight()
     store = durable.DurableStore()
@@ -382,7 +420,8 @@ def before_reboot():
                    Path("/conf/config.xml").read_bytes(), installed_model_schema()),
                "rendered_config_inventory": rendered_inventory(RENDERED.read_bytes()),
                "rendered_expected_fixture": controlled_fixture_predicates(
-                   RENDERED.read_bytes())}
+                   RENDERED.read_bytes()),
+               "sealed_original_template": sealed_common_template_probe()}
     need(witness["rendered_config_inventory"]["full_sha256"] ==
          initial["effective_config_hash"], "PREBOOT_RENDERED_CONFIG_HASH_NOT_SEALED")
     write_witness(witness)
@@ -408,7 +447,7 @@ def after_reboot():
         "config_scope_inventory", "root_attribute_index",
         "sorted_metadata_config_sha256",
         "bounded_metadata_config_sha256", "rendered_config_inventory",
-        "rendered_expected_fixture"} and
+        "rendered_expected_fixture", "sealed_original_template"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -517,6 +556,23 @@ def after_reboot():
     }
     print("S13_C4_REBOOT_RENDERED_BOOT_PHASE=" +
           json.dumps(phase, sort_keys=True, separators=(",", ":")), flush=True)
+    template_post = sealed_common_template_probe()
+    template_initial = witness["sealed_original_template"]
+    need(template_post["owner_id"] == template_initial["owner_id"] and
+         template_post["digest"] == template_initial["digest"],
+         "SEALED_COMMON_TEMPLATE_OR_OWNER_DRIFT")
+    template_digest = template_post["digest"]
+    print("S13_C4_REBOOT_ORIGINAL_SEALED_TEMPLATE=" +
+          json.dumps({
+              "present": template_digest is not None,
+              "template_equals_generated_preboot":
+                  (template_digest == preboot_digest
+                   if template_digest is not None else None),
+              "template_equals_generated_postboot":
+                  (template_digest == rendered_after["full_sha256"]
+                   if template_digest is not None else None),
+              "template_controlled_fixture": template_post["fixture"]
+          }, sort_keys=True, separators=(",", ":")), flush=True)
     result = rendered_changes(witness["rendered_config_inventory"], rendered_after)
     print("S13_C4_REBOOT_RENDERED_CONFIG_DELTA=" +
           json.dumps(result, sort_keys=True, separators=(",", ":")), flush=True)
