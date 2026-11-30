@@ -8,7 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s13_c4_config_path_diagnostic import (inventory, changes, InventoryRefused,
-    version_metadata_only_footprint, root_version_matches_declared_schema)
+    version_metadata_only_footprint, root_version_matches_declared_schema,
+    config_scope_inventory, config_scope_changes)
 
 
 def config(model, revision='<revision><time>100</time></revision>'):
@@ -113,6 +114,48 @@ class Paths(unittest.TestCase):
                 self.assertNotEqual(
                     version_metadata_only_footprint(a)["full_digest"],
                     version_metadata_only_footprint(b)["full_digest"])
+
+    def test_whole_scope_ignores_exact_two_metadata_nodes(self):
+        old = config('<general><enabled>1</enabled></general>',
+                     revision='<revision><time>1</time></revision>').replace(
+                         b' version="2.0.0"', b'')
+        after = config('<general><enabled>1</enabled></general>',
+                       revision='<revision><time>999</time></revision>')
+        self.assertEqual(config_scope_changes(config_scope_inventory(old),
+                           config_scope_inventory(after))["paths"], [])
+
+    def test_whole_scope_locates_foreign_implicit_root_delta(self):
+        old = config('<general/>')
+        after = old.replace(b'</opnsense>', b'<lastchange>other</lastchange></opnsense>')
+        result = config_scope_changes(config_scope_inventory(old),
+                                      config_scope_inventory(after))
+        self.assertEqual(result["paths"], ["config/lastchange[0]"])
+
+    def test_whole_scope_locates_system_nested_value_without_leak(self):
+        old = config('<general/>').replace(b'<OPNsense>',
+              b'<system><firmware><plugins>alpha</plugins></firmware></system><OPNsense>')
+        after = old.replace(b'>alpha<', b'>PRIVATE_BETA<')
+        result = config_scope_changes(config_scope_inventory(old),
+                                      config_scope_inventory(after))
+        self.assertEqual(result["paths"],
+                         ["config/system[0]/firmware[0]/plugins[0]"])
+        self.assertNotIn("PRIVATE_BETA", json.dumps(result))
+
+    def test_whole_scope_locates_unknown_without_leaking_tag(self):
+        old = config('<general/>').replace(b'<OPNsense>',
+              b'<CustomerPrivateName>secret0</CustomerPrivateName><OPNsense>')
+        after = old.replace(b'secret0', b'secret1')
+        result = config_scope_changes(config_scope_inventory(old),
+                                      config_scope_inventory(after))
+        self.assertEqual(result["paths"], ["config/unknown[0]"])
+        self.assertNotIn("CustomerPrivateName", json.dumps(result))
+
+    def test_whole_scope_rejects_foreign_deep_strategy_change(self):
+        old = config('<hostlist><mode>list</mode></hostlist>')
+        after = config('<hostlist><mode>auto</mode></hostlist>')
+        self.assertEqual(config_scope_changes(
+            config_scope_inventory(old),config_scope_inventory(after))["paths"],
+            ["config/OPNsense[0]/Zapret[0]/hostlist[0]"])
 
     def test_duplicate_and_unknown_positions_are_stable(self):
         a = inventory(config('<general><enabled>1</enabled><enabled>0</enabled></general>'))

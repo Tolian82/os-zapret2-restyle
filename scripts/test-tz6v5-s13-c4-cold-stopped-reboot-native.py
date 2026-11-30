@@ -22,7 +22,8 @@ import sys
 import tempfile
 from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
     changes as model_path_changes, version_metadata_only_footprint,
-    root_version_matches_declared_schema)
+    root_version_matches_declared_schema, config_scope_inventory,
+    config_scope_changes)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -359,7 +360,9 @@ def before_reboot():
                "model_versionless_config_sha256": version_metadata_only_footprint(
                    Path("/conf/config.xml").read_bytes())["full_digest"],
                "preboot_version_matches_schema": root_version_matches_declared_schema(
-                   Path("/conf/config.xml").read_bytes(), installed_model_schema())}
+                   Path("/conf/config.xml").read_bytes(), installed_model_schema()),
+               "config_scope_inventory": config_scope_inventory(
+                   Path("/conf/config.xml").read_bytes())}
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -379,7 +382,8 @@ def after_reboot():
         "common_journal_sha256", "initial_semantic_sha256",
         "journal_image_sha256", "revisionless_config_sha256",
         "zapret_model_sha256", "model_path_inventory",
-        "model_versionless_config_sha256", "preboot_version_matches_schema"} and
+        "model_versionless_config_sha256", "preboot_version_matches_schema",
+        "config_scope_inventory"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -428,6 +432,11 @@ def after_reboot():
     print("S13_C4_REBOOT_SCHEMA_VERSION_BEFORE=" +
           ("MATCH" if witness["preboot_version_matches_schema"]
            else "DRIFT"), flush=True)
+    changed_scopes = config_scope_changes(
+        witness["config_scope_inventory"], config_scope_inventory(full_after))
+    print("S13_C4_REBOOT_CONFIG_SCOPE_DELTA=" +
+          json.dumps(changed_scopes, sort_keys=True, separators=(",", ":")),
+          flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")

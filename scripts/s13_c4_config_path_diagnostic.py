@@ -148,6 +148,87 @@ def root_version_matches_declared_schema(raw_xml: bytes, model_xml: bytes) -> bo
     return found[0].get("version") == versions[0].text.strip()
 
 
+SCOPE_KNOWN = KNOWN | frozenset((
+    "opnsense", "system", "firmware", "plugins", "hostname", "timezone",
+    "webgui", "ssh", "dnsserver", "interfaces", "wan", "lan", "lo0",
+    "filter", "nat", "rules", "rule", "dhcpd", "unbound", "installedpackages",
+    "OPNsense", "revision", "version", "lastchange", "widgets", "theme",
+    "syslog", "logging", "snmpd", "ntpd", "cron", "users", "user",
+))
+MAX_SCOPE_NODES = 300
+MAX_SCOPE_DEPTH = 3
+
+
+def config_scope_inventory(raw_xml: bytes) -> dict:
+    """Hashed read-only *whole Config* diagnostic, excluding exact metadata.
+
+    Store only hashes under the disposable witness. Paths contain *only*
+    explicit schema-known tags; unknown XML element names are never emitted.
+    Depth three is sufficient to locate foreign OPNsense/system subtrees;
+    each recorded hash covers the entire subtree below that node.
+    """
+    import copy
+    _need(type(raw_xml) is bytes and 0 < len(raw_xml) < 1048576,
+          "config-xml-size")
+    try:
+        root = copy.deepcopy(ET.fromstring(raw_xml))
+    except (ET.ParseError, UnicodeError) as err:
+        raise InventoryRefused("config-xml-parse") from err
+    _need(root.tag == "opnsense" and len(root.findall("revision")) <= 1,
+          "config-root")
+    models = root.findall("./OPNsense/Zapret")
+    _need(len(models) == 1, "config-zapret-unique")
+    for meta in root.findall("revision"):
+        root.remove(meta)
+    models[0].attrib.pop("version", None)
+
+    def normalize(node):
+        if not (node.text or "").strip():
+            node.text = None
+        node.tail = None
+        for child in node:
+            normalize(child)
+
+    normalize(root)
+    scope = {}
+
+    def walk(node, path, depth):
+        _need(len(scope) < MAX_SCOPE_NODES, "config-scope-bounds")
+        _need(path not in scope, "config-scope-path-collision")
+        scope[path] = hashlib.sha256(
+            ET.tostring(node, encoding="utf-8")).hexdigest()
+        if depth >= MAX_SCOPE_DEPTH:
+            return
+        offsets = {}
+        for child in list(node):
+            label = child.tag if child.tag in SCOPE_KNOWN else "unknown"
+            count = offsets.get(label, 0)
+            offsets[label] = count + 1
+            walk(child, path + "/" + label + "[" + str(count) + "]", depth + 1)
+
+    walk(root, "config", 0)
+    return {"schema": 1, "nodes": scope}
+
+
+def config_scope_changes(first: dict, second: dict, limit: int = 24) -> dict:
+    """Select deepest differing path per branch; nothing but safe tags."""
+    _need(type(limit) is int and 1 <= limit <= 64, "scope-diff-limit")
+    for scope in (first, second):
+        _need(type(scope) is dict and set(scope) == {"schema", "nodes"}
+              and scope["schema"] == 1 and type(scope["nodes"]) is dict
+              and 0 < len(scope["nodes"]) <= MAX_SCOPE_NODES, "scope-schema")
+        for path, digest in scope["nodes"].items():
+            _need(type(path) is str and len(path) <= 300
+                  and type(digest) is str and HEX64.fullmatch(digest),
+                  "scope-digest")
+    a, b = first["nodes"], second["nodes"]
+    drift = sorted(path for path in set(a) | set(b) if a.get(path) != b.get(path))
+    smallest = [path for path in drift if not any(
+        other.startswith(path + "/") for other in drift if other != path)]
+    return {"schema": 1, "changed_scopes": len(drift),
+            "truncated": len(smallest) > limit, "paths": smallest[:limit]}
+
+
 def changes(before: dict, after: dict, limit: int = 32) -> dict:
     _need(type(limit) is int and 1 <= limit <= 256, "diff-limit")
     for snap in (before, after):
