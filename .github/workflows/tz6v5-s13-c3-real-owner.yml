@@ -8,6 +8,7 @@ on:
       - scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py
       - scripts/test-s13-c3-typed-diagnostic-source.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
       - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
@@ -41,6 +42,7 @@ jobs:
             scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
           python3.13 scripts/test-p2e-original-shared-build.py \
             OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack \

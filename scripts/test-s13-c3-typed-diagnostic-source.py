@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend"))
 import auto_detect_original_lock_handoff as bridge
 import auto_detect_original_v2_model as model
+from auto_detect_cursor_chain import CursorChain
+import inspect
 
 
 def main() -> None:
@@ -68,6 +70,19 @@ def main() -> None:
     altered[1][3] = ("checkpoint", 102, (100, 33188, 0, 1, 1))
     assert model._s13_c3_ctime_phase(altered) == "tip_checkpoint_foreign"
     assert model._s13_c3_ctime_phase([]) == "unknown"
+    assert "_s13_ci_step" in inspect.signature(
+        CursorChain.attest_learning_cycle_prefix).parameters
+    e = [[(name, 100, (100, 33188, 0, 0, 1)) for name in
+          ("entry", "queue", "tip", "checkpoint", "prefix_entry",
+           "prefix_epoch", "prefix_scan_pre", "prefix_scan_read",
+           "prefix_scan_fd_pre", "prefix_scan_fd", "prefix_scan_owner",
+           "prefix_done", "prefix", "found", "projection", "pins", "return")]
+         for _ in range(2)]
+    e[1][9] = ("prefix_scan_fd", 102, (100, 33188, 0, 0, 1))
+    for i in range(10, len(e[1])):
+        label = e[1][i][0]
+        e[1][i] = (label, 102, (100, 33188, 0, 0, 1))
+    assert model._s13_c3_ctime_phase(e) == "prefix_scan_fd_pre_prefix_scan_fd"
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()

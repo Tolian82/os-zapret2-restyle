@@ -4784,18 +4784,22 @@ def _s13_c3_ctime_phase(samples: list) -> str:
     Never include paths, content, timestamp values or metadata identities.
     No authority is derived from a match or from a stable subsequent sample.
     """
-    labels = ("entry", "queue", "tip", "checkpoint", "prefix",
-              "found", "projection", "pins", "return")
+    names = {"entry", "queue", "tip", "checkpoint", "prefix", "found",
+             "projection", "pins", "return", "prefix_entry", "prefix_epoch",
+             "prefix_source", "prefix_records", "prefix_owner",
+             "prefix_scan", "prefix_scan_pre", "prefix_scan_read",
+             "prefix_scan_fd_pre", "prefix_scan_fd", "prefix_scan_owner",
+             "prefix_correlate", "prefix_done"}
     if (type(samples) is not list or len(samples) != 2 or
-            any(type(group) is not list or len(group) != len(labels)
+            any(type(group) is not list or not 9 <= len(group) <= 96
                 for group in samples)):
         return "unknown"
     ordered = [sample for group in samples for sample in group]
     if any(type(sample) is not tuple or len(sample) != 3 or
-           sample[0] != labels[i % len(labels)] or
+           sample[0] not in names or
            type(sample[1]) is not int or type(sample[2]) is not tuple or
            len(sample[2]) != 5
-           for i, sample in enumerate(ordered)):
+           for sample in ordered):
         return "unknown"
     for i in range(1, len(ordered)):
         if ordered[i][1] != ordered[i - 1][1]:
@@ -4844,7 +4848,7 @@ def preview_original_checkpointed_learning_tree_locked(
         if s13_diag:
             s13_phases.append(phases)
         def s13_phase(label):
-            if not s13_diag:
+            if not s13_diag or len(phases) >= 96:
                 return
             st = (COMMON_ACTIVE / "managed" /
                   "hostlist-youtube.txt").lstat()
@@ -4894,7 +4898,8 @@ def preview_original_checkpointed_learning_tree_locked(
         if plan.get("schema") != 3 or type(plan.get("live")) is not dict:
             raise V2OriginalConfigRefused("learning_checkpoint_live_plan_required")
         prefix = chain.attest_learning_cycle_prefix(
-            proof, workspace, slot, intent, attest=attest, inspect=inspect)
+            proof, workspace, slot, intent, attest=attest, inspect=inspect,
+            _s13_ci_step=s13_phase if s13_diag else None)
         s13_phase("prefix")
         if (prefix.get("source_intent_sha256") != plan["source_intent_sha256"] or
                 prefix.get("p2b_drained") is not True or
@@ -4949,9 +4954,10 @@ def preview_original_checkpointed_learning_tree_locked(
                     len(s13_atime_pins) == 2 and
                     all(len(x) >= 4 for x in s13_atime_pins)):
                 phase = _s13_c3_ctime_phase(s13_phases)
-                category += "_" + phase
+                category = "learning_checkpoint_ctime_" + phase
             raise V2OriginalConfigRefused(
-                "learning_checkpoint_projection_changed_" + category)
+                "learning_checkpoint_projection_changed" if
+                category == "unknown" else category)
         raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
     tip, cp, cp_raw, _, projected, _ = first
     return dict(tree_sha256=projected["tree_sha256"],

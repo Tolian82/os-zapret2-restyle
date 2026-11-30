@@ -2065,11 +2065,22 @@ class CursorChain:
         return _learning_prepared(slot, intent)
 
     def attest_learning_cycle_prefix(self, proof, workspace, slot, intent, *,
-                                      attest, inspect=probe_pending_fd):
+                                      attest, inspect=probe_pending_fd,
+                                      _s13_ci_step=None):
         from auto_detect_original_v2_model import _native_rebind_stable_snapshot
+        # Optional native CI-only read-only callback. Never changes the
+        # original source, FD census, attester, cursor or ACK decision.
+        # Production callers omit the callback entirely.
+        def observe(tag):
+            if _s13_ci_step is not None:
+                _s13_ci_step(tag)
+        observe("prefix_entry")
         self.learning_epoch(proof, workspace)
+        observe("prefix_epoch")
         learning_cycle_source_fields(slot, intent, self.receipts.uid)
+        observe("prefix_source")
         native = _learning_native_records(slot / "native", intent, self.receipts.uid)
+        observe("prefix_records")
         expected = {n: (label, path) for n, label, path in proof.learning}
         if (set(native) != set(expected) or attest() != proof or
                 intent["owner_pid"] != proof.owner.pid or
@@ -2079,21 +2090,29 @@ class CursorChain:
         for n, row in native.items():
             if (row["hostlist"], row["path"]) != expected[n]:
                 raise CursorChainRefused("learning_cycle_sealed_native_map_changed")
+        observe("prefix_owner")
         cursors = [s["end"] for row in native.values() for s in row["streams"]]
         cursors.append(intent["debug"]["end"])
         snapshots = {}
         for _ in range(2):
+            observe("prefix_scan")
             for cursor in cursors:
+                observe("prefix_scan_pre")
                 path = Path(cursor["path"])
                 st, data, _ = _native_rebind_stable_snapshot(
                     path, self.receipts.uid, self.queue.writer_gid, allowed_links=(1,))
+                observe("prefix_scan_read")
                 _learning_prefix(cursor, st, data)
                 snapshots[str(path)] = (st, data)
+                observe("prefix_scan_fd_pre")
                 if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
                            writer_gid=self.queue.writer_gid) is not FDState.DRAINED:
                     raise CursorChainRefused("learning_cycle_sealed_native_busy")
+                observe("prefix_scan_fd")
             if attest() != proof:
                 raise CursorChainRefused("learning_cycle_sealed_owner_raced")
+            observe("prefix_scan_owner")
+        observe("prefix_correlate")
         # Prefix hashes alone cannot authorize a forged observation. Apply
         # the original exact ADD/N/path/native-row correlation again to the
         # immutable start/end cuts, independently of later producer appends.
@@ -2130,6 +2149,7 @@ class CursorChain:
             observations.append(dict(hostname=event["host"], hostlist=row["hostlist"]))
         if any(remaining.values()) or observations != intent["observations"]:
             raise CursorChainRefused("learning_cycle_sealed_observations_changed")
+        observe("prefix_done")
         return dict(source_intent_sha256=_digest(_canonical(intent)),
                     p2b_drained=True, commit_authorized=False, ack_authorized=False)
 
