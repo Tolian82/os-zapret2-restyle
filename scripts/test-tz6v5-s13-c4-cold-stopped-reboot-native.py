@@ -157,6 +157,15 @@ def passive_boot_diagnostics(initial: dict):
     try:
         current = durable.native_cold_stopped_evidence()
         durable._valid_snapshot(current)
+        # Disclosure-safe semantic predicates: booleans only. Never expose
+        # hashes, Config contents, release identifiers, native argv or WAL.
+        predicates = {name: initial.get(name) == current.get(name)
+                      for name in ("state", "child_running", "supervisor_running",
+                                   "runtime_args_hash", "effective_config_hash",
+                                   "normal_firewall_hash", "bound_auto")}
+        print("S13_C4_REBOOT_READONLY_PREDICATES=" +
+              json.dumps(predicates, sort_keys=True, separators=(",", ":")),
+              flush=True)
         print("S13_C4_REBOOT_READONLY_ELIGIBILITY=" +
               ("SEMANTIC_MATCH" if durable._same_semantics(initial, current)
                else "SEMANTIC_DRIFT"), flush=True)
