@@ -13,6 +13,9 @@ import auto_detect_original_lock_handoff as bridge
 
 
 def main() -> None:
+    keys = {key for key, _ in bridge._S13_CI_KEYS}
+    assert {"ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL",
+            "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE"}.isdisjoint(keys)
     with patch.dict(os.environ, {key: value for key, value in bridge._S13_CI_KEYS},
                     clear=True):
         assert not bridge._s13_ci_diag_enabled(), "linux cannot emit native details"

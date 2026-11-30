@@ -267,7 +267,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "S13_C3_ORIGINAL_SERVICE_STOP_REFUSED:rc=" + str(stop.returncode))
     require(canary.check_process(False) is None and
             canary.committed_id() == generation and
-            JOURNAL.read_bytes() == journal_before and
+            JOURNAL.is_file() and
             identity(CONFIG) == config_before and
             foreign_rules() == rules_before and
             not runtime.owned_rules() and
@@ -275,6 +275,9 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             (ACTIVE / "auto-detect-generation.json").read_bytes() == map_before,
             "S13_C3_STOP_CHANGED_CONFIG_WAL_IPFW_OR_OWNER")
     canary.stopped_receipts(generation, learning, debug_inode)
+    stopped_journal = JOURNAL.read_bytes()
+    require(stopped_journal != journal_before,
+            "S13_C3_REAL_STOP_MUST_HAVE_TRANSITIONED_JOURNAL")
     require(marker in found.read_bytes().splitlines(keepends=True) and
             marker in managed.read_bytes().splitlines(keepends=True) and
             set(found.read_bytes().splitlines()) ==
@@ -308,7 +311,7 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             ack_files(generation) == ack_after and
             found.read_bytes() == found_after and
             managed.read_bytes() == managed_after and
-            JOURNAL.read_bytes() == journal_before and
+            JOURNAL.read_bytes() == stopped_journal and
             identity(CONFIG) == config_before and
             foreign_rules() == rules_before and
             not runtime.owned_rules() and
