@@ -378,6 +378,25 @@ class DurableTests(unittest.TestCase):
     def test_cold_terminal_retirement_no_pending_is_noop(self):
         self.assertFalse(self.store.repair_cold_retirement(self.fail, self.fail, self.fail, self.fail))
 
+    def test_cold_boot_route_selects_without_action_authority(self):
+        self.assertEqual(self.store.cold_boot_route(self.fail), 'none')
+        first, current, stopped, folder = self.cold_running_fixture()
+        with self.assertRaises(DurableError):
+            self.store.cold_boot_route(lambda: current)
+        self.store.authorize('automated', 'job.ABCD', 'stop')
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        self.assertEqual(self.store.cold_boot_route(lambda: current), 'running-start')
+        self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
+        with self.assertRaises(DurableError):
+            self.store.cold_boot_route(lambda: {**current, 'kernel_boot_id': first['kernel_boot_id']})
+        with self.assertRaises(DurableError):
+            self.store.cold_boot_route(lambda: {**current, 'common_journal_sha256': 'c'*64})
+        self.store.authorize_cold_running(lambda: current, lambda: ('1'*32, stopped))
+        self.assertEqual(self.store.cold_boot_route(lambda: current), 'running-receipt')
+        self.store = DurableStore(self.home/'stopped-route', uid=os.getuid())
+        self.cold_running_fixture(linked=False, state='STOPPED')
+        self.assertEqual(self.store.cold_boot_route(self.fail), 'stopped')
+
     def test_cold_running_single_start_then_complete_both_namespaces(self):
         for kind in ('automated','circular'):
             with self.subTest(kind=kind):

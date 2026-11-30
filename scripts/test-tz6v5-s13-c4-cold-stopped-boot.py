@@ -24,16 +24,18 @@ class ColdStoppedBoot(unittest.TestCase):
     def setUpClass(cls):
         cls.hook = BOOT.read_text()
         cls.service = SERVICE.read_text()
-        assert cls.hook.count(ORIGINAL + " strategy-lab-cold-stopped") == 1
+        assert cls.hook.count(ORIGINAL + " strategy-lab-cold-boot") == 1
         assert cls.hook.count(DURABLE) == 2
         assert cls.hook.count(PARENT) == 3
-        assert cls.hook.index("strategy-lab-cold-stopped") < cls.hook.index(
+        assert cls.hook.index("strategy-lab-cold-boot") < cls.hook.index(
             '[ -x "${DVTWS_BIN}" ] || exit 0') < cls.hook.index(
             'exec "${CONFIGCTL}" zapret start')
         fd9 = cls.service.index('if "${LOCKF_BIN}" -s -t "${_service_lock_timeout}" 9; then')
+        boot_marker = cls.service.index('if [ "${1:-}" = strategy-lab-cold-boot ]; then')
         marker = cls.service.index('if [ "${1:-}" = strategy-lab-cold-stopped ]; then')
         gate = cls.service.index('# Original FD9 also protects unresolved Lab obligations.')
-        assert fd9 < marker < gate
+        assert fd9 < boot_marker < marker < gate
+        assert 'strategy_lab_cold_boot_service' in cls.service[boot_marker:marker]
         bridge = cls.service[marker:gate]
         assert bridge.count('strategy_lab_durable.py" complete-cold-stopped') == 1
         assert 'return $?' in bridge
@@ -94,6 +96,42 @@ class ColdStoppedBoot(unittest.TestCase):
         self.assertEqual(p.stderr, "")
         return p.returncode, self.log.read_text().splitlines()
 
+    def test_actual_dispatch_never_falls_back_or_replays(self):
+        start = self.service.index('strategy_lab_cold_boot_service()\n{')
+        end = self.service.index('\n# C4: seal', start)
+        dispatcher = self.service[start:end]
+        driver = r'''
+PYTHON_RUNTIME=backend
+BACKEND_DIR=/fixture
+backend(){
+    printf 'backend:%s\n' "$2" >&2
+    case "$2" in
+        cold-boot-route) printf '%s\n' "$ROUTE" ;;
+        *) return "$BACKEND_RC" ;;
+    esac
+}
+wan_first_service(){ printf 'wan\n' >&2; return "$WAN_RC"; }
+strategy_lab_cold_running_service(){ printf 'start\n' >&2; return "$START_RC"; }
+strategy_lab_cold_boot_service
+'''
+        for route, backend, wan, start_rc, rc, calls in (
+                ('none', 0, 0, 0, 3, ['backend:cold-boot-route']),
+                ('stopped', 0, 0, 0, 0, ['backend:cold-boot-route', 'backend:complete-cold-stopped']),
+                ('stopped', 3, 0, 0, 69, ['backend:cold-boot-route', 'backend:complete-cold-stopped']),
+                ('running-start', 0, 0, 0, 0, ['backend:cold-boot-route', 'wan', 'backend:repair-cold-acked', 'start']),
+                ('running-start', 69, 0, 0, 69, ['backend:cold-boot-route', 'wan', 'backend:repair-cold-acked']),
+                ('running-start', 0, 64, 0, 64, ['backend:cold-boot-route', 'wan']),
+                ('running-start', 0, 0, 3, 70, ['backend:cold-boot-route', 'wan', 'backend:repair-cold-acked', 'start']),
+                ('running-receipt', 0, 0, 0, 0, ['backend:cold-boot-route', 'backend:complete-cold-running']),
+                ('running-receipt', 3, 0, 0, 70, ['backend:cold-boot-route', 'backend:complete-cold-running']),
+                ('unknown', 0, 0, 0, 69, ['backend:cold-boot-route'])):
+            with self.subTest(route=route, backend=backend, wan=wan, start=start_rc):
+                p = subprocess.run(['/bin/sh', '-c', dispatcher + '\n' + driver],
+                    env={**os.environ, 'ROUTE': route, 'BACKEND_RC': str(backend),
+                         'WAN_RC': str(wan), 'START_RC': str(start_rc)},
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual((p.returncode, p.stderr.splitlines()), (rc, calls))
+
     def test_clean_boot_without_durable_state(self):
         self.assertEqual(self.run_boot(), (0, ["start:zapret:start"]))
 
@@ -102,19 +140,19 @@ class ColdStoppedBoot(unittest.TestCase):
 
     def test_proven_stopped_consumes_boot_no_start(self):
         self.assertEqual(self.run_boot(durable="directory", cold=0),
-                         (0, ["cold:strategy-lab-cold-stopped"]))
+                         (0, ["cold:strategy-lab-cold-boot"]))
 
     def test_proven_stopped_missing_engine_still_never_starts(self):
         self.assertEqual(self.run_boot(durable="directory", cold=0, engine=False),
-                         (0, ["cold:strategy-lab-cold-stopped"]))
+                         (0, ["cold:strategy-lab-cold-boot"]))
 
     def test_resolved_history_normal_start(self):
         self.assertEqual(self.run_boot(durable="directory", cold=3),
-                         (0, ["cold:strategy-lab-cold-stopped", "start:zapret:start"]))
+                         (0, ["cold:strategy-lab-cold-boot", "start:zapret:start"]))
 
     def test_no_pending_no_engine_preserves_noop(self):
         self.assertEqual(self.run_boot(durable="directory", cold=3, engine=False),
-                         (0, ["cold:strategy-lab-cold-stopped"]))
+                         (0, ["cold:strategy-lab-cold-boot"]))
 
     def test_unknown_running_or_corrupt_refuses_no_start(self):
         (self.state / "strategy-lab").mkdir(parents=True)
@@ -122,19 +160,19 @@ class ColdStoppedBoot(unittest.TestCase):
             with self.subTest(rc=rc):
                 self.log.write_text("")
                 self.assertEqual(self.invoke(cold=rc),
-                                 (rc, ["cold:strategy-lab-cold-stopped"]))
+                                 (rc, ["cold:strategy-lab-cold-boot"]))
 
     def test_symlink_namespace_refused(self):
         self.assertEqual(self.run_boot(durable="symlink", cold=69),
-                         (69, ["cold:strategy-lab-cold-stopped"]))
+                         (69, ["cold:strategy-lab-cold-boot"]))
 
     def test_symlink_parent_refused(self):
         self.assertEqual(self.run_boot(parent="symlink", cold=69),
-                         (69, ["cold:strategy-lab-cold-stopped"]))
+                         (69, ["cold:strategy-lab-cold-boot"]))
 
     def test_normal_configctl_failure_propagates(self):
         self.assertEqual(self.run_boot(durable="directory", cold=3, normal=70),
-                         (70, ["cold:strategy-lab-cold-stopped", "start:zapret:start"]))
+                         (70, ["cold:strategy-lab-cold-boot", "start:zapret:start"]))
 
 
 if __name__ == "__main__":

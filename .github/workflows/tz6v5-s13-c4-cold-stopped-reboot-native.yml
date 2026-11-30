@@ -1,4 +1,4 @@
-name: S13 C4-B1 real installed STOPPED Lab cold boot after guest reboot
+name: S13 C4 real installed Lab cold boot after guest reboot
 
 on:
   push:
@@ -72,13 +72,18 @@ jobs:
 
   native:
     needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [stopped, running]
+    name: Native ${{ matrix.scope }} original Lab restoration after reboot
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-      - name: First boot real STOPPED original FD9 capture, second boot automatic syshook
+      - name: First boot original FD9 capture, second boot automatic syshook
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
@@ -105,10 +110,12 @@ jobs:
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_S13_C4_COLD_STOPPED_VM=1
-            /usr/local/bin/python3 scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --seed
+            _c4_suffix=''
+            if [ '${{ matrix.scope }}' = running ]; then _c4_suffix=-running; fi
+            /usr/local/bin/python3 scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py "--seed${_c4_suffix}"
             /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
               c4-snapshot /usr/local/bin/python3 \
-              scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --prepare
+              scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py "--prepare${_c4_suffix}"
           run: |
             set -eu
             test "$(uname -s)" = FreeBSD
@@ -121,7 +128,10 @@ jobs:
             # actions finish. Await only a passive receipt-file hint; this
             # is NOT restoration authority. The Python verifier afterwards
             # rechecks original FD9, digest, new kernel and full receipt.
-            _c4_job="job.C4STOP$(printf '%.12s' "$ZAPRET2_NATIVE_PROJECT_SHA")"
+            _c4_suffix=''
+            _c4_prefix=C4STOP
+            if [ '${{ matrix.scope }}' = running ]; then _c4_suffix=-running; _c4_prefix=C4RUN; fi
+            _c4_job="job.${_c4_prefix}$(printf '%.12s' "$ZAPRET2_NATIVE_PROJECT_SHA")"
             _c4_hint="/var/db/zapret2-restyle/strategy-lab/automated/${_c4_job}/lifecycle-restoration.json"
             _c4_polls=0
             until [ -f "$_c4_hint" ] || [ -f /var/db/zapret2-restyle/s13-c4-boot-after.done ] || [ "$_c4_polls" -ge 90 ]; do
@@ -131,4 +141,4 @@ jobs:
             echo "S13_C4_REBOOT_RECEIPT_WAIT_POLLS=${_c4_polls}"
             /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
               c4-verify /usr/local/bin/python3 \
-              scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py --verify
+              scripts/test-tz6v5-s13-c4-cold-stopped-reboot-native.py "--verify${_c4_suffix}"

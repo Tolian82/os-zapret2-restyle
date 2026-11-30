@@ -1339,6 +1339,26 @@ class DurableStore:
         self._complete(kind, job, final, receipt)
         return True
 
+    def cold_boot_route(self, context_reader) -> str:
+        """Read-only selection; never itself grants physical action authority."""
+        pending = self.pending()
+        if not pending:
+            return 'none'
+        initial, _ = self._snapshot(*pending[0])
+        require(initial['source'] == 'zapret_service', 'native-evidence-required')
+        if initial['state'] == 'STOPPED':
+            return 'stopped'  # The existing STOPPED completion reattests.
+        found = self._cold_running_context(context_reader)
+        require(found is not None, 'cold-running-owner-required')
+        kind, job, initial, raw, context, folder, intents = found
+        self._cold_running_recheck(context_reader, kind, job, raw, context, folder, initial, intents)
+        if intents == {'stop'}:
+            require(initial['common_journal_sha256'] == context['common_journal_sha256'],
+                    'cold-journal-drift')
+            return 'running-start'
+        require(intents == {'stop', 'start'}, 'cold-running-intents')
+        return 'running-receipt'  # Observation only; never retry a Start.
+
     def _cold_running_context(self, context_reader):
         pending = self.pending()
         if not pending:
@@ -1540,6 +1560,9 @@ def _cli(argv: list[str]) -> int:
             if not store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence):
                 return 3
             print('lab-durable=cold-stopped-verified')
+            return 0
+        if action == 'cold-boot-route' and len(argv) == 2:
+            print(store.cold_boot_route(native_capture_context))
             return 0
         if action == 'pending-context' and len(argv) == 2:
             sys.stdout.buffer.write(_bytes(store.pending_context()))

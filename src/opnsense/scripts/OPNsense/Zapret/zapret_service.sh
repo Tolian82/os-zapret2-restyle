@@ -398,6 +398,36 @@ strategy_lab_cold_running_service()
         complete-cold-running || return 70
 }
 
+# One boot dispatcher, under the same original FD9 for selection, retirement,
+# single Start and receipt. Only explicit no-pending permits normal Boot.
+strategy_lab_cold_boot_service()
+{
+    [ "$#" -eq 0 ] || return 64
+    _lab_boot_route=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        cold-boot-route) || return 69
+    case "$_lab_boot_route" in
+        none) return 3 ;;
+        stopped)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-stopped || return 69
+            ;;
+        running-start)
+            wan_first_service require || return $?
+            # The existing terminal-only executor verifies an already ready
+            # archive or completes only exactly ACKed retirement. No P1 replay.
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                repair-cold-acked || return 69
+            strategy_lab_cold_running_service || return 70
+            ;;
+        running-receipt)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-running || return 70
+            ;;
+        *) return 69 ;;
+    esac
+    return 0
+}
+
 # C4: seal the existing single-use Lab intent only at the admitted physical
 # transition boundary, under the same inherited FD9. Preflight refusal must
 # not consume an intent for a Stop/Start that could never be attempted.
@@ -4953,7 +4983,12 @@ EOF_FIRST
             fi
             return 75
         fi
-        # C4-B1: the installed boot hook can resolve only a genuine
+        if [ "${1:-}" = strategy-lab-cold-boot ]; then
+            [ "$#" -eq 1 ] || return 64
+            strategy_lab_cold_boot_service
+            return $?
+        fi
+        # C4-B1: the compatibility STOPPED-only command resolves a genuine
         # post-reboot STOPPED Lab obligation, with the SAME original FD9.
         # The original durable backend independently verifies the new kernel,
         # exact saved journal, zero Lab/ordinary residue and identical semantic
@@ -5417,7 +5452,7 @@ case "${1:-}" in
     strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
         ;;
-    strategy-lab-cold-stopped)
+    strategy-lab-cold-boot|strategy-lab-cold-stopped)
         # Native boot-only completion: acquired original FD9, no nested lock.
         # No owner or filename comes from argv or caller environment.
         [ "$#" -eq 1 ] || exit 64

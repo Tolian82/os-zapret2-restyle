@@ -53,7 +53,7 @@ if not sys.platform.startswith("freebsd"):
 # A disposable clean-install VM has no installed backend until --seed
 # completes the genuine package setup. All evidence/cold-boot commands must
 # import the exact installed backend, never a checkout substitute.
-if sys.argv[1:] != ["--seed"]:
+if sys.argv[1:] not in (["--seed"], ["--seed-running"]):
     sys.path.insert(0, str(BACKEND))
     import strategy_lab_durable as durable
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -240,7 +240,7 @@ def installed_model_schema() -> bytes:
     return installed.read_bytes()
 
 
-def seed_real_stopped():
+def seed_real_stopped(*, running=False):
     """Installed original Apply then clean Stop; do not inject a P1 event.
 
     The independent C3 native-P1 stimulus is already accepted separately.
@@ -307,6 +307,11 @@ def seed_real_stopped():
     generation = canary.committed_id()
     child = canary.check_process(True)
     learning, debug_inode = canary.schema3_receipts(generation, child)
+    if running:
+        need(canary.committed_id() == generation and PID.is_file(),
+             "REAL_RUNNING_ORIGINAL_OWNER_REQUIRED")
+        print("S13_C4_RUNNING_SEED=PASS_ORIGINAL_BOUND_AUTO", flush=True)
+        return
     config_image = Path("/conf/config.xml").read_bytes()
     stop = subprocess.run([str(SERVICE), "stop", "--configd-receipt"],
                           env=canary.owner_service_environment(),
@@ -790,10 +795,113 @@ def observer_refusal(error):
     return 'S13_C4_REBOOT_OBSERVER_DIAG=' + kind + ':' + str(code) + ':' + ','.join(frames[-6:])
 
 
+def before_running_reboot():
+    """Actual Stage10 and original guarded Stop; no recovery before reboot."""
+    preflight()
+    store = durable.DurableStore()
+    need(not store.pending(), "RUNNING_PREEXISTING_OBLIGATION")
+    job = "job.C4RUN" + SHA[:12]
+    owner, initial = durable.native_cold_bound_evidence('RUNNING')
+    saved = Path("/conf/config.xml").read_bytes()
+    model = installed_model_schema()
+    context = durable.native_capture_context()
+    canonical = sealed_common_template_probe()
+    print("S13_C4_RUNNING_INITIAL_RENDER=" +
+          ("CANONICAL" if initial["effective_config_hash"] == canonical["digest"] else "STALE"),
+          flush=True)
+    script = r'''
+set -eu
+SCRIPT_DIR=/usr/local/opnsense/scripts/OPNsense/Zapret
+STRATEGY_LAB_JQ=/usr/local/bin/jq
+STRATEGY_LAB_DURABLE_OWNER=1
+STRATEGY_LAB_LIFECYCLE_OWNER=1
+JOB_ID="$1"
+JOB_DIR="$2"
+export STRATEGY_LAB_DURABLE_OWNER STRATEGY_LAB_LIFECYCLE_OWNER JOB_ID JOB_DIR
+strategy_lab_status_file(){ printf '%s/status.json\n' "$JOB_DIR"; }
+strategy_lab_set_json_field(){
+    [ "$1" = "$JOB_ID" ] && [ "$2" = lifecycle_snapshot ] || return 1
+    cp "$3" "$JOB_DIR/status-projection.json"
+}
+. "$SCRIPT_DIR/strategy_lab/lifecycle.sh"
+strategy_lab_capture_initial_service_state
+[ "$STRATEGY_LAB_INITIAL_SERVICE_STATE" = RUNNING ]
+[ "$STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE" = zapret_service ]
+strategy_lab_stop_normal_service
+'''
+    with tempfile.TemporaryDirectory(prefix='s13-c4-running-', dir='/var/tmp') as directory:
+        result = subprocess.run(['/bin/sh', '-c', script, 'c4-running', job, directory],
+                                pass_fds=(9,), capture_output=True, check=False)
+        need(result.returncode == 0, "RUNNING_ACTUAL_STAGE10_STOP_REFUSED")
+        raw = store.read_pending('automated', job)
+        need(raw is not None and raw == (Path(directory) / 'lifecycle-snapshot.json').read_bytes() ==
+             (Path(directory) / 'status-projection.json').read_bytes(),
+             "RUNNING_ACTUAL_STAGE10_PROJECTION_DRIFT")
+    stopped_owner, stopped = durable.native_cold_bound_evidence('STOPPED')
+    snapshot = durable._object(raw)
+    need(snapshot == {**initial, **context} and stopped_owner == owner and
+         stopped['runtime_args_hash'] == initial['runtime_args_hash'] and
+         stopped['effective_config_hash'] == initial['effective_config_hash'] and
+         durable.native_capture_context() == context and
+         Path("/conf/config.xml").read_bytes() == saved and
+         store.pending_context()['pending']['intents'] == ['stop'],
+         "RUNNING_PREBOOT_STOP_OR_CAPTURE_DRIFT")
+    write_witness({"schema": 1, "source_sha": SHA, "job": job, "origin_sha256": durable._hash(raw),
+                   "kernel_boot_id": context["kernel_boot_id"],
+                   "config_identity": bounded_boot_metadata_digest(saved, model)})
+    install_passive_boot_observers()
+    os.sync()
+    print("S13_C4_RUNNING_PREPARED=PASS_ACTUAL_STAGE10_AND_ORIGINAL_STOP", flush=True)
+
+
+def after_running_reboot():
+    """Passive evidence of actual boot-hook restoration, never invoke Start."""
+    preflight()
+    store = durable.DurableStore()
+    witness = durable._object(store._file(WITNESS))
+    job = "job.C4RUN" + SHA[:12]
+    initial, raw = store._snapshot('automated', job)
+    boot = durable.kernel_boot_id()
+    need(witness["schema"] == 1 and witness["source_sha"] == SHA and witness["job"] == job and
+         witness["origin_sha256"] == durable._hash(raw) and
+         witness["kernel_boot_id"] == initial["kernel_boot_id"] and boot != initial["kernel_boot_id"],
+         "RUNNING_PREBOOT_WITNESS_DRIFT")
+    print("S13_C4_RUNNING_DISTINCT_KERNEL=PASS", flush=True)
+    if store.pending():
+        current = evidence()
+        print("S13_C4_RUNNING_PENDING_STATE=" + current["state"], flush=True)
+        print("S13_C4_RUNNING_RENDER_MATCH=" +
+              ("YES" if current["effective_config_hash"] == initial["effective_config_hash"] else "NO"),
+              flush=True)
+        print("S13_C4_RUNNING_PENDING_INTENTS=" +
+              ",".join(store.pending_context()["pending"]["intents"]), flush=True)
+    need(not store.pending(), "RUNNING_BOOT_HOOK_RECEIPT_MISSING")
+    folder = store._jobdir('automated', job)
+    final = durable._object(store._file(folder / 'lifecycle-final.json'))
+    receipt = durable._object(store._file(folder / 'lifecycle-restoration.json'))
+    owner, observed = durable.native_cold_bound_evidence('RUNNING')
+    need(final == observed and durable._same_semantics(initial, final) and
+         owner == final['bound_auto']['owner_id'] and
+         final['bound_auto']['previous_id'] == initial['bound_auto']['owner_id'] and
+         owner != initial['bound_auto']['owner_id'] and
+         store._check_intents('automated', job, initial, raw, folder) == {'stop', 'start'} and
+         receipt.get('cold_recovery_boot_id') == boot and
+         store._resolved('automated', job, initial, raw, final, receipt) and
+         bounded_boot_metadata_digest(Path("/conf/config.xml").read_bytes(), installed_model_schema()) ==
+         witness["config_identity"], "RUNNING_BOOT_RECEIPT_OR_OWNER_DRIFT")
+    print("S13_C4_RUNNING_NATIVE=PASS_REAL_BOOT_DIRECT_SUCCESSOR_AND_RECEIPT", flush=True)
+
+
 def main():
     need(len(sys.argv) == 2, "ARGS")
     if sys.argv[1] == "--seed":
         seed_real_stopped()
+    elif sys.argv[1] == "--seed-running":
+        seed_real_stopped(running=True)
+    elif sys.argv[1] == "--prepare-running":
+        before_running_reboot()
+    elif sys.argv[1] == "--verify-running":
+        after_running_reboot()
     elif sys.argv[1] == "--prepare":
         before_reboot()
     elif sys.argv[1] == "--verify":
