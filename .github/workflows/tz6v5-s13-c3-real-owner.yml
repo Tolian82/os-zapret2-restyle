@@ -11,6 +11,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
       - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
@@ -40,6 +41,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test "$(git ls-files -s -- src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh | awk '{print $1}')" = 100755
+          sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
           python3.13 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py \
             scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py \
             src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py \

@@ -151,6 +151,17 @@ def main() -> None:
         "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
     ).read_text()
     assert "common-bound-auto-stop-terminal-noop" in shell_code
+    # Current C3 production path must retain its exact executable Git mode.
+    import subprocess
+    track = subprocess.run(
+        ["git", "ls-files", "-s", "--",
+         "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"],
+        cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    assert track.split()[0] == "100755", track
+    workflow_code = (ROOT /
+        ".github/workflows/tz6v5-s13-c3-real-owner.yml").read_text()
+    assert ("      - src/opnsense/scripts/OPNsense/Zapret/"
+            "zapret_service.sh") in workflow_code
     assert "native-common-stop-noop=qualified" in shell_code
     assert '"$_shared_stop_operator" = 1' in shell_code
     assert '"$_shared_stop_force" = 0' in shell_code
