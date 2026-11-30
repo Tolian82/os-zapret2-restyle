@@ -4800,6 +4800,7 @@ def preview_original_checkpointed_learning_tree_locked(
                 for name in KNOWN_HOSTLISTS)):
         raise V2OriginalConfigRefused("learning_checkpoint_original_targets_required")
 
+    s13_atime_pins = []  # CI read-only observation, no authorization.
     def snapshot():
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
@@ -4862,9 +4863,16 @@ def preview_original_checkpointed_learning_tree_locked(
         if len(set(paths)) != len(paths):
             raise V2OriginalConfigRefused("learning_checkpoint_foreign_target_alias")
         pins = {}
+        atimes = []
         for path in paths:
             data, st = _target(path, writer.receipts.uid)
             pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
+            atimes.append(st.st_atime_ns)
+        # CI-only metadata readback, not a second pin or modified snapshot.
+        if sys.platform.startswith("freebsd"):
+            from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+            if _s13_ci_diag_enabled():
+                s13_atime_pins.append(tuple(atimes))
         _held(writer, proof, workspace, config_fd, config_path, attest)
         if queue.locked_fd != held_fd or queue.segments():
             raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
@@ -4881,9 +4889,15 @@ def preview_original_checkpointed_learning_tree_locked(
         # one-use native VM may disambiguate a component by a static label.
         from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
         if _s13_ci_diag_enabled():
+            category = _s13_c3_checkpoint_drift(first, second)
+            if (category == "pins_fourth_ctime" and
+                    len(s13_atime_pins) == 2 and
+                    all(len(x) >= 4 for x in s13_atime_pins)):
+                category += ("_atime_changed" if
+                             s13_atime_pins[0][3] != s13_atime_pins[1][3]
+                             else "_atime_stable")
             raise V2OriginalConfigRefused(
-                "learning_checkpoint_projection_changed_" +
-                _s13_c3_checkpoint_drift(first, second))
+                "learning_checkpoint_projection_changed_" + category)
         raise V2OriginalConfigRefused("learning_checkpoint_projection_changed")
     tip, cp, cp_raw, _, projected, _ = first
     return dict(tree_sha256=projected["tree_sha256"],

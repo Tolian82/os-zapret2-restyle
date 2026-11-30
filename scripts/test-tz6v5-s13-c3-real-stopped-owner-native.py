@@ -253,6 +253,44 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             "retirement_intent_present": (retired / "intent.json").is_file(),
             "retirement_ready_present": (retired / "ready.json").is_file(),
         }
+        # Read only the ORIGINAL managed inode before/after five bounded
+        # readbacks. Never print actual names, content, times or hashes.
+        points = []
+        for _ in range(5):
+            first = managed.lstat()
+            contents = managed.read_bytes()
+            second = managed.lstat()
+            points.append((
+                first.st_ino, first.st_ctime_ns, first.st_atime_ns,
+                first.st_mtime_ns, first.st_size,
+                second.st_ino, second.st_ctime_ns, second.st_atime_ns,
+                second.st_mtime_ns, second.st_size,
+                hashlib.sha256(contents).hexdigest(),
+            ))
+        fs_type = "unknown"
+        try:
+            mounted = subprocess.run(
+                ["/bin/df", "-T", str(managed)],
+                capture_output=True, text=True, timeout=10, check=False)
+            if mounted.returncode == 0 and len(mounted.stdout) < 4096:
+                for candidate in ("ufs", "zfs", "tmpfs", "fusefs", "9p"):
+                    if re.search(r"\\b" + candidate + r"\\b",
+                                 mounted.stdout.lower()):
+                        fs_type = candidate
+                        break
+        except (OSError, subprocess.SubprocessError):
+            pass
+        diagnostic["managed_filesystem_type"] = fs_type
+        diagnostic["post_stop_meta_readback"] = {
+            "inode_stable": len({v[0] for v in points} |
+                                {v[5] for v in points}) == 1,
+            "sha_stable": len({v[10] for v in points}) == 1,
+            "ctime_changed_between_reads": sum(v[1] != v[6] for v in points),
+            "atime_changed_between_reads": sum(v[2] != v[7] for v in points),
+            "ctime_changed_between_rounds": sum(
+                points[i][6] != points[i+1][1]
+                for i in range(len(points)-1)),
+        }
         print("S13_C3_NATIVE_STOP_REFUSAL_DIAGNOSTIC=" +
               json.dumps(diagnostic, sort_keys=True), flush=True)
         # Read-only original source qualification, under fresh FD9/P2a and

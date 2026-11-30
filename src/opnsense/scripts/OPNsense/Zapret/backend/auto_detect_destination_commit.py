@@ -157,14 +157,6 @@ def _replace(path: Path, current: bytes, expected: bytes, uid: int, *,
         if _target_identity(temp.lstat()) != staged_identity:
             raise DestinationRefused("original_staged_temp_changed")
         os.replace(temp, path)
-        # The original staged OFD remains open after the final pathname
-        # transition. Complete the *post-rename* inode metadata writeback
-        # before committing the original destination WAL checkpoint.
-        # In particular, never permit the first FreeBSD STOPPED projection
-        # to compare an unflushed inode ctime against a later stat.
-        # This is only an extra durability barrier in the SAME CAS writer:
-        # no new owner, no P1 replay, no ACK or postimage substitution.
-        os.fsync(fd)
         _sync(path.parent)
         if stage_fn is not None:
             installed, installed_stat = _target(path, uid)
