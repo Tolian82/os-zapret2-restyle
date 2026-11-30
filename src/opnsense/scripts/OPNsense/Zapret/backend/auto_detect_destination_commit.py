@@ -967,6 +967,13 @@ class DestinationCommit:
                        effects: dict, *, live: dict | None = None) -> dict:
         if not getattr(self, "_gui_held", False):
             raise DestinationRefused("gui_lock_required")
+        # CI-only in-memory proof of P1 metadata already read by this writer.
+        # No extra filesystem access and no P1/CAS/ACK authority.
+        from auto_detect_original_lock_handoff import _s13_ci_diag_enabled
+        s13_p1 = (_s13_ci_diag_enabled() and
+                  os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "2")
+        if s13_p1:
+            self._s13_c3_post_p1_pins = {}
         source = _original_source_plan_fields(folder, intent, self.receipts.uid)
         if source["schema"] == 3:
             # Schema3 MUST provide an exact live-managed preimage plan even
@@ -1110,10 +1117,14 @@ class DestinationCommit:
         for path, current, new, identity in live_todo:
             _replace(path, current, new, self.receipts.uid,
                      expected_identity=identity)
-        for row in sealed_live.values():
-            current, _ = _target(Path(row["path"]), self.receipts.uid)
+        s13_postimage = {}
+        for name, row in sealed_live.items():
+            current, installed = _target(Path(row["path"]), self.receipts.uid)
             if _sha(current) != row["after"]:
                 raise DestinationRefused("live_managed_postimage_not_installed")
+            if s13_p1:
+                s13_postimage[name] = (_file_identity(installed),
+                                       installed.st_atime_ns)
         checkpoint = {"schema": 1, "kind": "destination-and-cursor-committed",
                       "generation": source["generation"], "pending_name": source["pending_name"],
                       "plan_sha256": _sha(plan_raw),
@@ -1122,6 +1133,8 @@ class DestinationCommit:
                       "committed_cursor_sha256": source["debug_end_sha256"],
                       "ack_authorized": False}
         _write_once(journal, "checkpoint.json", _canonical(checkpoint), self.receipts.uid)
+        if s13_p1:
+            self._s13_c3_post_p1_pins = s13_postimage
         return checkpoint
 
 

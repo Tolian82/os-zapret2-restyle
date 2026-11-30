@@ -79,6 +79,35 @@ def main() -> None:
     d[0] = {"state": ("changed",)}
     assert model._s13_c3_checkpoint_drift(a, tuple(d)) == "tip_state"
     assert model._s13_c3_checkpoint_drift(a, a) == "unknown"
+    # Native mode 2 compares ONLY metadata previously read by original P1
+    # and existing two full checkpoint snapshots. No extra stat or new
+    # trust source is needed, and every other modification is refused.
+    monitored = str(model.COMMON_ACTIVE / "managed" / "hostlist-youtube.txt")
+    left = {monitored: ((1, 2, 3, 4, 5), "sha")}
+    right = {monitored: ((1, 2, 8, 4, 5), "sha")}
+    clocks = [(0, 0, 0, 6), (0, 0, 0, 6)]
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 2, 3, 4, 5), 6)}, left, right, clocks
+    ) == "p1first_ctime_noatime"
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 2, 8, 4, 5), 6)}, left, right, clocks
+    ) == "p1second_ctime_noatime"
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 2, 1, 4, 5), 6)}, left, right, clocks
+    ) == "p1prior_ctime_noatime"
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 2, 3, 4, 5), 6)}, left, right,
+        [(0, 0, 0, 6), (0, 0, 0, 7)]
+    ) == "p1first_ctime_atime"
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 9, 3, 4, 5), 6)}, left, right, clocks
+    ) == "foreign"
+    assert model._s13_c3_p1_ctime_boundary(
+        {}, left, right, clocks
+    ) == "unknown"
+    assert model._s13_c3_p1_ctime_boundary(
+        {"youtube": ((1, 2, 3, 4, 5), 6)}, left, left, clocks
+    ) == "unknown"
     stages = ("entry", "queue", "tip", "checkpoint", "prefix",
               "found", "projection", "pins", "return")
     nochange = [[(label, 100, (100, 33188, 0, 0, 1))
@@ -248,6 +277,12 @@ def main() -> None:
     writer_source = (ROOT /
         "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py"
     ).read_text()
+    assert 'self._s13_c3_post_p1_pins = s13_postimage' in writer_source
+    assert 's13_postimage[name] = (_file_identity(installed),' in writer_source
+    assert 'installed.st_atime_ns)' in writer_source
+    assert 'if s13_diag or s13_p1:' in model_source
+    assert 'category = _s13_c3_checkpoint_drift(first, second)' in model_source
+    assert 'if second != first:' in model_source
     # The post-rename fsync experiment failed on native FreeBSD; do not
     # retain an unproven writer mutation.
     before = writer_source.index("        os.fsync(fd)\n        written = os.fstat(fd)")

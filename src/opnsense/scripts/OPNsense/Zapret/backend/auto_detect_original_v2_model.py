@@ -4778,6 +4778,43 @@ def _s13_c3_checkpoint_drift(first: tuple, second: tuple) -> str:
     return "unknown"
 
 
+def _s13_c3_p1_ctime_boundary(post, first, second, atimes) -> str:
+    """Classify existing P1 and full-checkpoint metadata; never grant ACK.
+
+    This CI-only helper emits fixed labels, not values, paths or user data.
+    An absent/replayed writer pin or any unrelated mutation stays unknown.
+    """
+    path = str(COMMON_ACTIVE / "managed" / "hostlist-youtube.txt")
+    if (type(post) is not dict or type(first) is not dict or
+            type(second) is not dict or type(atimes) is not list or
+            len(atimes) != 2 or
+            type(post.get("youtube")) is not tuple or
+            len(post["youtube"]) != 2 or
+            type(first.get(path)) is not tuple or
+            type(second.get(path)) is not tuple):
+        return "unknown"
+    pin, p_atime = post["youtube"]
+    a, b = first[path], second[path]
+    if (type(pin) is not tuple or len(pin) != 5 or
+            type(p_atime) is not int or
+            len(a) != 2 or len(b) != 2 or
+            type(a[0]) is not tuple or type(b[0]) is not tuple or
+            len(a[0]) != 5 or len(b[0]) != 5 or
+            any(type(x) is not int for x in pin + a[0] + b[0]) or
+            a[1] != b[1] or a[0][:2] != b[0][:2] or
+            a[0][3:] != b[0][3:] or a[0][2] == b[0][2] or
+            any(type(row) is not tuple or len(row) < 4 or
+                type(row[3]) is not int for row in atimes)):
+        return "unknown"
+    if pin[:2] != a[0][:2] or pin[3:] != a[0][3:]:
+        return "foreign"
+    point = ("p1first" if pin[2] == a[0][2] else
+             "p1second" if pin[2] == b[0][2] else "p1prior")
+    access = ("atime" if (p_atime != atimes[0][3] or
+                          atimes[0][3] != atimes[1][3]) else "noatime")
+    return point + "_ctime_" + access
+
+
 def _s13_c3_ctime_phase(samples: list) -> str:
     """CI-only read-only ctime transition classifier, never an ACK permit.
 
@@ -4855,6 +4892,8 @@ def preview_original_checkpointed_learning_tree_locked(
     # fixed mismatch category from existing authenticated snapshots alone.
     s13_diag = (_s13_ci_diag_enabled() and
                 os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "1")
+    s13_p1 = (_s13_ci_diag_enabled() and
+              os.environ.get("ZAPRET2_S13_C3_TYPED_DIAGNOSTIC") == "2")
     s13_phases = []
     def snapshot():
         phases = []
@@ -4943,7 +4982,8 @@ def preview_original_checkpointed_learning_tree_locked(
             pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
             atimes.append(st.st_atime_ns)
         # CI-only metadata readback, not a second pin or modified snapshot.
-        if s13_diag:
+        if s13_diag or s13_p1:
+            # These atimes come from the same existing _target calls.
             s13_atime_pins.append(tuple(atimes))
         s13_phase("pins")
         _held(writer, proof, workspace, config_fd, config_path, attest)
@@ -4969,6 +5009,12 @@ def preview_original_checkpointed_learning_tree_locked(
                     all(len(x) >= 4 for x in s13_atime_pins)):
                 phase = _s13_c3_ctime_phase(s13_phases)
                 category = "learning_checkpoint_ctime_" + phase
+            elif category == "pins_fourth_ctime" and s13_p1:
+                boundary = _s13_c3_p1_ctime_boundary(
+                    getattr(writer, "_s13_c3_post_p1_pins", None),
+                    first[5], second[5], s13_atime_pins)
+                category = "learning_checkpoint_" + (
+                    boundary if boundary != "unknown" else category)
             elif category != "unknown":
                 # Publish only namespaced, fixed source-derived categories.
                 # Raw "pins_*" must not expand the original diagnostic
