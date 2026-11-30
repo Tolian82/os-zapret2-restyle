@@ -43,6 +43,7 @@ jobs:
           PYTHONPATH=src/opnsense/scripts/OPNsense/Zapret/backend python3.13 scripts/test-strategy-lab-cleanup-evidence.py -v
 
   native-g08:
+    if: github.event_name != 'push'
     needs: fast-g08
     name: One OPNsense 26.7 real G05 WAN G03 upstream before ordinary Start
     runs-on: ubuntu-latest
@@ -51,7 +52,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Authentic G05/G03 prestart guest (targeted proof on draft push, full G08 otherwise)
+      - name: Authentic G05/G03 prestart guest and full G08
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
@@ -74,9 +75,57 @@ jobs:
             export ZAPRET2_G08_NATIVE_PRESTART=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            if [ "${{ github.event_name }}" = push ]; then
-              _g08_mode=pristine
-            else
-              _g08_mode=run
-            fi
-            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py "$_g08_mode"
+            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py run
+
+  native-pristine-cold:
+    if: github.event_name == 'push'
+    needs: fast-g08
+    name: G05/G03 actual pristine Stage10 then installed boot hook on second kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: First boot actual Stage10, second boot passive receipt verification
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: "26.7"
+          sync: tar
+          copyback: false
+          cpu: 2
+          mem: 4096
+          cache-after-prepare: true
+          prepare: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_G05_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G03_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G08_NATIVE_PRESTART=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py pristine
+            /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
+              c4-pristine /usr/local/bin/python3 scripts/test-s13-c4-pristine-capture.py --prepare-boot
+          run: |
+            set -eu
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_G08_NATIVE_PRESTART=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            _c4_job="job.C4PRIS$(printf '%.12s' "$ZAPRET2_NATIVE_PROJECT_SHA")"
+            _c4_hint="/var/db/zapret2-restyle/strategy-lab/automated/${_c4_job}/lifecycle-restoration.json"
+            _c4_polls=0
+            until [ -f "$_c4_hint" ] || [ "$_c4_polls" -ge 90 ]; do
+              sleep 2
+              _c4_polls=$((_c4_polls + 1))
+            done
+            echo "S13_C4_PRISTINE_COLD_WAIT_POLLS=${_c4_polls}"
+            /bin/sh -c 'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"' \
+              c4-pristine /usr/local/bin/python3 scripts/test-s13-c4-pristine-capture.py --verify-boot

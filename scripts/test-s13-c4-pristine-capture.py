@@ -17,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLED = Path('/usr/local/opnsense/scripts/OPNsense/Zapret')
 CHECKOUT = ROOT / 'src/opnsense/scripts/OPNsense/Zapret'
-NATIVE = sys.argv[1:] == ['--native']
+NATIVE = sys.argv[1:] in (['--native'], ['--prepare-boot'], ['--verify-boot'])
 sys.path.insert(0, str((INSTALLED if NATIVE else CHECKOUT) / 'backend'))
 import strategy_lab_durable as durable
 
@@ -117,6 +117,92 @@ class CaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(durable.DurableError, 'cold-journal-drift'):
             self.store.complete_cold_stopped(lambda: next_boot, self.semantic)
         self.assertIsNotNone(self.store.read_pending(self.kind, self.job))
+
+    def test_cold_pristine_completes_both_namespaces_and_partial_final(self):
+        for kind in ('automated', 'circular'):
+            with self.subTest(kind=kind):
+                self.store = durable.DurableStore(self.home / kind, uid=os.geteuid())
+                self.kind = kind
+                self.capture()
+                raw = self.store.read_pending(kind, self.job)
+                folder = self.store.root / kind / self.job
+                before = (folder / 'lifecycle-snapshot.json').read_bytes()
+                if kind == 'circular':
+                    (folder / 'lifecycle-final.json').write_bytes(durable._bytes(self.semantic()))
+                current = {**self.context, 'kernel_boot_id': 'd' * 32}
+                with patch.object(self, 'semantic', wraps=self.semantic) as observed:
+                    self.assertTrue(self.store.complete_cold_stopped(lambda: current,
+                        lambda: self.fail('bound observer invoked'),
+                        pristine_reader=lambda: (self.identity, self.semantic())))
+                    self.assertEqual(observed.call_count, 2)
+                self.assertFalse(self.store.pending())
+                receipt = json.loads((folder / 'lifecycle-restoration.json').read_bytes())
+                self.assertEqual(receipt['cold_recovery_boot_id'], current['kernel_boot_id'])
+                self.assertEqual(receipt['cold_pristine_config_sha256'], self.identity)
+                self.assertEqual(receipt['lab_origin_sha256'], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(before, (folder / 'lifecycle-snapshot.json').read_bytes())
+                self.assertFalse(self.store.complete_cold_stopped(lambda: current, self.semantic,
+                    pristine_reader=lambda: (self.identity, self.semantic())))
+
+    def test_cold_pristine_drift_and_same_boot_preserve_pending(self):
+        self.capture()
+        original = self.store.read_pending(self.kind, self.job)
+        current = {**self.context, 'kernel_boot_id': 'd' * 32}
+        good = lambda: (self.identity, self.semantic())
+        for ctx, reader in ((self.context, good),
+                            ({**current, 'common_journal_sha256': 'c' * 64}, good),
+                            (current, lambda: ('e' * 64, self.semantic())),
+                            (current, lambda: (self.identity, {**self.semantic(), 'effective_config_hash': 'e' * 64})),
+                            (current, lambda: (self.identity, {**self.semantic(), 'child_running': True}))):
+            with self.subTest(ctx=ctx), self.assertRaises(durable.DurableError):
+                self.store.complete_cold_stopped(lambda: ctx, self.semantic, pristine_reader=reader)
+            self.assertEqual(self.store.read_pending(self.kind, self.job), original)
+        with patch.object(self, 'semantic', side_effect=[self.semantic(), {**self.semantic(), 'runtime_args_hash': 'e' * 64}]), self.assertRaisesRegex(durable.DurableError, 'cold-pristine-evidence-drift'):
+            self.store.complete_cold_stopped(lambda: current, self.semantic, pristine_reader=good)
+        self.assertEqual(self.store.read_pending(self.kind, self.job), original)
+        self.assertFalse((self.store.root / self.kind / self.job / 'lifecycle-final.json').exists())
+
+    def test_legacy_null_wal_never_accepts_pristine_reader(self):
+        source = self.home / 'legacy.json'
+        source.write_bytes(durable._bytes({**self.semantic(), **self.context}))
+        self.store.capture(self.kind, self.job, source)
+        current = {**self.context, 'kernel_boot_id': 'd' * 32}
+        with self.assertRaisesRegex(durable.DurableError, 'cold-journal-drift'):
+            self.store.complete_cold_stopped(lambda: current, self.semantic,
+                pristine_reader=lambda: self.fail('legacy observer invoked'))
+        self.assertTrue(self.store.pending())
+
+    def test_ordinary_completion_cannot_mint_cold_pristine_receipt(self):
+        self.capture()
+        final = self.home / 'final.json'
+        final.write_bytes(durable._bytes(self.semantic()))
+        receipt = self.home / 'receipt.json'
+        receipt.write_bytes(durable._bytes({'cold_pristine_config_sha256': self.identity}))
+        with self.assertRaisesRegex(durable.DurableError, 'reserved-cold-receipt-field'):
+            self.store.complete(self.kind, self.job, final, receipt)
+        self.assertTrue(self.store.pending())
+
+    def test_cold_receipt_must_bind_the_initial_pristine_identity(self):
+        self.capture()
+        current = {**self.context, 'kernel_boot_id': 'd' * 32}
+        self.store.complete_cold_stopped(lambda: current, self.semantic,
+            pristine_reader=lambda: (self.identity, self.semantic()))
+        folder = self.store.root / self.kind / self.job
+        path = folder / 'lifecycle-restoration.json'
+        valid = json.loads(path.read_bytes())
+        for change in ({'cold_pristine_config_sha256': 'e' * 64},
+                       {'cold_pristine_config_sha256': None},
+                       {'cold_recovery_boot_id': self.context['kernel_boot_id']}):
+            path.write_bytes(durable._bytes({**valid, **change}))
+            with self.assertRaisesRegex(durable.DurableError, 'invalid-restoration-receipt'):
+                self.store.pending()
+        invalid = dict(valid)
+        invalid.pop('cold_pristine_config_sha256')
+        path.write_bytes(durable._bytes(invalid))
+        with self.assertRaisesRegex(durable.DurableError, 'invalid-restoration-receipt'):
+            self.store.pending()
+        path.write_bytes(durable._bytes(valid))
+        self.assertFalse(self.store.pending())
 
     def test_same_boot_completion_uses_original_receipt(self):
         self.capture()
@@ -262,10 +348,95 @@ strategy_lab_capture_initial_service_state
     print('S13_C4_PRISTINE_CAPTURE_READBACK=PASS_SNAPSHOT_PROJECTION_XML_LISTS_IPFW', flush=True)
 
 
+
+def native_boot_scope():
+    from voice_ipfw_adapter import require_lifecycle_lock
+    need(sys.platform.startswith('freebsd') and os.geteuid() == 0 and
+         os.environ.get('GITHUB_ACTIONS') == 'true' and
+         os.environ.get('ZAPRET2_NATIVE_BUILD_CI') == '1' and
+         os.environ.get('ZAPRET2_G08_NATIVE_PRESTART') == '1' and
+         re.fullmatch(r'[0-9a-f]{40}', os.environ.get('ZAPRET2_NATIVE_PROJECT_SHA', '')) is not None,
+         'DISPOSABLE_G08_NATIVE_SCOPE_REQUIRED')
+    require_lifecycle_lock()
+    return 'job.C4PRIS' + os.environ['ZAPRET2_NATIVE_PROJECT_SHA'][:12]
+
+
+def native_prepare_boot():
+    job = native_boot_scope()
+    store = durable.DurableStore()
+    raw = store.read_pending('automated', job)
+    need(raw is not None, 'PRISTINE_COLD_INITIAL_MISSING')
+    initial = durable._object(raw)
+    need(initial['kernel_boot_id'] == durable.kernel_boot_id() and
+         initial['common_journal_sha256'] is None and 'pristine_config_sha256' in initial,
+         'PRISTINE_COLD_INITIAL_SCOPE')
+    folder = store.root / 'automated' / job
+    runner = ['/usr/local/bin/python3', str(INSTALLED / 'backend/strategy_lab_durable.py')]
+    for args in (['complete-cold-stopped'], ['complete-cold-pristine-locked', 'automated', job]):
+        result = subprocess.run([*runner, *args], pass_fds=(9,), capture_output=True, check=False)
+        need(result.returncode == 69 and not result.stdout and
+             store.read_pending('automated', job) == raw and
+             not (folder / 'lifecycle-final.json').exists() and
+             not (folder / 'lifecycle-restoration.json').exists(), 'PRISTINE_COLD_NEGATIVE_MUTATED')
+    # Passive, private test witness only. The installed boot hook must be the
+    # sole producer of the actual restoration receipt; verifier never repairs.
+    witness = store.root.parent / 's13-c4-pristine-preboot.json'
+    data = durable._bytes({'schema': 1, 'source_sha': os.environ['ZAPRET2_NATIVE_PROJECT_SHA'],
+        'origin_sha256': hashlib.sha256(raw).hexdigest(), 'job': job,
+        'kernel_boot_id': initial['kernel_boot_id']})
+    store._write(witness, data)
+    print('S13_C4_PRISTINE_COLD_NEGATIVES=PASS_SAME_BOOT_AND_MISSING_FD4', flush=True)
+    print('S13_C4_PRISTINE_COLD_PREPARED=PASS_ACTUAL_STAGE10_PENDING', flush=True)
+
+
+def native_verify_boot():
+    from shared_apply_operation import SharedApplyOperation
+    from config_projection_opnsense import cold_saved_config_identity
+    from shared_apply_render import TARGETS, canonical_rendered_images
+    job = native_boot_scope()
+    store = durable.DurableStore()
+    initial, raw = store._snapshot('automated', job)
+    witness = durable._object(store._file(store.root.parent / 's13-c4-pristine-preboot.json'))
+    need(witness == {'schema': 1, 'source_sha': os.environ['ZAPRET2_NATIVE_PROJECT_SHA'],
+        'origin_sha256': hashlib.sha256(raw).hexdigest(), 'job': job,
+        'kernel_boot_id': initial['kernel_boot_id']}, 'PRISTINE_COLD_WITNESS_DRIFT')
+    boot = durable.kernel_boot_id()
+    need(boot != initial['kernel_boot_id'], 'PRISTINE_COLD_SAME_KERNEL')
+    print('S13_C4_PRISTINE_COLD_DISTINCT_KERNEL=PASS', flush=True)
+    saved = Path('/conf/config.xml').read_bytes()
+    schema = Path('/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml').read_bytes()
+    identity = cold_saved_config_identity(saved, schema, pristine_zero_version=True)
+    print('S13_C4_PRISTINE_COLD_CONFIG_IDENTITY=' +
+          ('MATCH' if identity == initial['pristine_config_sha256'] else 'DRIFT'), flush=True)
+    current = durable._native_cold_semantics()
+    print('S13_C4_PRISTINE_COLD_SEMANTICS=' +
+          ('MATCH' if durable._same_semantics(initial, current) else 'DRIFT'), flush=True)
+    need(identity == initial['pristine_config_sha256'] and
+         canonical_rendered_images(saved)['zapret.conf'] == Path(TARGETS['zapret.conf']).read_bytes(),
+         'PRISTINE_COLD_CONFIG_OR_RENDER_DRIFT')
+    need(not store.pending(), 'PRISTINE_COLD_BOOT_RECEIPT_MISSING')
+    folder = store.root / 'automated' / job
+    final = durable._object(store._file(folder / 'lifecycle-final.json'))
+    receipt = durable._object(store._file(folder / 'lifecycle-restoration.json'))
+    need(receipt.get('cold_recovery_boot_id') == boot and
+         receipt.get('cold_pristine_config_sha256') == identity and
+         store._resolved('automated', job, initial, raw, final, receipt) and
+         final == current and SharedApplyOperation(owner=0).read() is None and
+         not store._check_intents('automated', job, initial, raw, folder),
+         'PRISTINE_COLD_BOOT_RECEIPT_DRIFT')
+    print('S13_C4_PRISTINE_COLD_NATIVE=PASS_REAL_BOOT_HOOK_NO_COMMON_STOPPED', flush=True)
+    print('S13_C4_PRISTINE_COLD_NO_ORDINARY_START=PASS_NO_COMMON_OR_INTENTS', flush=True)
+
+
 if __name__ == '__main__':
     if NATIVE:
         try:
-            native_probe()
+            if sys.argv[1] == '--native':
+                native_probe()
+            elif sys.argv[1] == '--prepare-boot':
+                native_prepare_boot()
+            else:
+                native_verify_boot()
         except Exception as error:
             token = str(error)
             token = token if re.fullmatch(r'[A-Za-z0-9_:.-]{1,80}', token) else 'REDACTED'

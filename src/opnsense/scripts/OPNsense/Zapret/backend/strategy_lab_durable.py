@@ -740,6 +740,81 @@ def persistent_fs(mount_output: str, root: Path = ROOT) -> bool:
     return bool(matches) and max(matches)[1] in ('ufs', 'zfs') and max(matches)[2]
 
 
+def native_complete_pristine_stopped(kind: str, job: str) -> None:
+    """Join the original Config owner; no P2a or Common owner is created."""
+    _allowed_job(kind, job)
+    _native_cold_scope()
+    store = DurableStore()
+    raw = store.read_pending(kind, job)
+    require(raw is not None and 'pristine_config_sha256' in _object(raw),
+            'cold-pristine-owner-required')
+    result = subprocess.run(['/usr/local/bin/php',
+        '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+        'lab-pristine-stopped-complete', kind, job],
+        capture_output=True, check=False, pass_fds=(9,))
+    _native_cold_scope()
+    require(result.returncode == 0 and not result.stderr and
+            result.stdout == b'lab-durable=cold-pristine-verified\n' and
+            not store.pending(), 'cold-pristine-joined-receipt')
+    initial, after = store._snapshot(kind, job)
+    folder = store._jobdir(kind, job)
+    final = _object(store._file(folder / 'lifecycle-final.json'))
+    receipt = _object(store._file(folder / 'lifecycle-restoration.json'))
+    require(after == raw and receipt.get('cold_recovery_boot_id') == kernel_boot_id() and
+            receipt.get('cold_pristine_config_sha256') == initial['pristine_config_sha256'] and
+            store._resolved(kind, job, initial, raw, final, receipt), 'cold-pristine-joined-readback')
+
+
+def native_complete_pristine_stopped_locked(kind: str, job: str) -> None:
+    """Cold receipt only, while the original FD9 and Config FD4 are held."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from config_projection_opnsense import cold_saved_config_identity
+    from neutral_schema3_quiescent_preimage import _safe_empty_directory
+    from neutral_shared_apply_source_gate import _read
+    from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images
+    from auto_detect_destination_commit import _target, _target_identity
+
+    _allowed_job(kind, job)
+    require(sys.platform.startswith('freebsd') and os.geteuid() == 0,
+            'pristine-native-required')
+    store = DurableStore()
+    schema_path = Path('/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml')
+
+    def lock():
+        _native_cold_scope()
+        assert_inherited_config_fd(4, CONFIG_PATH, owner_uid=None)
+
+    def inputs():
+        lock()
+        _safe_empty_directory(schema_path.parent / 'Migrations', 0)
+        saved = _read(CONFIG_PATH, CONFIG_PATH.parent.lstat().st_uid, MAX_XML)
+        schema = _read(schema_path, 0, 65536)
+        data, info = _target(Path(TARGETS['zapret.conf']), 0)
+        lock()
+        return saved, schema, data, _target_identity(info)
+
+    lock()
+    require(store.pending() == [(kind, job)], 'cold-pristine-owner-required')
+    baseline = inputs()
+
+    def evidence():
+        require(inputs() == baseline, 'cold-pristine-input-drift')
+        saved, schema, derived, _ = baseline
+        proof = native_pristine_stopped_evidence_locked()
+        identity = cold_saved_config_identity(saved, schema, pristine_zero_version=True)
+        require(proof['owner'] == 'absent' and proof['saved_xml_sha256'] == _hash(saved),
+                'cold-pristine-proof-drift')
+        require(canonical_rendered_images(saved)['zapret.conf'] == derived and
+                proof['semantics']['effective_config_hash'] == _hash(derived) and
+                inputs() == baseline, 'cold-pristine-render-drift')
+        return identity, proof['semantics']
+
+    require(store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence,
+                                        pristine_reader=evidence), 'cold-pristine-not-pending')
+    lock()
+    require(inputs() == baseline and not store.pending(), 'cold-pristine-readback')
+
+
 class DurableStore:
     def __init__(self, root: Path = ROOT, uid: int = 0):
         self.root = root
@@ -912,11 +987,19 @@ class DurableStore:
 
     @staticmethod
     def _resolved(kind: str, job: str, initial: dict, raw: bytes, final: dict, receipt: dict) -> bool:
+        pristine = receipt.get('cold_pristine_config_sha256')
+        if 'cold_pristine_config_sha256' in receipt and not (
+                'cold_recovery_boot_id' in receipt and initial['state'] == 'STOPPED' and
+                initial.get('common_journal_sha256') is None and
+                type(pristine) is str and pristine == initial.get('pristine_config_sha256')):
+            return False
         if 'cold_recovery_boot_id' in receipt:
             boot = receipt['cold_recovery_boot_id']
             if not (initial['source'] == 'zapret_service' and
                     (initial['state'] == 'STOPPED' or _cold_direct_successor(initial, final)) and
-                    initial.get('kernel_boot_id') and initial.get('common_journal_sha256') and
+                    initial.get('kernel_boot_id') and
+                    (initial.get('common_journal_sha256') or
+                     (pristine is not None and pristine == initial.get('pristine_config_sha256'))) and
                     type(boot) is str and HEX32.fullmatch(boot) and
                     boot != '0' * 32 and boot != initial['kernel_boot_id']):
                 return False
@@ -1008,10 +1091,11 @@ class DurableStore:
     def complete(self, kind: str, job: str, final_path: Path, receipt_path: Path) -> None:
         final = _object(self._file(final_path))
         receipt = _object(self._file(receipt_path))
-        require('cold_recovery_boot_id' not in receipt, 'reserved-cold-receipt-field')
+        require(not {'cold_recovery_boot_id', 'cold_pristine_config_sha256'} & receipt.keys(),
+                'reserved-cold-receipt-field')
         self._complete(kind, job, final, receipt)
 
-    def complete_cold_stopped(self, context_reader, evidence_reader) -> bool:
+    def complete_cold_stopped(self, context_reader, evidence_reader, *, pristine_reader=None) -> bool:
         """Finish the exact STOPPED obligation without any transition intent.
 
         Production CLI supplies only fixed kernel/native observers. The two
@@ -1028,12 +1112,20 @@ class DurableStore:
         context = context_reader()
         _valid_capture_context(context)
         require(initial['kernel_boot_id'] != context['kernel_boot_id'], 'same-kernel-boot')
-        require(initial['common_journal_sha256'] is not None and
-                initial['common_journal_sha256'] == context['common_journal_sha256'],
-                'cold-journal-drift')
+        pristine = initial.get('pristine_config_sha256')
+        require(initial['common_journal_sha256'] == context['common_journal_sha256'] and
+                (initial['common_journal_sha256'] is not None or
+                 (pristine is not None and callable(pristine_reader))), 'cold-journal-drift')
+        require(pristine_reader is None if pristine is None else callable(pristine_reader),
+                'cold-pristine-reader-scope')
         require(not self._check_intents(kind, job, initial, raw, self._jobdir(kind, job)),
                 'cold-stopped-has-intents')
-        final = evidence_reader()
+        if pristine is None:
+            final = evidence_reader()
+        else:
+            identity, final = pristine_reader()
+            require(identity == pristine, 'cold-pristine-config-drift')
+            require(pristine_reader() == (identity, final), 'cold-pristine-evidence-drift')
         _valid_snapshot(final)
         require(_same_semantics(initial, final), 'semantic-drift')
         require(context_reader() == context and self.pending() == pending and
@@ -1042,6 +1134,8 @@ class DurableStore:
                    'final_state': 'STOPPED', 'strategy_unchanged': True,
                    'temporary_runtime_clean': True,
                    'cold_recovery_boot_id': context['kernel_boot_id']}
+        if pristine is not None:
+            receipt['cold_pristine_config_sha256'] = pristine
         self._complete(kind, job, final, receipt)
         return True
 
@@ -1226,7 +1320,16 @@ def _cli(argv: list[str]) -> int:
                 return 3
             print('lab-durable=cold-running-verified')
             return 0
+        if action == 'complete-cold-pristine-locked' and len(argv) == 4:
+            native_complete_pristine_stopped_locked(argv[2], argv[3])
+            print('lab-durable=cold-pristine-verified')
+            return 0
         if action == 'complete-cold-stopped' and len(argv) == 2:
+            pending = store.pending()
+            if pending and 'pristine_config_sha256' in store._snapshot(*pending[0])[0]:
+                native_complete_pristine_stopped(*pending[0])
+                print('lab-durable=cold-stopped-verified')
+                return 0
             if not store.complete_cold_stopped(native_capture_context, native_cold_stopped_evidence):
                 return 3
             print('lab-durable=cold-stopped-verified')
