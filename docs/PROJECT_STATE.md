@@ -1,4 +1,18 @@
-## Current handoff — 30 November 2026: S13 C4-B1 real reboot NO-GO — Zapret model drift confirmed
+## Current handoff — 30 November 2026: S13 C4-B1 saved XML metadata PASS, rendered runtime Config gate OPEN
+
+**Native qualification:** C3 original FD9/P1/WAL **GO**, C4-A hybrid Strategy Lab same-boot **native GO** ([#46385840172](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46385840172), production `d37974cf`), C4-B1 cold STOPPED **NO-GO**, cold RUNNING C4-B2 and full C4/C5/C6/S14 **OPEN**. Working candidate `v0.6.5_242` on `draft/tz6v5-s10-integration-repair`; `main f4d05929` unchanged, no owner appliance/PR/package/merge.
+
+**Source-of-truth clarification:** `strategy_lab_semantic_evidence()` hashes the **generated** `/usr/local/etc/zapret2/zapret.conf` as `effective_config_hash`, **not** `/conf/config.xml`. These are two separate resources, requiring independent evidence. Do not treat a normalized saved XML digest as a waiver for a different rendered runtime Config. The former handoff below predates this distinction.
+
+**Saved XML verification after genuine OPNsense 26.7 / FreeBSD 15.1 reboot:** OPNsense stable/26.7 `BaseModel::toXML()` emits `version`, `persisted_at` and optional `description`; [native #46399095421](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46399095421) proved only `version` and `persisted_at` changed on the Zapret root. [Source/native #46399857474](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46399857474) at `02a400b4`: 27 strict XML diagnostics, 37 durable tests and 10 boot tests **source SUCCESS**; genuine native reboot produced `S13_C4_REBOOT_BOUNDED_BOOT_METADATA_CONFIG=MATCH`, proving all saved XML subtrees/other attributes unchanged outside exact verified OPNsense metadata. Yet the native run **FAIL** as the original strict `effective_config_hash` of rendered `zapret.conf` differs. No false restoration receipt or ordinary Start.
+
+**Current bounded test-only step:** [`ddb33463`](https://github.com/Tolian82/os-zapret2-restyle/commit/ddb33463f29abbb660c94cb2d2be740a76247157) adds privacy-safe digest-only variable-block inventory of the *rendered* `zapret.conf`, exact preboot binding to the original immutable Lab semantic snapshot, and postboot redacted changed-key classification. [CI #46400822779](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46400822779): source **SUCCESS** (27 XML, 7 rendered Config, 37 durable, 10 boot), real two-boot native **IN PROGRESS at this documentation revision**. No production `zapret_service.sh`, boot hook, P1, Config writer, FD9, durable backend or IPFW code changed in this diagnostic. Do not accept cold Config metadata normalization until the rendered `zapret.conf` delta is proven safe. A detached, unpublished XML-only canonicalization prototype must **not** be considered accepted or integrated.
+
+[Evidence ledger: S13 issue #1365](https://github.com/Tolian82/os-zapret2-restyle/issues/1365).
+
+---
+
+## Historical handoff — 30 November 2026: S13 C4-B1 real reboot NO-GO — Zapret model drift confirmed
 
 **Decision, exact native OPNsense 26.7 / FreeBSD 15.1:** C4-A hybrid Strategy Lab **same-boot Native GO**, [#46385840172](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46385840172), production `d37974cf`: actual RUNNING→RUNNING, STOPPED→STOPPED, Stage90 negative/guarded recovery, durable receipts, foreign IPFW, same original FD9. C3 original UFS FD9/P1/ACK and ZFS WAL/clean reboot proof remain separately GO. C4-B1 **real reboot NO-GO**: original 20-zapret boot hook runs, but refuses to seal the cold STOPPED restoration because actual `/conf/config.xml` **and the Zapret XML model** changed between boots.
 
