@@ -1,4 +1,14 @@
-## Current handoff — 30 November 2026: S13 C4-B2 / C5 qualified cold RUNNING Native GO; C6 next
+## Current handoff — 30 November 2026: owner-approved three functional blocks before S14
+
+**Owner approved:** finish S13 as three coherent blocks, minimum sufficient risk-based verification (DEV-047/DEV-061), no new micro-stages. (1) Strategy Lab retention, package/update/uninstall/purge preservation and remaining required interruption scope. (2) finish original unified caller routing (Apply, Voice, Lab, pkg, Install Version, Boot, auto-restart, runtime-failure) and CLI/GUI contract. (3) Apply decision engine NO_CHANGE/SAVE_ONLY/RELOAD/RESTART/START/STOP/REFUSE with existing physical dispatcher, list-only reload and STOPPED refusal. Then S14 integration acceptance. Do not waive mandatory specification items or retest an accepted scenario without a concrete reason.
+
+**C6 evidence:** exact `38511224` [CI #46473479922](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46473479922) source and installed OPNsense 26.7 native SUCCESS. Real worker self-SIGKILL after completed Stage20, `S13_C6_REAL_WORKER_CRASH_AFTER_STOP=PASS` and `S13_C6_REAL_WORKER_STATUS_RECOVERY=PASS`; ordinary authenticated Status recovered one direct successor, durable receipt, honest job ERROR and Stage90 PASS, repeated read without new Start. Prior C1–C5 qualified scopes remain accepted. Separate retirement crash job skipped, not PASS; other interruption windows and other RUNNING owners remain unqualified. Full HTTPS G08 remains S15 acceptance.
+
+**Block 1 started:** original native Stage10 capture CLI under FD9 now prunes only fully validated resolved durable groups before new capture, fixed cap 20 per namespace (reserve one incoming slot), atomic detach to internal .retention staging then exact file deletion/fsync, recover interrupted detached deletion on next capture; unresolved/corrupt group refuses pruning, unknown artifacts preserved. No volatile projection or timestamp grants deletion authority; no new writer, service executor or journal. Source/native qualification pending; package preservation/uninstall/purge remain OPEN. Candidate `v0.6.5_242`, main unchanged, S13/S14 OPEN. Evidence [#1365](https://github.com/Tolian82/os-zapret2-restyle/issues/1365).
+
+---
+
+## Historical handoff — 30 November 2026: S13 C4-B2 / C5 qualified cold RUNNING Native GO; C6 next
 
 **Owner policy:** product-first delivery and minimum sufficient verification (DEV-047/DEV-061). Do not repeat accepted scenarios absent a specific defect. No specification or critical safety gate is waived.
 

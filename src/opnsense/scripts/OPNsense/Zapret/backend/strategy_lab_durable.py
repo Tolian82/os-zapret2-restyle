@@ -1193,6 +1193,97 @@ class DurableStore:
         require(len(outstanding) <= 1, 'multiple-unresolved')
         return outstanding
 
+    def _retention_files(self, path: Path) -> list[Path]:
+        """Only fixed, owned lifecycle evidence; never recursive deletion."""
+        require(self._dir(path), 'retention-directory')
+        allowed = {'lifecycle-snapshot.json', 'lifecycle-final.json',
+                   'lifecycle-restoration.json'} | {
+                   'lifecycle-' + action + '-intent.json' for action in INTENTS}
+        files = sorted(path.iterdir())
+        require(all(item.name in allowed for item in files), 'retention-foreign-entry')
+        for item in files:
+            self._file(item)
+        return files
+
+    def _finish_retired_group(self, kind: str, folder: Path) -> None:
+        _allowed_job(kind, folder.name)
+        original = self.root / kind / folder.name
+        require(not original.exists() and not original.is_symlink(),
+                'retention-original-still-present')
+        files = self._retention_files(folder)
+        # Re-establish the detached namespace boundary even after a crash
+        # between rename and fsync. No authoritative group is deleted in place.
+        self._sync(folder.parent)
+        self._sync(self.root / kind)
+        for item in files:
+            item.unlink()
+        self._sync(folder)
+        folder.rmdir()
+        self._sync(folder.parent)
+
+    def prune_resolved(self, incoming_kind: str, limit: int = 20) -> None:
+        """Before a new native capture, under its original FD9.
+
+        Retain up to limit resolved groups per kind, reserving a slot for
+        the incoming job. A detached group has no recovery authority.
+        No volatile pointer, timestamp, or status can authorize deletion.
+        """
+        require(incoming_kind in KINDS and type(limit) is int and
+                1 <= limit <= 1000, 'retention-limit')
+        require(not self.pending(), 'retention-pending')
+        if not self._root():
+            return
+        staging = self.root / '.retention'
+        if self._dir(staging):
+            require(all(p.name in KINDS for p in staging.iterdir()),
+                    'retention-foreign-namespace')
+            for kind in KINDS:
+                retired = staging / kind
+                if self._dir(retired):
+                    for folder in sorted(retired.iterdir()):
+                        self._finish_retired_group(kind, folder)
+
+        for kind in KINDS:
+            namespace = self.root / kind
+            if not self._dir(namespace):
+                continue
+            eligible = []
+            for folder in namespace.iterdir():
+                receipt = folder / 'lifecycle-restoration.json'
+                if not receipt.exists():
+                    continue  # Pre-publication orphan: never a resolved group.
+                # pending() already verified every receipt, including cold
+                # semantics and intents. Re-check the exact group before move.
+                initial, raw = self._snapshot(kind, folder.name)
+                intents = self._check_intents(kind, folder.name, initial, raw, folder)
+                final = _object(self._file(folder / 'lifecycle-final.json'))
+                _valid_snapshot(final)
+                proof = _object(self._file(receipt))
+                require(self._resolved(kind, folder.name, initial, raw, final, proof) and
+                        ('cold_recovery_boot_id' not in proof or initial['state'] != 'RUNNING' or
+                         intents == {'stop', 'start'}), 'retention-unverified')
+                # Unexpected extra artifacts are preserved, not interpreted.
+                try:
+                    self._retention_files(folder)
+                except DurableError:
+                    continue
+                eligible.append((receipt.lstat().st_mtime_ns, folder.name))
+            keep = limit - (kind == incoming_kind)
+            for _, job in sorted(eligible, reverse=True)[keep:]:
+                folder = self._jobdir(kind, job)
+                self._retention_files(folder)
+                self._dir(staging, create=True)
+                retired = staging / kind
+                self._dir(retired, create=True)
+                target = retired / job
+                require(not target.exists() and not target.is_symlink(),
+                        'retention-target-exists')
+                require(folder.lstat().st_dev == retired.lstat().st_dev,
+                        'retention-cross-device')
+                os.rename(folder, target)
+                self._finish_retired_group(kind, target)
+        require(not self.pending(), 'retention-readback')
+
     def pending_context(self) -> dict:
         """Discover the exact unresolved owner; no volatile job or action authority.
 
@@ -1527,6 +1618,8 @@ def _cli(argv: list[str]) -> int:
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
         if action in ('capture-bound-stopped', 'capture-bound-running') and len(argv) == 4:
+            _allowed_job(argv[2], argv[3])
+            store.prune_resolved(argv[2])
             raw = native_capture_bound_stopped(argv[2], argv[3], running=action == 'capture-bound-running')
             if raw is None:
                 return 3  # Unselected scope, never a failed bound proof.

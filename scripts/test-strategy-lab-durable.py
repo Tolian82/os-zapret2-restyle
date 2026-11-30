@@ -166,6 +166,66 @@ class DurableTests(unittest.TestCase):
         self.store.complete(kind,job,self.end,self.done)
         self.assertEqual(self.store.pending(),[])
 
+    def test_retention_both_namespaces_reserves_incoming_slot(self):
+        for kind in ('automated', 'circular'):
+            for i in range(3):
+                job = 'job.Ret' + str(i)
+                first = self.publish(kind, job, state='STOPPED')
+                self.finish(first, kind, job)
+                path = self.store._jobdir(kind, job) / 'lifecycle-restoration.json'
+                os.utime(path, ns=(1000000000 + i, 1000000000 + i))
+        self.store.prune_resolved('automated', limit=2)
+        self.assertEqual(sorted(p.name for p in (self.store.root/'automated').iterdir()),
+                         ['job.Ret2'])
+        self.assertEqual(sorted(p.name for p in (self.store.root/'circular').iterdir()),
+                         ['job.Ret1', 'job.Ret2'])
+        self.assertEqual(self.store.pending(), [])
+        first = self.publish('automated', 'job.Next', state='STOPPED')
+        self.finish(first, 'automated', 'job.Next')
+        self.assertEqual(len(list((self.store.root/'automated').iterdir())), 2)
+
+    def test_retention_pending_or_corrupt_never_removes_history(self):
+        first = self.publish(state='STOPPED')
+        self.finish(first)
+        old = self.store._jobdir('automated', 'job.ABCD')
+        before = {p.name: p.read_bytes() for p in old.iterdir()}
+        self.publish('circular', 'job.Wait', state='STOPPED')
+        with self.assertRaises(DurableError):
+            self.store.prune_resolved('automated', limit=1)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in old.iterdir()})
+        self.assertEqual(self.store.pending(), [('circular', 'job.Wait')])
+        self.finish(snap('STOPPED'), 'circular', 'job.Wait')
+        path = old/'lifecycle-restoration.json'
+        proof = json.loads(path.read_text())
+        proof['lab_origin_sha256'] = '0'*64
+        self.write(path, proof)
+        with self.assertRaises(DurableError):
+            self.store.prune_resolved('automated', limit=1)
+        self.assertTrue(old.is_dir())
+
+    def test_retention_interrupted_detach_and_foreign_artifacts(self):
+        from unittest.mock import patch
+        first = self.publish(state='STOPPED')
+        self.finish(first)
+        old = self.store._jobdir('automated', 'job.ABCD')
+        with patch.object(self.store, '_finish_retired_group', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.store.prune_resolved('automated', limit=1)
+        staged = self.store.root/'.retention'/'automated'/'job.ABCD'
+        self.assertFalse(old.exists())
+        self.assertTrue(staged.is_dir())
+        self.assertEqual(self.store.pending(), [])
+        (staged/'lifecycle-final.json').unlink()
+        self.store.prune_resolved('automated', limit=1)
+        self.assertFalse(staged.exists())
+        first = self.publish(state='STOPPED')
+        self.finish(first)
+        old = self.store._jobdir('automated', 'job.ABCD')
+        (old/'foreign').write_text('preserve')
+        self.store.prune_resolved('automated', limit=1)
+        self.assertEqual((old/'foreign').read_text(), 'preserve')
+        self.assertEqual(self.store.pending(), [])
+
     def test_before_any_job(self):
         self.assertEqual(self.store.pending(),[])
 
