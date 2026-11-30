@@ -20,7 +20,9 @@ import stat
 import subprocess
 import sys
 import tempfile
-from s13_c4_config_path_diagnostic import inventory as model_path_inventory, changes as model_path_changes
+from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
+    changes as model_path_changes, version_metadata_only_footprint,
+    root_version_matches_declared_schema)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -215,6 +217,17 @@ def passive_boot_diagnostics(initial: dict):
         print("S13_C4_REBOOT_READONLY_REFUSAL=unclassified-observer", flush=True)
 
 
+def installed_model_schema() -> bytes:
+    """Attest the *installed* OPNsense MVC schema against exact checkout."""
+    name = "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml"
+    source = HERE.parent / name
+    installed = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+    need(installed.is_file() and not installed.is_symlink() and
+         source.is_file() and sha(installed) == sha(source),
+         "INSTALLED_ZAPRET_MODEL_SCHEMA_DRIFT")
+    return installed.read_bytes()
+
+
 def seed_real_stopped():
     """Installed original Apply then clean Stop; do not inject a P1 event.
 
@@ -342,7 +355,11 @@ def before_reboot():
                    durable._bytes(initial)).hexdigest(),
                "journal_image_sha256": sha(JOURNAL),
                **config_semantic_fingerprints(Path("/conf/config.xml").read_bytes()),
-               "model_path_inventory": model_path_inventory(Path("/conf/config.xml").read_bytes())}
+               "model_path_inventory": model_path_inventory(Path("/conf/config.xml").read_bytes()),
+               "model_versionless_config_sha256": version_metadata_only_footprint(
+                   Path("/conf/config.xml").read_bytes())["full_digest"],
+               "preboot_version_matches_schema": root_version_matches_declared_schema(
+                   Path("/conf/config.xml").read_bytes(), installed_model_schema())}
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -361,7 +378,8 @@ def after_reboot():
         "schema", "source_sha", "job", "kernel_boot_id",
         "common_journal_sha256", "initial_semantic_sha256",
         "journal_image_sha256", "revisionless_config_sha256",
-        "zapret_model_sha256", "model_path_inventory"} and
+        "zapret_model_sha256", "model_path_inventory",
+        "model_versionless_config_sha256", "preboot_version_matches_schema"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -398,6 +416,18 @@ def after_reboot():
     print("S13_C4_REBOOT_MODEL_PATH_DELTA=" +
           json.dumps(changed_paths, sort_keys=True, separators=(",", ":")),
           flush=True)
+    full_after = Path("/conf/config.xml").read_bytes()
+    model_after = installed_model_schema()
+    without_metadata = version_metadata_only_footprint(full_after)
+    print("S13_C4_REBOOT_VERSIONLESS_CONFIG=" +
+          ("MATCH" if without_metadata["full_digest"] ==
+           witness["model_versionless_config_sha256"] else "DRIFT"), flush=True)
+    print("S13_C4_REBOOT_SCHEMA_VERSION_AFTER=" +
+          ("MATCH" if root_version_matches_declared_schema(
+              full_after, model_after) else "DRIFT"), flush=True)
+    print("S13_C4_REBOOT_SCHEMA_VERSION_BEFORE=" +
+          ("MATCH" if witness["preboot_version_matches_schema"]
+           else "DRIFT"), flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")

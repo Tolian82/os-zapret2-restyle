@@ -7,7 +7,8 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from s13_c4_config_path_diagnostic import inventory, changes, InventoryRefused
+from s13_c4_config_path_diagnostic import (inventory, changes, InventoryRefused,
+    version_metadata_only_footprint, root_version_matches_declared_schema)
 
 
 def config(model, revision='<revision><time>100</time></revision>'):
@@ -76,6 +77,42 @@ class Paths(unittest.TestCase):
         self.assertEqual(result['changed_count'],3)
         self.assertTrue(result['truncated'])
         self.assertEqual(len(result['changes']), 1)
+
+    def test_exact_only_version_and_revision_changes_are_ignored(self):
+        old = config('<general><enabled>1</enabled></general>')
+        new = old.replace(b'version="2.0.0"', b'version="2.0.1"')
+        self.assertNotEqual(inventory(old), inventory(new))
+        self.assertEqual(version_metadata_only_footprint(old)["full_digest"],
+                         version_metadata_only_footprint(new)["full_digest"])
+        self.assertTrue(root_version_matches_declared_schema(
+            new, b'<model><version>2.0.1</version></model>'))
+        self.assertFalse(root_version_matches_declared_schema(
+            old, b'<model><version>2.0.1</version></model>'))
+
+    def test_missing_to_declared_version_allowed_for_diagnostic_only(self):
+        old = config('<hostlist><mode>list</mode></hostlist>').replace(
+            b' version="2.0.0"', b'')
+        new = config('<hostlist><mode>list</mode></hostlist>', revision=
+                     '<revision><time>999</time></revision>')
+        self.assertEqual(version_metadata_only_footprint(old)["full_digest"],
+                         version_metadata_only_footprint(new)["full_digest"])
+        self.assertFalse(root_version_matches_declared_schema(
+            old, b'<model><version>2.0.0</version></model>'))
+        self.assertTrue(root_version_matches_declared_schema(
+            new, b'<model><version>2.0.0</version></model>'))
+
+    def test_reject_any_real_foreign_or_model_field_mutation(self):
+        a = config('<hostlist><mode>list</mode></hostlist>')
+        for b in (
+            config('<hostlist><mode>auto</mode></hostlist>'),
+            a.replace(b'<opnsense>', b'<opnsense><foreign>changed</foreign>'),
+            a.replace(b'<Zapret version=', b'<Zapret unknown="private" version='),
+            a.replace(b'<hostlist>', b'<hostlist unexpected="v">'),
+        ):
+            with self.subTest(b=b[:25]):
+                self.assertNotEqual(
+                    version_metadata_only_footprint(a)["full_digest"],
+                    version_metadata_only_footprint(b)["full_digest"])
 
     def test_duplicate_and_unknown_positions_are_stable(self):
         a = inventory(config('<general><enabled>1</enabled><enabled>0</enabled></general>'))

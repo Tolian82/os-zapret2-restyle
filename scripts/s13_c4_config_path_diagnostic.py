@@ -83,6 +83,71 @@ def inventory(raw_xml: bytes) -> dict:
     return {"schema": 1, "nodes": data}
 
 
+def version_metadata_only_footprint(raw_xml: bytes) -> dict:
+    """A *test-only* strict full Config digest excluding TWO exact metadata nodes.
+
+    Only /opnsense/revision and the 'version' attribute on
+    /opnsense/OPNsense/Zapret may differ. Every other subtree, text,
+    attribute, ordering and unknown field remains in the digest. This is a
+    diagnostic fingerprint, never a recovery authorization.
+    """
+    import copy
+    _need(type(raw_xml) is bytes and 0 < len(raw_xml) < 1048576,
+          "config-xml-size")
+    try:
+        root = copy.deepcopy(ET.fromstring(raw_xml))
+    except (ET.ParseError, UnicodeError) as error:
+        raise InventoryRefused("config-xml-parse") from error
+    _need(root.tag == "opnsense" and len(root.findall("revision")) <= 1,
+          "config-root-revision-unique")
+    models = root.findall("./OPNsense/Zapret")
+    _need(len(models) == 1, "config-zapret-unique")
+    version_present = "version" in models[0].attrib
+    version_value = models[0].attrib.pop("version", None)
+    for revision in root.findall("revision"):
+        root.remove(revision)
+
+    def strip_ws(node):
+        if not (node.text or "").strip():
+            node.text = None
+        node.tail = None
+        for child in node:
+            strip_ws(child)
+
+    strip_ws(root)
+    encoded = ET.tostring(root, encoding="utf-8")
+    return {
+        "full_digest": hashlib.sha256(encoded).hexdigest(),
+        "version_present": version_present,
+        # Raw version is not in any result; tests may check it via a
+        # local caller-scoped predicate without logging user Config values.
+        "version_is_nonempty": bool(version_value),
+    }
+
+
+def root_version_matches_declared_schema(raw_xml: bytes, model_xml: bytes) -> bool:
+    """Check boot's Zapret/@version against the installed published model.
+
+    Do not leak versions or private Config XML in the result.
+    """
+    _need(type(model_xml) is bytes and 0 < len(model_xml) < 65536,
+          "model-schema-size")
+    try:
+        declared = ET.fromstring(model_xml)
+        config = ET.fromstring(raw_xml)
+    except (ET.ParseError, UnicodeError) as error:
+        raise InventoryRefused("model-schema-parse") from error
+    _need(declared.tag == "model", "model-schema-root")
+    versions = declared.findall("version")
+    _need(len(versions) == 1 and versions[0].text and
+          re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", versions[0].text.strip()),
+          "model-schema-version")
+    found = config.findall("./OPNsense/Zapret")
+    _need(config.tag == "opnsense" and len(found) == 1,
+          "config-zapret-unique")
+    return found[0].get("version") == versions[0].text.strip()
+
+
 def changes(before: dict, after: dict, limit: int = 32) -> dict:
     _need(type(limit) is int and 1 <= limit <= 256, "diff-limit")
     for snap in (before, after):
