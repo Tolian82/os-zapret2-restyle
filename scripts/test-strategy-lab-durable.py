@@ -40,6 +40,104 @@ def receipt(initial):
         'initial_state':initial['state'],'final_state':initial['state'],
         'strategy_unchanged':True,'temporary_runtime_clean':True}
 
+class ColdCommittedObserverTests(unittest.TestCase):
+    """Exercise the existing native cold dispatcher, not a physical acceptance test."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import strategy_lab_durable as durable
+        self.durable = durable
+        self.owner = {'id': '1' * 32, 'page': 'strategies', 'candidate': '2' * 64}
+        self.record = {'phase': 'committed', 'detail': self.owner}
+        self.store = Mock()
+        self.store.read.return_value = self.record
+        self.pin = Mock(return_value=None)
+        self.gate = Mock(return_value={'safe_to_mutate': True})
+        self.bound = Mock(return_value='stopped')
+        self.tree, self.residue, self.zero, self.kernel, self.lock = (Mock() for _ in range(5))
+        self.scope = Mock()
+        self.semantic = Mock(return_value=snap('STOPPED'))
+        self.saved = Mock(return_value=SimpleNamespace(returncode=0, stderr=b'', stdout=_bytes({
+            'result': 'committed', 'snapshot': self.owner['candidate'], 'enabled': '0'})))
+        modules = {
+            'shared_apply_operation': SimpleNamespace(SharedApplyOperation=Mock(return_value=self.store),
+                committed_owner=Mock(return_value=self.owner), committed_manifest=self.pin,
+                native_lifecycle_gate=self.gate, native_bound_start_preflight=self.bound),
+            'shared_apply_seal': SimpleNamespace(WORK=Path('/fixture/work')),
+            'neutral_schema3_previous_physical': SimpleNamespace(_full_prior_tree=self.tree),
+            'neutral_schema3_quiescent_preimage': SimpleNamespace(CHILD_PID='child', MONITOR_PID='monitor',
+                DAEMON_PID='daemon', _zero_processes=self.zero, _empty_kernel=self.kernel,
+                _reject_cold_recovery_residue=self.residue),
+            'voice_live_inspect': SimpleNamespace(COMMON_ACTIVE=Path('/fixture/active')),
+            'voice_ipfw_adapter': SimpleNamespace(require_lifecycle_lock=self.lock),
+        }
+        for p in (patch.dict(sys.modules, modules),
+                  patch.object(durable, '_native_cold_scope', self.scope),
+                  patch.object(durable, '_native_cold_semantics', self.semantic),
+                  patch.object(durable.subprocess, 'run', self.saved)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def observe(self):
+        return self.durable.native_cold_stopped_evidence()
+
+    def test_unbound_committed_uses_original_observers_without_auto_preflight(self):
+        work = Path('/fixture/work') / self.owner['id']
+        self.assertEqual(self.observe(), self.semantic.return_value)
+        self.gate.assert_called_once_with('strategy-lab-native')
+        self.tree.assert_called_once_with(work, Path('/fixture/active'), 0)
+        self.saved.assert_called_once_with(['/usr/local/bin/php',
+            '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
+            'saved', self.owner['id'], 'strategies'], capture_output=True,
+            timeout=12, check=False, pass_fds=(9,))
+        self.residue.assert_called_once_with(Path('/fixture/active'))
+        self.zero.assert_called_once_with(('child', 'monitor', 'daemon'))
+        self.kernel.assert_called_once_with(work / 'release')
+        self.bound.assert_not_called()
+        self.lock.assert_called_once_with()
+        self.assertEqual(self.store.read.call_count, 2)
+
+    def test_noncommitted_or_incomplete_wal_never_probes_physical_owner(self):
+        for record in (None, {**self.record, 'phase': 'restored'},
+                       *({**self.record, key: {}} for key in ('stop_force', 'stop_cleanup', 'found', 'failure'))):
+            with self.subTest(record=record), self.assertRaisesRegex(DurableError, 'cold-common-owner-required'):
+                self.store.read.return_value = record
+                self.observe()
+        for observer in (self.gate, self.tree, self.saved, self.residue, self.zero, self.kernel, self.bound, self.semantic):
+            observer.assert_not_called()
+
+    def test_unbound_refuses_saved_config_mismatch_and_gate_refusal(self):
+        self.gate.return_value = {'safe_to_mutate': False}
+        with self.assertRaisesRegex(DurableError, 'cold-common-gate'):
+            self.observe()
+        self.tree.assert_not_called()
+        self.saved.assert_not_called()
+        self.gate.return_value = {'safe_to_mutate': True}
+        self.saved.return_value.stdout = _bytes({'result': 'committed', 'snapshot': '3' * 64, 'enabled': '0'})
+        with self.assertRaisesRegex(DurableError, 'cold-saved-config'):
+            self.observe()
+        self.residue.assert_not_called()
+        self.zero.assert_not_called()
+        self.kernel.assert_not_called()
+        self.semantic.assert_not_called()
+
+    def test_bound_preflight_failure_cannot_fall_back_to_unbound(self):
+        self.pin.return_value = {'schema': 1}
+        self.bound.return_value = 'running'
+        with self.assertRaisesRegex(DurableError, 'cold-bound-owner-not-stopped'):
+            self.observe()
+        self.bound.assert_called_once_with(self.owner['id'], 'strategies')
+        for observer in (self.gate, self.tree, self.saved, self.residue, self.zero, self.kernel, self.semantic):
+            observer.assert_not_called()
+
+    def test_unbound_wal_drift_refuses_final_observation(self):
+        self.store.read.side_effect = [self.record, {**self.record, 'phase': 'restored'}]
+        with self.assertRaisesRegex(DurableError, 'cold-journal-drift'):
+            self.observe()
+        self.semantic.assert_called_once_with()
+
+
 class DurableTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
