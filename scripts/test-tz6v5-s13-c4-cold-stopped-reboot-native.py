@@ -23,7 +23,7 @@ import tempfile
 from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
     changes as model_path_changes, version_metadata_only_footprint,
     root_version_matches_declared_schema, config_scope_inventory,
-    config_scope_changes)
+    config_scope_changes, InventoryRefused)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -482,6 +482,16 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except InventoryRefused as error:
+        reason = str(error)
+        if reason not in ("config-scope-bounds", "config-xml-size",
+                          "config-root", "config-zapret-unique",
+                          "config-xml-parse", "scope-schema",
+                          "scope-digest", "config-scope-path-collision"):
+            reason = "unclassified"
+        print("S13_C4_REBOOT_SCOPE_REFUSED=" + reason, flush=True)
+        print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
+        sys.exit(1)
     except RuntimeError as error:
         # Native CI may report only a bounded, fixed classification. Never
         # echo raw Config/WAL, Python exception context, shell argv or paths.

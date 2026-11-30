@@ -138,7 +138,7 @@ class Paths(unittest.TestCase):
         result = config_scope_changes(config_scope_inventory(old),
                                       config_scope_inventory(after))
         self.assertEqual(result["paths"],
-                         ["config/system[0]/firmware[0]/plugins[0]"])
+                         ["config/system[0]/firmware[0]"])
         self.assertNotIn("PRIVATE_BETA", json.dumps(result))
 
     def test_whole_scope_locates_unknown_without_leaking_tag(self):
@@ -155,7 +155,7 @@ class Paths(unittest.TestCase):
         after = config('<hostlist><mode>auto</mode></hostlist>')
         self.assertEqual(config_scope_changes(
             config_scope_inventory(old),config_scope_inventory(after))["paths"],
-            ["config/OPNsense[0]/Zapret[0]/hostlist[0]"])
+            ["config/OPNsense[0]/Zapret[0]"])
 
     def test_duplicate_and_unknown_positions_are_stable(self):
         a = inventory(config('<general><enabled>1</enabled><enabled>0</enabled></general>'))

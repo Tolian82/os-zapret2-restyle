@@ -156,7 +156,7 @@ SCOPE_KNOWN = KNOWN | frozenset((
     "syslog", "logging", "snmpd", "ntpd", "cron", "users", "user",
 ))
 MAX_SCOPE_NODES = 300
-MAX_SCOPE_DEPTH = 3
+MAX_SCOPE_DEPTH = 2
 
 
 def config_scope_inventory(raw_xml: bytes) -> dict:
