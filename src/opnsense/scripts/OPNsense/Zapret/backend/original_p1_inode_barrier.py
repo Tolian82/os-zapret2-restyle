@@ -245,6 +245,8 @@ def _finish(journal, path, root, name, row, after, uid, state):
     if not isinstance(ready, dict) or not isinstance(seeded, dict):
         raise P1BarrierRefused("p1_barrier_missing_original_seed")
     token = ready["temp"]
+    if not _scratch_exists(root, token):
+        raise P1BarrierRefused("p1_barrier_scratch_absent_before_finish")
     try:
         barrier_recover(root, path.parent, token, uid, seeded["barrier"])
     except (ManagedBarrierRefused, OSError) as exc:
