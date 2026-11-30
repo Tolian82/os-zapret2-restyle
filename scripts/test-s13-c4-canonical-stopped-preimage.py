@@ -173,5 +173,32 @@ class CanonicalStoppedTests(unittest.TestCase):
         self.assertNotIn('"template", "reload"', stage10_source)
 
 
+    def test_observer_diagnostic_redacts_error_values_and_paths(self):
+        import subprocess
+        helper = next(x for x in tree.body if isinstance(x, ast.FunctionDef)
+                      and x.name == 'observer_refusal')
+        scope = {'Path': Path, 'subprocess': subprocess, '__file__': str(SOURCE)}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(SOURCE), 'exec'), scope)
+        exec(compile("def sha(path):\n    raise FileNotFoundError(2, 'secret-payload', '/private/secret-file')\n"
+                     "def capture_product_stage10():\n    sha('/private/secret-file')\n",
+                     str(SOURCE), 'exec'), scope)
+        try:
+            scope['capture_product_stage10']()
+        except FileNotFoundError as error:
+            diagnostic = scope['observer_refusal'](error)
+            self.assertEqual(diagnostic,
+                             'S13_C4_REBOOT_OBSERVER_DIAG=missing-file:2:capture_product_stage10:4,sha:2')
+        else:
+            self.fail('missing observer failure')
+        for error, kind in ((KeyError('secret'), 'key-error'),
+                            (ValueError('secret'), 'value-error'),
+                            (PermissionError(13, 'secret'), 'permission'),
+                            (subprocess.TimeoutExpired('secret', 1), 'timeout')):
+            with self.subTest(kind=kind):
+                diagnostic = scope['observer_refusal'](error)
+                self.assertTrue(diagnostic.startswith('S13_C4_REBOOT_OBSERVER_DIAG=' + kind + ':'))
+                self.assertNotIn('secret', diagnostic)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -434,10 +434,13 @@ def capture_product_stage10(job: str, store, initial: dict) -> dict:
     """
     from auto_detect_destination_commit import _target, _target_identity
     source = HERE.parent / 'src/opnsense/scripts/OPNsense/Zapret'
-    for relative in ('strategy_lab/lifecycle.sh', 'backend/strategy_lab_durable.py',
-                     'backend/shared_apply_render.py', 'shared_apply_config.php'):
-        need(sha(SERVICE.parent / relative) == sha(source / relative),
-             'STAGE10_INSTALLED_SOURCE_DRIFT')
+    for index, relative in enumerate(('strategy_lab/lifecycle.sh', 'backend/strategy_lab_durable.py',
+                                      'backend/shared_apply_render.py', 'shared_apply_config.php'), 1):
+        installed, checkout = SERVICE.parent / relative, source / relative
+        need(installed.is_file() and checkout.is_file() and not installed.is_symlink() and
+             not checkout.is_symlink(), 'STAGE10_SOURCE_MISSING_' + str(index))
+        need(sha(installed) == sha(checkout), 'STAGE10_SOURCE_DRIFT_' + str(index))
+    print('S13_C4_STAGE10_CHECKPOINT=SOURCE_ATTESTED', flush=True)
     require_lifecycle_lock()
     durable._valid_snapshot(initial)
     need(initial['state'] == 'STOPPED' and not store.pending(), 'STAGE10_ORIGINAL_STOPPED_REQUIRED')
@@ -464,14 +467,16 @@ def capture_product_stage10(job: str, store, initial: dict) -> dict:
     before_inode = RENDERED.lstat().st_ino
     foreign = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
     need(foreign.returncode == 0 and not foreign.stderr, 'STAGE10_IPFW_PREIMAGE_REQUIRED')
+    print('S13_C4_STAGE10_CHECKPOINT=PREIMAGE_ATTESTED', flush=True)
     # The locked child is not a public alternate route. No actual FD4 => no
     # publication, no durable obligation and no change to the original files.
     refused = subprocess.run(['/usr/local/bin/python3', str(BACKEND / 'strategy_lab_durable.py'),
-        'capture-bound-stopped-locked', 'automated', job, 'a' * 32, saved, wal],
+        'capture-bound-stopped-locked', 'automated', job, template['owner_id'], saved, wal],
         pass_fds=(9,), capture_output=True, timeout=30, check=False)
-    need(refused.returncode != 0 and not refused.stdout and not store.pending() and
+    need(refused.returncode == 69 and not refused.stdout and not store.pending() and
          sha(RENDERED) == initial['effective_config_hash'] and list_images() == lists and
          sha(config) == saved and sha(JOURNAL) == wal, 'STAGE10_UNHELD_FD4_MUTATED')
+    print('S13_C4_STAGE10_CHECKPOINT=MISSING_FD4_REFUSED', flush=True)
     script = r'''
 set -eu
 SCRIPT_DIR=/usr/local/opnsense/scripts/OPNsense/Zapret
@@ -496,15 +501,20 @@ strategy_lab_capture_initial_service_state
     with tempfile.TemporaryDirectory(prefix='s13-c4-stage10-', dir='/var/tmp') as directory:
         # The real capture may have a durable obligation if a receipt is lost.
         # Do not impose a kill timeout on the joined native mutation chain.
+        print('S13_C4_STAGE10_CHECKPOINT=PRODUCT_INVOKED', flush=True)
         result = subprocess.run(['/bin/sh', '-c', script, 'stage10', job, directory],
                                 pass_fds=(9,), capture_output=True, check=False)
         if result.returncode != 0:
             print('S13_C4_STAGE10_CHILD_RC=' + str(result.returncode), flush=True)
         need(result.returncode == 0, 'STAGE10_PRODUCT_CAPTURE_REFUSED')
+        print('S13_C4_STAGE10_CHECKPOINT=PRODUCT_RETURNED', flush=True)
         projection = Path(directory) / 'lifecycle-snapshot.json'
+        gui = Path(directory) / 'status-projection.json'
+        need(projection.is_file() and gui.is_file(), 'STAGE10_PROJECTION_MISSING')
         raw = projection.read_bytes()
-        need(raw == (Path(directory) / 'status-projection.json').read_bytes() ==
+        need(raw == gui.read_bytes() ==
              store.read_pending('automated', job), 'STAGE10_DURABLE_PROJECTION_DRIFT')
+    print('S13_C4_STAGE10_CHECKPOINT=PROJECTION_ATTESTED', flush=True)
     observed = evidence()
     after_foreign = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
     need({k: v for k, v in observed.items() if k != 'effective_config_hash'} ==
@@ -753,6 +763,33 @@ def after_reboot():
           flush=True)
 
 
+def observer_refusal(error):
+    """Disposable CI only: fixed source/function/line and exception category.
+
+    Never report an exception's message, filename, arguments, or locals.
+    The outer native scope already excludes real owner appliances.
+    """
+    kinds = {FileNotFoundError: 'missing-file', PermissionError: 'permission',
+             OSError: 'os-error', KeyError: 'key-error', ValueError: 'value-error',
+             subprocess.TimeoutExpired: 'timeout', subprocess.SubprocessError: 'subprocess'}
+    kind = next((label for cls, label in kinds.items() if isinstance(error, cls)), 'other')
+    code = getattr(error, 'errno', None)
+    code = code if type(code) is int and 0 <= code <= 255 else 0
+    scopes = {'preflight', 'evidence', 'sha', 'before_reboot', 'after_reboot',
+              'capture_product_stage10', 'list_images', 'sealed_common_template_probe',
+              'write_witness', 'install_passive_boot_observers'}
+    frames = []
+    trace = error.__traceback__
+    while trace is not None:
+        frame = trace.tb_frame
+        name = frame.f_code.co_name
+        if (Path(frame.f_code.co_filename).name == Path(__file__).name and
+                name in scopes and 0 < trace.tb_lineno <= 99999):
+            frames.append(name + ':' + str(trace.tb_lineno))
+        trace = trace.tb_next
+    return 'S13_C4_REBOOT_OBSERVER_DIAG=' + kind + ':' + str(code) + ':' + ','.join(frames[-6:])
+
+
 def main():
     need(len(sys.argv) == 2, "ARGS")
     if sys.argv[1] == "--seed":
@@ -790,7 +827,8 @@ if __name__ == "__main__":
             print("S13_C4_REBOOT_REFUSED=UNCLASSIFIED_RUNTIME", flush=True)
         print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
         sys.exit(1)
-    except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+        print(observer_refusal(error), flush=True)
         print("S13_C4_REBOOT_REFUSED=UNCLASSIFIED_OBSERVER", flush=True)
         print("S13_C4_REBOOT_NATIVE=REFUSED", flush=True)
         sys.exit(1)
