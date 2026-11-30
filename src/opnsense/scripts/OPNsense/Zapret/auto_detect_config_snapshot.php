@@ -281,8 +281,11 @@ final class AutoDetectConfigSnapshot
      */
     public static function withLockedOriginalModel(
         object $config, callable $modelFactory, callable $operation,
-        bool $learning = false
+        bool $learning = false, bool $previewStop = false
     ): array {
+        if ($previewStop && !$learning) {
+            throw new \RuntimeException('Unqualified original Stop preview');
+        }
         $config->lock();
         try {
             $model = $modelFactory();
@@ -303,10 +306,13 @@ final class AutoDetectConfigSnapshot
                 'config_snapshot_sha256' => $digest,
             ]);
             if (!is_array($result) ||
-                ($result['kind'] ?? null) !== ($learning ?
-                    'original-learning-minute-completed' : 'destination-and-cursor-committed') ||
-                ($learning && (!is_bool($result['processed'] ?? null) ||
-                    preg_match('/^[0-9a-f]{32}$/D', $result['generation'] ?? '') !== 1)) ||
+                ($result['kind'] ?? null) !== ($previewStop ? 'original-learning-stop-preview' :
+                    ($learning ? 'original-learning-minute-completed' : 'destination-and-cursor-committed')) ||
+                ($learning && preg_match('/^[0-9a-f]{32}$/D', $result['generation'] ?? '') !== 1) ||
+                ($learning && !$previewStop && !is_bool($result['processed'] ?? null)) ||
+                ($previewStop && (count($result) !== 4 ||
+                    !is_string($result['tree_sha256'] ?? null) ||
+                    preg_match('/^[0-9a-f]{64}$/D', $result['tree_sha256']) !== 1)) ||
                 ($result['ack_authorized'] ?? null) !== false) {
                 throw new \RuntimeException('Unqualified destination checkpoint');
             }
@@ -339,9 +345,9 @@ final class AutoDetectConfigSnapshot
     public static function commitWithInheritedOriginalLocks(
         object $config, callable $modelFactory, int $queueFd,
         string $queuePath, string $configPath, array $pythonCommand,
-        bool $retired = false, bool $learning = false
+        bool $retired = false, bool $learning = false, bool $previewStop = false
     ): array {
-        if (($retired && $learning) || $queueFd < 3 || $queueFd > 1024 || $queuePath === '' ||
+        if (($previewStop && !$learning) || ($retired && $learning) || $queueFd < 3 || $queueFd > 1024 || $queuePath === '' ||
             $configPath === '' || !str_starts_with($queuePath, '/') ||
             !str_starts_with($configPath, '/') ||
             !$pythonCommand || !array_is_list($pythonCommand) ||
@@ -505,7 +511,7 @@ final class AutoDetectConfigSnapshot
                 } finally {
                     fclose($queueStream);
                 }
-            }, $learning
+            }, $learning, $previewStop
         );
     }
 
@@ -738,10 +744,12 @@ final class AutoDetectConfigSnapshot
                       in_array($argv[1], [
                           'commit-with-fds', 'commit-retired-with-fds',
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
+                          'preview-stopped-learning-with-fds',
                       ], true) &&
                       preg_match('/^[0-9]{1,4}$/D', $argv[2]) === 1 &&
                       preg_match(in_array($argv[1], [
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
+                          'preview-stopped-learning-with-fds',
                       ], true) ? '/^[0-9a-f]{32}$/D' :
                         '/^[0-9a-f]{32}-[0-9a-f]{32}\.txt$/D', $argv[3]) === 1) {
                 // No direct worker, no independent Config/XML writer. A
@@ -751,17 +759,21 @@ final class AutoDetectConfigSnapshot
                     (int)$argv[2], '/var/db/zapret2-auto-detect/worker.lock',
                     '/conf/config.xml',
                     [self::NATIVE_PYTHON, self::FD_COMMIT,
-                     $argv[1] === 'commit-stopped-learning-with-fds' ?
+                     $argv[1] === 'preview-stopped-learning-with-fds' ?
+                         'preview-stopped-learning-fds' :
+                     ($argv[1] === 'commit-stopped-learning-with-fds' ?
                          'commit-stopped-learning-fds' :
                          ($argv[1] === 'commit-learning-with-fds' ?
                              'commit-learning-fds' :
                              ($argv[1] === 'commit-retired-with-fds' ?
-                                 'commit-retired-fds' : 'commit-fds')),
+                                 'commit-retired-fds' : 'commit-fds'))),
                      $argv[3]],
                     $argv[1] === 'commit-retired-with-fds',
                     in_array($argv[1], [
                         'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
-                    ], true)
+                        'preview-stopped-learning-with-fds',
+                    ], true),
+                    $argv[1] === 'preview-stopped-learning-with-fds'
                 );
             } else {
                 return 64;

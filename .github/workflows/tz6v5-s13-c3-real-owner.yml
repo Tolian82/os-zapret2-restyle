@@ -57,6 +57,7 @@ jobs:
             src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py \
             scripts/test-original-p1-inode-barrier.py
           python3.13 scripts/test-original-p1-inode-barrier.py -v
+          python3.13 scripts/test-auto-detect-original-lock-handoff.py -v
           python3.13 scripts/test-p2e-original-shared-build.py \
             OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack \
             OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas

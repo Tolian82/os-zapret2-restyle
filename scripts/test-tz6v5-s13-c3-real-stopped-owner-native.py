@@ -2,8 +2,10 @@
 """S13 C3: one disposable installed STOPPED P2c/PHP original-P1 proof.
 
 This is TEST DATA, not a claim that dvtws2 discovered a real domain.
-The original engine, journal, FD9 Stop and PHP->Python FD4 writer are NOT
-patched, mocked or wrapped here. No second worker, Config writer or WAL.
+The original engine, journal, FD9 Stop and PHP->Python FD4 writer are real.
+Only a disposable source overlay interrupts the worker after the genuine
+P1 checkpoint and before ACK; restored before the explicit public Stop retry.
+No second worker, Config writer or WAL.
 Never run against an operator appliance or outside the bounded CI VM.
 """
 from __future__ import annotations
@@ -243,6 +245,21 @@ def selected_learning_profile(learning: list[dict]) -> dict:
         row["hostlist"] != "user", row["native_number"]))[0]
 
 
+def render_checkpoint_interrupt(original: bytes) -> bytes:
+    """Disposable interruption of the existing stopped P1->ACK handoff."""
+    anchor = (b'    slot = prepared["slot"]\n'
+              b'    intent = json.loads(_read(slot / "intent.json", writer.receipts.uid))\n'
+              b'    with writer.exclusive_targets():\n')
+    require(original.count(anchor) == 1, "S13_C3_CHECKPOINT_INTERRUPT_ANCHOR")
+    replacement = anchor[:-len(b'    with writer.exclusive_targets():\n')] + (
+        b'    if stopped:\n'
+        b'        raise V2OriginalConfigRefused("learning_disposable_checkpoint_interrupt")\n'
+        b'    with writer.exclusive_targets():\n')
+    overlay = original.replace(anchor, replacement)
+    compile(overlay, "<disposable-p1-checkpoint-interruption>", "exec")
+    return overlay
+
+
 def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                              learning: list[dict], debug_inode: int,
                              canary, runtime) -> None:
@@ -301,6 +318,42 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
     # The installed service owns physical Stop, genuine stopped P2c proof,
     # original FD9 -> P2a -> PHP Config::lock/FD4 -> original P1/ACK.
     # Do NOT import/call P1 or pass a synthetic owner to this test.
+    source = canary.SERVICE.parent / "backend/auto_detect_original_v2_model.py"
+    original = (Path(__file__).resolve().parents[1] /
+        "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py").read_bytes()
+    require(source.read_bytes() == original and not source.is_symlink(),
+            "S13_C3_CHECKPOINT_ORIGINAL_SOURCE_DRIFT")
+    overlay = render_checkpoint_interrupt(original)
+    canary._install_disposable_retirement_overlay(source, overlay, original)
+    try:
+        interrupted = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
+            env=snapshot_only_service_environment(canary),
+            capture_output=True, text=True, timeout=180, check=False)
+    finally:
+        canary._install_disposable_retirement_overlay(source, original, overlay)
+    require(source.read_bytes() == original, "S13_C3_CHECKPOINT_OVERLAY_LEFT")
+    require(interrupted.returncode == 70 and any(
+        re.fullmatch(r"S13_C3_NATIVE_ORIGINAL_CHILD_GUARD=v2:v2:[0-9]{1,5}:learning_disposable_checkpoint_interrupt", line)
+        for line in interrupted.stderr.splitlines()),
+        "S13_C3_EXPECTED_CHECKPOINT_INTERRUPTION_NOT_REACHED")
+    pending_record = json.loads(JOURNAL.read_bytes())
+    slot_root = EPOCHS / generation / "cursor-chain-v2"
+    open_slots = [p.parent.parent for p in slot_root.glob("*/destination/checkpoint.json")
+                  if not (p.parent.parent / "ack.json").exists()]
+    status = subprocess.run([str(canary.SERVICE), "status"], capture_output=True,
+                            text=True, timeout=30, check=False)
+    require(len(open_slots) == 1 and
+            not (open_slots[0] / "progress").exists() and
+            "stop_cleanup" in pending_record and pending_record.get("phase") == "committed" and
+            pending_record.get("detail", {}).get("id") == generation and
+            status.returncode == 2 and not canary.PID.exists() and not canary.PID.is_symlink() and
+            not runtime.owned_rules() and identity(CONFIG) == config_before and
+            foreign_rules() == rules_before and ack_files(generation) == ack_before and
+            marker in found.read_bytes().splitlines(keepends=True) and
+            marker in managed.read_bytes().splitlines(keepends=True),
+            "S13_C3_CHECKPOINT_INTERRUPTED_PREIMAGE_UNQUALIFIED")
+    print("S13_C3_NATIVE_REAL_POST_P1_PRE_ACK_INTERRUPTION=PASS", flush=True)
+    # Explicit public Stop, after the test-only overlay has been removed.
     stop = subprocess.run([str(canary.SERVICE), "stop", "--configd-receipt"],
                           env=snapshot_only_service_environment(canary),
                           capture_output=True, text=True, timeout=180,
@@ -563,29 +616,12 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
             print("S13_C3_NATIVE_CHECKPOINT_SOURCE_PROBE=" +
                   json.dumps(run_original_checkpoint_readonly_probe(generation),
                              sort_keys=True), flush=True)
-        # A retry uses ONLY the same installed public Stop after FD9 is
-        # released. It is a disposable recovery observation, never an
-        # alternative P1/ACK writer and NEVER makes first Stop pass.
-        retry = subprocess.run(
-            [str(canary.SERVICE), "stop", "--configd-receipt"],
-            env=canary.owner_service_environment(),
-            capture_output=True, text=True, timeout=180, check=False)
-        chain_after_retry = ack_files(generation)
-        print("S13_C3_NATIVE_ORIGINAL_STOP_RETRY_OBSERVATION=" +
-              json.dumps({
-                  "retry_rc": retry.returncode,
-                  "ack_count": len(chain_after_retry),
-                  "config_unchanged": identity(CONFIG) == config_before,
-                  "foreign_ipfw_unchanged": foreign_rules() == rules_before,
-                  "engine_pidfile_present": canary.PID.is_file(),
-                  "retirement_ready": (EPOCHS / generation /
-                                       "learning-retirement/ready.json").is_file(),
-              }, sort_keys=True), flush=True)
     require(stop.returncode == 0 and stop.stdout.splitlines()[-2:] == [
-                "zapret-api-lifecycle-before-v1:stop:RUNNING",
+                "zapret-api-lifecycle-before-v1:stop:UNKNOWN",
                 "zapret-api-lifecycle-v1:stop:stopped"] and
-            "native-common-stop-continuation=qualified" in stop.stdout.splitlines(),
-            "S13_C3_ORIGINAL_SERVICE_STOP_REFUSED:rc=" + str(stop.returncode))
+            "native-common-stop-cleanup-resumed=qualified" in stop.stdout.splitlines(),
+            "S13_C3_ORIGINAL_SERVICE_STOP_RETRY_REFUSED:rc=" + str(stop.returncode))
+    print("S13_C3_NATIVE_REAL_POST_P1_PRE_ACK_STOP_RETRY=PASS", flush=True)
     require(canary.check_process(False) is None and
             canary.committed_id() == generation and
             JOURNAL.is_file() and
@@ -983,6 +1019,16 @@ def main() -> int:
             original_ufs_private_ctime_probe()
         except RuntimeError as exc:
             assert str(exc) == "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE"
+        else:
+            return 1
+        original = (Path(__file__).resolve().parents[1] /
+            "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py").read_bytes()
+        overlay = render_checkpoint_interrupt(original)
+        assert overlay.count(b"learning_disposable_checkpoint_interrupt") == 1
+        try:
+            render_checkpoint_interrupt(b"pass")
+        except RuntimeError as exc:
+            assert str(exc) == "S13_C3_CHECKPOINT_INTERRUPT_ANCHOR"
         else:
             return 1
         expected = PRODUCERS / "learning-" / "bad.txt"

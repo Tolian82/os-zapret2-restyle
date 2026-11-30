@@ -1362,7 +1362,11 @@ shared_apply_stop_service()
     [ -d "$_shared_stop_dir/release" ] && [ ! -L "$_shared_stop_dir/release" ] || return 69
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
     # Check the entire installed tree, not merely the managed IPFW manifest.
-    atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
+    # Cleanup retry already passed the native full-tree/owner inspect gate;
+    # resume rechecks that gate before and after the original IPFW action.
+    if [ "$_shared_stop_resume" != 3 ]; then
+        atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
+    fi
     _shared_stop_engine=0
     _shared_stop_monitor=0
     launcher_is_running "$CHILD_PIDFILE" && _shared_stop_engine=1
@@ -1541,7 +1545,11 @@ shared_apply_stop_service()
     # traffic/IPSET release drifts, or IPFW changes at this boundary.
     # No blind retry or fabricated rollback after the irreversible commit.
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
-    atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
+    # The native cleanup-resume gate just re-attested the full projected
+    # tree, original exited owner and empty kernel under the same FD9.
+    if [ "$_shared_stop_resume" != 3 ]; then
+        atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
+    fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&

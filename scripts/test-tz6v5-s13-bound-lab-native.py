@@ -245,7 +245,7 @@ def semantic_diagnostic(initial, final):
 def read_lab_snapshot(job, filename):
     """Read only the existing disposable-guest job evidence; never log bytes."""
     if not isinstance(job, str) or JOB.fullmatch(job) is None or filename not in (
-            "lifecycle-snapshot.json", "lifecycle-final.json", "timing-telemetry.json"):
+            "lifecycle-snapshot.json", "lifecycle-final.json", "timing-telemetry.json", "status.json"):
         return None
     try:
         directory = LAB_JOBS / job
@@ -933,7 +933,26 @@ def verify_crashed_running_lab(previous_id, previous_pid, install_overlay, bound
         marker = folder / "s13-disposable-worker-crash"
         deadline = time.monotonic() + 180
         while not marker.is_file() and time.monotonic() < deadline:
+            state = read_lab_snapshot(job, "status.json")
+            if type(state) is dict and state.get("state") in ("error", "completed", "canceled", "cancelled"):
+                break
             time.sleep(0.5)
+        if not marker.is_file():
+            state = read_lab_snapshot(job, "status.json")
+            folder_durable = store.root / "automated" / job
+            diagnostic = {
+                "boundary": boundary,
+                "after_start_marker": (folder / "s13-disposable-after-start-ready").is_file(),
+                "state": state.get("state") if type(state) is dict and state.get("state") in
+                    ("error", "completed", "running", "queued", "canceled", "cancelled") else "unclassified",
+                "stage": s03.summarize(state) if type(state) is dict else None,
+                "restore": read_restore_diagnostic(job),
+                "stop_intent": (folder_durable / "lifecycle-stop-intent.json").is_file(),
+                "start_intent": (folder_durable / "lifecycle-start-intent.json").is_file(),
+                "final": (folder / "lifecycle-final.json").is_file(),
+                "receipt": (folder_durable / "lifecycle-restoration.json").is_file(),
+            }
+            print("S13_C6_CRASH_BOUNDARY_DIAGNOSTIC=" + json.dumps(diagnostic, sort_keys=True), flush=True)
         need(marker.is_file() and not marker.is_symlink() and marker.stat().st_uid == 0,
              "CRASH_BOUNDARY_NOT_REACHED")
         worker = marker.read_text("ascii").strip()

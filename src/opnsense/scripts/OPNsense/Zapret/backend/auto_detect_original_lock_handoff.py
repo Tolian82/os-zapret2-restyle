@@ -189,7 +189,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                                 php_bin: str, php_script: Path,
                                 timeout: int, retired: bool = False,
                                 learning: bool = False,
-                                stopped_learning: bool = False) -> dict:
+                                stopped_learning: bool = False,
+                                preview_stop: bool = False) -> dict:
     """One genuine PHP Config-held completion while ORIGINAL queue FD is held.
 
     The caller owns queue.exclusive(); this function MUST NOT take a second
@@ -202,6 +203,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                  else PENDING_NAME.fullmatch(pending.name)) or
             (learning and retired) or
             (stopped_learning and (retired or not learning)) or
+            type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
             type(timeout) is not int or not 1 <= timeout <= 120 or
             not isinstance(php_bin, str) or not php_bin or
             not isinstance(php_script, Path) or not php_script.is_absolute()):
@@ -215,6 +217,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
     try:
         result = subprocess.run(
             [php_bin, str(php_script),
+             'preview-stopped-learning-with-fds' if preview_stop else
              'commit-stopped-learning-with-fds' if stopped_learning else
              'commit-learning-with-fds' if learning else
              'commit-retired-with-fds' if retired else 'commit-with-fds',
@@ -247,6 +250,16 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
         response = json.loads(result.stdout)
     except (UnicodeError, ValueError) as exc:
         raise OriginalLockRefused('invalid_original_owner_result') from exc
+    if preview_stop:
+        if (type(response) is not dict or set(response) != {
+                "kind", "generation", "tree_sha256", "ack_authorized"} or
+                response["kind"] != "original-learning-stop-preview" or
+                response["generation"] != pending.name or
+                type(response["tree_sha256"]) is not str or
+                not re.fullmatch(r"[a-f0-9]{64}", response["tree_sha256"]) or
+                response["ack_authorized"] is not False):
+            raise OriginalLockRefused("unqualified_original_stop_preview")
+        return response
     if (not isinstance(response, dict) or
             response.get('kind') != ('original-learning-minute-completed' if learning
                                      else 'destination-and-cursor-committed') or
@@ -384,6 +397,34 @@ def run_native_original_v2_cycle_once(*, retired: bool = False,
 
 
 
+def preview_native_stopped_learning_cleanup(operation: str) -> str:
+    """Original locked P1 preflight, read-only; never execute P1/ACK."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from auto_detect_owner import attest_learning_stopped_generation
+    from auto_detect_storage import ENGINE_USER
+    import pwd
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not re.fullmatch(r"[a-f0-9]{32}", operation)):
+        raise OriginalLockRefused("original_stop_preview_scope_required")
+    require_lifecycle_lock()
+    proof = attest_learning_stopped_generation()
+    if proof.operation_id != operation or proof.generation != operation:
+        raise OriginalLockRefused("original_stop_preview_owner_changed")
+    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    if gid <= 0:
+        raise OriginalLockRefused("original_stop_preview_gid_invalid")
+    queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
+    with queue.exclusive(existing_only=True):
+        result = _original_completion_locked(
+            queue, queue.pending / operation, php_bin="/usr/local/bin/php",
+            php_script=PHP_CONFIG, timeout=25, learning=True,
+            stopped_learning=True, preview_stop=True)
+        if attest_learning_stopped_generation() != proof:
+            raise OriginalLockRefused("original_stop_preview_owner_changed")
+    require_lifecycle_lock()
+    return result["tree_sha256"]
+
+
 # The 4-MiB per-manual fields, preserved 1-MiB exclusions, JSON metadata and
 # escaping need a separate *finite* original PHP->Python FD payload budget.
 # This is NOT a configd argv, HTTP POST or mutable system/PHP memory limit.
@@ -406,13 +447,15 @@ def read_bounded_original_model(reader=os.read) -> bytes:
 
 def _native_fd_child(pending_name: str, payload: dict, *,
                      retired: bool = False, learning: bool = False,
-                     stopped_learning: bool = False) -> dict:
+                     stopped_learning: bool = False,
+                     preview_stop: bool = False) -> dict:
     """Original PHP Config child with BOTH verified inherited lock descriptors."""
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             not (re.fullmatch(r"[0-9a-f]{32}", pending_name) if learning
                  else PENDING_NAME.fullmatch(pending_name)) or
             (learning and retired) or
             (stopped_learning and (not learning or retired)) or
+            type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
             not isinstance(payload, dict) or
             set(payload) != {"manual_hostlists", "global_exclude",
                              "config_snapshot_sha256"} or
@@ -446,6 +489,33 @@ def _native_fd_child(pending_name: str, payload: dict, *,
             proof = learning_attest()
             if proof.generation != pending_name:
                 raise OriginalLockRefused("learning_original_generation_changed_in_child")
+            if preview_stop:
+                from auto_detect_original_v2_model import _preflight_original_stopped_learning_resume_locked
+                from shared_apply_seal import _release_hash
+                from voice_live_inspect import COMMON_ACTIVE
+                from shared_apply_operation import SharedApplyOperation
+                record = SharedApplyOperation(owner=0).read()
+                if (type(record) is not dict or "stop_cleanup" not in record or
+                        record.get("detail", {}).get("id") != proof.operation_id):
+                    raise OriginalLockRefused("original_stop_preview_cleanup_required")
+                with writer.exclusive_targets():
+                    def observe():
+                        before = _release_hash(COMMON_ACTIVE, 0)
+                        route = _preflight_original_stopped_learning_resume_locked(
+                            writer, proof, WORK / proof.operation_id, config_fd=4,
+                            config_path=CONFIG_PATH, owned_root=OWNED_ROOT,
+                            manual_hostlists=payload["manual_hostlists"],
+                            global_exclude=payload["global_exclude"],
+                            attest=learning_attest, inspect=probe_stopped_learning_pending_fd,
+                            psl=None)
+                        if (before != _release_hash(COMMON_ACTIVE, 0) or
+                                learning_attest() != proof or
+                                SharedApplyOperation(owner=0).read() != record):
+                            raise OriginalLockRefused("original_stop_preview_raced")
+                        return route, before
+                    first = observe()
+                return dict(kind="original-learning-stop-preview", generation=proof.generation,
+                            tree_sha256=first[1], ack_authorized=False)
             processed = process_original_learning_cycle(
                 writer, proof, WORK / proof.operation_id, config_fd=4,
                 config_path=CONFIG_PATH, owned_root=OWNED_ROOT,
@@ -472,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if (len(argv) != 2 or argv[0] not in (
             "commit-fds", "commit-retired-fds", "commit-learning-fds",
-            "commit-stopped-learning-fds") or
+            "commit-stopped-learning-fds", "preview-stopped-learning-fds") or
             not sys.platform.startswith("freebsd") or os.geteuid() != 0):
         return 64
     try:
@@ -480,9 +550,11 @@ def main(argv: list[str] | None = None) -> int:
                                     retired=argv[0] == "commit-retired-fds",
                                     learning=argv[0] in (
                                         "commit-learning-fds",
-                                        "commit-stopped-learning-fds"),
-                                    stopped_learning=argv[0] ==
-                                        "commit-stopped-learning-fds")
+                                        "commit-stopped-learning-fds",
+                                        "preview-stopped-learning-fds"),
+                                    stopped_learning=argv[0] in (
+                                        "commit-stopped-learning-fds", "preview-stopped-learning-fds"),
+                                    preview_stop=argv[0] == "preview-stopped-learning-fds")
         print(json.dumps(response, sort_keys=True, separators=(",", ":")))
         return 0
     except (OriginalLockRefused, V2OriginalConfigRefused,

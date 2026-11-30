@@ -197,6 +197,36 @@ class OriginalLockHandoffTests(unittest.TestCase):
                     php_script=PHP_FIXTURE, timeout=15,
                     retired=True, learning=True, stopped_learning=True)
 
+    def test_stop_preview_uses_original_bridge_and_never_accepts_commit_receipt(self):
+        from unittest.mock import patch
+        generation = "a" * 32
+        pending = self.queue.pending / generation
+        accepted = {"kind": "original-learning-stop-preview", "generation": generation,
+                    "tree_sha256": "b" * 64, "ack_authorized": False}
+        with self.queue.exclusive():
+            for reply in (accepted, {**accepted, "ack_authorized": True},
+                          {**accepted, "generation": "c" * 32},
+                          {**accepted, "kind": "original-learning-minute-completed"},
+                          {**accepted, "tree_sha256": "not-a-digest"}):
+                with patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                     patch("auto_detect_original_lock_handoff.subprocess.run",
+                           return_value=subprocess.CompletedProcess(
+                               ["php"], 0, json.dumps(reply).encode(), b"")) as run:
+                    kwargs = dict(php_bin="php", php_script=PHP_FIXTURE, timeout=15,
+                                  learning=True, stopped_learning=True, preview_stop=True)
+                    if reply == accepted:
+                        self.assertEqual(_original_completion_locked(
+                            self.queue, pending, **kwargs), accepted)
+                        self.assertEqual(run.call_args.args[0][2], "preview-stopped-learning-with-fds")
+                        self.assertIn(9, run.call_args.kwargs["pass_fds"])
+                        self.assertIn(self.queue.locked_fd, run.call_args.kwargs["pass_fds"])
+                    else:
+                        with self.assertRaisesRegex(OriginalLockRefused, "unqualified_original_stop_preview"):
+                            _original_completion_locked(self.queue, pending, **kwargs)
+            with self.assertRaisesRegex(OriginalLockRefused, "invalid_original_pending_cycle"):
+                _original_completion_locked(self.queue, pending, php_bin="php",
+                    php_script=PHP_FIXTURE, timeout=15, learning=True, preview_stop=True)
+
     def test_stopped_learning_config_child_timeout_and_return_code_are_bounded(self):
         from unittest.mock import patch
         generation = "a" * 32

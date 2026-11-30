@@ -2780,7 +2780,34 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             physical = _native_bound_terminal_acked_tree(
                 operation, detail["candidate"], old_work, COMMON_ACTIVE, 0)
         else:
-            physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+            from neutral_schema3_previous_physical import PreviousPhysicalRefused
+            try:
+                physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+            except PreviousPhysicalRefused as exc:
+                if (not finalization or not cleanup or
+                        str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
+                    raise
+                # Only a journaled exited owner with an already EMPTY kernel
+                # can have a legitimate post-P1 tree before terminal ACK.
+                # This is the original read-only P2a/FD4 proof; no P1 replay.
+                manifest = shared_release_manifest(old_work / "release")
+                if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+                    raise SharedOperationError("original Stop preview range changed")
+                empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
+                         "rules": {}, "tables": {}}
+                adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
+                verify_prior_state(adapter, empty, empty)
+                exited = attest_learning_stop_finalization(operation)
+                if (store.read() != record or
+                        any(record["stop_cleanup"][key] != getattr(exited, key)
+                            for key in ("operation_id", "candidate_sha256", "pid",
+                                        "started", "argv_sha256", "epoch_sha256"))):
+                    raise SharedOperationError("original Stop preview owner changed")
+                from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
+                physical = preview_native_stopped_learning_cleanup(operation)
+                verify_prior_state(adapter, empty, empty)
+                if attest_learning_stop_finalization(operation) != exited or store.read() != record:
+                    raise SharedOperationError("original Stop preview owner raced")
         if finalization:
             # No journaled cleanup checkpoint yet: only the COMPLETE
             # previous kernel image qualifies. Partial/empty external
