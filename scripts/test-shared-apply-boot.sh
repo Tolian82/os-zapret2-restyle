@@ -226,6 +226,7 @@ grep -Fq 'shared_apply_boot_service "$_shared_owner"' "$SOURCE" || fail "common 
 # Include the actual native WAN helper called by this extracted original
 # FD9 dispatcher; the WAN decision itself remains the test's existing stub.
 sed -n '/^service_wan_first_private()$/,/^}$/p' "$SOURCE" > "$ROOT/lifecycle.sh"
+sed -n '/^ordinary_service_owner_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/lifecycle.sh"
 sed -n '/^service_with_lifecycle_lock()$/,/^}$/p' "$SOURCE" >> "$ROOT/lifecycle.sh"
 sh -n "$ROOT/lifecycle.sh" || fail "lifecycle shell syntax"
 . "$ROOT/lifecycle.sh"

@@ -4522,8 +4522,8 @@ shared_apply_first_running_base_stop_service()
         guard-first-running-base-shell "$@") || return 70
     [ "$_first_stop_immediate" = "$_first_stop_guard" ] || return 70
     # Only the original service Stop helpers send signals, never this Python guard.
-    supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
-    launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+        "$CHILD_PIDFILE" 5 || return 70
     _first_stop_after=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
         guard-first-running-base-stopped "$@") || return 70
     [ "$_first_stop_after" = first-running-base-stopped=qualified ] || return 70
@@ -5231,8 +5231,7 @@ EOF_FIRST
             start|reconfigure)
                 extra_resources_block_pending_start_service || return 69
                 if [ "$_service_force_start" = 1 ]; then
-                    shared_apply_has_record_service || return 69
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    _shared_owner=$(ordinary_service_owner_service committed) || return 69
                     shared_apply_start_force_bound_service "$_shared_owner"
                     return $?
                 fi
@@ -5366,8 +5365,7 @@ EOF_FIRST
                     if [ "$_service_force_restart" = 1 ]; then
                         # No fallback, recovery-as-Restart, or old Boot. The
                         # existing bound helper admits only exact RUNNING.
-                        shared_apply_has_record_service || return 69
-                        _shared_owner=$(shared_apply_inspect_service) || return 69
+                        _shared_owner=$(ordinary_service_owner_service committed) || return 69
                         shared_apply_restart_bound_service "$_shared_owner" operator-force
                         return $?
                     fi

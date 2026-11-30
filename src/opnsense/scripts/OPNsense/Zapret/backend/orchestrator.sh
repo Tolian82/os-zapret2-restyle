@@ -751,6 +751,24 @@ orchestrator_build_release()
         ready ok "release build is ready" || return 1
 }
 
+orchestrator_stop_processes()
+{
+    # One ordinary supervisor -> child Stop boundary. Callers retain FD9,
+    # their ownership admission, post-stop census, IPFW and rollback.
+    # Bound Auto Stop must retain its separate between-signal attestation.
+    [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 64
+    if [ "$#" -eq 5 ]; then
+        orchestrator_stage "$5" 1 3 supervisor running \
+            "stopping runtime supervisor" || return 1
+    fi
+    supervisor_stop "$1" "$2" || return 1
+    if [ "$#" -eq 5 ]; then
+        orchestrator_stage "$5" 2 3 launcher running \
+            "stopping dvtws2" || return 1
+    fi
+    launcher_stop "$3" "$4" || return 1
+}
+
 orchestrator_cleanup_runtime()
 {
     _orchestrator_cleanup_child="$1"
@@ -759,10 +777,10 @@ orchestrator_cleanup_runtime()
     _orchestrator_cleanup_rule_base="$4"
     _orchestrator_cleanup_rule_max="$5"
 
-    supervisor_stop \
+    orchestrator_stop_processes \
         "${_orchestrator_cleanup_supervisor_daemon}" \
-        "${_orchestrator_cleanup_supervisor_monitor}" || return 1
-    launcher_stop "${_orchestrator_cleanup_child}" 5 || return 1
+        "${_orchestrator_cleanup_supervisor_monitor}" \
+        "${_orchestrator_cleanup_child}" 5 || return 1
     firewall_remove_rules \
         "${_orchestrator_cleanup_rule_base}" \
         "${_orchestrator_cleanup_rule_max}"
@@ -1029,10 +1047,10 @@ orchestrator_restore_previous_runtime()
     _orchestrator_restore_log="$4"
     _orchestrator_restore_supervisor_log="$5"
 
-    supervisor_stop \
+    orchestrator_stop_processes \
         "${_orchestrator_restore_supervisor_daemon}" \
-        "${_orchestrator_restore_supervisor_monitor}" || return 1
-    launcher_stop "${_orchestrator_restore_child_pid}" 2 || return 1
+        "${_orchestrator_restore_supervisor_monitor}" \
+        "${_orchestrator_restore_child_pid}" 2 || return 1
 
     atomic_restore_tree \
         "${_orchestrator_restore_active_dir}" \
@@ -1227,10 +1245,10 @@ orchestrator_native_reconfigure()
 
     # Stop only the supervisor and process. Existing divert rules remain in
     # place until the replacement process has passed its stability window.
-    supervisor_stop \
+    orchestrator_stop_processes \
         "${_orchestrator_reconfigure_supervisor_daemon}" \
-        "${_orchestrator_reconfigure_supervisor_monitor}" || return 1
-    launcher_stop "${_orchestrator_reconfigure_child_pid}" 5 || return 1
+        "${_orchestrator_reconfigure_supervisor_monitor}" \
+        "${_orchestrator_reconfigure_child_pid}" 5 || return 1
 
     orchestrator_stage \
         "${_orchestrator_reconfigure_stage_file}" 10 \
@@ -1363,15 +1381,10 @@ orchestrator_native_stop()
     _orchestrator_stop_rule_max="$5"
     _orchestrator_stop_stage="$6"
 
-    orchestrator_stage "${_orchestrator_stop_stage}" 1 3 supervisor running \
-        "stopping runtime supervisor" || return 1
-    supervisor_stop \
+    orchestrator_stop_processes \
         "${_orchestrator_stop_supervisor_daemon}" \
-        "${_orchestrator_stop_supervisor_monitor}" || return 1
-
-    orchestrator_stage "${_orchestrator_stop_stage}" 2 3 launcher running \
-        "stopping dvtws2" || return 1
-    launcher_stop "${_orchestrator_stop_child}" 5 || return 1
+        "${_orchestrator_stop_supervisor_monitor}" \
+        "${_orchestrator_stop_child}" 5 "${_orchestrator_stop_stage}" || return 1
 
     orchestrator_stage "${_orchestrator_stop_stage}" 3 3 firewall running \
         "removing divert rules" || return 1

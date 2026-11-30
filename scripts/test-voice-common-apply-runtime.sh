@@ -74,7 +74,47 @@ atomic_verify_tree() {
     cmp -s "$1/dvtws.args" "$2/dvtws.args"
 }
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")/../src/opnsense/scripts/OPNsense/Zapret/backend" && pwd)
+. "$BASE/orchestrator.sh"
 . "$BASE/apply_runtime.sh"
+# Verify the actual common pair including the ordinary Stop stage boundary.
+(
+    EVENTS="$ROOT/stop-order"
+    orchestrator_stage() {
+        printf 'stage%s\n' "$2" >> "$EVENTS"
+        [ "$FAIL_PAIR" != "stage$2" ]
+    }
+    supervisor_stop() {
+        [ "$#" -eq 2 ] && [ "$1:$2" = daemon:monitor ] || fail "wrong supervisor identity"
+        printf '%s\n' supervisor >> "$EVENTS"
+        [ "$FAIL_PAIR" != supervisor ]
+    }
+    launcher_stop() {
+        [ "$#" -eq 2 ] && [ "$1:$2" = child:5 ] || fail "wrong child identity or timeout"
+        printf '%s\n' launcher >> "$EVENTS"
+        [ "$FAIL_PAIR" != launcher ]
+    }
+    for FAIL_PAIR in none stage1 supervisor stage2 launcher; do
+        : > "$EVENTS"
+        rc=0
+        orchestrator_stop_processes daemon monitor child 5 stage || rc=$?
+        case "$FAIL_PAIR" in
+            none) expected='stage1 supervisor stage2 launcher'; want=0 ;;
+            stage1) expected='stage1'; want=1 ;;
+            supervisor) expected='stage1 supervisor'; want=1 ;;
+            stage2) expected='stage1 supervisor stage2'; want=1 ;;
+            launcher) expected='stage1 supervisor stage2 launcher'; want=1 ;;
+        esac
+        [ "$rc" = "$want" ] && [ "$(paste -sd ' ' "$EVENTS")" = "$expected" ] ||
+            fail "ordinary Stop order/rc: $FAIL_PAIR"
+    done
+    : > "$EVENTS"; FAIL_PAIR=none
+    orchestrator_stop_processes daemon monitor child 5 || fail "unstaged Stop"
+    [ "$(paste -sd ' ' "$EVENTS")" = 'supervisor launcher' ] || fail "unstaged Stop order"
+    : > "$EVENTS"; rc=0
+    orchestrator_stop_processes daemon monitor child || rc=$?
+    [ "$rc" = 64 ] && [ ! -s "$EVENTS" ] || fail "invalid Stop pair arity"
+)
+echo 'S13_ORDINARY_STOP_PAIR_ORDER=PASS'
 # Exercise the real service entrypoint header: mocks must never silently
 # supply SERVICE_SCRIPT when production leaves it unset (the owner-live _19
 # failure). Do not source the full CLI dispatcher or touch any real runtime.

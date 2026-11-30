@@ -351,6 +351,7 @@ rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 echo 'PASS: common native stop validates active release and owned kernel lifecycle'
 # Join-only first ACTIVATED Stop, never a public committed Stop.
 sed -n '/^shared_apply_first_running_base_stop_service()$/,/^}$/p' "$SOURCE" > "$ROOT/first-running-base-stop.sh"
+sed -n '/^orchestrator_stop_processes()$/,/^}$/p' "$(dirname "$RUNTIME")/orchestrator.sh" >> "$ROOT/first-running-base-stop.sh"
 [ -s "$ROOT/first-running-base-stop.sh" ] || fail "first running base private Stop missing"
 sh -n "$ROOT/first-running-base-stop.sh" || fail "first running base Stop syntax"
 (

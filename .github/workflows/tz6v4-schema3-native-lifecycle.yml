@@ -132,6 +132,7 @@ jobs:
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           sh scripts/test-shared-apply-stop.sh
+          sh scripts/test-voice-common-apply-runtime.sh
           sh scripts/test-voice-common-engine-census.sh
           python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
           php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php

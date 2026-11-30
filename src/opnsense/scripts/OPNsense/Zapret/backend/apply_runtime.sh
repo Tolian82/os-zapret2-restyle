@@ -402,8 +402,8 @@ apply_runtime_restore()
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then
         _apply_restore_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 70
     fi
-    supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
-    launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+        "$CHILD_PIDFILE" 5 || return 70
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_apply_restore_monitor_pid" ] &&
@@ -531,8 +531,8 @@ apply_runtime_activate()
             common_error "shared Apply: old monitor identity disappeared"
             return 70
         }
-        supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
-        launcher_stop "$CHILD_PIDFILE" 5 || return 70
+        orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+            "$CHILD_PIDFILE" 5 || return 70
         if common_process_matches "$_apply_old_monitor_pid" "$SUPERVISOR_LOOP" ||
            supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
            launcher_is_running "$CHILD_PIDFILE"; then

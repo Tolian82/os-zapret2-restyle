@@ -2,6 +2,7 @@
 # #1052 P2k8i: original FD9 common launcher, default safe/no observer.
 set -eu
 TOP=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$TOP/src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh"
 . "$TOP/src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh"
 TEMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
