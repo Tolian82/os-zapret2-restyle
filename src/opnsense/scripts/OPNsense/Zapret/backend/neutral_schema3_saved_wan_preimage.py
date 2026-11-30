@@ -68,17 +68,34 @@ class SavedWanPreimageReceipt:
 
 def _native_call(argv: tuple[str, ...]) -> bytes:
     """Fixed production scripts, same original FD9 inherited by child PHP."""
+    retired_probe = argv[-1:] == ("--retired-ready",)
     try:
         result = subprocess.run(
             argv, capture_output=True, timeout=12, check=False, pass_fds=(9,))
         if (result.returncode != 0 or type(result.stdout) is not bytes or
                 len(result.stdout) > _SIZE or not result.stdout):
-            if (argv[-1:] == ("--retired-ready",) and
-                    os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
-                print("S11_RETIRE_NATIVE_RC=" + str(result.returncode), file=sys.stderr, flush=True)
-                for line in result.stderr.decode("ascii", errors="ignore").splitlines():
-                    if re.fullmatch(r"(?:auto-detect-retire-refused|S11_RETIRE_CAUSE)=[A-Za-z0-9_:]{1,160}", line):
-                        print(line, file=sys.stderr, flush=True)
+            if retired_probe:
+                # Preserve only fixed diagnostic codes across this private
+                # child boundary, including under configd's clean environment.
+                print("S11_RETIRE_NATIVE_FAILURE=child-refused", file=sys.stderr, flush=True)
+                if type(result.stderr) is bytes and len(result.stderr) <= 16384:
+                    lines = set(result.stderr.splitlines())
+                    for source, code in (
+                            (b"auto-detect-retire-guard=stopped_learning_source_fd_unknown", "fd-unknown"),
+                            (b"auto-detect-retire-guard=stopped_learning_source_fd_busy", "fd-busy"),
+                            (b"auto-detect-retire-guard=stopped_learning_source_fd_not_drained", "fd-not-drained"),
+                            (b"auto-detect-retire-guard=stopped_learning_source_changed", "source-changed"),
+                            (b"auto-detect-retire-refused=GenerationRefused", "owner-refused"),
+                            (b"auto-detect-retire-refused=ReceiptRefused", "receipt-refused"),
+                            (b"auto-detect-retire-refused=LearningRetirementRefused", "retirement-refused"),
+                            (b"auto-detect-retire-refused=MinuteRefused", "minute-refused")):
+                        if source in lines:
+                            print("S11_RETIRE_NATIVE_GUARD=" + code, file=sys.stderr, flush=True)
+                if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
+                    print("S11_RETIRE_NATIVE_RC=" + str(result.returncode), file=sys.stderr, flush=True)
+                    for line in result.stderr.decode("ascii", errors="ignore").splitlines():
+                        if re.fullmatch(r"(?:auto-detect-retire-refused|S11_RETIRE_CAUSE)=[A-Za-z0-9_:]{1,160}", line):
+                            print(line, file=sys.stderr, flush=True)
             raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_REFUSED")
         return result.stdout
     except SavedWanPreimageRefused:
@@ -86,11 +103,12 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
         # child rc/output failure distinct from an unavailable child process.
         raise
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        if (argv[-1:] == ("--retired-ready",) and
-                os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
-            print("S11_RETIRE_NATIVE_EXCEPTION=" + type(exc).__name__, file=sys.stderr, flush=True)
+        if retired_probe:
+            failure = "child-timeout" if isinstance(exc, subprocess.TimeoutExpired) else "child-unavailable"
+            print("S11_RETIRE_NATIVE_FAILURE=" + failure, file=sys.stderr, flush=True)
+            if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
+                print("S11_RETIRE_NATIVE_EXCEPTION=" + type(exc).__name__, file=sys.stderr, flush=True)
         raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_UNAVAILABLE") from None
-
 
 def _native_preflight(generation: str, page: str) -> object:
     raw = _native_call((_PHP, _CONFIG, "preflight", generation, page))

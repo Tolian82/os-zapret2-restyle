@@ -169,6 +169,7 @@ jobs:
           PYTHONPATH=src/opnsense/scripts/OPNsense/Zapret/backend python3.13 scripts/test-strategy-lab-cleanup-evidence.py -v
           sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
           python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
+          python3.13 scripts/test-tz6v5-s11-native-probe-result.py
           python3.13 scripts/test-tz6v5-s11-typed-physical-failure.py
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php
           php scripts/test-tz6v5-s11-typed-physical-failure.php

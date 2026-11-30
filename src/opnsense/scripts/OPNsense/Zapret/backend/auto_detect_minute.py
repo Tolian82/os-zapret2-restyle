@@ -535,6 +535,11 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
         return 0
     except (MinuteRefused, OriginalLockRefused, GenerationRefused,
             ReceiptRefused, OSError, ValueError, RuntimeError, KeyError) as exc:
+        # Reuse the existing fixed-code allowlist even when configd does
+        # not inherit the disposable runner environment.
+        guard = learning_retirement_guard(exc)
+        if guard is not None:
+            print('auto-detect-retire-guard=' + guard, file=sys.stderr)
         print('auto-detect-retire-refused=' + type(exc).__name__, file=sys.stderr)
         if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
             node = exc

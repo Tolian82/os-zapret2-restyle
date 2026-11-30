@@ -2356,6 +2356,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
     from voice_live_inspect import CHILD_EXEC, COMMON_ACTIVE, examine_shared
 
     stage = "owner"
+    epoch_point = "unclassified"
     try:
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
@@ -2381,7 +2382,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             raise SharedOperationError("retirement-only bound committed owner required")
 
         def observe():
-            nonlocal stage
+            nonlocal stage, epoch_point
             stage = "owner"
             require_lifecycle_lock()
             if store.read() != record:
@@ -2436,6 +2437,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                 # Stop continuation proof (full tree, kernel, epoch, child
                 # and absent monitor), not a generic UNKNOWN/foreign PID.
                 stage = "epoch"
+                epoch_point = "partial-owner"
                 partial = native_bound_auto_stop_gate(operation, continuation=True)
                 from auto_detect_owner import StopContinuationProof
                 if (type(partial) is not StopContinuationProof or
@@ -2467,28 +2469,35 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             else:
                 raise SharedOperationError("native runtime is incomplete")
             stage = "epoch"
+            epoch_point = "state"
             if _retirement_only and runtime[0] != "stopped":
                 raise SharedOperationError("retirement-only requires absent physical owner")
             if learning:
                 if runtime[0] == "running":
+                    epoch_point = "running-owner"
                     proof = attest_learning_running_generation()
                     if (proof.owner.pid, proof.owner.started) != (running.pid, running.started):
                         raise SharedOperationError("running Start epoch process changed")
                 else:
                     if restored:
+                        epoch_point = "restored-owner"
                         proof, ready, idle = _attest_restored_linked_start_retirement(record)
                         runtime += (ready, idle)
                     else:
+                        epoch_point = "stopped-owner"
                         proof = attest_learning_stopped_generation()
+                        epoch_point = "retired-ready"
                         if _retirement_only:
                             _reject_cold_recovery_residue(COMMON_ACTIVE)
                         else:
                             _retired_ready(PRODUCER_ROOT, 0)
+                epoch_point = "epoch-identity"
                 if (proof.operation_id != operation or proof.generation != operation or
                         proof.owner_candidate_sha256 != detail["candidate"]):
                     raise SharedOperationError("Start epoch belongs to another owner")
                 runtime += (proof,)
                 if force and runtime[0] == "running":
+                    epoch_point = "force-state"
                     # Query ONLY the already attested PID; do not infer
                     # a hang from inactivity or a generic Status failure.
                     # FreeBSD T identifies kernel-stopped execution.
@@ -2505,6 +2514,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                     if code[0] == "T":
                         runtime = ("blocked", *runtime[1:])
             else:
+                epoch_point = "inert-producer"
                 if inspect_inert_release(release, owner_uid=0) != "inactive":
                     raise SharedOperationError("unexpected Auto producer in inert release")
                 runtime += (_observe_idle_producer(PRODUCER_ROOT, 0),)
@@ -2521,6 +2531,9 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         return "retirement-only" if _retirement_only else before[0][0]
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
+        if stage == "epoch":
+            # Fixed source-owned point only; no exception text or user data.
+            print("S11_EPOCH_REFUSAL_POINT=" + epoch_point, file=sys.stderr, flush=True)
         # Disposable native CI-only diagnostic of the already-fail-closed
         # START refusal. No other behavior, public output or user path leaks.
         # All emitted codes are fixed identifiers, never exception payloads

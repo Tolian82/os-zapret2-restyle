@@ -74,6 +74,17 @@ def classify_restore_log(data):
         "start_wrapper_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_START_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
         "after_rc": sorted({int(m[1]) for line in lines if (m := re.fullmatch(rb"S13_LAB_RESTORE_AFTER_RC=([0-9]{1,3})", line)) and int(m[1]) <= 255}),
         "preflight_stages": [s.decode("ascii") for s in stages if b"ERROR: shared Apply operation cannot advance: bound-start-preflight:" + s in lines],
+        "epoch_refusal_points": [s.decode("ascii") for s in (
+            b"unclassified", b"partial-owner", b"state", b"running-owner",
+            b"restored-owner", b"stopped-owner", b"retired-ready", b"epoch-identity",
+            b"force-state", b"inert-producer") if b"S11_EPOCH_REFUSAL_POINT=" + s in lines],
+        "retire_native_failures": [s.decode("ascii") for s in (
+            b"child-refused", b"child-timeout", b"child-unavailable")
+            if b"S11_RETIRE_NATIVE_FAILURE=" + s in lines],
+        "retire_native_guards": [s.decode("ascii") for s in (
+            b"fd-unknown", b"fd-busy", b"fd-not-drained", b"source-changed",
+            b"owner-refused", b"receipt-refused", b"retirement-refused", b"minute-refused")
+            if b"S11_RETIRE_NATIVE_GUARD=" + s in lines],
         "bind_refusals": [s.decode("ascii") for s in bind if b"S11_SAVED_BIND_REFUSED=" + s in lines],
         "bind_source_reasons": sorted({m[1].decode("ascii") for line in lines if
             (m := re.fullmatch(rb"S11_SAVED_BIND_SOURCE_REASON=([A-Z0-9_]{1,64})", line))}),
@@ -167,6 +178,12 @@ S13_LAB_CLEANUP_EVIDENCE=private.example
 S13_LAB_RESTORE_START_RC=69
 ERROR: shared Apply operation cannot advance: bound-start-preflight:epoch
 S11_SAVED_BIND_REFUSED=original-fd3-fd4
+S11_EPOCH_REFUSAL_POINT=retired-ready
+S11_EPOCH_REFUSAL_POINT=/private/config.xml
+S11_RETIRE_NATIVE_FAILURE=child-refused
+S11_RETIRE_NATIVE_FAILURE=private.example
+S11_RETIRE_NATIVE_GUARD=fd-unknown
+S11_RETIRE_NATIVE_GUARD=fd-busy extra-secret
 S11_SAVED_BIND_SOURCE_REASON=ORIGINAL_INPUT_CHANGED_DURING_CHECK
 S11_SAVED_BIND_SOURCE_REASON=/private/config.xml
 S11_SAVED_BIND_SOURCE_REASON=PRIVATE.example
@@ -179,7 +196,9 @@ ERROR: shared Apply operation cannot advance: bound-start-preflight:private.exam
 """
     report = classify_restore_log(sample)
     need(report == {"cleanup_evidence": ["absent:absent:absent"], "before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
-                    "preflight_stages": ["epoch"], "bind_refusals": ["original-fd3-fd4"],
+                    "preflight_stages": ["epoch"], "epoch_refusal_points": ["retired-ready"],
+                    "retire_native_failures": ["child-refused"], "retire_native_guards": ["fd-unknown"],
+                    "bind_refusals": ["original-fd3-fd4"],
                     "bind_source_reasons": ["ORIGINAL_INPUT_CHANGED_DURING_CHECK"],
                     "physical_causes": ["engine-start-no-live-pid"],
                     "durable_complete_refusals": ["completion-readback"]},
@@ -614,10 +633,11 @@ def verify_bound_running_lab(previous_id: str, previous_pid: int) -> tuple[str, 
     print("S13_NATIVE_LAB_STAGE20_DIAGNOSTIC=" + json.dumps(
         stage20_diagnostic(terminal, read_lab_snapshot(job, "timing-telemetry.json")),
         sort_keys=True), flush=True)
-    if s03.safe_stage(terminal, "20") == "FAIL":
-        if status.returncode == 1 and new_id == previous_id and "epoch" in cleanup["preflight_stages"]:
-            print("S13_NATIVE_LAB_STOPPED_EPOCH_DIAGNOSTIC=" + json.dumps(
-                stopped_epoch_diagnostic(previous_id), sort_keys=True), flush=True)
+    # The observed failure is Stage90 after successful Stage20. Do not
+    # condition a passive post-failure readback on a failed Stop stage.
+    if status.returncode == 1 and new_id == previous_id and "epoch" in cleanup["preflight_stages"]:
+        print("S13_NATIVE_LAB_STOPPED_EPOCH_DIAGNOSTIC=" + json.dumps(
+            stopped_epoch_diagnostic(previous_id), sort_keys=True), flush=True)
     need(cleanup["cleanup_evidence"] == ["absent:absent:absent"], "RUNNING_CLEANUP_UNVERIFIED")
     need(s03.acceptance(terminal) and s03.verified_physical_report(witnesses) and
          isinstance(new_id, str) and GEN.fullmatch(new_id) is not None and
