@@ -229,6 +229,88 @@ def config_scope_changes(first: dict, second: dict, limit: int = 24) -> dict:
             "truncated": len(smallest) > limit, "paths": smallest[:limit]}
 
 
+SAFE_ROOT_ATTR_KEYS = frozenset((
+    "version", "uuid", "id", "name", "enabled", "schema", "revision",
+))
+
+
+def zapret_root_attribute_index(raw_xml: bytes) -> dict:
+    """Hashes keyed by allowlisted XML names only; no Config values are emitted."""
+    _need(type(raw_xml) is bytes and 0 < len(raw_xml) < 1048576,
+          "config-xml-size")
+    try:
+        root = ET.fromstring(raw_xml)
+    except (ET.ParseError, UnicodeError) as error:
+        raise InventoryRefused("config-xml-parse") from error
+    models = root.findall("./OPNsense/Zapret")
+    _need(root.tag == "opnsense" and len(models) == 1,
+          "config-zapret-unique")
+    result = {}
+    unknown = []
+    for key, value in models[0].attrib.items():
+        if key in SAFE_ROOT_ATTR_KEYS:
+            result[key] = _hash(value)
+        else:
+            unknown.append((key, value))
+    # Never print an unknown attribute name, and never lose sensitivity
+    # to its value or the exact set of its names.
+    result["unknown_all"] = _hash(sorted(unknown))
+    return {"schema": 1, "attributes": result}
+
+
+def root_attribute_changes(before: dict, after: dict) -> dict:
+    for item in (before, after):
+        _need(type(item) is dict and set(item) == {"schema", "attributes"}
+              and item["schema"] == 1 and type(item["attributes"]) is dict
+              and set(item["attributes"]).issubset(
+                  SAFE_ROOT_ATTR_KEYS | {"unknown_all"}) and
+              all(type(v) is str and HEX64.fullmatch(v)
+                  for v in item["attributes"].values()), "root-attrs-inventory")
+    x, y = before["attributes"], after["attributes"]
+    delta = []
+    for key in sorted(set(x) | set(y)):
+        if x.get(key) != y.get(key):
+            label = ("unknown" if key == "unknown_all" else key)
+            state = ("added" if key not in x else "removed" if key not in y
+                     else "changed")
+            delta.append({"name": label, "kind": state})
+    return {"schema": 1, "changes": delta}
+
+
+def sorted_metadata_only_footprint(raw_xml: bytes) -> str:
+    """Full canonical Config: ignores only revision, Zapret/@version and XML
+    attribute ordering; all other names, values and element order are retained.
+    The hash is private and only its match boolean can be reported.
+    """
+    import copy
+    _need(type(raw_xml) is bytes and 0 < len(raw_xml) < 1048576,
+          "config-xml-size")
+    try:
+        root = copy.deepcopy(ET.fromstring(raw_xml))
+    except (ET.ParseError, UnicodeError) as err:
+        raise InventoryRefused("config-xml-parse") from err
+    _need(root.tag == "opnsense" and len(root.findall("revision")) <= 1,
+          "config-root-revision-unique")
+    models = root.findall("./OPNsense/Zapret")
+    _need(len(models) == 1, "config-zapret-unique")
+    for row in root.findall("revision"):
+        root.remove(row)
+    models[0].attrib.pop("version", None)
+
+    def canonicalize(node):
+        if not (node.text or "").strip():
+            node.text = None
+        node.tail = None
+        attributes = sorted(node.attrib.items())
+        node.attrib.clear()
+        node.attrib.update(attributes)
+        for child in node:
+            canonicalize(child)
+
+    canonicalize(root)
+    return hashlib.sha256(ET.tostring(root, encoding="utf-8")).hexdigest()
+
+
 def changes(before: dict, after: dict, limit: int = 32) -> dict:
     _need(type(limit) is int and 1 <= limit <= 256, "diff-limit")
     for snap in (before, after):

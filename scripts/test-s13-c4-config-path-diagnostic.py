@@ -9,7 +9,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s13_c4_config_path_diagnostic import (inventory, changes, InventoryRefused,
     version_metadata_only_footprint, root_version_matches_declared_schema,
-    config_scope_inventory, config_scope_changes)
+    config_scope_inventory, config_scope_changes, zapret_root_attribute_index,
+    root_attribute_changes, sorted_metadata_only_footprint)
 
 
 def config(model, revision='<revision><time>100</time></revision>'):
@@ -156,6 +157,48 @@ class Paths(unittest.TestCase):
         self.assertEqual(config_scope_changes(
             config_scope_inventory(old),config_scope_inventory(after))["paths"],
             ["config/OPNsense[0]/Zapret[0]"])
+
+    def test_zapret_root_attribute_added_without_revealing_value(self):
+        before = config('<general/>').replace(b' version="2.0.0"', b'')
+        after = config('<general/>')
+        diff = root_attribute_changes(zapret_root_attribute_index(before),
+                                      zapret_root_attribute_index(after))
+        self.assertEqual(diff["changes"], [{"name": "version", "kind": "added"}])
+        self.assertNotIn("2.0.0", json.dumps(diff))
+
+    def test_zapret_root_attribute_unknown_name_never_printed(self):
+        before = config('<general/>')
+        after = before.replace(b' version="2.0.0"',
+                    b' CustomerSecretAttr="private" version="2.0.0"')
+        diff = root_attribute_changes(zapret_root_attribute_index(before),
+                                      zapret_root_attribute_index(after))
+        self.assertEqual(diff["changes"],
+                         [{"name": "unknown", "kind": "changed"}])
+        self.assertNotIn("CustomerSecretAttr", json.dumps(diff))
+        self.assertNotIn("private", json.dumps(diff))
+
+    def test_full_canonical_digest_ignores_only_attribute_order_and_metadata(self):
+        old = config('<general><enabled>1</enabled></general>').replace(
+              b' version="2.0.0"', b' order1="a" order2="b" version="2.0.0"')
+        new = config('<general><enabled>1</enabled></general>', revision=
+              '<revision><time>9999</time></revision>').replace(
+              b' version="2.0.0"', b' version="2.0.0" order2="b" order1="a"')
+        self.assertEqual(sorted_metadata_only_footprint(old),
+                         sorted_metadata_only_footprint(new))
+        self.assertNotEqual(version_metadata_only_footprint(old)["full_digest"],
+                            version_metadata_only_footprint(new)["full_digest"])
+
+    def test_full_canonical_digest_does_not_mask_foreign_values(self):
+        old = config('<general><enabled>1</enabled></general>')
+        for new in (
+            config('<general><enabled>0</enabled></general>'),
+            old.replace(b'<opnsense>', b'<opnsense><lastchange>private</lastchange>'),
+            old.replace(b'version="2.0.0"',
+                        b'version="2.0.0" extra="private"'),
+        ):
+            with self.subTest():
+                self.assertNotEqual(sorted_metadata_only_footprint(old),
+                                    sorted_metadata_only_footprint(new))
 
     def test_duplicate_and_unknown_positions_are_stable(self):
         a = inventory(config('<general><enabled>1</enabled><enabled>0</enabled></general>'))
