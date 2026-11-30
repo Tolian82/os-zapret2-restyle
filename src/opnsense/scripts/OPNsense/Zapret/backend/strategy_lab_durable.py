@@ -734,10 +734,23 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
         return b'lab-durable=cold-nonauto-verified\n'
 
 
+def _bound_capture_queue(owner, *, running):
+    """Use only the original attested N-source set; STOPPED admits no N files."""
+    from auto_detect_post_drop import _original_epoch_queue, _qualified_learning_sources, ROOT as producer_root
+    if not running:
+        return _original_epoch_queue()
+    from auto_detect_owner import attest_learning_running_generation
+    proof = attest_learning_running_generation()
+    require(proof.operation_id == owner['id'] and proof.generation == owner['id'] and
+            proof.owner_candidate_sha256 == owner['candidate'], 'bound-capture-queue-owner')
+    generation, names = _qualified_learning_sources(proof.learning, producer_root)
+    require(generation == owner['id'], 'bound-capture-queue-generation')
+    return _original_epoch_queue(names)
+
+
 def native_capture_bound_stopped(kind: str, job: str, *, running=False) -> bytes | None:
     """Outer original FD9 -> P2a -> existing PHP Config worker, joined."""
     from shared_apply_operation import SharedApplyOperation, native_bound_start_preflight
-    from auto_detect_post_drop import _original_epoch_queue
     _allowed_job(kind, job)
     store = SharedApplyOperation(owner=0)
     record = store.read()
@@ -753,7 +766,7 @@ def native_capture_bound_stopped(kind: str, job: str, *, running=False) -> bytes
     require(native_bound_start_preflight(owner['id'], owner['page']) == ('running' if running else 'stopped') and
             store.read() == record and _bound_capture_input_images() == before,
             'bound-capture-original-preflight')
-    queue, _ = _original_epoch_queue()
+    queue, _ = _bound_capture_queue(owner, running=running)
     with queue.exclusive(existing_only=True):
         require(store.read() == record and _bound_capture_input_images() == before,
                 'bound-capture-before-config-lock')
@@ -776,7 +789,6 @@ def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
                                         config_digest: str, wal_digest: str, *, running=False) -> bytes:
     """Actual Stage10 native capture under the borrowed original FD9/3/4."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
-    from auto_detect_post_drop import _original_epoch_queue
     from auto_detect_learning_gc import qualified_completed_learning
     from auto_detect_owner import attest_learning_stopped_generation, attest_learning_running_generation
     from shared_apply_operation import SharedApplyOperation
@@ -800,7 +812,7 @@ def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
     owner = _bound_stopped_capture_owner(record)
     require(type(owner) is dict and owner['id'] == operation, 'bound-capture-owner-drift')
     work = WORK / operation
-    queue, receipts = _original_epoch_queue()
+    queue, receipts = _bound_capture_queue(owner, running=running)
 
     def list_images():
         result = []
