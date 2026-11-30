@@ -839,9 +839,10 @@ strategy_lab_stop_normal_service
              "RUNNING_ACTUAL_STAGE10_PROJECTION_DRIFT")
     stopped_owner, stopped = durable.native_cold_bound_evidence('STOPPED')
     snapshot = durable._object(raw)
-    need(snapshot == {**initial, **context} and stopped_owner == owner and
+    expected = {**initial, **context, 'effective_config_hash': canonical['digest']}
+    need(canonical['digest'] is not None and snapshot == expected and stopped_owner == owner and
          stopped['runtime_args_hash'] == initial['runtime_args_hash'] and
-         stopped['effective_config_hash'] == initial['effective_config_hash'] and
+         stopped['effective_config_hash'] == canonical['digest'] == sha(RENDERED) and
          durable.native_capture_context() == context and
          Path("/conf/config.xml").read_bytes() == saved and
          store.pending_context()['pending']['intents'] == ['stop'],

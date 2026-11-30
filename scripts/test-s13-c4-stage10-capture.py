@@ -91,6 +91,15 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.store.raw, b'existing')
 
+    def test_running_capture_requires_native_bound_witness(self):
+        self.state = 'RUNNING'
+        with self.assertRaises(DurableError):
+            _capture_canonical_stopped(self.store, 'automated', 'job.ABCD',
+                observe=self.observe, semantics=self.semantics, context=lambda: self.ctx.copy(),
+                render=self.render, publish=self.publish, running=True)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.store.raw)
+
     def test_running_refuses_before_render(self):
         self.state = 'RUNNING'
         with self.assertRaises(DurableError):

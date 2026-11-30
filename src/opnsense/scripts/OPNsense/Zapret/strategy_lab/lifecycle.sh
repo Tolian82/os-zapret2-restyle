@@ -164,12 +164,16 @@ strategy_lab_capture_initial_service_state()
     # Only the selected committed bound Strategies Auto owner uses the new
     # joined FD9/P2a/Config capture. rc=3 explicitly means a different scope;
     # all selected-owner refusals are fatal, never a legacy snapshot fallback.
-    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ] &&
-       [ "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" = STOPPED ]; then
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        case "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" in
+            STOPPED) _sl_capture_action=capture-bound-stopped ;;
+            RUNNING) _sl_capture_action=capture-bound-running ;;
+            *) return 1 ;;
+        esac
         _sl_bound_tmp=$(mktemp "${JOB_DIR}/.bound-capture.XXXXXX") || return 1
-        if strategy_lab_durable_command capture-bound-stopped > "${_sl_bound_tmp}"; then
+        if strategy_lab_durable_command "${_sl_capture_action}" > "${_sl_bound_tmp}"; then
             STRATEGY_LAB_INITIAL_EVIDENCE_SOURCE=zapret_service
-            if ! strategy_lab_semantic_snapshot_valid "${_sl_bound_tmp}" STOPPED ||
+            if ! strategy_lab_semantic_snapshot_valid "${_sl_bound_tmp}" "${STRATEGY_LAB_INITIAL_SERVICE_STATE}" ||
                ! chmod 0644 "${_sl_bound_tmp}" ||
                ! mv -f "${_sl_bound_tmp}" "${_strategy_lab_snapshot}"; then
                 rm -f "${_sl_bound_tmp}"

@@ -1050,7 +1050,8 @@ final class SharedApplyConfigWorker
                     '/usr/local/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py',
                     $nonauto ? ($complete ? 'complete-cold-nonauto-locked' : 'capture-nonauto-stopped-locked') :
                         ($complete ? 'complete-cold-pristine-locked' :
-                        ($pristine ? 'capture-pristine-stopped-locked' : 'capture-bound-stopped-locked')),
+                        ($pristine ? 'capture-pristine-stopped-locked' :
+                            ($argv[1] === 'lab-bound-running-capture' ? 'capture-bound-running-locked' : 'capture-bound-stopped-locked'))),
                     $argv[2], $argv[3]
                 ];
                 $descriptors = [0=>['file','/dev/null','r'], 1=>['pipe','w'],
@@ -1106,7 +1107,7 @@ final class SharedApplyConfigWorker
 
     public static function main(array $argv): int
     {
-        if (in_array(($argv[1] ?? ''), ['lab-bound-stopped-capture', 'lab-pristine-stopped-capture', 'lab-pristine-stopped-complete',
+        if (in_array(($argv[1] ?? ''), ['lab-bound-stopped-capture', 'lab-bound-running-capture', 'lab-pristine-stopped-capture', 'lab-pristine-stopped-complete',
             'lab-nonauto-stopped-capture', 'lab-nonauto-stopped-complete'], true)) {
             return self::labStoppedCapture($argv);
         }

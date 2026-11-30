@@ -355,7 +355,8 @@ def _bound_capture_input_images() -> tuple[bytes, bytes]:
 
 
 def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
-                               semantics, context, render, publish, pristine_identity=None) -> bytes:
+                               semantics, context, render, publish, pristine_identity=None,
+                               running=False) -> bytes:
     """One existing durable capture, after selective derived Config CAS.
 
     All injected functions belong to the same locked native invocation.
@@ -367,7 +368,9 @@ def _capture_canonical_stopped(store, kind: str, job: str, *, observe,
     before = observe()
     initial = semantics()
     _valid_snapshot(initial)
-    require(initial['state'] == 'STOPPED' and initial['source'] == 'zapret_service',
+    require(initial['state'] == ('RUNNING' if running else 'STOPPED') and
+            initial['source'] == 'zapret_service' and
+            (not running or (pristine_identity is None and type(initial.get('bound_auto')) is dict)),
             'bound-capture-not-stopped')
     original_context = context()
     _valid_capture_context(original_context)
@@ -731,7 +734,7 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
         return b'lab-durable=cold-nonauto-verified\n'
 
 
-def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
+def native_capture_bound_stopped(kind: str, job: str, *, running=False) -> bytes | None:
     """Outer original FD9 -> P2a -> existing PHP Config worker, joined."""
     from shared_apply_operation import SharedApplyOperation, native_bound_start_preflight
     from auto_detect_post_drop import _original_epoch_queue
@@ -739,15 +742,15 @@ def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if record is None:
-        return native_capture_pristine_stopped(kind, job)
+        return None if running else native_capture_pristine_stopped(kind, job)
     owner = _bound_stopped_capture_owner(record)
     if owner is None:
-        return native_nonauto_stopped(kind, job)
+        return None if running else native_nonauto_stopped(kind, job)
     _native_cold_scope()
     durable = DurableStore()
     require(not durable.pending(), 'pending-restoration')
     before = _bound_capture_input_images()
-    require(native_bound_start_preflight(owner['id'], owner['page']) == 'stopped' and
+    require(native_bound_start_preflight(owner['id'], owner['page']) == ('running' if running else 'stopped') and
             store.read() == record and _bound_capture_input_images() == before,
             'bound-capture-original-preflight')
     queue, _ = _original_epoch_queue()
@@ -758,7 +761,7 @@ def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
         # might still publish. Existing PHP join bounds receipt acceptance.
         result = subprocess.run(['/usr/local/bin/php',
             '/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php',
-            'lab-bound-stopped-capture', kind, job, owner['id'],
+            'lab-bound-running-capture' if running else 'lab-bound-stopped-capture', kind, job, owner['id'],
             _hash(before[0]), _hash(before[1]), str(queue.locked_fd)],
             capture_output=True, check=False, pass_fds=(9, queue.locked_fd))
         require(result.returncode == 0 and not result.stderr and
@@ -770,12 +773,12 @@ def native_capture_bound_stopped(kind: str, job: str) -> bytes | None:
 
 
 def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
-                                        config_digest: str, wal_digest: str) -> bytes:
+                                        config_digest: str, wal_digest: str, *, running=False) -> bytes:
     """Actual Stage10 native capture under the borrowed original FD9/3/4."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_post_drop import _original_epoch_queue
     from auto_detect_learning_gc import qualified_completed_learning
-    from auto_detect_owner import attest_learning_stopped_generation
+    from auto_detect_owner import attest_learning_stopped_generation, attest_learning_running_generation
     from shared_apply_operation import SharedApplyOperation
     from shared_apply_seal import WORK, verify_seal
     from neutral_root_stage import verify_original_operation_pins
@@ -783,7 +786,7 @@ def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
     from neutral_schema3_previous_physical import _full_prior_tree
     from neutral_schema3_quiescent_preimage import (_zero_processes, _empty_kernel,
         _verify_idle_producer, CHILD_PID, MONITOR_PID, DAEMON_PID)
-    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent
+    from voice_live_inspect import COMMON_ACTIVE, _ipfw_kernel_confirmed_absent, examine_shared
     from shared_apply_render import MAX_XML, TARGETS, canonical_rendered_images, publish_canonical_config_locked
     from auto_detect_destination_commit import _target, _target_identity
     _allowed_job(kind, job)
@@ -822,13 +825,24 @@ def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
         candidate = _read(work / 'candidate.xml', 0, MAX_XML)
         require(_hash(candidate) == verify_seal(work, owner=0)['sha256']['candidate.xml'],
                 'bound-capture-candidate-drift')
-        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
-        kernel = _empty_kernel(work / 'release')
         full = _full_prior_tree(work, COMMON_ACTIVE, 0)
-        proof = attest_learning_stopped_generation()
-        retired = qualified_completed_learning(receipts, queue, operation,
-                                              expected_candidate=owner['candidate'])
-        idle = _verify_idle_producer(queue, receipts)
+        if running:
+            # Native running owner is attested without taking another FD4.
+            # Live Auto producer bytes may grow; no source is read for ACK,
+            # retired, or rewritten in this capture.
+            proof = attest_learning_running_generation()
+            state = examine_shared(record)
+            require(proof.operation_id == operation and proof.owner_candidate_sha256 == owner['candidate'] and
+                    state.get('source') == 'native-common' and state.get('state') == 'ready' and
+                    state.get('config_digest') == owner['candidate'], 'bound-capture-running-owner')
+            kernel, retired, idle = 'native-kernel-running', None, None
+        else:
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            kernel = _empty_kernel(work / 'release')
+            proof = attest_learning_stopped_generation()
+            retired = qualified_completed_learning(receipts, queue, operation,
+                                                  expected_candidate=owner['candidate'])
+            idle = _verify_idle_producer(queue, receipts)
         fw = subprocess.run(['/sbin/ipfw', '-q', 'list'], capture_output=True, timeout=30, check=False)
         require((fw.returncode == 0 and not fw.stderr) or
                 (kernel == 'native-kernel-absent' and _ipfw_kernel_confirmed_absent()),
@@ -841,7 +855,7 @@ def native_capture_bound_stopped_locked(kind: str, job: str, operation: str,
     with queue.inherited_exclusive(3):
         return _capture_canonical_stopped(DurableStore(), kind, job, observe=observe,
             semantics=_native_cold_semantics, context=native_capture_context,
-            render=canonical_rendered_images, publish=publish_canonical_config_locked)
+            render=canonical_rendered_images, publish=publish_canonical_config_locked, running=running)
 
 
 def _cold_direct_successor(initial: dict, final: dict) -> bool:
@@ -1500,8 +1514,8 @@ def _cli(argv: list[str]) -> int:
             pending = store.pending()
             print('lab-durable=' + ('clear' if not pending else 'pending'))
             return 0 if not pending else 69
-        if action == 'capture-bound-stopped' and len(argv) == 4:
-            raw = native_capture_bound_stopped(argv[2], argv[3])
+        if action in ('capture-bound-stopped', 'capture-bound-running') and len(argv) == 4:
+            raw = native_capture_bound_stopped(argv[2], argv[3], running=action == 'capture-bound-running')
             if raw is None:
                 return 3  # Unselected scope, never a failed bound proof.
             sys.stdout.buffer.write(raw)
@@ -1512,8 +1526,8 @@ def _cli(argv: list[str]) -> int:
                 return 3
             sys.stdout.buffer.write(raw)
             return 0
-        if action == 'capture-bound-stopped-locked' and len(argv) == 7:
-            raw = native_capture_bound_stopped_locked(*argv[2:])
+        if action in ('capture-bound-stopped-locked', 'capture-bound-running-locked') and len(argv) == 7:
+            raw = native_capture_bound_stopped_locked(*argv[2:], running=action == 'capture-bound-running-locked')
             sys.stdout.buffer.write(raw)
             return 0
         if action in ('capture-nonauto-stopped-locked', 'complete-cold-nonauto-locked') and len(argv) == 9:
