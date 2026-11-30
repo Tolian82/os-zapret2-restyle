@@ -2,6 +2,8 @@ import os
 import hashlib
 import re
 import sys
+import stat
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 import unittest
@@ -49,6 +51,17 @@ def image(conf='conf', host='list', exclude='exclude', metadata='old'):
             '</Zapret></OPNsense></opnsense>').encode()
 
 
+def native_config_owner(file_info, parent_info):
+    # Same fixed native Config owner contract as assert_inherited_config_fd:
+    # OPNsense 26.7 may use its dedicated Config UID instead of root.
+    if (not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_mode & 0o022 or
+            not stat.S_ISREG(file_info.st_mode) or file_info.st_mode & 0o022 or
+            file_info.st_nlink != 1 or file_info.st_uid != parent_info.st_uid or
+            file_info.st_gid != 0 or parent_info.st_gid != 0):
+        raise RuntimeError("NATIVE_CONFIG_OWNER_UNQUALIFIED")
+    return file_info.st_uid
+
+
 class CanonicalTests(unittest.TestCase):
     def render(self, saved, owner=None, template=Template):
         return canonical_rendered_images(saved, owner_xml=owner,
@@ -57,6 +70,19 @@ class CanonicalTests(unittest.TestCase):
     def tearDown(self):
         self.assertTrue(all(not root.exists() for root in Template.roots))
         Template.roots.clear()
+
+    def test_native_config_owner_is_not_assumed_root(self):
+        parent = dict(st_mode=stat.S_IFDIR | 0o750, st_uid=789, st_gid=0)
+        file = dict(st_mode=stat.S_IFREG | 0o640, st_uid=789, st_gid=0, st_nlink=1)
+        self.assertEqual(native_config_owner(SimpleNamespace(**file), SimpleNamespace(**parent)), 789)
+        for change in ({"st_uid": 0}, {"st_gid": 1}, {"st_nlink": 2},
+                       {"st_mode": stat.S_IFLNK | 0o777}, {"st_mode": stat.S_IFREG | 0o660}):
+            with self.subTest(file=change), self.assertRaisesRegex(RuntimeError, "OWNER_UNQUALIFIED"):
+                native_config_owner(SimpleNamespace(**(file | change)), SimpleNamespace(**parent))
+        for change in ({"st_uid": 0}, {"st_gid": 1}, {"st_mode": stat.S_IFDIR | 0o770},
+                       {"st_mode": stat.S_IFLNK | 0o777}):
+            with self.subTest(parent=change), self.assertRaisesRegex(RuntimeError, "OWNER_UNQUALIFIED"):
+                native_config_owner(SimpleNamespace(**file), SimpleNamespace(**(parent | change)))
 
     def test_unbound_blank_lists(self):
         self.assertEqual(self.render(image(host='', exclude='')),
@@ -158,12 +184,23 @@ def native_probe():
             before = path.lstat()
         except FileNotFoundError:
             return None
-        data = _read(path, 0, MAX_XML, allow_empty=True)
-        after = path.lstat()
-        identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
-                               st.st_ctime_ns, st.st_uid, st.st_mode, st.st_nlink)
-        need(identity(before) == identity(after), "OBSERVED_FILE_DRIFT")
-        return identity(after), data
+        # Only the one fixed saved Config path may use the native Config UID.
+        # The WAL and every generated target still require root ownership.
+        try:
+            parent = path.parent.lstat() if path == saved_path else None
+            uid = native_config_owner(before, parent) if parent is not None else 0
+            data = _read(path, uid, MAX_XML, allow_empty=True)
+            after = path.lstat()
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                                   st.st_ctime_ns, st.st_uid, st.st_gid, st.st_mode, st.st_nlink)
+            need(identity(before) == identity(after), "OBSERVED_FILE_DRIFT")
+            if parent is not None:
+                parent_after = path.parent.lstat()
+                need(identity(parent) == identity(parent_after) and
+                     native_config_owner(after, parent_after) == uid, "NATIVE_CONFIG_PARENT_DRIFT")
+            return identity(after), data
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError("NATIVE_OBSERVER_REFUSED=" + path.name) from error
 
     paths = [saved_path, journal_path, *(Path(p) for p in TARGETS.values())]
     before = {path: observe(path) for path in paths}
