@@ -2063,9 +2063,10 @@ def prepare_original_learning_forward_second_slot_locked(
             if ((slot / "destination").exists() or
                     (slot / "destination").is_symlink()):
                 _directory(slot / "destination", writer.receipts.uid)
+                from original_p1_inode_barrier import RECEIPTS
                 if "intent.json" not in os.listdir(slot) or (
                         set(os.listdir(slot / "destination")) -
-                        {"plan.json", "checkpoint.json"}):
+                        ({"plan.json", "checkpoint.json"} | RECEIPTS)):
                     raise V2OriginalConfigRefused(
                         "learning_second_slot_destination_before_source_intent")
         else:
