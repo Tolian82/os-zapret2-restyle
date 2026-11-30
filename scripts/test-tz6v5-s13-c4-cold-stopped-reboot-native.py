@@ -26,6 +26,8 @@ from s13_c4_config_path_diagnostic import (inventory as model_path_inventory,
     config_scope_changes, InventoryRefused, zapret_root_attribute_index,
     root_attribute_changes, sorted_metadata_only_footprint,
     bounded_boot_metadata_digest)
+from s13_c4_runtime_config_diagnostic import (
+    inventory as rendered_inventory, changed as rendered_changes)
 
 HERE = Path(__file__).resolve().parent
 SHA = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
@@ -40,6 +42,7 @@ ROOT = Path("/var/db/zapret2-restyle")
 WITNESS = ROOT / "s13-c4-cold-boot-witness.json"
 JOURNAL = Path("/var/db/zapret2/shared-apply/operation.json")
 ENGINE = Path("/usr/local/etc/zapret2/binaries/my/dvtws2")
+RENDERED = Path("/usr/local/etc/zapret2/zapret.conf")
 PID = Path("/var/run/dvtws2.pid")
 
 if not sys.platform.startswith("freebsd"):
@@ -370,7 +373,10 @@ def before_reboot():
                "sorted_metadata_config_sha256": sorted_metadata_only_footprint(
                    Path("/conf/config.xml").read_bytes()),
                "bounded_metadata_config_sha256": bounded_boot_metadata_digest(
-                   Path("/conf/config.xml").read_bytes(), installed_model_schema())}
+                   Path("/conf/config.xml").read_bytes(), installed_model_schema()),
+               "rendered_config_inventory": rendered_inventory(RENDERED.read_bytes())}
+    need(witness["rendered_config_inventory"]["full_sha256"] ==
+         initial["effective_config_hash"], "PREBOOT_RENDERED_CONFIG_HASH_NOT_SEALED")
     write_witness(witness)
     install_passive_boot_observers()
     os.sync()
@@ -393,7 +399,7 @@ def after_reboot():
         "model_versionless_config_sha256", "preboot_version_matches_schema",
         "config_scope_inventory", "root_attribute_index",
         "sorted_metadata_config_sha256",
-        "bounded_metadata_config_sha256"} and
+        "bounded_metadata_config_sha256", "rendered_config_inventory"} and
         witness["schema"] == 1 and witness["source_sha"] == SHA,
         "WITNESS_DRIFT")
     current_boot = durable.kernel_boot_id()
@@ -466,6 +472,10 @@ def after_reboot():
         if not re.fullmatch(r"[a-z][a-z0-9-]{2,64}", code):
             code = "unclassified"
         print("S13_C4_REBOOT_BOUNDED_BOOT_METADATA_REFUSED=" + code, flush=True)
+    rendered_after = rendered_inventory(RENDERED.read_bytes())
+    result = rendered_changes(witness["rendered_config_inventory"], rendered_after)
+    print("S13_C4_REBOOT_RENDERED_CONFIG_DELTA=" +
+          json.dumps(result, sort_keys=True, separators=(",", ":")), flush=True)
     need(store.pending() == [] and
          store.pending_context() == {"schema": 1, "pending": None},
          "ORIGINAL_BOOT_HOOK_DID_NOT_RESOLVE_STOPPED")
