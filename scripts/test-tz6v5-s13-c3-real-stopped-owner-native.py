@@ -145,14 +145,19 @@ def original_ufs_private_ctime_probe() -> dict:
         managed_stat = (ACTIVE / "managed").lstat()
         parent = ACTIVE.parent
         parent_stat = parent.lstat()
+        # FreeBSD stat(1) -f %T reports FILE type, not filesystem type.
+        # FreeBSD df(1) -T prints the mounted FS type in column two.
         fs = subprocess.run(
-            ["/usr/bin/stat", "-f", "%T", str(parent)],
+            ["/bin/df", "-T", str(parent)],
             capture_output=True, text=True, timeout=10, check=False)
+        rows = [line.split() for line in fs.stdout.splitlines()]
         if (not stat.S_ISDIR(managed_stat.st_mode) or
                 not stat.S_ISDIR(parent_stat.st_mode) or
-                managed_stat.st_dev != parent_stat.st_dev or
-                fs.returncode != 0 or fs.stdout.strip() != "ufs"):
-            return outcome
+                managed_stat.st_dev != parent_stat.st_dev):
+            return {"status": "different_fs"}
+        if (fs.returncode != 0 or len(rows) != 2 or
+                len(rows[1]) < 2 or rows[1][1] != "ufs"):
+            return {"status": "non_ufs_or_unavailable"}
         examined, changed_ctime, changed_other = 0, 0, 0
         # Six fresh private inodes; no retries of the original Stop.
         with tempfile.TemporaryDirectory(

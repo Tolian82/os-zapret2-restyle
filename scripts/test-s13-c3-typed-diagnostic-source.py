@@ -238,7 +238,9 @@ def main() -> None:
     assert "except (ImportError, OSError):" in private_test
     assert 'prefix=".s13-c3-private-ufs-", dir=str(parent)' in private_test
     assert "managed_stat.st_dev != parent_stat.st_dev" in private_test
-    assert "fs.stdout.strip() != \"ufs\"" in private_test
+    assert '["/bin/df", "-T", str(parent)]' in private_test
+    assert 'rows[1][1] != "ufs"' in private_test
+    assert '["/usr/bin/stat", "-f", "%T", str(parent)]' not in private_test
     assert "_replace(target, original, replacement, 0," in private_test
     assert "[\"/usr/bin/fstat\", \"-n\", \"-v\", \"-m\"," in private_test
     assert "S13_C3_NATIVE_ISOLATED_UFS_CTIME=" in private_test
