@@ -40,9 +40,13 @@ if not sys.platform.startswith("freebsd"):
     print("S13_C4_REBOOT_REFUSED=DISPOSABLE_FREEBSD_ONLY", flush=True)
     sys.exit(2)
 
-sys.path.insert(0, str(BACKEND))
-import strategy_lab_durable as durable
-from voice_ipfw_adapter import require_lifecycle_lock
+# A disposable clean-install VM has no installed backend until --seed
+# completes the genuine package setup. All evidence/cold-boot commands must
+# import the exact installed backend, never a checkout substitute.
+if sys.argv[1:] != ["--seed"]:
+    sys.path.insert(0, str(BACKEND))
+    import strategy_lab_durable as durable
+    from voice_ipfw_adapter import require_lifecycle_lock
 
 
 def need(condition, message):
