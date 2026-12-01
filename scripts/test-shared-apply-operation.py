@@ -30,6 +30,42 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_restored_inert_runtime_failure_belongs_to_selected_predecessor(self):
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        failed = {"id":"d"*32,"page":"strategies","base":prior["candidate"],
+                  "candidate":"e"*64,"changed_fields":["strategy.trafficargs"]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"f"*64,"seal_sha256":"1"*64}
+        restored = {"schema":1,"phase":"restored","detail":failed,"previous":prior,
+                    "manifest":pin(failed),"previous_manifest":pin(prior)}
+        with tempfile.TemporaryDirectory() as root:
+            store = SharedApplyOperation(Path(root)/"journal")
+            store._persist_record(restored)
+            self.assertTrue(journal.restored_inert_owner(restored))
+            with self.assertRaises(SharedOperationError):
+                store.record_runtime_exit(failed["id"])
+            actual = store.record_runtime_exit(prior["id"])
+            self.assertEqual(actual["failure"]["operation_id"],prior["id"])
+            self.assertEqual(actual["failure"]["code"],"ENGINE_EXIT_AFTER_READY")
+            self.assertEqual(committed_owner(actual),prior)
+            self.assertEqual(journal.committed_manifest(actual),pin(prior))
+            self.assertTrue(journal.restored_inert_owner(actual))
+            self.assertTrue(journal._bound_inert_failure_scope(actual))
+            self.assertEqual(store.record_runtime_exit(prior["id"]),actual)
+            wrong = {**actual,"failure":{**actual["failure"],"operation_id":failed["id"]}}
+            with self.assertRaises(SharedOperationError):
+                store._persist_record(wrong)
+            with self.assertRaises(SharedOperationError):
+                store._persist_record({**actual,"previous_manifest":{**pin(prior),"schema":2}})
+            with self.assertRaises(SharedOperationError):
+                store.clear_runtime_exit(failed["id"])
+            self.assertEqual(store.read(),actual)
+            self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+            self.assertEqual(store.read(),restored)
+
 
 
 

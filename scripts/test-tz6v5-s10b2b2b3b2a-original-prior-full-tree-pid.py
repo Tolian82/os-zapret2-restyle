@@ -307,6 +307,49 @@ class FullPreviousOwnerReadOnly(unittest.TestCase):
                      (gate.PreviousPhysicalRefused, gate.GenerationRefused)):
                 good(**changes)
 
+    def test_exited_callback_requires_exact_live_monitor_and_absent_child(self):
+        # The child PIDfile may be gone. A live or reused child PID, another
+        # monitor, changed birth, or missing kernel-pinned argv all refuse.
+        monitor_args = [gate.MONITOR_EXEC, str(self.pidfile),
+                        str(Path(gate.MONITOR_EXEC).with_name("zapret_service.sh")),
+                        gate.CHILD_EXEC, str(PID)]
+        for fault in ("ok","no-pidfile","wrong-monitor","wrong-child","live-child",
+                      "reused-child","other-engine","other-monitor","wrong-argv",
+                      "unpinned-argv","birth-drift","duplicate-pid"):
+            with self.subTest(fault=fault):
+                def pid(path, uid):
+                    if path == self.monitorfile:
+                        return MON + 1 if fault == "wrong-monitor" else MON
+                    return PID + 1 if fault == "wrong-child" else PID
+                census = f"{MON} {gate.MONITOR_EXEC} x\n"
+                if fault == "live-child":
+                    census += f"{PID} {gate.CHILD_EXEC} x\n"
+                if fault == "reused-child":
+                    census += f"{PID} /bin/sleep 1\n"
+                if fault == "other-engine":
+                    census += f"9999 {gate.CHILD_EXEC} x\n"
+                if fault == "other-monitor":
+                    census += f"9999 /bin/sh {gate.MONITOR_EXEC} x\n"
+                if fault == "duplicate-pid":
+                    census += f"{MON} /bin/sleep 1\n"
+                births = [(MONBIRTH,monitor_args),
+                          ("Thu Nov 26 01:00:00 2026" if fault=="birth-drift" else MONBIRTH,
+                           monitor_args)]
+                argv = monitor_args[:-1] if fault=="unpinned-argv" else (
+                    monitor_args[:-1]+[str(PID+1)] if fault=="wrong-argv" else monitor_args)
+                with patch.object(gate,"_pid",side_effect=pid), \
+                     patch.object(gate,"_snapshot",side_effect=births), \
+                     patch.object(gate,"_run",return_value=census), \
+                     patch("neutral_schema3_quiescent_preimage._present",return_value=fault!="no-pidfile"):
+                    def run():
+                        return gate._exited_native_callback(PID,MON,child_pidfile=self.pidfile,
+                            monitor_pidfile=self.monitorfile,runner=Mock(),argv_reader=Mock(return_value=argv))
+                    if fault in ("ok","no-pidfile"):
+                        self.assertEqual(run(),(MONBIRTH,tuple(monitor_args)))
+                    else:
+                        with self.assertRaises((gate.PreviousPhysicalRefused,gate.GenerationRefused)):
+                            run()
+
     def test_public_fd9_refuses_without_reading_old_tree(self):
         with patch.object(gate, "require_lifecycle_lock",
                           side_effect=RuntimeError("no lock")), \
