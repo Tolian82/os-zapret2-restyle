@@ -223,7 +223,7 @@ if shared_apply_boot_service "committed /tmp/x voice"; then fail "path injection
   shared_apply_inspect_service() { printf 'committed %s strategies\n' "$ID"; }
   preflight_shared_apply_journal() {
       echo "guard:$1" >> "$LOG"
-      [ "$1:$2:$3" = "common-bound-inert-saved-state:$ID:strategies" ] || return 69
+      [ "$1:${2:-}:${3:-}" = "common-bound-inert-saved-state:$ID:strategies" ] || return 69
       [ "$OFF_PROOF" = 1 ] || return 69
       echo bound-inert-saved=off-stopped
   }
@@ -239,23 +239,6 @@ if shared_apply_boot_service "committed /tmp/x voice"; then fail "path injection
 (
   NEW=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   shared_apply_inspect_service() { printf 'committed %s strategies\n' "$ID"; }
-  preflight_shared_apply_journal() {
-      echo "guard:$1" >> "$LOG"
-      [ "$2:$3" = "$ID:strategies" ] || return 69
-      case "$1" in
-          common-bound-inert-saved-state) printf 'bound-inert-saved=%s\n' "$STATE" ;;
-          common-bound-start) [ "$STATE" = on-running ] || return 69; echo bound-start=running ;;
-          *) return 69 ;;
-      esac
-  }
-  shared_apply_boot_service() {
-      echo boot >> "$LOG"
-      [ "$1:$2" = "committed $ID strategies:start" ] || return 69
-      [ "$FAULT" != boot ] || return 70
-      [ "$FAULT" = no-running ] || STATE=on-running
-      [ "$FAULT" != receipt ] || { echo wrong; return 0; }
-      printf 'native-common-boot=%s\n' "$ID"
-  }
   # Boot runs in the original command-substitution shell. Use a readback
   # file to model the native physical state (not shell-local variables).
   shared_apply_boot_service() {

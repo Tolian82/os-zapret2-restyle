@@ -30,6 +30,48 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_bound_inert_saved_state_requires_saved_config_and_exact_physical_owner(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        pin = {"schema":1,"generation":prior["id"],"candidate_sha256":prior["candidate"],
+               "root_sha256":"f"*64,"seal_sha256":"1"*64}
+        record = {"schema":1,"phase":"committed","detail":prior,"manifest":pin}
+        for case in ("off","on-stopped","on-running","off-running","config-drift",
+                     "mode-drift","runtime-unknown","changed-journal","raced-config"):
+            with self.subTest(case=case), ExitStack() as stack:
+                enabled = case not in ("off","off-running")
+                state = "running" if case in ("on-running","off-running") else (
+                    "unknown" if case=="runtime-unknown" else "stopped")
+                saved = json.dumps({"result":"committed","snapshot":prior["candidate"],
+                                   "enabled":"1" if enabled else "0"}).encode()+b"\n"
+                foreign = json.dumps({"result":"committed","snapshot":"0"*64,
+                                     "enabled":"1" if enabled else "0"}).encode()+b"\n"
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                store = stack.enter_context(patch.object(journal,"SharedApplyOperation")).return_value
+                store.read.return_value=record
+                if case=="changed-journal":
+                    store.read.side_effect=[record,None]
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=json.dumps({"service":{"enabled":enabled,
+                    "target_mode":"auto" if case=="mode-drift" else "list"}}).encode()))
+                native = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_call",
+                    return_value=foreign if case=="config-drift" else saved))
+                if case=="raced-config":
+                    native.side_effect=[saved,foreign]
+                stack.enter_context(patch.object(journal,"native_bound_start_preflight",return_value=state))
+                if case in ("off","on-stopped","on-running"):
+                    self.assertEqual(journal.native_bound_inert_saved_state(prior["id"],"strategies"),
+                        "off-stopped" if case=="off" else case)
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_saved_state(prior["id"],"strategies")
+                store._persist_record.assert_not_called()
+
     def test_restored_inert_runtime_failure_belongs_to_selected_predecessor(self):
         import shared_apply_operation as journal
         prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
