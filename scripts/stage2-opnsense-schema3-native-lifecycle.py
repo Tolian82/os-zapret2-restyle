@@ -105,6 +105,17 @@ def render_running_activated_exit(original: bytes) -> bytes:
     return source.replace(anchor, replacement).encode("utf-8")
 
 
+def render_running_saved_exit(original: bytes) -> bytes:
+    """Exit original PHP after save and fresh model readback, before WAL confirmation."""
+    anchor = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate))\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
+    replacement = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE\\n\");\n                    exit(86);\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate))\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
+    source = original.decode("utf-8")
+    require(source.count(anchor) == 1 and
+            "S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE" not in source,
+            "S13_RUNNING_SAVED_FAULT_ANCHOR_REFUSED")
+    return source.replace(anchor, replacement).encode("utf-8")
+
+
 def self_test() -> None:
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
@@ -135,6 +146,17 @@ def self_test() -> None:
         pass
     else:
         raise Refused("S13_RUNNING_ACTIVATED_DOUBLE_OVERLAY_ACCEPTED")
+    saved_overlay = render_running_saved_exit(original_php)
+    require(saved_overlay.count(b"S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE") == 1 and
+            saved_overlay.count(b"exit(86);") == original_php.count(b"exit(86);") + 1 and
+            b"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED" not in saved_overlay,
+            "S13_RUNNING_SAVED_FAULT_PROJECTION_INVALID")
+    try:
+        render_running_saved_exit(saved_overlay)
+    except Refused:
+        pass
+    else:
+        raise Refused("S13_RUNNING_SAVED_DOUBLE_OVERLAY_ACCEPTED")
     # A local import inside execute() shadows the module-level clock
     # even on a different branch and breaks this native failure watcher.
     require("time" not in execute.__code__.co_cellvars,
@@ -1563,6 +1585,119 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "pid":cutover_after["pid"],"decision":"START"})
     print("S13_NATIVE_RUNNING_LIST_ACTIVATED_EXIT_RECOVERY=PASS", flush=True)
 
+    # Complementary boundary: original Config::save AND fresh model
+    # readback have succeeded, but the original WAL is still ACTIVATED.
+    # Recovery must adopt this actual candidate, not restore old Config.
+    native_root()
+    saved_prior = previous
+    saved_old = saved_prior["detail"]["id"]
+    saved_base = running_image()
+    saved_old_seal = verify_seal(WORK / saved_old, owner=0)
+    require(json.loads(JOURNAL.read_bytes()) == cutover_restored and
+            "--filter-tcp=80" in saved_base["birth"].split() and
+            php_path.read_bytes() == php_original,
+            "S13_RUNNING_SAVED_BASE_NOT_QUALIFIED")
+    saved_overlay = render_running_saved_exit(php_original)
+    _install_disposable_retirement_overlay(php_path, saved_overlay, php_original)
+    try:
+        lint = command("/usr/local/bin/php", "-l", str(php_path), timeout=20)
+        require(lint.returncode == 0, "S13_RUNNING_SAVED_OVERLAY_LINT_REFUSED")
+        saved_interrupted = public_apply({"strategy":{"trafficargs":MANAGED_SEED_STRATEGY}})
+    finally:
+        _install_disposable_retirement_overlay(php_path, php_original, saved_overlay)
+    saved_pending = json.loads(JOURNAL.read_bytes())
+    saved_id = saved_pending.get("detail", {}).get("id", "")
+    saved_config = file_image(CONFIG)
+    saved_root = ET.fromstring(saved_config[0]).find("./OPNsense/Zapret")
+    saved_args = saved_root.findtext("strategy/trafficargs") if saved_root is not None else None
+    print("S13_NATIVE_RUNNING_LIST_SAVED_EXIT_EVIDENCE=" + json.dumps({
+        "rc":saved_interrupted.returncode,
+        "phase":saved_pending.get("phase"),
+        "config_changed":saved_config[0] != saved_base["config"][0],
+        "overlay_removed":php_path.read_bytes() == php_original,
+        "false_success":any(line.startswith(("apply-decision=", "applied-id="))
+                            for line in saved_interrupted.stdout.splitlines())
+    },sort_keys=True),flush=True)
+    require(saved_interrupted.returncode != 0 and
+            not any(line.startswith(("apply-decision=", "applied-id="))
+                    for line in saved_interrupted.stdout.splitlines()) and
+            saved_pending["phase"] == "activated" and
+            saved_pending["previous"] == saved_prior["detail"] and
+            saved_pending["previous_manifest"] == saved_prior["manifest"] and
+            saved_pending["detail"]["base"] == saved_prior["detail"]["candidate"] and
+            saved_pending["detail"]["candidate"] != saved_pending["detail"]["base"] and
+            saved_pending["detail"]["changed_fields"] == ["strategy.trafficargs"] and
+            re.fullmatch(r"[a-f0-9]{32}", saved_id) and saved_id not in (saved_old, cutover_id) and
+            saved_config[0] != saved_base["config"][0] and
+            saved_root is not None and saved_root.findtext("general/enabled") == "1" and
+            saved_root.findtext("general/waninterface") == "lo0" and
+            saved_root.findtext("hostlist/mode") == "list" and
+            isinstance(saved_args, str) and "--filter-tcp=443" in saved_args.split() and
+            "--filter-tcp=80" not in saved_args.split() and
+            php_path.read_bytes() == php_original,
+            "S13_RUNNING_SAVED_EXIT_NOT_DURABLE_OR_FALSE_SUCCESS")
+    saved_seal = verify_seal(WORK / saved_id, owner=0)
+    require(_release_hash(ACTIVE, 0) == saved_seal["sha256"]["release"] and
+            saved_seal["sha256"]["release"] != saved_base["release"],
+            "S13_RUNNING_SAVED_CANDIDATE_TREE_NOT_QUALIFIED")
+    # Avoid public Status during the pending WAL: it may itself reconcile.
+    # Observe the real PID files, sole child, birth/argv and kernel directly.
+    saved_pidfile, saved_monitor = file_image(PID), file_image(monitor)
+    saved_pid_raw, saved_mon_raw = saved_pidfile[0].strip(), saved_monitor[0].strip()
+    require(saved_pid_raw.isdigit() and saved_mon_raw.isdigit() and
+            int(saved_pid_raw) > 1 and int(saved_mon_raw) > 1 and
+            int(saved_pid_raw) != int(saved_mon_raw) and
+            int(saved_pid_raw) != saved_base["pid"],
+            "S13_RUNNING_SAVED_CANDIDATE_PID_NOT_QUALIFIED")
+    saved_pid = int(saved_pid_raw)
+    saved_birth = command("/bin/ps", "-ww", "-p", str(saved_pid),
+                          "-o", "lstart=", "-o", "command=", timeout=10)
+    saved_mon_birth = command("/bin/ps", "-ww", "-p", saved_mon_raw.decode("ascii"),
+                              "-o", "lstart=", "-o", "command=", timeout=10)
+    actual = command("/bin/ps", "-axww", "-o", "pid=", "-o", "command=", timeout=15)
+    children = [row.strip().split(None, 1) for row in actual.stdout.splitlines()
+                if row.strip()]
+    engines = [row for row in children if len(row) == 2 and
+               (row[1] == str(ENGINE) or row[1].startswith(str(ENGINE) + " "))]
+    require(actual.returncode == saved_birth.returncode == saved_mon_birth.returncode == 0 and
+            len(engines) == 1 and engines[0][0] == str(saved_pid) and
+            str(ENGINE) + " " in saved_birth.stdout and saved_mon_birth.stdout.strip() and
+            "--filter-tcp=443" in engines[0][1].split() and
+            "--filter-tcp=80" not in engines[0][1].split(),
+            "S13_RUNNING_SAVED_CANDIDATE_PROCESS_NOT_PROVEN")
+    kernel(True)
+    saved_rules = stopped_list_kernel_census()
+    require(saved_rules is not None and json.loads(JOURNAL.read_bytes()) == saved_pending and
+            file_image(CONFIG) == saved_config,
+            "S13_RUNNING_SAVED_PENDING_DRIFT")
+    service_action("start")
+    saved_after = running_image()
+    saved_committed = json.loads(JOURNAL.read_bytes())
+    require(committed_id() == saved_id and
+            saved_committed["detail"] == saved_pending["detail"] and
+            saved_committed["manifest"] == saved_pending["manifest"] and
+            saved_committed["previous"] == saved_prior["detail"] and
+            saved_committed["previous_manifest"] == saved_prior["manifest"] and
+            "running_predecessor" not in saved_committed and
+            saved_after["config"] == saved_config and
+            saved_after["pid"] == saved_pid and saved_after["pidfile"] == saved_pidfile and
+            saved_after["monitor_file"] == saved_monitor and
+            saved_after["birth"] == saved_birth.stdout and
+            saved_after["monitor_birth"] == saved_mon_birth.stdout and
+            saved_after["rules"] == saved_rules and
+            saved_after["release"] == saved_seal["sha256"]["release"] and
+            verify_seal(WORK / saved_old, owner=0) == saved_old_seal and
+            verify_seal(WORK / saved_id, owner=0) == saved_seal and
+            verify_seal(WORK / cutover_id, owner=0) == cutover_new_seal and
+            not any(p.exists() or p.is_symlink() for p in (
+                ACTIVE.parent / ("." + ACTIVE.name + ".stage." + saved_id),
+                ACTIVE.parent / ("." + ACTIVE.name + ".old." + saved_id))),
+            "S13_RUNNING_SAVED_EXIT_NOT_COMMITTED_WITHOUT_REPLAY")
+    previous = saved_committed
+    results.append({"case":"RUNNING_SAVED_EXIT_RECOVERY","generation":saved_id,
+                    "pid":saved_pid,"decision":"RECOVER_COMMITTED"})
+    print("S13_NATIVE_RUNNING_LIST_SAVED_EXIT_RECOVERY=PASS", flush=True)
+
     before = running_image()
     reply = public_apply({"general":{"enabled":"0"}})
     previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
@@ -1581,7 +1716,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
             "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,
             "running_callback_stopped":True,"running_callback_recovered":True,
             "running_restored_callback_stopped":True,"running_restored_callback_recovered":True,
-            "running_activated_exit_recovery":True}
+            "running_activated_exit_recovery":True,"running_saved_exit_recovery":True}
 
 
 
