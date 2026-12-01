@@ -3537,6 +3537,9 @@ shared_apply_original_source_gate()
             case "$_shared_list_receipt_id" in ""|*[!a-f0-9]*) return 70 ;; esac
             [ "${#_shared_list_receipt_id}" -eq 32 ] || return 70
             if [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=STOP\napplied-id=%s' "$1")" ] ||
                { [ "$_shared_list_receipt_id" != "$1" ] &&
                  [ "$_shared_original_gate_output" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' "$_shared_list_receipt_id")" ]; }; then
                 printf '%s\n' "$_shared_original_gate_output"

@@ -730,17 +730,25 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(select(old, changed=False, final="old", projected=None), "NO_CHANGE")
         self.assertEqual(select(single), "RELOAD")
         self.assertEqual(select(inactive), "SAVE_ONLY")
+        self.assertEqual(select(multi), "RESTART")
+        self.assertEqual(select(mixed), "RESTART")
+        self.assertEqual(select(structural), "RESTART")
+        self.assertEqual(select(single, enabled=False), "STOP")
+        self.assertEqual(select(inactive, enabled=False), "STOP")
+        self.assertEqual(select(old, enabled=False, final="old"), "STOP")
         two_drafts = replace(old, unlinked=draft + (("hostlist-user.txt", "a" * 64),))
         two_changed = replace(two_drafts, unlinked=((draft[0][0], "b" * 64),
                                                    ("hostlist-user.txt", "c" * 64)))
         for after, kwargs in ((old, {}), (old, {"changed": False}),
                               (single, {"changed": False}), (single, {"projected": None}),
                               (single, {"projected": "foreign"}), (single, {"final": "old"}),
-                              (single, {"enabled": False}), (single, {"old_enabled": False}),
-                              (multi, {}), (mixed, {}), (structural, {}),
+                              (single, {"enabled": False, "changed": False}),
+                              (single, {"old_enabled": False}),
+                              (multi, {"changed": False}), (mixed, {"final": "old"}),
+                              (structural, {"changed": False}),
                               (inactive, {"changed": False}),
                               (inactive, {"projected": "foreign"}),
-                              (inactive, {"enabled": False}),
+                              (inactive, {"enabled": False, "changed": False}),
                               (replace(inactive, external_ref_count=1), {}),
                               (two_changed, {"before": two_drafts}),
                               (external, {}),
@@ -758,6 +766,58 @@ class OriginalFd9SourceGate(unittest.TestCase):
                  patch.object(gate.sys, "stdout", StringIO()) as out:
                 self.assertEqual(gate.main(["a"*32, "--bound-list-apply"]), 0)
                 self.assertEqual(out.getvalue(), "preflight-rejected=runtime-preflight\n")
+
+    def test_s13_public_structural_choice_uses_only_original_running_writer(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        op, old_id = "a"*32, "b"*32
+        base, candidate, root, old_root, seal = (c*64 for c in "cdef1")
+        prior = {"id":old_id,"candidate":base}
+        bound = {"phase":"prepared","detail":{"id":op,"page":"strategies",
+                 "base":base,"candidate":candidate,"changed_fields":["general.enabled"]},
+                 "previous":prior,"manifest":{"schema":1,"root_sha256":root,"seal_sha256":seal},
+                 "previous_manifest":{"schema":1,"root_sha256":old_root}}
+        committed = {**bound,"phase":"committed"}
+        physical = CompletePriorPreimage(op,root,old_id,"2"*64,"2"*64,base,"tun0",
+                                         101,"old",102,"monitor","3"*64)
+        effective = EffectiveSnapshot("4"*64,"5"*64,(),(),0)
+        for enabled, choice in ((True,"RESTART"),(False,"STOP")):
+            with self.subTest(choice=choice), ExitStack() as stack:
+                source = gate.SourceGateReceipt("list","6"*64,(),generation=op,
+                    original_seal_sha256=seal,effective=effective,requested_enabled=enabled)
+                semantic = gate.OriginalSemanticReceipt(op,old_id,root,old_root,
+                    gate.EffectiveDecision("RESTART_REQUIRED",(),()),physical,
+                    lifecycle_proposal=choice)
+                store = Mock(read=Mock(return_value=bound))
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
+                stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+                stack.enter_context(patch.object(gate,"native_plan_original_prepared_fd9",return_value=semantic))
+                def apply(*args, **kwargs):
+                    self.assertEqual(store.read(),bound)
+                    self.assertEqual(kwargs,{"source":source,"semantic":semantic})
+                    store.read.return_value=committed
+                    return committed
+                run = stack.enter_context(patch.object(gate,"native_run_running_bound_apply_fd9",side_effect=apply))
+                managed = stack.enter_context(patch.object(gate,"native_run_managed_apply_fd9"))
+                with self.assertRaises(OriginalSourceGateRefused):
+                    gate.native_coordinate_original_prepared_fd9(op,b"frame",
+                        running_choice="STOP" if enabled else "RESTART")
+                run.assert_not_called()
+                self.assertEqual(gate.native_coordinate_original_prepared_fd9(op,b"frame",running_choice=choice),
+                    ("running-committed",committed,source,semantic))
+                run.assert_called_once()
+                store.read.return_value=bound
+                run.side_effect=RuntimeError("uncertain")
+                with self.assertRaisesRegex(RuntimeError,"uncertain"):
+                    gate.native_coordinate_original_prepared_fd9(op,b"frame",running_choice=choice)
+                self.assertEqual(store.read(),bound)
+                managed.assert_not_called()
 
     def test_s13_public_list_dispatch_uses_only_original_managed_writer(self):
         from contextlib import ExitStack

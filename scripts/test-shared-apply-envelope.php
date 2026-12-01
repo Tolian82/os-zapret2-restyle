@@ -41,7 +41,11 @@ must(Envelope::decisionFromReceipt("apply-decision=RELOAD\napplied-id=".$applyId
 must(Envelope::decisionFromReceipt("applied-id=".$applyId) === null &&
      Envelope::decisionFromReceipt("wan-saved=".str_repeat('a',64)) === null,
      'Legacy receipt was silently reclassified');
-foreach (["apply-decision=RESTART\napplied-id=".$applyId,
+must(Envelope::decisionFromReceipt("apply-decision=RESTART\napplied-id=".$applyId) === 'RESTART',
+     'Exact typed RESTART receipt refused');
+must(Envelope::decisionFromReceipt("apply-decision=STOP\napplied-id=".$applyId) === 'STOP',
+     'Exact typed STOP receipt refused');
+foreach (["apply-decision=START\napplied-id=".$applyId,
           "apply-decision=NO_CHANGE", "apply-decision=NO_CHANGE\napplied-id=bad",
           "unexpected\napply-decision=NO_CHANGE\napplied-id=".$applyId,
           "apply-decision=NO_CHANGE\napply-decision=NO_CHANGE\napplied-id=".$applyId] as $badReceipt) {

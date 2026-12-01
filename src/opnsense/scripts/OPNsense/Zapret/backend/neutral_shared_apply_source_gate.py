@@ -2759,7 +2759,8 @@ def native_run_first_disabled_apply_fd9(operation: str, raw_pipe: bytes, *,
     return committed
 
 
-def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes) -> tuple:
+def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
+                                            running_choice: str | None = None) -> tuple:
     """One original PREPARED selection; only the qualified managed route acts.
 
     Retain the actual source and semantic witnesses for the in-flight caller.
@@ -2805,6 +2806,26 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes) -> 
             semantic.promotion_allowed or not semantic.final_original_fd9_reattest_required or
             store.read() != bound):
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
+    if running_choice is not None:
+        # Only the public detached structural selector opts in. Require the
+        # exact same choice after the immutable bind and native observation.
+        # No retry or managed/legacy fallback after any uncertain actuator.
+        if (running_choice not in ("RESTART", "STOP") or
+                semantic.lifecycle_proposal != running_choice or
+                type(semantic.previous_physical) is not CompletePriorPreimage or
+                type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
+                type(source.requested_enabled) is not bool or
+                _running_lifecycle_proposal(source.requested_enabled, semantic.decision) != running_choice or
+                inputs["mode"] not in (b"all", b"list") or
+                bound["manifest"]["schema"] != 1 or bound.get("previous_manifest", {}).get("schema") != 1 or
+                bound["detail"]["page"] != "strategies" or
+                bound["detail"]["base"] == bound["detail"]["candidate"] or not bound["detail"]["changed_fields"]):
+            raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
+        result = native_run_running_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic)
+        require_lifecycle_lock()
+        if result != {**bound, "phase": "committed"} or store.read() != result:
+            raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_OUTCOME_UNCERTAIN")
+        return "running-committed", result, source, semantic
     if (type(semantic.previous_physical) is CompletePriorPreimage and
             _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is not None and
             type(source.effective) is EffectiveSnapshot and source.effective.external_ref_count == 0 and
@@ -2865,16 +2886,22 @@ class BoundListChoiceRefused(OriginalSourceGateRefused):
 
 def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
                              old_hash: str, new_hash: str, projected_hash: str | None) -> str:
-    """Only the currently qualified zero/one-file exact release routes."""
+    """Select exact managed or structural paths before PREPARED."""
     decision = _ordinary_effective_decision(old, candidate)
-    if old[1] is not True or candidate[1] is not True:
+    if old[1] is not True or type(candidate[1]) is not bool:
         raise BoundListChoiceRefused("S13_LIST_APPLY_DISABLED")
     if old[0].external_ref_count or candidate[0].external_ref_count:
         raise BoundListChoiceRefused("S13_LIST_APPLY_EXTERNAL_REFERENCE")
+    if candidate[1] is False and config_changed:
+        return "STOP"
+    if candidate[1] is not True:
+        raise BoundListChoiceRefused("S13_LIST_APPLY_DISABLED")
     if (decision.kind == "NO_CHANGE" and not config_changed and
             old_hash == new_hash):
         return "NO_CHANGE"
     proposal = _running_lifecycle_proposal(True, decision)
+    if proposal == "RESTART" and config_changed and old_hash != new_hash:
+        return "RESTART"
     if (_single_managed_name(decision, proposal) is not None and config_changed and
             old_hash != new_hash and projected_hash == new_hash):
         return proposal
@@ -2931,12 +2958,15 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         config = _native_preflight(operation, "strategies")
         detail = {"id": operation, "page": "strategies", "base": prior["candidate"],
                   "candidate": config["candidate"], "changed_fields": plan_data["changed_fields"]}
-        _qualified_config(config, detail, True)
+        if config["enabled"] not in ("0", "1"):
+            raise OriginalSourceGateRefused("S13_LIST_APPLY_CONFIG_DELTA_INVALID")
+        enabled = config["enabled"] == "1"
+        _qualified_config(config, detail, enabled)
         if ((detail["base"] == detail["candidate"]) != (not detail["changed_fields"])):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_CONFIG_DELTA_INVALID")
         engine = _s10_native_bound_engine_readback()
         source = native_original_bound_effective_fd9(operation, raw_pipe)
-        if source.mode not in ("all", "list") or source.requested_enabled is not True:
+        if source.mode not in ("all", "list") or source.requested_enabled is not enabled:
             raise OriginalSourceGateRefused("S13_LIST_APPLY_SOURCE_REQUIRED")
         old = _read_pinned_effective(detail=prior, binding=pin, parent=WORK,
             sources=Path(__file__).parent, owner_uid=0, engine_version=engine["engine_version"])
@@ -2950,7 +2980,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         decision = _ordinary_effective_decision(old, candidate)
         projected = None
         rows = ()
-        name = _single_managed_name(decision, _running_lifecycle_proposal(True, decision))
+        name = _single_managed_name(decision, _running_lifecycle_proposal(enabled, decision))
         if name is not None:
             rows = _managed_change_preimages(old[0], candidate[0], decision,
                 previous_release=old_work / "release", candidate_release=work / "release",
@@ -2963,6 +2993,19 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         choice = _bound_list_apply_choice(old, candidate,
             config_changed=bool(detail["changed_fields"]), old_hash=old_hash,
             new_hash=new_hash, projected_hash=projected)
+        if choice in ("RESTART", "STOP"):
+            # Preserve the private physical coordinator's intentionally
+            # narrow producer and WAN scope BEFORE creating any WAL.
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
+            try:
+                _safe_empty_directory(PRODUCER_ROOT, 0)
+                if enabled:
+                    old_wan = json.loads(_read(old_work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+                    new_wan = json.loads(_read(work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+                    if old_wan != new_wan:
+                        raise BoundListChoiceRefused("S13_LIST_APPLY_WAN_CHANGED")
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+                raise BoundListChoiceRefused("S13_LIST_APPLY_STRUCTURAL_PREIMAGE_REQUIRED") from exc
         running = _running_native(old_work / "release", owner_uid=0,
                                   child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
         executable = _running_executable_identity(
@@ -2982,20 +3025,35 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
     # All actual writes remain in the original S10 owner. A failure from
     # here retains the original PREPARED/managed recovery evidence.
     store.advance("prepared", detail)
-    route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
+    structural = choice in ("RESTART", "STOP")
+    if structural:
+        route, result, actual, semantic = native_coordinate_original_prepared_fd9(
+            operation, raw_pipe, running_choice=choice)
+    else:
+        route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
     require_lifecycle_lock()
-    if (route != "managed-committed" or actual != source or semantic.decision != decision or
+    if (route != ("running-committed" if structural else "managed-committed") or
+            actual != source or semantic.decision != decision or
             semantic.lifecycle_proposal != choice or
             result.get("phase") != "committed" or result.get("detail") != detail or
             result.get("previous") != prior or result.get("manifest", {}).get("schema") != 1 or
-            store.read() != result or
-            native_bound_start_preflight(operation, "strategies") != "running" or
-            _running_native(work / "release", owner_uid=0,
-                child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID) != running or
-            _s10_native_bound_engine_readback() != engine or
-            _running_executable_identity(running.pid, engine["engine_sha256"],
-                executable=Path(CHILD_EXEC), runner=subprocess.run) != executable or
-            store.read() != result):
+            store.read() != result or _s10_native_bound_engine_readback() != engine):
+        raise OriginalSourceGateRefused("S13_LIST_APPLY_OUTCOME_UNCERTAIN")
+    if choice == "STOP":
+        if native_bound_start_preflight(operation, "strategies", _inert_stop_only=True) != "stopped":
+            raise OriginalSourceGateRefused("S13_LIST_APPLY_STOP_UNVERIFIED")
+    else:
+        if native_bound_start_preflight(operation, "strategies") != "running":
+            raise OriginalSourceGateRefused("S13_LIST_APPLY_RUNNING_UNVERIFIED")
+        current = _running_native(work / "release", owner_uid=0,
+            child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+        current_executable = _running_executable_identity(current.pid, engine["engine_sha256"],
+            executable=Path(CHILD_EXEC), runner=subprocess.run)
+        if (current_executable != executable or
+                (choice == "RESTART" and (current.pid == running.pid or current.monitor_pid == running.monitor_pid)) or
+                (not structural and current != running)):
+            raise OriginalSourceGateRefused("S13_LIST_APPLY_PROCESS_CHANGED")
+    if store.read() != result or _s10_native_bound_engine_readback() != engine:
         raise OriginalSourceGateRefused("S13_LIST_APPLY_OUTCOME_UNCERTAIN")
     return choice, operation
 

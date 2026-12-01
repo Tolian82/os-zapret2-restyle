@@ -104,7 +104,7 @@ final class SharedApplyEnvelope
     /** Accept only an exact typed native receipt; legacy receipts stay legacy. */
     public static function decisionFromReceipt(string $receipt): ?string
     {
-        if (preg_match('/^apply-decision=(NO_CHANGE|SAVE_ONLY|RELOAD)\napplied-id=[a-f0-9]{32}$/D', $receipt, $match) === 1) {
+        if (preg_match('/^apply-decision=(NO_CHANGE|SAVE_ONLY|RELOAD|RESTART|STOP)\napplied-id=[a-f0-9]{32}$/D', $receipt, $match) === 1) {
             return $match[1];
         }
         if (str_contains($receipt, 'apply-decision=')) {

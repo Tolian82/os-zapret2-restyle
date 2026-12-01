@@ -3265,7 +3265,7 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
     store._persist_record({key: val for key, val in before.items() if key != "stop_cleanup"})
 
 
-def native_bound_prepare_gate(operation: str) -> None:
+def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -3342,7 +3342,11 @@ def native_bound_prepare_gate(operation: str) -> None:
         if retired and (general["enabled"] != "0" or not found_plan):
             raise SharedOperationError("bound prepare retired successor must be disabled Found")
         if general["enabled"] == "0" and not found_plan:
-            raise SharedOperationError("bound prepare detached plan scope refused")
+            # Only the independently attested running All/List builder can
+            # prepare a structural OFF successor. Still detached, no permit.
+            if (running_off is not True or retired or
+                    native_bound_start_preflight(owner["id"], "strategies") != "running"):
+                raise SharedOperationError("bound prepare detached plan scope refused")
         if found_plan:
             intent = plan.get("found_intent")
             if (type(intent) is not dict or
@@ -3431,7 +3435,7 @@ def native_bound_list_running_gate(operation: str | None = None) -> dict:
             store.read() != record):
         raise SharedOperationError("bound List Apply requires verified RUNNING")
     if operation is not None:
-        native_bound_prepare_gate(operation)
+        native_bound_prepare_gate(operation, running_off=True)
         # Original detached prepare already validates any P1 plan. The
         # final semantic gate may accept only all-three-source unchanged
         # previews, never a physical Found write on this running route.
