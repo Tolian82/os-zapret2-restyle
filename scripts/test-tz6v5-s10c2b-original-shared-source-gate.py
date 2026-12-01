@@ -870,6 +870,77 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 ("running-committed",committed,source,replace(semantic,lifecycle_proposal="RESTART")))
             writer.assert_called_once()
 
+    def test_s13_stopped_unchanged_choice_retains_original_owner(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal
+        import neutral_schema3_saved_wan_preimage as config
+        from neutral_effective_diff import EffectiveSnapshot
+        old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
+        old = EffectiveSnapshot("1"*64,"2"*64,(),(),0)
+        prior = {"id":old_id,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        pin = {"schema":1,"generation":old_id,"root_sha256":"a"*64,
+               "seal_sha256":"b"*64,"candidate_sha256":base}
+        normal = {"schema":1,"phase":"committed","detail":prior,"manifest":pin}
+        aborted = {**prior,"id":"e"*32,"candidate":candidate,"changed_fields":["general.enabled"]}
+        restored = {"schema":1,"phase":"restored","detail":aborted,"previous":prior,
+                    "manifest":{**pin,"generation":aborted["id"],"candidate_sha256":candidate},
+                    "previous_manifest":pin}
+        for case in ("on","off","restored-on","changed","tree-drift","found-drift",
+                     "state-drift","external-ref","owner-drift"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                before = restored if case == "restored-on" else normal
+                enabled = case != "off"
+                changed = case == "changed"
+                fields = ["general.enabled"] if changed else []
+                digest = candidate if changed else base
+                work = Path(folder)/operation
+                work.mkdir()
+                plan = {"page":"strategies","result":"prepared","dependencies":base,"changed_fields":fields}
+                raw = json.dumps(plan).encode()
+                seal_raw = b"sealed"
+                (work/"plan.json").write_bytes(raw)
+                (work/"bundle-seal.json").write_bytes(seal_raw)
+                source = gate.SourceGateReceipt("list","e"*64,(),generation=operation,
+                    requested_enabled=enabled,original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
+                    effective=replace(old,external_ref_count=1) if case=="external-ref" else old)
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                store = stack.enter_context(patch.object(journal,"SharedApplyOperation")).return_value
+                store.read.return_value=before
+                stack.enter_context(patch.object(journal,"native_bound_list_stopped_gate",
+                    side_effect=[before,None] if case=="owner-drift" else None,return_value=before))
+                stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
+                    return_value="on-running" if case=="state-drift" else ("on-stopped" if enabled else "off-stopped")))
+                stack.enter_context(patch.object(seal,"WORK",Path(folder)))
+                stack.enter_context(patch.object(seal,"_release_hash",return_value="old"))
+                stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
+                stack.enter_context(patch.object(gate,"_read",side_effect=lambda path,*a,**kw:path.read_bytes()))
+                stack.enter_context(patch.object(config,"_native_preflight",return_value={
+                    "result":"prepared","snapshot":digest,"enabled":"1" if enabled else "0",
+                    "changes":len(fields),"base":base,"candidate":digest,"fields":fields}))
+                stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={
+                    "engine_version":"v1.0.7","engine_sha256":"f"*64}))
+                stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+                stack.enter_context(patch.object(gate,"_read_pinned_effective",return_value=(old,enabled)))
+                stack.enter_context(patch.object(gate,"verify_seal",side_effect=lambda path,owner:{
+                    "sha256":{"release":"different" if case=="tree-drift" and path.name==operation else "old",
+                              "plan.json":hashlib.sha256(raw).hexdigest()}}))
+                from auto_detect_destination_commit import DestinationRefused
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
+                stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked",
+                    side_effect=DestinationRefused("changed source") if case=="found-drift" else None))
+                if case in ("on","off","restored-on"):
+                    self.assertEqual(gate.native_bound_list_stopped_gui_fd9(operation,b"frame"),
+                                     ("START" if enabled else "SAVE_ONLY",old_id))
+                else:
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_bound_list_stopped_gui_fd9(operation,b"frame")
+                store.advance.assert_not_called()
+                store._persist_record.assert_not_called()
+
     def test_s13_public_list_dispatch_uses_only_original_managed_writer(self):
         from contextlib import ExitStack
         from types import SimpleNamespace

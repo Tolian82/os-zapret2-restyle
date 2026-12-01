@@ -42,6 +42,7 @@ RUNTIME=$(dirname "$SOURCE")/backend/apply_runtime.sh
 sed -n '/^shared_apply_boot_service()$/,/^}$/p' "$SOURCE" > "$ROOT/boot.sh"
 sed -n '/^shared_apply_boot_receipt_verified_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
 sed -n '/^shared_apply_recover_managed_cold_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
+sed -n '/^shared_apply_finish_stopped_choice_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
 # Test the actual non-observer preflight called during a cold Boot; it
 # refuses spoofed old observer metadata and never pauses the native engine.
 sed -n '/^apply_runtime_observer_retirement_preflight()$/,/^}$/p' "$RUNTIME" >> "$ROOT/boot.sh"
@@ -217,6 +218,83 @@ done
 reset
 if shared_apply_boot_service "restored $ID voice"; then fail "foreign owner booted"; fi
 if shared_apply_boot_service "committed /tmp/x voice"; then fail "path injection booted"; fi
+# System reconfigure must not load a kernel or start a saved OFF owner.
+(
+  shared_apply_inspect_service() { printf 'committed %s strategies\n' "$ID"; }
+  preflight_shared_apply_journal() {
+      echo "guard:$1" >> "$LOG"
+      [ "$1:$2:$3" = "common-bound-inert-saved-state:$ID:strategies" ] || return 69
+      [ "$OFF_PROOF" = 1 ] || return 69
+      echo bound-inert-saved=off-stopped
+  }
+  reset; OFF_PROOF=1
+  shared_apply_boot_service "committed $ID strategies" reconfigure > "$ROOT/output" || fail "saved OFF reconfigure"
+  grep -Fqx "native-common-boot=$ID" "$ROOT/output" || fail "OFF reconfigure receipt"
+  ! grep -Eq '^(activate|commit|wan:|config:)' "$LOG" || fail "OFF reconfigure mutated"
+  OFF_PROOF=0
+  if shared_apply_boot_service "committed $ID strategies" reconfigure > "$ROOT/output"; then
+      fail "unverified OFF reconfigure accepted"
+  fi
+)
+(
+  NEW=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  shared_apply_inspect_service() { printf 'committed %s strategies\n' "$ID"; }
+  preflight_shared_apply_journal() {
+      echo "guard:$1" >> "$LOG"
+      [ "$2:$3" = "$ID:strategies" ] || return 69
+      case "$1" in
+          common-bound-inert-saved-state) printf 'bound-inert-saved=%s\n' "$STATE" ;;
+          common-bound-start) [ "$STATE" = on-running ] || return 69; echo bound-start=running ;;
+          *) return 69 ;;
+      esac
+  }
+  shared_apply_boot_service() {
+      echo boot >> "$LOG"
+      [ "$1:$2" = "committed $ID strategies:start" ] || return 69
+      [ "$FAULT" != boot ] || return 70
+      [ "$FAULT" = no-running ] || STATE=on-running
+      [ "$FAULT" != receipt ] || { echo wrong; return 0; }
+      printf 'native-common-boot=%s\n' "$ID"
+  }
+  # Boot runs in the original command-substitution shell. Use a readback
+  # file to model the native physical state (not shell-local variables).
+  shared_apply_boot_service() {
+      echo boot >> "$LOG"
+      [ "$1:$2" = "committed $ID strategies:start" ] || return 69
+      [ "$FAULT" != boot ] || return 70
+      [ "$FAULT" = no-running ] || printf 'on-running\n' > "$ROOT/state"
+      [ "$FAULT" != receipt ] || { echo wrong; return 0; }
+      printf 'native-common-boot=%s\n' "$ID"
+  }
+  preflight_shared_apply_journal() {
+      echo "guard:$1" >> "$LOG"
+      [ "$2:$3" = "$ID:strategies" ] || return 69
+      STATE=$(cat "$ROOT/state")
+      case "$1" in
+          common-bound-inert-saved-state) printf 'bound-inert-saved=%s\n' "$STATE" ;;
+          common-bound-start) [ "$STATE" = on-running ] || return 69; echo bound-start=running ;;
+          *) return 69 ;;
+      esac
+  }
+  for FAULT in ok boot receipt no-running wrong-id off; do
+      : > "$LOG"
+      printf 'on-stopped\n' > "$ROOT/state"
+      RECEIPT="start-required=$ID"
+      [ "$FAULT" != wrong-id ] || RECEIPT="start-required=$NEW"
+      if [ "$FAULT" = off ]; then
+          printf 'off-stopped\n' > "$ROOT/state"
+          RECEIPT=$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$ID")
+      fi
+      rc=0
+      shared_apply_finish_stopped_choice_service "$NEW" "$RECEIPT" > "$ROOT/output" || rc=$?
+      case "$FAULT" in
+          ok) [ "$rc" = 0 ] && grep -Fqx 'apply-decision=START' "$ROOT/output" || fail "START receipt" ;;
+          off) [ "$rc" = 0 ] && grep -Fqx 'apply-decision=SAVE_ONLY' "$ROOT/output" &&
+               ! grep -Fqx boot "$LOG" || fail "OFF Apply started" ;;
+          *) [ "$rc" = 70 ] && [ ! -s "$ROOT/output" ] || fail "false START receipt: $FAULT" ;;
+      esac
+  done
+)
 grep -Fq "shared_apply_boot_service" "$SOURCE" || fail "common native boot function absent"
 grep -Fq "start|reconfigure)" "$SOURCE" || fail "normal startup not routed through common owner"
 grep -Fq 'shared_apply_boot_service "$_shared_owner"' "$SOURCE" || fail "common boot not called from lifecycle"

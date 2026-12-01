@@ -3188,6 +3188,7 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                 (state == "on-stopped") is not old[1]):
             raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREDECESSOR_CHANGED")
         if (detail["base"] != detail["candidate"] or detail["changed_fields"] != [] or
+                old[1] is not enabled or
                 _ordinary_effective_decision(old, (source.effective, enabled)).kind != "NO_CHANGE" or
                 seal["sha256"]["release"] != old_seal["sha256"]["release"] or
                 _release_hash(old_work / "release", 0) != old_seal["sha256"]["release"]):

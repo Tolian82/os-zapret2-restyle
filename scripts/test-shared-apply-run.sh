@@ -28,6 +28,10 @@ preflight_shared_apply_journal() {
         [ "$1" = common-bound-list-running-stage ]
         return $?
     fi
+    if [ "${BOUND_STOPPED:-0}" = 1 ]; then
+        [ "$1" = common-bound-list-stopped-stage ]
+        return $?
+    fi
     [ "$GUARD_OK" = 1 ]
 }
 shared_apply_build_service() {
@@ -51,9 +55,12 @@ shared_apply_build_service() {
 }
 shared_apply_original_source_gate() {
     echo "source:$1:$2" >> "$LOG"
-    [ "$2" = --bound-list-apply ] || fail "wrong bound List source gate"
     [ "${LIST_REFUSED:-0}" = 0 ] || return 70
-    printf 'apply-decision=RELOAD\napplied-id=%s\n' "$1"
+    case "$2" in
+        --bound-list-apply) printf 'apply-decision=RELOAD\napplied-id=%s\n' "$1" ;;
+        --bound-list-stopped-apply) printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+        *) fail "wrong bound List source gate" ;;
+    esac
 }
 shared_apply_execute_service() {
     echo "execute:$1:$2" >> "$LOG"
@@ -92,7 +99,7 @@ check 69 voice c2FmZQ
 [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage " ] || fail "busy lock mutated"
 BOUND_NC=1
 check 0 strategies c2FmZQ
-[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-no-change-stage build:c2FmZQ:bound-no-change guard:common-bound-no-change-sealed " ] ||
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage build:c2FmZQ:bound-no-change guard:common-bound-no-change-sealed " ] ||
     fail "bound NO_CHANGE must not dispatch executor"
 [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" ] ||
     fail "bound NO_CHANGE did not retain original owner"
@@ -104,7 +111,7 @@ check 69 voice c2FmZQ
 BOUND_NC=0; SEALED_OK=1
 BOUND_LIST=1
 check 0 strategies c2FmZQ
-[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-no-change-stage guard:common-bound-list-running-stage build:c2FmZQ:bound-list source:$ID:--bound-list-apply " ] ||
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage guard:common-bound-list-running-stage build:c2FmZQ:bound-list source:$ID:--bound-list-apply " ] ||
     fail "bound List reload must dispatch only original managed source"
 [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$ID")" ] ||
     fail "bound List typed receipt missing"
@@ -114,6 +121,32 @@ check 70 strategies c2FmZQ
 check 69 voice c2FmZQ
 ! grep -q '^build:' "$LOG" || fail "bound List Strategies admission leaked to Voice"
 BOUND_LIST=0; LIST_REFUSED=0
+(
+    BOUND_STOPPED=1
+    mkdir -p "$TMP/stopped"
+    printf '{}\n' > "$TMP/stopped/plan.json"
+    shared_apply_workspace() { printf '%s\n' "$TMP/stopped"; }
+    shared_apply_json_field() { cat >/dev/null; printf '%s\n' "$FOUND_CHOICE"; }
+    shared_apply_execute_bound_stopped_found_service() {
+        echo "found:$1" >> "$LOG"
+        [ "$FOUND_CHOICE" = write ] || return 69
+        printf 'applied-id=%s\n' "$1"
+    }
+    FOUND_CHOICE=unchanged
+    check 0 strategies c2FmZQ
+    [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage build:c2FmZQ:bound-list-stopped source:$ID:--bound-list-stopped-apply " ] ||
+        fail "STOPPED Apply dispatch"
+    LIST_REFUSED=1
+    check 70 strategies c2FmZQ
+    ! grep -Eq '^(execute|found):' "$LOG" || fail "STOPPED refusal fell through"
+    LIST_REFUSED=0; FOUND_CHOICE=write
+    check 0 strategies c2FmZQ
+    grep -Fqx "found:$ID" "$LOG" || fail "original Found executor lost"
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "Found edit entered ordinary executor"
+    FOUND_CHOICE=invalid
+    check 69 strategies c2FmZQ
+    ! grep -Eq '^(execute|found|source):' "$LOG" || fail "malformed Found plan dispatched"
+)
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ
 [ "$(cat "$TMP/response")" = 'preflight-rejected=candidate' ] ||
