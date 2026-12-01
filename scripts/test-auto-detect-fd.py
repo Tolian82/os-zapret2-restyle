@@ -158,6 +158,27 @@ class FDPortable(unittest.TestCase):
             self.stopped_probe(FakeRunner(), attest,
                                learning=True, retiring=True), mod.FDState.UNKNOWN)
 
+    def test_retiring_refusal_diagnostics_preserve_fail_closed(self):
+        proof = SimpleNamespace(owner=self.owner)
+        for runner, attest, expected in (
+                (FakeRunner(rc=1), mock.Mock(return_value=proof), "fd-census-rc"),
+                (FakeRunner(stderr="private.example"), mock.Mock(return_value=proof), "fd-census-stderr"),
+                (FakeRunner(fstat="bad header\n"), mock.Mock(return_value=proof), "fd-census-header"),
+                (FakeRunner(fstat=HEADER + "private.example\n"), mock.Mock(return_value=proof), "fd-census-row"),
+                (FakeRunner(), mock.Mock(return_value=None), "fd-owner-pre"),
+                (FakeRunner(), mock.Mock(side_effect=[proof, None]), "fd-owner-post")):
+            with self.subTest(expected=expected):
+                codes = []
+                state = self.stopped_probe(runner, attest, learning=True, retiring=True,
+                                           refusal=codes.append)
+                self.assertEqual(state, mod.FDState.UNKNOWN)
+                self.assertIn(expected, codes)
+                self.assertNotIn("private.example", repr(codes))
+        codes = []
+        self.assertEqual(self.stopped_probe(FakeRunner(), mock.Mock(return_value=proof),
+                         learning=True, retiring=True, refusal=codes.append), mod.FDState.DRAINED)
+        self.assertEqual(codes, [])
+
     def test_schema3_prepared_predecessor_preserves_foreign_open_fd(self):
         from unittest.mock import Mock
         attest = Mock(return_value=SimpleNamespace(owner=self.owner))

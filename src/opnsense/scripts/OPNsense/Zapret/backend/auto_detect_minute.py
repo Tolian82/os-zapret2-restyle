@@ -478,6 +478,7 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
     """
     if not sys.platform.startswith('freebsd') or os.geteuid() != 0:
         return 69
+    fd_refusals = set()
     try:
         require_lifecycle_lock()
         if queue_fd is not None and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (4, 9)):
@@ -507,10 +508,13 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
                     if queue_fd is not None:
                         from neutral_schema3_previous_physical import _full_prior_tree
                         tree = _full_prior_tree(workspace, COMMON_ACTIVE, 0)
+                    def inspect_retired(*args, **kwargs):
+                        return probe_retiring_learning_pending_fd(
+                            *args, **kwargs, refusal=fd_refusals.add)
                     if (not retired_learning_stopped(
                             receipts, queue, proof, workspace,
                             attest=attest_retiring_learning_predecessor,
-                            inspect=probe_retiring_learning_pending_fd,
+                            inspect=inspect_retired,
                             repair=False) or
                             attest_retiring_learning_predecessor() != proof):
                         raise MinuteRefused("retired_ready_learning_not_terminal")
@@ -537,6 +541,8 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
             ReceiptRefused, OSError, ValueError, RuntimeError, KeyError) as exc:
         # Reuse the existing fixed-code allowlist even when configd does
         # not inherit the disposable runner environment.
+        for code in sorted(fd_refusals & {"fd-open", "fd-inode-pre", "fd-group", "fd-owner-pre", "fd-owner-post", "fd-census-rc", "fd-census-stderr", "fd-census-size", "fd-census-empty", "fd-census-header", "fd-census-row", "fd-census-identity", "fd-inode-post", "fd-path-post", "fd-timeout", "fd-exception", "fd-busy"}):
+            print("auto-detect-retire-fd=" + code, file=sys.stderr)
         guard = learning_retirement_guard(exc)
         if guard is not None:
             print('auto-detect-retire-guard=' + guard, file=sys.stderr)

@@ -80,6 +80,9 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
                 print("S11_RETIRE_NATIVE_FAILURE=child-refused", file=sys.stderr, flush=True)
                 if type(result.stderr) is bytes and len(result.stderr) <= 16384:
                     lines = set(result.stderr.splitlines())
+                    for code in ("fd-open", "fd-inode-pre", "fd-group", "fd-owner-pre", "fd-owner-post", "fd-census-rc", "fd-census-stderr", "fd-census-size", "fd-census-empty", "fd-census-header", "fd-census-row", "fd-census-identity", "fd-inode-post", "fd-path-post", "fd-timeout", "fd-exception", "fd-busy"):
+                        if ("auto-detect-retire-fd=" + code).encode("ascii") in lines:
+                            print("S11_RETIRE_FD_REFUSAL=" + code, file=sys.stderr, flush=True)
                     for source, code in (
                             (b"auto-detect-retire-guard=stopped_learning_source_fd_unknown", "fd-unknown"),
                             (b"auto-detect-retire-guard=stopped_learning_source_fd_busy", "fd-busy"),

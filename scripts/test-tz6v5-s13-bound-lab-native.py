@@ -81,6 +81,8 @@ def classify_restore_log(data):
         "retire_native_failures": [s.decode("ascii") for s in (
             b"child-refused", b"child-timeout", b"child-unavailable")
             if b"S11_RETIRE_NATIVE_FAILURE=" + s in lines],
+        "retire_fd_refusals": [s for s in ("fd-open", "fd-inode-pre", "fd-group", "fd-owner-pre", "fd-owner-post", "fd-census-rc", "fd-census-stderr", "fd-census-size", "fd-census-empty", "fd-census-header", "fd-census-row", "fd-census-identity", "fd-inode-post", "fd-path-post", "fd-timeout", "fd-exception", "fd-busy")
+            if ("S11_RETIRE_FD_REFUSAL=" + s).encode("ascii") in lines],
         "retire_native_guards": [s.decode("ascii") for s in (
             b"fd-unknown", b"fd-busy", b"fd-not-drained", b"source-changed",
             b"owner-refused", b"receipt-refused", b"retirement-refused", b"minute-refused")
@@ -184,6 +186,8 @@ S11_RETIRE_NATIVE_FAILURE=child-refused
 S11_RETIRE_NATIVE_FAILURE=private.example
 S11_RETIRE_NATIVE_GUARD=fd-unknown
 S11_RETIRE_NATIVE_GUARD=fd-busy extra-secret
+S11_RETIRE_FD_REFUSAL=fd-census-stderr
+S11_RETIRE_FD_REFUSAL=private.example
 S11_SAVED_BIND_SOURCE_REASON=ORIGINAL_INPUT_CHANGED_DURING_CHECK
 S11_SAVED_BIND_SOURCE_REASON=/private/config.xml
 S11_SAVED_BIND_SOURCE_REASON=PRIVATE.example
@@ -198,6 +202,7 @@ ERROR: shared Apply operation cannot advance: bound-start-preflight:private.exam
     need(report == {"cleanup_evidence": ["absent:absent:absent"], "before_rc": [1], "start_wrapper_rc": [69], "after_rc": [],
                     "preflight_stages": ["epoch"], "epoch_refusal_points": ["retired-ready"],
                     "retire_native_failures": ["child-refused"], "retire_native_guards": ["fd-unknown"],
+                    "retire_fd_refusals": ["fd-census-stderr"],
                     "bind_refusals": ["original-fd3-fd4"],
                     "bind_source_reasons": ["ORIGINAL_INPUT_CHANGED_DURING_CHECK"],
                     "physical_causes": ["engine-start-no-live-pid"],
