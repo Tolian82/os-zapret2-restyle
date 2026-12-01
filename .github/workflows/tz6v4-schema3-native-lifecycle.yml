@@ -323,7 +323,13 @@ jobs:
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
+            # Keep the qualified first-OFF path for PR/manual regression;
+            # draft push qualifies the distinct first-ON durable transaction.
+            if [ '${{ github.event_name }}' = push ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-first-on-list
+            else
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
+            fi
 
   native-crash:
     if: github.event_name != 'push'

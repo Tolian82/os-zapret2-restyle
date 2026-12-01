@@ -745,8 +745,8 @@ def stopped_list_kernel_census():
     return stopped_list_rule_scope(reply.stdout.splitlines())
 
 
-def stopped_list_matrix(head: str, baseline: str) -> dict:
-    """Genuine clean installed original schema1 first OFF + four STOPPED deltas.
+def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> dict:
+    """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
     Prove old and new exact pins, Config model, actual process and foreign rules.
@@ -855,8 +855,20 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
-    apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
-                        "hostlist":{"mode":"list"}}, False, "list")
+    if first_on:
+        # Distinct unproven first generation: no WAL, active release, PID,
+        # or previously committed OFF owner may stand in for genuine cold ON.
+        require(not any(p.exists() or p.is_symlink() for p in (JOURNAL, ACTIVE, PID)),
+                "S13_FIRST_ON_NOT_VIRGIN")
+        apply("FIRST_ON", {"general":{"waninterface":"lo0","enabled":"1"},
+                           "hostlist":{"mode":"list"}}, True, "list")
+        # Existing helper proved committed first ON and public Stop without
+        # Config/WAL mutation. Disable the saved ON owner through real Apply
+        # so the same remaining matrix starts from a genuine saved OFF.
+        apply("FIRST_ON_TO_OFF", {"general":{"enabled":"0"}}, False, "list")
+    else:
+        apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
+                            "hostlist":{"mode":"list"}}, False, "list")
     apply("OFF_OFF", {"hostlist":{"mode":"all"}}, False, "all")
     apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
     apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
@@ -1442,7 +1454,8 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
                     "pid":pid,"decision":"STOP"})
     print("S13_NATIVE_RUNNING_LIST_DISABLE=PASS", flush=True)
     return {"status":"PASS_S13_NATIVE_STOPPED_AND_RUNNING_LIST_MATRIX","source_sha":head,
-            "cases":results,"early_exit_restored":True,"aborted_generation":aborted,
+            "cases":results,"first_on":first_on,"first_off":not first_on,
+            "early_exit_restored":True,"aborted_generation":aborted,
             "old_generation":old_id,"aborted_pid":fresh,
             "running_no_change":True,"running_explicit_restart":True,
             "running_structural_restart":True,"running_disable":True,
@@ -1457,7 +1470,7 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
             start_physical: bool = False, stopped_p2c: bool = False,
-            stopped_list: bool = False) -> dict:
+            stopped_list: bool = False, first_on: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -1508,8 +1521,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
-    if stopped_list:
-        return stopped_list_matrix(head, saved)
+    if stopped_list or first_on:
+        return stopped_list_matrix(head, saved, first_on=first_on)
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
     if start_physical:
@@ -3413,7 +3426,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -3421,7 +3434,8 @@ def main() -> int:
                          start_preflight=sys.argv[1:] == ["--native-start-preflight"],
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
-                         stopped_list=sys.argv[1:] == ["--native-stopped-list"])
+                         stopped_list=sys.argv[1:] == ["--native-stopped-list"],
+                         first_on=sys.argv[1:] == ["--native-first-on-list"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
