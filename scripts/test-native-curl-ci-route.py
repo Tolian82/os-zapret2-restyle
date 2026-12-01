@@ -34,7 +34,8 @@ sys.exit(42)
                        ZAPRET2_CURL_CI_PROGRESS="1", GITHUB_ACTIONS="true" if ci else "false",
                        ZAPRET2_NATIVE_BUILD_CI="1" if ci else "0")
             for key in ("PKG_DBDIR", "PKG_CACHEDIR", "FETCH_TIMEOUT", "FETCH_RETRY",
-                        "REPO_AUTOUPDATE", "ZAPRET2_CURL_PIN_VERSION"):
+                        "REPO_AUTOUPDATE", "ZAPRET2_CURL_PIN_VERSION",
+                        "ZAPRET2_CURL_CI_CACHE_DIR", "ZAPRET2_CURL_CI_ARCHIVE_SHA"):
                 env.pop(key, None)
             result = subprocess.run(["sh", str(SCRIPT), str(root/"dest")],
                                     env=env, capture_output=True, text=True, timeout=15)
@@ -65,6 +66,61 @@ sys.exit(42)
                 self.assertIn('mirror_type: "srv"', rec["config"])
                 self.assertTrue(all(v is None for v in rec["env"].values()))
             self.assertNotIn("catalog-query", result.stderr)
+
+    def test_pinned_cache_seed_and_corrupt_refusal(self):
+        import hashlib
+        archive = b"fixture pinned bytes"
+        expected = hashlib.sha256(archive).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root/"cache"/"All"
+            cache.mkdir(parents=True)
+            file = cache/"curl-impersonate-2.3.2.pkg"
+            file.write_bytes(archive)
+            pkg = root/"pkg"
+            pkg.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if "update" in args:
+    sys.exit(0)
+if "rquery" in args:
+    print("2.3.2")
+    sys.exit(0)
+if "fetch" in args:
+    assert "-U" in args
+    p = Path(args[args.index("-o", 1)+1]) if args.count("-o") == 1 else Path(args[args.index("-o", 1+args.index("-o"))+1])
+    assert (p/"All"/"curl-impersonate-2.3.2.pkg").read_bytes() == b"fixture pinned bytes"
+    Path(os.environ["CAPTURE"]).write_text("fetch invoked with seed")
+    sys.exit(42)
+sys.exit(99)
+""")
+            pkg.chmod(0o755)
+            sha = root/"sha256"
+            sha.write_text("""#!/usr/bin/env python3
+import hashlib, sys
+from pathlib import Path
+print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
+""")
+            sha.chmod(0o755)
+            env = dict(os.environ, PATH=td+os.pathsep+os.environ["PATH"],
+                       CAPTURE=str(root/"capture"), GITHUB_ACTIONS="true",
+                       ZAPRET2_NATIVE_BUILD_CI="1", ZAPRET2_CURL_CI_DIRECT="1",
+                       ZAPRET2_CURL_CI_PROGRESS="1", ZAPRET2_CURL_PIN_VERSION="2.3.2",
+                       ZAPRET2_CURL_CI_CACHE_DIR=str(cache.parent),
+                       ZAPRET2_CURL_CI_ARCHIVE_SHA=expected)
+            args = ["sh", str(SCRIPT), str(root/"dest")]
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertIn("cache-seeded", result.stderr)
+            self.assertTrue((root/"capture").exists())
+            (root/"capture").unlink()
+            file.write_bytes(b"corrupt")
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("cache archive pin mismatch", result.stderr)
+            self.assertFalse((root/"capture").exists())
+            self.assertFalse((root/"dest").exists())
 
     def test_default_srv_unchanged(self):
         self.exercise(False, False)

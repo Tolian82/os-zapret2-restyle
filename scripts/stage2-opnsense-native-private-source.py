@@ -192,7 +192,8 @@ def smoke_private_launchers(folder):
 
 
 CURL_PROGRESS = ("route-direct", "route-srv", "catalog-update", "catalog-query", "discovery-fetch",
-                 "package-fetch", "package-extract", "binary-probe",
+                 "cache-seeded", "cache-miss", "package-fetch", "package-extract",
+                 "cache-archive-verified", "binary-probe",
                  "bundle-copy", "complete")
 
 
@@ -209,12 +210,22 @@ def report_curl_progress(stderr):
           flush=True)
 
 
-def prepare_signed_curl(source, destination):
+def prepare_signed_curl(source, destination, cache_pin=None):
     env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1")
     # Historical standalone native qualification retains its old route.
     env["ZAPRET2_CURL_CI_DIRECT"] = ("1" if (
         env.get("GITHUB_ACTIONS") == "true" and
         env.get("ZAPRET2_NATIVE_BUILD_CI") == "1") else "0")
+    # Cache opt-in is consumed only by the qualified pinned native builder.
+    # No external arbitrary cache path or archive pin is accepted.
+    env.pop("ZAPRET2_CURL_CI_CACHE_DIR", None)
+    env.pop("ZAPRET2_CURL_CI_ARCHIVE_SHA", None)
+    if env.get("ZAPRET2_CURL_CI_CACHE") == "1" and cache_pin is not None:
+        require(env["ZAPRET2_CURL_CI_DIRECT"] == "1" and
+                re.fullmatch(r"[a-f0-9]{64}", cache_pin) is not None,
+                "PRIVATE_CI_CACHE_CONTEXT_REFUSED")
+        env["ZAPRET2_CURL_CI_CACHE_DIR"] = str(ROOT / ".ci-private-curl-cache")
+        env["ZAPRET2_CURL_CI_ARCHIVE_SHA"] = cache_pin
     try:
         p = subprocess.run(["sh", str(source), str(destination)], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -229,7 +240,7 @@ def prepare_signed_curl(source, destination):
             (p.stdout + p.stderr)[-500:])
 
 
-def prepare_private(plugin, work):
+def prepare_private(plugin, work, *, cache_pin=None):
     dest = plugin / "src" / PRIVATE_REL
     require(not dest.exists(), "PRIVATE_NATIVE_SOURCE_COLLISION")
     dest.mkdir(parents=True)
@@ -239,7 +250,7 @@ def prepare_private(plugin, work):
         tracked_file(ROOT / "scripts" / name, "100755")
     # Existing production signed repo path is isolated REPOS_DIR, the pkg
     # catalog signature must pass; never touch live FreeBSD.conf / pkgdb.
-    prepare_signed_curl(source, dest / "curl-impersonate")
+    prepare_signed_curl(source, dest / "curl-impersonate", cache_pin)
     for name in LAUNCHERS:
         shutil.copy2(ROOT / "scripts" / name, dest / name)
     evidence = validate_bundle(dest)

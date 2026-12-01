@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - scripts/build-curl-impersonate.sh
+      - scripts/native-opnsense-package.py
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
@@ -61,6 +62,7 @@ on:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
       - scripts/build-curl-impersonate.sh
+      - scripts/native-opnsense-package.py
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
@@ -255,6 +257,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Restore exact signed curl archive cache
+        if: github.event_name == 'push'
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache/All
+          key: signed-private-curl-v1-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -272,6 +281,7 @@ jobs:
             pkg install -y git ca_root_nss jq gmake pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
+            if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
             export ZAPRET2_G04_DISPOSABLE_NATIVE=1
@@ -298,12 +308,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Restore exact signed curl archive cache
+        if: github.event_name == 'push'
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache/All
+          key: signed-private-curl-v1-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: '26.7'
           sync: tar
-          copyback: false
+          copyback: ${{ github.event_name == 'push' }}
           disable-cache: true
           cpu: 2
           mem: 4096
@@ -315,6 +332,7 @@ jobs:
             pkg install -y git ca_root_nss jq gmake pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
+            if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
             export ZAPRET2_G04_DISPOSABLE_NATIVE=1
@@ -330,6 +348,28 @@ jobs:
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
             fi
+      - name: Check archive cache before save
+        if: github.event_name == 'push' && steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          lock = json.loads(Path("compatibility.json").read_text())["private_curl_impersonate"]
+          cache = Path(".ci-private-curl-cache/All")
+          files = list(cache.iterdir())
+          assert lock["selection"] == "pinned" and len(files) == 1
+          p = files[0]
+          assert p.is_file() and not p.is_symlink() and p.name.startswith("curl-impersonate-") and p.suffix == ".pkg"
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == lock["source_pkg_sha256"]
+          PY
+      - name: Save qualified signed curl archive cache
+        if: github.event_name == 'push' && steps.curl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache/All
+          key: ${{ steps.curl-cache.outputs.cache-primary-key }}
+
 
   native-crash:
     if: github.event_name != 'push'
