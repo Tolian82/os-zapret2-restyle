@@ -98,8 +98,8 @@ jobs:
         id: curl-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
-          path: .ci-private-curl-cache/All
-          key: signed-private-curl-v1-${{ hashFiles('compatibility.json') }}
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
       - name: One-use installed OPNsense 26.7 with real engine, Stop and PHP Config
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:

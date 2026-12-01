@@ -121,11 +121,42 @@ fi
 # repository database, signature, extracted program or installed state.
 CI_CACHE=${ZAPRET2_CURL_CI_CACHE_DIR:-}
 CI_SHA=${ZAPRET2_CURL_CI_ARCHIVE_SHA:-}
-cache_archive_ok() {
-    [ -f "$1" ] && [ ! -L "$1" ] &&
-        printf '%s\n' "${1##*/}" |
-            LC_ALL=C grep -Eq '^curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg$' &&
-        [ "$(sha256 -q "$1")" = "$CI_SHA" ]
+# Preserve pkg's actual relative archive path, not an assumed All/ layout.
+# The path must be unique, regular, safe and match the qualified byte pin.
+cache_archive_relative() {
+    cache_base=$1
+    cache_kind=$2
+    [ -d "$cache_base" ] && [ ! -L "$cache_base" ] || {
+        echo "ERROR: CI $cache_kind archive root invalid" >&2
+        return 1
+    }
+    cache_paths=$(find "$cache_base" -type f -name 'curl-impersonate-*.pkg') || return 1
+    cache_count=$(printf '%s\n' "$cache_paths" | awk 'NF { n++ } END { print n+0 }')
+    [ "$cache_count" -eq 1 ] || {
+        echo "ERROR: CI $cache_kind archive count=$cache_count expected=1" >&2
+        return 1
+    }
+    cache_rel=${cache_paths#"$cache_base"/}
+    printf '%s\n' "$cache_rel" |
+        LC_ALL=C grep -Eq '^([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg$' || {
+        echo "ERROR: CI $cache_kind archive relative path invalid" >&2
+        return 1
+    }
+    [ -f "$cache_base/$cache_rel" ] && [ ! -L "$cache_base/$cache_rel" ] || return 1
+    if [ "$cache_kind" = cached ]; then
+        [ -z "$(find "$cache_base" ! -type d ! -type f -print)" ] &&
+            [ "$(find "$cache_base" -type f | wc -l | tr -d ' ')" = 1 ] || {
+            echo 'ERROR: CI cached archive contains unexpected objects' >&2
+            return 1
+        }
+    fi
+    cache_actual_sha=$(sha256 -q "$cache_base/$cache_rel") || return 1
+    [ "$cache_actual_sha" = "$CI_SHA" ] || {
+        echo "ERROR: CI $cache_kind archive pin mismatch: actual=$cache_actual_sha" >&2
+        return 1
+    }
+    echo "CURL_CI_ARCHIVE_PATH=$cache_rel" >&2
+    printf '%s\n' "$cache_rel"
 }
 if [ -n "$CI_CACHE" ] || [ -n "$CI_SHA" ]; then
     [ "${ZAPRET2_CURL_CI_DIRECT:-0}" = 1 ] &&
@@ -136,16 +167,11 @@ if [ -n "$CI_CACHE" ] || [ -n "$CI_SHA" ]; then
         echo 'ERROR: invalid pinned CI cache context' >&2
         exit 1
     }
-    [ ! -L "$CI_CACHE" ] && [ ! -L "$CI_CACHE/All" ] || exit 1
+    [ ! -L "$CI_CACHE" ] || exit 1
     if [ -e "$CI_CACHE" ]; then
-        [ -d "$CI_CACHE/All" ] || exit 1
-        set -- "$CI_CACHE"/All/curl-impersonate-*.pkg
-        [ "$#" -eq 1 ] && cache_archive_ok "$1" || {
-            echo 'ERROR: CI cache archive pin mismatch' >&2
-            exit 1
-        }
-        mkdir -p "$TMP/packages/All"
-        cp "$1" "$TMP/packages/All/"
+        CACHE_REL=$(cache_archive_relative "$CI_CACHE" cached) || exit 1
+        mkdir -p "$(dirname "$TMP/packages/$CACHE_REL")"
+        cp "$CI_CACHE/$CACHE_REL" "$TMP/packages/$CACHE_REL"
         ci_progress cache-seeded
     else
         ci_progress cache-miss
@@ -162,17 +188,17 @@ fi
 ci_progress package-extract
 
 if [ -n "$CI_CACHE" ]; then
-    set -- "$TMP"/packages/All/curl-impersonate-*.pkg
-    [ "$#" -eq 1 ] && cache_archive_ok "$1" &&
-        [ "$(find "$TMP/packages" -type f -name 'curl-impersonate-*.pkg' | wc -l | tr -d ' ')" = 1 ] || {
-        echo 'ERROR: CI fetched archive pin or layout mismatch' >&2
-        exit 1
-    }
-    PKG_FILE=$1
+    FETCH_REL=$(cache_archive_relative "$TMP/packages" fetched) || exit 1
+    PKG_FILE="$TMP/packages/$FETCH_REL"
     if [ ! -e "$CI_CACHE" ]; then
         mkdir "$CI_CACHE"
-        mkdir "$CI_CACHE/All"
-        cp "$PKG_FILE" "$CI_CACHE/All/"
+        mkdir -p "$(dirname "$CI_CACHE/$FETCH_REL")"
+        cp "$PKG_FILE" "$CI_CACHE/$FETCH_REL"
+    else
+        [ "$FETCH_REL" = "$CACHE_REL" ] || {
+            echo 'ERROR: CI cached and fetched archive path mismatch' >&2
+            exit 1
+        }
     fi
     ci_progress cache-archive-verified
 else

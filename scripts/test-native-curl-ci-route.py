@@ -67,15 +67,15 @@ sys.exit(42)
                 self.assertTrue(all(v is None for v in rec["env"].values()))
             self.assertNotIn("catalog-query", result.stderr)
 
-    def test_pinned_cache_seed_and_corrupt_refusal(self):
+    def exercise_pinned_cache(self, relative):
         import hashlib
         archive = b"fixture pinned bytes"
         expected = hashlib.sha256(archive).hexdigest()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cache = root/"cache"/"All"
-            cache.mkdir(parents=True)
-            file = cache/"curl-impersonate-2.3.2.pkg"
+            cache = root/"cache"
+            file = cache/relative
+            file.parent.mkdir(parents=True)
             file.write_bytes(archive)
             pkg = root/"pkg"
             pkg.write_text("""#!/usr/bin/env python3
@@ -90,7 +90,7 @@ if "rquery" in args:
 if "fetch" in args:
     assert "-U" in args
     p = Path(args[args.index("-o", args.index("fetch"))+1])
-    archive = p/"All"/"curl-impersonate-2.3.2.pkg"
+    archive = p/os.environ["ARCHIVE_REL"]
     mode = os.environ.get("FETCH_MODE", "seed")
     if mode == "seed":
         assert archive.read_bytes() == b"fixture pinned bytes"
@@ -115,10 +115,11 @@ print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
             tar.chmod(0o755)
             env = dict(os.environ, PATH=td+os.pathsep+os.environ["PATH"],
                        TAR_CAPTURE=str(root/"tar-capture"), FETCH_MODE="seed",
+                       ARCHIVE_REL=relative,
                        CAPTURE=str(root/"capture"), GITHUB_ACTIONS="true",
                        ZAPRET2_NATIVE_BUILD_CI="1", ZAPRET2_CURL_CI_DIRECT="1",
                        ZAPRET2_CURL_CI_PROGRESS="1", ZAPRET2_CURL_PIN_VERSION="2.3.2",
-                       ZAPRET2_CURL_CI_CACHE_DIR=str(cache.parent),
+                       ZAPRET2_CURL_CI_CACHE_DIR=str(cache),
                        ZAPRET2_CURL_CI_ARCHIVE_SHA=expected)
             args = ["sh", str(SCRIPT), str(root/"dest")]
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
@@ -129,17 +130,16 @@ print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
             file.write_bytes(b"corrupt")
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("cache archive pin mismatch", result.stderr)
+            self.assertIn("cached archive pin mismatch", result.stderr)
             self.assertFalse((root/"capture").exists())
             self.assertFalse((root/"dest").exists())
             self.assertFalse((root/"tar-capture").exists())
-            file.unlink()
-            cache.rmdir()
-            cache.parent.rmdir()
+            import shutil
+            shutil.rmtree(cache)
             env["FETCH_MODE"] = "bad-download"
             result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn("CI fetched archive pin or layout mismatch", result.stderr)
+            self.assertIn("CI fetched archive pin mismatch", result.stderr)
             self.assertFalse(cache.exists())
             self.assertFalse((root/"tar-capture").exists())
             env["FETCH_MODE"] = "miss"
@@ -149,6 +149,15 @@ print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
             self.assertEqual(file.read_bytes(), archive)
             self.assertTrue((root/"tar-capture").exists())
             self.assertFalse((root/"dest").exists())
+
+    def test_pinned_cache_seed_and_corrupt_refusal(self):
+        for relative in (
+            "curl-impersonate-2.3.2.pkg",
+            "All/curl-impersonate-2.3.2.pkg",
+            "All/ab/curl-impersonate-2.3.2~1$abcd.pkg",
+        ):
+            with self.subTest(relative=relative):
+                self.exercise_pinned_cache(relative)
 
     def test_default_srv_unchanged(self):
         self.exercise(False, False)

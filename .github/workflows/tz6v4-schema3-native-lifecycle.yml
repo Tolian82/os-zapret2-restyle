@@ -262,8 +262,8 @@ jobs:
         id: curl-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
-          path: .ci-private-curl-cache/All
-          key: signed-private-curl-v1-${{ hashFiles('compatibility.json') }}
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -313,8 +313,8 @@ jobs:
         id: curl-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
-          path: .ci-private-curl-cache/All
-          key: signed-private-curl-v1-${{ hashFiles('compatibility.json') }}
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -356,18 +356,22 @@ jobs:
           import hashlib, json
           from pathlib import Path
           lock = json.loads(Path("compatibility.json").read_text())["private_curl_impersonate"]
-          cache = Path(".ci-private-curl-cache/All")
-          files = list(cache.iterdir())
+          import re
+          cache = Path(".ci-private-curl-cache")
+          assert cache.is_dir() and not cache.is_symlink()
+          entries = list(cache.rglob("*"))
+          assert all(not e.is_symlink() and (e.is_dir() or e.is_file()) for e in entries)
+          files = [e for e in entries if e.is_file()]
           assert lock["selection"] == "pinned" and len(files) == 1
           p = files[0]
-          assert p.is_file() and not p.is_symlink() and p.name.startswith("curl-impersonate-") and p.suffix == ".pkg"
+          assert re.fullmatch(r"([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg", p.relative_to(cache).as_posix())
           assert hashlib.sha256(p.read_bytes()).hexdigest() == lock["source_pkg_sha256"]
           PY
       - name: Save qualified signed curl archive cache
         if: github.event_name == 'push' && steps.curl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
-          path: .ci-private-curl-cache/All
+          path: .ci-private-curl-cache
           key: ${{ steps.curl-cache.outputs.cache-primary-key }}
 
 
