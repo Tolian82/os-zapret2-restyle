@@ -1222,8 +1222,8 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
     native_root()
     prior = previous
     base_image = running_image()
-    old_id = prior["detail"]["id"]
-    prior_seal = verify_seal(WORK / old_id, owner=0)
+    running_old_id = prior["detail"]["id"]
+    prior_seal = verify_seal(WORK / running_old_id, owner=0)
     require("--filter-tcp=443" in base_image["birth"].split() and
             "--filter-tcp=80" not in base_image["birth"].split(),
             "S13_RUNNING_LIST_ROLLBACK_OLD_ARGV_NOT_QUALIFIED")
@@ -1251,11 +1251,11 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
                         detail.get("candidate") == detail.get("base") or
                         detail.get("changed_fields") != ["strategy.trafficargs"] or
                         pin.get("schema") != 1 or pin.get("state") != "running" or
-                        pin.get("previous_id") != old_id or
+                        pin.get("previous_id") != running_old_id or
                         pin.get("root_sha256") != prior["manifest"]["root_sha256"] or
                         pin.get("release_sha256") != base_image["release"] or
                         pin.get("config_sha256") != detail.get("base") or
-                        not re.fullmatch(r"[a-f0-9]{32}", ident) or ident == old_id or
+                        not re.fullmatch(r"[a-f0-9]{32}", ident) or ident == running_old_id or
                         not PID.is_file() or PID.is_symlink()):
                     running_stop.wait(0.025)
                     continue
@@ -1344,7 +1344,7 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             after_rollback["pid"] != failed_pid and
             "--filter-tcp=443" in after_rollback["birth"].split() and
             "--filter-tcp=80" not in after_rollback["birth"].split() and
-            verify_seal(WORK / old_id, owner=0) == prior_seal and
+            verify_seal(WORK / running_old_id, owner=0) == prior_seal and
             verify_seal(WORK / failed_id, owner=0) == failed_seal and
             not any(p.exists() or p.is_symlink() for p in (
                 ACTIVE.parent / ("." + ACTIVE.name + ".stage." + failed_id),
@@ -1355,13 +1355,72 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
     before = running_image()
     reply = public_apply(retry_fields)
     previous, pid = verify_running_successor(prior, before, reply, "RESTART", "list")
-    require(previous["detail"]["id"] not in (old_id, failed_id) and
+    require(previous["detail"]["id"] not in (running_old_id, failed_id) and
             pid != failed_pid and "--filter-tcp=80" in running_image()["birth"].split() and
             verify_seal(WORK / failed_id, owner=0) == failed_seal,
             "S13_RUNNING_LIST_RETRY_REUSED_ABORTED_OWNER")
     results.append({"case":"RUNNING_RESTORED_RETRY","generation":previous["detail"]["id"],
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_RESTORED_RETRY=PASS",flush=True)
+
+    # A genuine post-ready child exit must reach the original live monitor
+    # callback, not the early-activation rollback path or a test-issued Stop.
+    native_root()
+    stable = running_image()
+    stable_owner = previous
+    stable_id = stable_owner["detail"]["id"]
+    stable_seal = verify_seal(WORK / stable_id, owner=0)
+    require(stable_owner["phase"] == "committed" and "failure" not in stable_owner and
+            json.loads(JOURNAL.read_bytes()) == stable_owner and
+            running_image() == stable and "--filter-tcp=80" in stable["birth"].split(),
+            "S13_RUNNING_LIST_CALLBACK_PREIMAGE_DRIFT")
+    os.kill(stable["pid"], signal.SIGKILL)
+    deadline = time.monotonic() + 180
+    observed = None
+    while time.monotonic() < deadline:
+        record = json.loads(JOURNAL.read_bytes())
+        if record != stable_owner:
+            observed = record
+            break
+        time.sleep(0.25)
+    event = observed.get("failure") if isinstance(observed, dict) else None
+    print("S13_NATIVE_RUNNING_LIST_CALLBACK_EVIDENCE=" + json.dumps({
+        "recorded": isinstance(event, dict),
+        "same_owner": isinstance(observed, dict) and
+                      observed.get("detail") == stable_owner["detail"],
+        "config_unchanged": file_image(CONFIG) == stable["config"],
+        "pidfile_present": PID.exists(),
+        "monitor_present": monitor.exists()
+    }, sort_keys=True), flush=True)
+    require(isinstance(event, dict) and observed == {**stable_owner, "failure": event} and
+            set(event) == {"schema", "code", "action", "operation_id", "observed_at", "exit_status"} and
+            event["schema"] == 1 and event["code"] == "ENGINE_EXIT_AFTER_READY" and
+            event["action"] == "runtime-failure" and event["operation_id"] == stable_id and
+            event["exit_status"] is None and isinstance(event["observed_at"], str) and
+            re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", event["observed_at"]),
+            "S13_RUNNING_LIST_CALLBACK_NOT_RECORDED")
+    check_process(False)
+    kernel(False)
+    require(not monitor.exists() and not monitor.is_symlink() and
+            file_image(CONFIG) == stable["config"] and
+            _release_hash(ACTIVE, 0) == stable["release"] and
+            verify_seal(WORK / stable_id, owner=0) == stable_seal and
+            verify_seal(WORK / failed_id, owner=0) == failed_seal and
+            json.loads(JOURNAL.read_bytes()) == observed,
+            "S13_RUNNING_LIST_CALLBACK_STOPPED_PROOF_REFUSED")
+    print("S13_NATIVE_RUNNING_LIST_CALLBACK_STOPPED=PASS", flush=True)
+    service_action("start")
+    recovered = running_image()
+    require(json.loads(JOURNAL.read_bytes()) == stable_owner and
+            recovered["pid"] != stable["pid"] and
+            recovered["config"] == stable["config"] and
+            recovered["release"] == stable["release"] and recovered["rules"] == stable["rules"] and
+            verify_seal(WORK / stable_id, owner=0) == stable_seal and
+            verify_seal(WORK / failed_id, owner=0) == failed_seal,
+            "S13_RUNNING_LIST_CALLBACK_START_NOT_RECOVERED")
+    results.append({"case":"RUNNING_CALLBACK_RECOVERY","generation":stable_id,
+                    "pid":recovered["pid"],"decision":"START"})
+    print("S13_NATIVE_RUNNING_LIST_CALLBACK_RECOVERY=PASS", flush=True)
 
     before = running_image()
     reply = public_apply({"general":{"enabled":"0"}})
@@ -1376,7 +1435,9 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             "running_structural_restart":True,"running_disable":True,
             "running_managed_reload":True,"running_managed_save_only":True,
             "running_early_exit_restored":True,"running_restored_retry":True,
-            "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid}
+            "running_old_generation":running_old_id,
+            "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,
+            "running_callback_stopped":True,"running_callback_recovered":True}
 
 
 
