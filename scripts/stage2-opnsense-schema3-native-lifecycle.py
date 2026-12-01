@@ -94,6 +94,17 @@ def managed_list_seed():
             "hostlist":{field:before for _,field,before,_,_ in MANAGED_LIST_CASES}}
 
 
+def render_running_activated_exit(original: bytes) -> bytes:
+    """Disposable-only PHP worker exit after original ACTIVATED, before save."""
+    anchor = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest)\n                        === ['result'=>'activated', 'id'=>$id];\n                }"
+    replacement = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    $activated = self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest)\n                        === ['result'=>'activated', 'id'=>$id];\n                    if ($activated) {\n                        fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED\\n\");\n                        exit(86);\n                    }\n                    return $activated;\n                }"
+    source = original.decode("utf-8")
+    require(source.count(anchor) == 1 and
+            "S13_DISPOSABLE_EXIT_AFTER_ACTIVATED" not in source,
+            "S13_RUNNING_ACTIVATED_FAULT_ANCHOR_REFUSED")
+    return source.replace(anchor, replacement).encode("utf-8")
+
+
 def self_test() -> None:
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
@@ -112,6 +123,18 @@ def self_test() -> None:
     require(b"ZAPRET2_TZ6V4_INJECT_RETIRE_CRASH" in patched and
             b"os._exit(86)" in patched,
             "CANARY_DISPOSABLE_OVERLAY_PROJECTION_INVALID")
+    php_source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
+    original_php = php_source.read_bytes()
+    overlay_php = render_running_activated_exit(original_php)
+    require(overlay_php.count(b"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED") == 1 and
+            overlay_php.count(b"exit(86);") == original_php.count(b"exit(86);") + 1,
+            "S13_RUNNING_ACTIVATED_FAULT_PROJECTION_INVALID")
+    try:
+        render_running_activated_exit(overlay_php)
+    except Refused:
+        pass
+    else:
+        raise Refused("S13_RUNNING_ACTIVATED_DOUBLE_OVERLAY_ACCEPTED")
     # A local import inside execute() shadows the module-level clock
     # even on a different branch and breaks this native failure watcher.
     require("time" not in execute.__code__.co_cellvars,
@@ -1447,6 +1470,99 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     verify_post_ready_callback(previous, restored=False,
                                expected_filter="--filter-tcp=80", excluded_filter="--filter-tcp=443")
 
+    # Different fault from child early exit: the new engine has actually
+    # reached original durable ACTIVATED while Config still holds the old
+    # model. Interrupt ONLY the installed original PHP worker in this
+    # disposable guest before its single Config::save. Restore source first.
+    native_root()
+    cutover_prior = previous
+    cutover_old = cutover_prior["detail"]["id"]
+    cutover_base = running_image()
+    cutover_old_seal = verify_seal(WORK / cutover_old, owner=0)
+    require("--filter-tcp=80" in cutover_base["birth"].split() and
+            "--filter-tcp=443" not in cutover_base["birth"].split(),
+            "S13_RUNNING_ACTIVATED_BASE_NOT_QUALIFIED")
+    php_path = SERVICE.with_name("shared_apply_config.php")
+    php_repo = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
+    require(php_repo.is_file() and not php_repo.is_symlink() and
+            php_path.is_file() and not php_path.is_symlink() and
+            php_path.read_bytes() == php_repo.read_bytes(),
+            "S13_RUNNING_ACTIVATED_INSTALLED_PHP_NOT_EXACT")
+    php_original = php_path.read_bytes()
+    php_overlay = render_running_activated_exit(php_original)
+    _install_disposable_retirement_overlay(php_path, php_overlay, php_original)
+    try:
+        lint = command("/usr/local/bin/php", "-l", str(php_path), timeout=20)
+        require(lint.returncode == 0, "S13_RUNNING_ACTIVATED_OVERLAY_LINT_REFUSED")
+        interrupted = public_apply({"strategy":{"trafficargs":MANAGED_SEED_STRATEGY}})
+    finally:
+        _install_disposable_retirement_overlay(php_path, php_original, php_overlay)
+    cutover_pending = json.loads(JOURNAL.read_bytes())
+    cutover_id = cutover_pending.get("detail", {}).get("id", "")
+    print("S13_NATIVE_RUNNING_LIST_ACTIVATED_EXIT_EVIDENCE=" + json.dumps({
+        "rc":interrupted.returncode,
+        "phase":cutover_pending.get("phase"),
+        "config_unchanged":CONFIG.read_bytes() == cutover_base["config"][0],
+        "overlay_removed":php_path.read_bytes() == php_original,
+        "false_success":any(line.startswith(("apply-decision=", "applied-id="))
+                            for line in interrupted.stdout.splitlines())
+    },sort_keys=True),flush=True)
+    require(interrupted.returncode != 0 and
+            not any(line.startswith(("apply-decision=", "applied-id="))
+                    for line in interrupted.stdout.splitlines()) and
+            cutover_pending["phase"] == "activated" and
+            cutover_pending["previous"] == cutover_prior["detail"] and
+            cutover_pending["previous_manifest"] == cutover_prior["manifest"] and
+            cutover_pending["detail"]["base"] == cutover_prior["detail"]["candidate"] and
+            cutover_pending["detail"]["candidate"] != cutover_pending["detail"]["base"] and
+            cutover_pending["detail"]["changed_fields"] == ["strategy.trafficargs"] and
+            re.fullmatch(r"[a-f0-9]{32}", cutover_id) and cutover_id != cutover_old and
+            CONFIG.read_bytes() == cutover_base["config"][0] and
+            php_path.read_bytes() == php_original and
+            PID.is_file() and not PID.is_symlink() and
+            PID.read_text().strip().isdigit(),
+            "S13_RUNNING_ACTIVATED_EXIT_NOT_DURABLE_OR_FALSE_SUCCESS")
+    cutover_new_seal = verify_seal(WORK / cutover_id, owner=0)
+    cutover_new_pid = int(PID.read_text().strip())
+    actual = command("/bin/ps", "-axww", "-o", "pid=", "-o", "command=", timeout=15)
+    children = [row.strip().split(None, 1) for row in actual.stdout.splitlines()
+                if row.strip()]
+    engines = [row for row in children if len(row) == 2 and
+               (row[1] == str(ENGINE) or row[1].startswith(str(ENGINE) + " "))]
+    require(actual.returncode == 0 and len(engines) == 1 and
+            engines[0][0] == str(cutover_new_pid) and cutover_new_pid != cutover_base["pid"] and
+            "--filter-tcp=443" in engines[0][1].split() and
+            "--filter-tcp=80" not in engines[0][1].split() and
+            _release_hash(ACTIVE, 0) == cutover_new_seal["sha256"]["release"] and
+            cutover_new_seal["sha256"]["release"] != cutover_base["release"],
+            "S13_RUNNING_ACTIVATED_NEW_PHYSICAL_OWNER_NOT_PROVEN")
+    kernel(True)
+    # Ordinary Start reconciles the old saved Config; it must not replay
+    # the abandoned save or leave the activated candidate running.
+    service_action("start")
+    cutover_after = running_image()
+    cutover_restored = json.loads(JOURNAL.read_bytes())
+    require(cutover_restored["phase"] == "restored" and
+            cutover_restored["detail"] == cutover_pending["detail"] and
+            cutover_restored["previous"] == cutover_prior["detail"] and
+            cutover_restored["previous_manifest"] == cutover_prior["manifest"] and
+            "running_predecessor" not in cutover_restored and
+            cutover_after["config"][0] == cutover_base["config"][0] and
+            cutover_after["release"] == cutover_base["release"] and
+            cutover_after["rules"] == cutover_base["rules"] and
+            cutover_after["pid"] != cutover_new_pid and
+            "--filter-tcp=80" in cutover_after["birth"].split() and
+            "--filter-tcp=443" not in cutover_after["birth"].split() and
+            verify_seal(WORK / cutover_old, owner=0) == cutover_old_seal and
+            verify_seal(WORK / cutover_id, owner=0) == cutover_new_seal and
+            not any(p.exists() or p.is_symlink() for p in (
+                ACTIVE.parent / ("." + ACTIVE.name + ".stage." + cutover_id),
+                ACTIVE.parent / ("." + ACTIVE.name + ".old." + cutover_id))),
+            "S13_RUNNING_ACTIVATED_EXIT_RESTORE_REFUSED")
+    results.append({"case":"RUNNING_ACTIVATED_EXIT_RECOVERY","generation":cutover_old,
+                    "pid":cutover_after["pid"],"decision":"START"})
+    print("S13_NATIVE_RUNNING_LIST_ACTIVATED_EXIT_RECOVERY=PASS", flush=True)
+
     before = running_image()
     reply = public_apply({"general":{"enabled":"0"}})
     previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
@@ -1464,7 +1580,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
             "running_old_generation":running_old_id,
             "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,
             "running_callback_stopped":True,"running_callback_recovered":True,
-            "running_restored_callback_stopped":True,"running_restored_callback_recovered":True}
+            "running_restored_callback_stopped":True,"running_restored_callback_recovered":True,
+            "running_activated_exit_recovery":True}
 
 
 
