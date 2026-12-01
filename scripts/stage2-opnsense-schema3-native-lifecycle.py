@@ -82,6 +82,18 @@ def envelope(fields: dict, baseline: str) -> str:
     return value
 
 
+# Manual Strategies-owned HOSTLIST fields, not Voice-owned IPSET fields.
+# Explicit selector prevents Target Mode from attaching the inactive list.
+MANAGED_SEED_STRATEGY = "--filter-tcp=443\n<HOSTLIST:youtube>\n--lua-desync=fake"
+MANAGED_LIST_CASES = (("hostlist-youtube.txt", "youtubedomains", "example.com", "example.org", "RELOAD"),
+                      ("hostlist-user.txt", "userdomains", "example.net", "example.com", "SAVE_ONLY"))
+
+
+def managed_list_seed():
+    return {"strategy":{"trafficargs":MANAGED_SEED_STRATEGY},
+            "hostlist":{field:before for _,field,before,_,_ in MANAGED_LIST_CASES}}
+
+
 def self_test() -> None:
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
@@ -1011,8 +1023,11 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             # a different typed success or malformed receipt. Never print
             # arbitrary stderr, argv, domain data or Config.
             fixed = {"preflight-rejected=" + stage for stage in (
-                "render", "runtime-build", "seal", "runtime-preflight",
-                "validate", "model", "stage")}
+                "root-gate", "bootstrap", "model", "decode", "candidate",
+                "wan-required", "candidate-plan", "candidate-validation",
+                "candidate-xml", "candidate-size", "workspace", "render",
+                "runtime-build", "seal", "found-intent", "found-intent-config-changed",
+                "found-batch", "runtime-preflight", "validate", "stage")}
             fixed.update("apply-decision=" + decision for decision in (
                 "NO_CHANGE", "SAVE_ONLY", "RELOAD", "RESTART", "START", "STOP"))
             record = json.loads(JOURNAL.read_bytes())
@@ -1126,29 +1141,26 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS", flush=True)
 
-    # Establish one explicit ordinary IPSET selector using the same public
-    # structural transaction. Test-only RFC5737 prefixes, no Voice profile
-    # or actual external traffic. Discord remains an inactive draft list.
+    # Establish one explicit Strategies-owned HOSTLIST selector. Use
+    # reserved example domains, no Voice-owned IPSET edit or network probe.
     before = running_image()
-    custom = "ipset-custom.txt"
-    inactive = "ipset-discord.txt"
-    reply = public_apply({
-        "strategy":{"trafficargs":"--filter-tcp=443\n<IPSET:custom>\n--lua-desync=fake"},
-        "hostlist":{"customips":"198.51.100.0/24","discordips":"192.0.2.0/24"}})
+    active_case, inactive_case = MANAGED_LIST_CASES
+    reply = public_apply(managed_list_seed())
     previous, pid = verify_running_successor(previous, before, reply, "RESTART", "list")
     args = (ACTIVE / "dvtws.args").read_text()
-    require("--ipset=" + str(ACTIVE / "managed" / custom) in args and
-            str(ACTIVE / "managed" / inactive) not in args and
-            (ACTIVE / "managed" / custom).read_text().splitlines() == ["198.51.100.0/24"] and
-            (ACTIVE / "managed" / inactive).read_text().splitlines() == ["192.0.2.0/24"],
+    require("--hostlist=" + str(ACTIVE / "managed" / active_case[0]) in args and
+            str(ACTIVE / "managed" / inactive_case[0]) not in args and
+            (ACTIVE / "managed" / active_case[0]).read_text().splitlines() == [active_case[2]] and
+            (ACTIVE / "managed" / inactive_case[0]).read_text().splitlines() == [inactive_case[2]],
             "S13_RUNNING_LIST_MANAGED_FIXTURE_NOT_QUALIFIED")
     results.append({"case":"RUNNING_MANAGED_SEED","generation":previous["detail"]["id"],
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_MANAGED_SEED=PASS", flush=True)
 
     def verify_single_managed_change(prior, name, field, value, choice):
-        require((name, field, choice) in (
-            (custom, "customips", "RELOAD"), (inactive, "discordips", "SAVE_ONLY")),
+        require((name, field, value, choice) in
+                tuple((name, field, after, choice)
+                      for name, field, _, after, choice in MANAGED_LIST_CASES),
             "S13_RUNNING_LIST_MANAGED_CASE_INVALID")
         before = running_image()
         old_id = prior["detail"]["id"]
@@ -1201,10 +1213,8 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
         print("S13_NATIVE_RUNNING_LIST_" + choice + "=PASS", flush=True)
         return record
 
-    previous = verify_single_managed_change(previous, custom, "customips",
-                                            "203.0.113.0/24", "RELOAD")
-    previous = verify_single_managed_change(previous, inactive, "discordips",
-                                            "198.51.100.0/24", "SAVE_ONLY")
+    for name, field, _, value, choice in MANAGED_LIST_CASES:
+        previous = verify_single_managed_change(previous, name, field, value, choice)
 
     before = running_image()
     reply = public_apply({"general":{"enabled":"0"}})
