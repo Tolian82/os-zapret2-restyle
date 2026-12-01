@@ -566,8 +566,9 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
         root = json.loads(_verify_original_pinned_root(
             detail=detail, binding=pin, parent=WORK, owner_uid=0))
         enabled = root["service"]["enabled"]
+        # Use the module-level seal verifier for BOTH changed and unchanged
+        # Config: an import inside this branch would shadow it in observe().
         if detail["base"] == detail["candidate"]:
-            from shared_apply_seal import verify_seal
             if (detail["changed_fields"] != [] or enabled is not True or
                     verify_seal(work, owner=0)["sha256"]["release"] !=
                     verify_seal(old_work, owner=0)["sha256"]["release"]):

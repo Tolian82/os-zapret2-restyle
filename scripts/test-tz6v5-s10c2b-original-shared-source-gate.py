@@ -1561,6 +1561,73 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         **record["running_predecessor"], "previous_id": op}})
                 self.assertEqual(store.read(), record)
 
+    def test_s13_running_cutover_real_observer_changed_and_unchanged_config(self):
+        # Exercise the actual observer, not a mock of the function under test.
+        # Old code raises UnboundLocalError on changed Config before P1 proof.
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        op, old_id = "a" * 32, "b" * 32
+        base, root, old_root, release = (c * 64 for c in "cdef")
+        prior = {"id":old_id, "page":"strategies", "base":"1"*64,
+                 "candidate":base, "changed_fields":["hostlist.mode"]}
+        def pin(d, r):
+            return {"schema":1,"generation":d["id"],"root_sha256":r,
+                    "seal_sha256":"2"*64,"candidate_sha256":d["candidate"]}
+        running = physical.PriorRunningToken(101,"old",102,"monitor","3"*64)
+        executable = (1,2,33261,0,0,1,100,4,5,"4"*64)
+        proof = physical.LockedRunningPredecessor(op,old_id,old_root,base,
+            release,running,None,executable_identity=executable)
+        for changed in (True, False):
+            with self.subTest(changed=changed), ExitStack() as stack:
+                detail = {"id":op,"page":"strategies","base":base,
+                          "candidate":"5"*64 if changed else base,
+                          "changed_fields":["hostlist.mode"] if changed else []}
+                record = {"schema":1,"phase":"activating","detail":detail,
+                          "previous":prior,"manifest":pin(detail,root),
+                          "previous_manifest":pin(prior,old_root)}
+                record["running_predecessor"] = journal._running_predecessor_pin(record,proof)
+                stack.enter_context(patch("sys.platform","freebsd15"))
+                stack.enter_context(patch("os.geteuid",return_value=0))
+                stack.enter_context(patch.object(physical,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch.object(physical,"SharedApplyOperation",
+                    return_value=Mock(read=Mock(return_value=record))))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                def pinned(*,detail,binding,parent,owner_uid):
+                    mode = "list" if changed and detail["id"] == op else "all"
+                    return json.dumps({"service":{"enabled":True,"target_mode":mode}}).encode()
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",side_effect=pinned))
+                stack.enter_context(patch("auto_detect_minute.inspect_inert_release",return_value="inactive"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._reject_cold_recovery_residue"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._present",return_value=False))
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                    side_effect=lambda *a: nullcontext()))
+                found = stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+                seal = {"sha256":{"release":release}}
+                check = stack.enter_context(patch.object(physical,"verify_seal",return_value=seal))
+                stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",
+                    return_value={"engine_sha256":"4"*64}))
+                manifest = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
+                stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",return_value=manifest))
+                stack.enter_context(patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"))
+                kernel = stack.enter_context(patch("voice_firewall_transaction.verify_prior_state"))
+                stack.enter_context(patch.object(physical,"_full_prior_tree",return_value=release))
+                stack.enter_context(patch.object(physical,"_running_native",return_value=running))
+                stack.enter_context(patch.object(physical,"_running_executable_identity",return_value=executable))
+                self.assertEqual(physical.attest_running_bound_cutover_locked(record,
+                    config_fd=4,config_digest=base,stage="before"),proof)
+                self.assertEqual(found.call_count,2)
+                self.assertEqual(kernel.call_count,2)
+                self.assertEqual(check.call_count,2 if changed else 6)
+                # A changed P1 preimage remains a hard refusal, not a fallback.
+                found.side_effect = physical.PreviousPhysicalRefused("changed source")
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="before")
+
     def test_s13_running_cutover_joins_original_actuator_once(self):
         from contextlib import ExitStack
         from tempfile import TemporaryDirectory
