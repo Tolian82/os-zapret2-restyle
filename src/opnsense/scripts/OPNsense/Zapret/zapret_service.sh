@@ -1210,6 +1210,63 @@ shared_apply_inspect_service()
     "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" inspect
 }
 
+# The original RUNNING WAL has its own PHP/FD4 recovery. Do not select
+# any of the STOPPED-only physical recovery actuators on refusal.
+shared_apply_recover_running_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    IFS=' ' read -r _running_phase _running_id _running_page _running_old _running_old_page <<EOF_RUNNING
+$1
+EOF_RUNNING
+    case "$_running_phase" in running-activating|running-activated|running-config-saved) ;; *) return 69 ;; esac
+    [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
+    [ "$1" = "$_running_phase $_running_id strategies $_running_old strategies" ] || return 69
+    case "$_running_id:$_running_old" in *[!a-f0-9:]*) return 69 ;; esac
+    [ "${#_running_id}" -eq 32 ] && [ "${#_running_old}" -eq 32 ] &&
+        [ "$_running_id" != "$_running_old" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _running_reply=$(shared_apply_native_config running-bound-recover "$_running_id" strategies) || return 70
+    case "$_running_reply" in
+        "{\"result\":\"restored\",\"id\":\"$_running_id\"}")
+            [ "$_running_phase" != running-config-saved ] || return 70
+            _running_expected="committed $_running_old strategies" ;;
+        "{\"result\":\"committed\",\"id\":\"$_running_id\"}")
+            [ "$_running_phase" != running-activating ] || return 70
+            _running_expected="committed $_running_id strategies" ;;
+        *) return 70 ;;
+    esac
+    _running_owner=$(shared_apply_inspect_service) || return 70
+    [ "$_running_owner" = "$_running_expected" ] || return 70
+    printf '%s\n' "$_running_owner"
+}
+
+shared_apply_resume_running_service()
+{
+    case "$#:${2:-}" in 2:start|2:reconfigure) ;; *) return 64 ;; esac
+    _running_resume_owner=$(shared_apply_recover_running_service "$1") || return $?
+    _running_resume_id=$(printf '%s\n' "$_running_resume_owner" | cut -d ' ' -f 2)
+    _running_resume_saved=$(shared_apply_native_config saved "$_running_resume_id" strategies) || return 70
+    _running_resume_enabled=$(printf '%s\n' "$_running_resume_saved" | shared_apply_json_field '
+        select(keys==["enabled","result","snapshot"] and .result=="committed" and
+               (.snapshot|test("^[a-f0-9]{64}$"))) | .enabled | select(.=="0" or .=="1")') || return 70
+    [ "$(shared_apply_inspect_service)" = "$_running_resume_owner" ] || return 70
+    if [ "$_running_resume_enabled" = 1 ]; then
+        # The existing bound Start proves a healthy warm owner without
+        # signals, or activates the exact cold selected owner once.
+        shared_apply_boot_service "$_running_resume_owner" start
+        return $?
+    fi
+    # Saved OFF is a successful reconciliation, never a successful Start.
+    # Require exact physical STOPPED, both saved-model observations and
+    # the same terminal owner; no firewall load or launcher action.
+    [ "$(preflight_shared_apply_journal common-bound-inert-stop "$_running_resume_id" strategies)" = bound-inert-stop=stopped ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    [ "$(shared_apply_native_config saved "$_running_resume_id" strategies)" = "$_running_resume_saved" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "$_running_resume_owner" ] || return 70
+    printf 'native-common-boot-stopped=%s\n' "$_running_resume_id"
+    [ "$2" = reconfigure ] || return 69
+}
+
 # The managed-file recovery has no whole-tree or IPFW rollback fallback.
 shared_apply_recover_managed_cold_service()
 {
@@ -5513,6 +5570,18 @@ EOF_FIRST
                    "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 &&
                    _first_pending=$(shared_apply_inspect_service); then
                     case "$_first_pending" in
+                        running-activating\ *|running-activated\ *|running-config-saved\ *)
+                            _wan_response=
+                            if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
+                                extra_resources_block_pending_start_service || return 69
+                                _first_found_pending=$(shared_apply_pending_found_service) || return 70
+                                [ -z "$_first_found_pending" ] || return 70
+                                [ "$(shared_apply_inspect_service)" = "$_first_pending" ] || return 70
+                                shared_apply_resume_running_service "$_first_pending" start
+                                service_api_complete "$?"
+                                return $?
+                            fi
+                            ;;
                         prepared-first-retry\ *)
                             _wan_response=
                             if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
@@ -5599,6 +5668,11 @@ EOF_FIRST
                     case "$_shared_owner" in
                         committed\ *)
                             shared_apply_boot_service "$_shared_owner" "$1"
+                            service_api_complete "$?"
+                            return $?
+                            ;;
+                        running-activating\ *|running-activated\ *|running-config-saved\ *)
+                            shared_apply_resume_running_service "$_shared_owner" "$1"
                             service_api_complete "$?"
                             return $?
                             ;;

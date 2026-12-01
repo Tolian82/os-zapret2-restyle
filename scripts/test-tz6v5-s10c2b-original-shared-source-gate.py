@@ -1410,6 +1410,14 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
                 stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                from contextlib import redirect_stdout
+                from io import StringIO
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(journal.main(["shared_apply_operation.py", "inspect"]), 0)
+                self.assertEqual(output.getvalue(), "running-" + record["phase"] +
+                    " " + op + " strategies " + old_id + " strategies\n")
+                self.assertFalse(journal.native_lifecycle_gate(root=store.root)["safe_to_mutate"])
                 stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"plan.json":plan}}))
                 stack.enter_context(patch.object(gate,"_read",return_value=b'{"capture":{"wan":"tun0"}}'))
                 stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",return_value="tun0"))
@@ -1472,6 +1480,14 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         self.assertEqual(result,{**before,"phase":"restored"})
                         self.assertEqual(store.read(),result)
                         self.assertEqual(journal.committed_owner(result),prior)
+                        self.assertTrue(journal.restored_inert_owner(result))
+                        self.assertFalse(journal.restored_linked_start_owner(result))
+                        self.assertEqual(store.clear_runtime_exit(old_id),result)
+                        self.assertEqual(store.read(),result)
+                        with self.assertRaises(journal.SharedOperationError):
+                            store.clear_runtime_exit(op)
+                        self.assertFalse(journal.restored_inert_owner(
+                            {**result, "detail": {**detail, "base": "9"*64}}))
                 self.assertEqual(joined.call_count,1 if case in ("restart","off","restore-fail") else 0)
                 self.assertEqual(saved.call_count,1 if case=="saved" else 0)
                 self.assertEqual(parked.call_count,1 if case in ("cold-base","cold-restore-fail") else 0)
@@ -1479,6 +1495,72 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 self.assertEqual(remove.call_count,1 if case=="cold-base" else 0)
                 if case in cold_cases:
                     self.assertGreaterEqual(cold_probe.call_count,2)
+
+    def test_s13_running_recovery_dispatch_exact_receipt(self):
+        """Actual original shell dispatch; fake ONLY the native child seams."""
+        import subprocess
+        from tempfile import TemporaryDirectory
+        import os
+        source = (Path(gate.__file__).parent.parent / "zapret_service.sh").read_text()
+        start = source.index("\nshared_apply_recover_running_service()\n")
+        end = source.index("\n# The managed-file recovery", start)
+        functions = source[start:end]
+        driver = r'''
+shared_apply_inspect_service() {
+    if [ -f "$TEST_DONE" ]; then printf '%s\n' "$FINAL"; else printf '%s\n' "$PENDING"; fi
+}
+shared_apply_native_config() {
+    case "$1" in
+        running-bound-recover)
+            [ "$2:$3" = "$NEW:strategies" ] || return 69
+            printf '%s\n' recover >> "$TEST_TRACE"
+            [ "$CASE" != php-refused ] || return 69
+            : > "$TEST_DONE"
+            printf '%s\n' "$REPLY" ;;
+        saved)
+            [ "$2:$3" = "$SELECTED:strategies" ] || return 69
+            printf '%s\n' saved >> "$TEST_TRACE"
+            printf '{"result":"committed","snapshot":"%064d","enabled":"%s"}\n' 0 "$ENABLED" ;;
+        *) return 69 ;;
+    esac
+}
+shared_apply_json_field() { cat >/dev/null; printf '%s\n' "$ENABLED"; }
+shared_apply_boot_service() {
+    [ "$1:$2" = "$FINAL:start" ] || return 69
+    printf '%s\n' boot >> "$TEST_TRACE"
+}
+preflight_shared_apply_journal() {
+    [ "$1:$2:$3" = "common-bound-inert-stop:$SELECTED:strategies" ] || return 69
+    printf '%s\n' inert-stop >> "$TEST_TRACE"
+    printf '%s\n' bound-inert-stop=stopped
+}
+shared_apply_status_observe_service() { printf '%s\n' stopped; }
+shared_apply_resume_running_service "$PENDING" "$VERB"
+'''
+        old, new = "b"*32, "a"*32
+        for case, phase, result, enabled, verb, rc, trace in (
+                ("old-warm-or-cold", "activating", "restored", "1", "start", 0, ["recover","saved","boot"]),
+                ("saved-on", "config-saved", "committed", "1", "start", 0, ["recover","saved","boot"]),
+                ("saved-off", "activated", "committed", "0", "reconfigure", 0, ["recover","saved","inert-stop","saved"]),
+                ("off-not-started", "activated", "committed", "0", "start", 69, ["recover","saved","inert-stop","saved"]),
+                ("php-refused", "activated", "restored", "1", "start", 70, ["recover"]),
+                ("impossible-restored", "config-saved", "restored", "1", "start", 70, ["recover"]),
+                ("impossible-committed", "activating", "committed", "1", "start", 70, ["recover"]),
+                ("wrong-receipt", "activated", "foreign", "1", "start", 70, ["recover"]),
+                ("wrong-owner", "activated", "committed", "1", "start", 70, ["recover"])):
+            with self.subTest(case=case), TemporaryDirectory() as folder:
+                selected = old if result == "restored" else new
+                final = old if case == "wrong-owner" else selected
+                env = {**os.environ, "CASE":case, "NEW":new, "SELECTED":selected,
+                    "PENDING":"running-" + phase + " " + new + " strategies " + old + " strategies",
+                    "FINAL":"committed " + final + " strategies",
+                    "REPLY":json.dumps({"result":result,"id":new}, separators=(",",":")),
+                    "ENABLED":enabled, "VERB":verb,
+                    "TEST_DONE":str(Path(folder)/"done"), "TEST_TRACE":str(Path(folder)/"trace")}
+                actual = subprocess.run(["/bin/sh"], input=functions+driver, env=env,
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual(actual.returncode,rc,actual.stderr)
+                self.assertEqual((Path(folder)/"trace").read_text().splitlines(),trace)
 
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy

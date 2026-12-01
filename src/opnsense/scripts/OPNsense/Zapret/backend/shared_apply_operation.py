@@ -1689,8 +1689,9 @@ class SharedApplyOperation:
         if type(operation_id) is not str or not OP_ID.fullmatch(operation_id):
             raise SharedOperationError("invalid original running owner ID")
         before = self.read()
-        if (before is None or before["phase"] != "committed" or
-                before["detail"]["id"] != operation_id):
+        if (before is None or
+                (before["phase"] != "committed" and not restored_inert_owner(before)) or
+                committed_owner(before)["id"] != operation_id):
             raise SharedOperationError("original runtime success owner changed")
         if "failure" not in before:
             return before
@@ -2186,6 +2187,65 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
     return {"state": "trial", "old": owner, "trial": trial["id"]}
 
 
+def restored_inert_owner(record: dict | None) -> bool:
+    """Only a restored pinned Strategies All/List predecessor, not a permit.
+
+    Physical admission must additionally verify BOTH sealed roots, actual
+    saved Config when starting, the complete old tree, process and IPFW.
+    """
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        _validate_record(record)
+        if set(record) != {"schema", "phase", "detail", "previous",
+                           "manifest", "previous_manifest"}:
+            return False
+        failed, prior = record["detail"], record["previous"]
+        return (record["manifest"]["schema"] == 1 and
+                record["previous_manifest"]["schema"] == 1 and
+                failed["page"] == prior["page"] == "strategies" and
+                failed["base"] == prior["candidate"] and
+                failed["base"] != failed["candidate"] and
+                failed["id"] != prior["id"])
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+
+def _attest_restored_inert_layout(record: dict) -> tuple:
+    """Read the exact aborted generation artifacts, never discard evidence."""
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _cold_recovery_trees, _present, _reject_cold_recovery_residue)
+    from auto_detect_minute import inspect_inert_release
+    from shared_apply_seal import WORK, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    if not restored_inert_owner(record):
+        raise SharedOperationError("restored inert owner required")
+    old, new = record["previous"], record["detail"]
+    hashes = []
+    for detail, pin in ((old, record["previous_manifest"]), (new, record["manifest"])):
+        root = json.loads(_verify_original_pinned_root(
+            detail=detail, binding=pin, parent=WORK, owner_uid=0))
+        work = WORK / detail["id"]
+        if (root["service"]["target_mode"] not in ("all", "list") or
+                (detail == old and root["service"]["enabled"] is not True) or
+                inspect_inert_release(work / "release", owner_uid=0) != "inactive" or
+                _present(EPOCH_ROOT / detail["id"])):
+            raise SharedOperationError("restored inert sealed owner changed")
+        hashes.append(verify_seal(work, owner=0)["sha256"]["release"])
+    _reject_cold_recovery_residue(COMMON_ACTIVE)
+    name = COMMON_ACTIVE.name
+    allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"}
+    if any(item.name.startswith((f".{name}.stage.", f".{name}.old.")) and
+           item.name not in allowed for item in COMMON_ACTIVE.parent.iterdir()):
+        raise SharedOperationError("restored inert foreign atomic residue")
+    return _cold_recovery_trees(COMMON_ACTIVE, new["id"], *hashes,
+        phase="activating", restored=True, owner_uid=0)
+
+
 def restored_linked_start_owner(record: dict | None) -> bool:
     """Recognize only the saved-unchanged linked Auto retry scope; no permit."""
     if type(record) is not dict or record.get("phase") != "restored":
@@ -2464,7 +2524,9 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
         record = store.read()
-        restored = restored_linked_start_owner(record)
+        restored_auto = restored_linked_start_owner(record)
+        restored_inert = restored_inert_owner(record)
+        restored = restored_auto or restored_inert
         if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
             raise SharedOperationError("original Stop force intent blocks Start")
         if (record is None or (record["phase"] != "committed" and not restored) or
@@ -2477,7 +2539,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         work = WORK / operation
         release = work / "release"
         learning = pin["schema"] == 2
-        if _inert_stop_only and (learning or force or _retirement_only or restored):
+        if _inert_stop_only and (learning or force or _retirement_only or restored_auto):
             raise SharedOperationError("inert Stop requires ordinary committed schema1")
         if force and (not learning or page != "strategies" or restored):
             raise SharedOperationError("force Start requires committed Auto owner")
@@ -2502,7 +2564,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             engine = _s10_native_bound_engine_readback()
             stage = "release"
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-            if restored:
+            restored_layout = _attest_restored_inert_layout(record) if restored_inert else None
+            if restored_auto:
                 # A terminal RESTORED receipt is not sufficient on its own.
                 # The abandoned candidate must have no unfinished epoch or
                 # atomic install artifacts. Its sealed work remains immutable.
@@ -2575,7 +2638,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             if state["state"] == "ready":
                 if not enabled:
                     raise SharedOperationError("disabled sealed owner unexpectedly running")
-                if restored:
+                if restored_auto:
                     raise SharedOperationError("restored linked Start requires STOPPED")
                 runtime_point = "running-process"
                 running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
@@ -2646,7 +2709,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             require_lifecycle_lock()
             if store.read() != record:
                 raise SharedOperationError("Start journal changed during preflight")
-            return runtime, engine, manifest, effective, tree
+            return runtime, engine, manifest, effective, tree, restored_layout
 
         before = observe()
         if observe() != before:
@@ -4010,8 +4073,12 @@ def main(argv: list[str]) -> int:
             original = store.read()
             observed = examine_shared(original)
             expected = "stopped" if runtime_record else "ready"
-            if (original is None or original["phase"] != "committed" or
-                    original["detail"]["id"] != argv[2] or
+            restored_clear = runtime_clear and restored_inert_owner(original)
+            if (original is None or
+                    (original["phase"] != "committed" and not restored_clear) or
+                    committed_owner(original)["id"] != argv[2] or
+                    (restored_clear and
+                     native_bound_start_preflight(argv[2], "strategies") != "running") or
                     type(observed) is not dict or
                     observed.get("source") != "native-common" or
                     observed.get("state") != expected):
@@ -4188,6 +4255,12 @@ def main(argv: list[str]) -> int:
                     # Returning 'restored' here would send the ordinary
                     # service to LEGACY boot over the preceding common owner.
                     print("committed " + prior["id"] + " " + prior["page"])
+            elif "running_predecessor" in record:
+                # This original WAL must NEVER select a STOPPED-only cold
+                # actuator. The outer original FD9 invokes its PHP owner.
+                detail, previous = record["detail"], record["previous"]
+                print("running-" + record["phase"] + " " + detail["id"] + " " + detail["page"] +
+                      " " + previous["id"] + " " + previous["page"])
             elif (record["phase"] in ("activating", "activated", "config-saved") and
                     "previous" not in record and "found" not in record and
                     record.get("manifest", {}).get("schema") == 1):
