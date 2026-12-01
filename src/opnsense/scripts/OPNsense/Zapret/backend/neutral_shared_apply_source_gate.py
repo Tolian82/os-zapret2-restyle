@@ -3122,6 +3122,87 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     return choice, operation
 
 
+def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[str, str]:
+    """Original STOPPED unchanged Apply: START or SAVE_ONLY, not a new WAL.
+
+    A START receipt here is a private selection, not success. The original
+    shell must join the saved Start and verify the actual RUNNING owner.
+    A changed model/tree requires a real quiescent transaction.
+    """
+    from shared_apply_operation import (SharedApplyOperation, native_bound_list_stopped_gate,
+        native_bound_inert_saved_state, committed_owner, committed_manifest)
+    from shared_apply_seal import WORK, _release_hash
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from auto_detect_destination_commit import (
+        DestinationRefused, exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            decode_pipe(raw_pipe)["mode"] not in (b"all", b"list")):
+        raise OriginalSourceGateRefused("S13_STOPPED_APPLY_NATIVE_REQUIRED")
+    store = SharedApplyOperation(owner=0)
+    before = native_bound_list_stopped_gate()
+    prior, pin = committed_owner(before), committed_manifest(before)
+    if operation in (before["detail"]["id"], prior["id"], (before.get("previous") or {}).get("id")):
+        raise OriginalSourceGateRefused("S13_STOPPED_APPLY_ID_REUSED")
+    work, old_work = WORK / operation, WORK / prior["id"]
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != before:
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_OWNER_CHANGED")
+        plan_raw = _read(work / "plan.json", 0, MAX_FILE)
+        plan = json.loads(plan_raw)
+        if (type(plan) is not dict or plan.get("page") != "strategies" or
+                plan.get("result") != "prepared" or plan.get("dependencies") != prior["candidate"]):
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PLAN_REQUIRED")
+        config = _native_preflight(operation, "strategies")
+        if config["enabled"] not in ("0", "1"):
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_CONFIG_REQUIRED")
+        enabled = config["enabled"] == "1"
+        detail = {"id":operation,"page":"strategies","base":prior["candidate"],
+                  "candidate":config["candidate"],"changed_fields":plan["changed_fields"]}
+        _qualified_config(config, detail, enabled)
+        engine = _s10_native_bound_engine_readback()
+        source = native_original_bound_effective_fd9(operation, raw_pipe)
+        if (source.mode not in ("all", "list") or source.requested_enabled is not enabled or
+                type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0):
+            raise BoundListChoiceRefused("S13_STOPPED_APPLY_SOURCE_SCOPE")
+        old = _read_pinned_effective(detail=prior, binding=pin, parent=WORK,
+            sources=Path(__file__).parent, owner_uid=0, engine_version=engine["engine_version"])
+        seal, old_seal = verify_seal(work, owner=0), verify_seal(old_work, owner=0)
+        if (hashlib.sha256(plan_raw).hexdigest() != seal["sha256"]["plan.json"] or
+                hashlib.sha256(_read(work / "bundle-seal.json", 0, 1024)).hexdigest() !=
+                source.original_seal_sha256):
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_SEAL_CHANGED")
+        try:
+            with exclusive_destination_lock(AUTO_LOCK, 0):
+                _attest_managed_unchanged_found_locked(work, seal, 0)
+        except DestinationRefused as exc:
+            raise BoundListChoiceRefused("S13_STOPPED_APPLY_FOUND_WRITE_REQUIRED") from exc
+        state = native_bound_inert_saved_state(prior["id"], "strategies")
+        if (state not in ("on-stopped","off-stopped") or
+                (state == "on-stopped") is not old[1]):
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREDECESSOR_CHANGED")
+        if (detail["base"] != detail["candidate"] or detail["changed_fields"] != [] or
+                _ordinary_effective_decision(old, (source.effective, enabled)).kind != "NO_CHANGE" or
+                seal["sha256"]["release"] != old_seal["sha256"]["release"] or
+                _release_hash(old_work / "release", 0) != old_seal["sha256"]["release"]):
+            raise BoundListChoiceRefused("S13_STOPPED_APPLY_TRANSACTION_REQUIRED")
+        if (native_bound_list_stopped_gate() != before or verify_seal(work, owner=0) != seal or
+                store.read() != before or _s10_native_bound_engine_readback() != engine):
+            raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_CHANGED")
+        return detail, source, state, seal, old_seal, engine
+
+    first = observe()
+    if observe() != first:
+        raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_RACED")
+    return ("START" if first[2] == "on-stopped" else "SAVE_ONLY"), prior["id"]
+
+
 def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
                                       candidate: str) -> None:
     """Narrow original combined Apply child: first enabled Auto only.
@@ -3181,6 +3262,23 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if "--bound-list-stopped-apply" in args:
+        if len(args) != 2 or args[-1] != "--bound-list-stopped-apply":
+            return 64
+        try:
+            choice, applied = native_bound_list_stopped_gui_fd9(
+                args[0], sys.stdin.buffer.read(MAX_PIPE + 1))
+            if choice == "START":
+                print("start-required=" + applied)
+            else:
+                print("apply-decision=" + choice + "\napplied-id=" + applied)
+            return 0
+        except BoundListChoiceRefused:
+            print("preflight-rejected=runtime-preflight")
+            return 0
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_STOPPED_APPLY_REFUSED", file=sys.stderr)
+            return 70
     if "--bound-list-apply" in args or "--bound-list-restart" in args:
         if len(args) != 2 or args[-1] not in ("--bound-list-apply", "--bound-list-restart"):
             return 64

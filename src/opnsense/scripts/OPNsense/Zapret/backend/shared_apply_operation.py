@@ -3362,7 +3362,8 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
     store._persist_record({key: val for key, val in before.items() if key != "stop_cleanup"})
 
 
-def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> None:
+def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
+                              stopped_inert: bool = False) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -3376,7 +3377,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
     store = SharedApplyOperation(owner=0)
     record = store.read()
     restored = restored_retired_found_owner(record)
-    restored_inert = running_off is True and restored_inert_owner(record)
+    restored_inert = (running_off is True or stopped_inert is True) and restored_inert_owner(record)
     if (type(record) is not dict or
             (record.get("phase") != "committed" and not restored and not restored_inert) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
@@ -3387,7 +3388,10 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
     retired = committed_manifest(record)["schema"] == 2
     if retired and native_bound_stopped_gui_gate() != 2:
         raise SharedOperationError("bound prepare retired predecessor refused")
-    if restored_inert and native_bound_list_running_gate() != record:
+    if stopped_inert:
+        if native_bound_list_stopped_gate() != record:
+            raise SharedOperationError("bound prepare stopped predecessor refused")
+    elif restored_inert and native_bound_list_running_gate() != record:
         raise SharedOperationError("bound prepare restored predecessor refused")
     work = WORK / operation
 
@@ -3444,8 +3448,9 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
         if general["enabled"] == "0" and not found_plan:
             # Only the independently attested running All/List builder can
             # prepare a structural OFF successor. Still detached, no permit.
-            if (running_off is not True or retired or
-                    native_bound_start_preflight(owner["id"], "strategies") != "running"):
+            if (retired or (not stopped_inert and
+                    (running_off is not True or
+                     native_bound_start_preflight(owner["id"], "strategies") != "running"))):
                 raise SharedOperationError("bound prepare detached plan scope refused")
         if found_plan:
             intent = plan.get("found_intent")
@@ -3473,7 +3478,10 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
         raise SharedOperationError("bound prepare detached source changed")
     if retired and (native_bound_stopped_gui_gate() != 2 or store.read() != record):
         raise SharedOperationError("bound prepare retired predecessor changed")
-    if restored_inert and native_bound_list_running_gate() != record:
+    if stopped_inert:
+        if native_bound_list_stopped_gate() != record:
+            raise SharedOperationError("bound prepare stopped predecessor changed")
+    elif restored_inert and native_bound_list_running_gate() != record:
         raise SharedOperationError("bound prepare restored predecessor changed")
 
 
@@ -3507,6 +3515,82 @@ def _saved_start_plan_scope(plan: object, saved_digest: str) -> None:
     if (type(general) is not dict or general.get("enabled") != "1" or
             mode != "auto"):
         raise SharedOperationError("saved Start requires unchanged enabled Auto")
+
+
+def native_bound_inert_saved_state(operation: str, page: str) -> str:
+    """Exact saved terminal All/List ON/OFF and actual runtime, no mutation.
+
+    Unlike Stop, this observer requires the saved Config image. OFF does
+    not require WAN and cannot authorize a running or partial owner.
+    """
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_saved_wan_preimage import _native_call, _PHP, _CONFIG
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or page != "strategies"):
+        raise SharedOperationError("bound inert saved state native scope required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if not _bound_inert_failure_scope(record):
+        raise SharedOperationError("bound inert saved state terminal owner required")
+    owner, pin = committed_owner(record), committed_manifest(record)
+    if owner["id"] != operation:
+        raise SharedOperationError("bound inert saved state owner changed")
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("bound inert saved state journal changed")
+        root = json.loads(_verify_original_pinned_root(
+            detail=owner, binding=pin, parent=WORK, owner_uid=0))
+        enabled = root["service"]["enabled"]
+        if type(enabled) is not bool or root["service"]["target_mode"] not in ("all", "list"):
+            raise SharedOperationError("bound inert saved state mode refused")
+        raw = _native_call((_PHP, _CONFIG, "saved", operation, page))
+        expected = {"result":"committed","snapshot":owner["candidate"],
+                    "enabled":"1" if enabled else "0"}
+        if raw.count(b"\n") != 1 or not raw.endswith(b"\n") or json.loads(raw) != expected:
+            raise SharedOperationError("bound inert saved state Config changed")
+        state = native_bound_start_preflight(operation, page, _inert_stop_only=True)
+        if state not in ("running", "stopped") or (not enabled and state != "stopped"):
+            raise SharedOperationError("bound inert saved state physical mismatch")
+        if _native_call((_PHP, _CONFIG, "saved", operation, page)) != raw or store.read() != record:
+            raise SharedOperationError("bound inert saved state changed")
+        return ("on-" if enabled else "off-") + state
+
+    first = observe()
+    if observe() != first:
+        raise SharedOperationError("bound inert saved state raced")
+    return first
+
+
+def native_bound_list_stopped_gate(operation: str | None = None) -> dict:
+    """Detached STOPPED All/List build; never a launcher or Config permit."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            (operation is not None and
+             (type(operation) is not str or not OP_ID.fullmatch(operation)))):
+        raise SharedOperationError("bound stopped List Apply requires original FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if not _bound_inert_failure_scope(record) or "failure" in record:
+        raise SharedOperationError("bound stopped List Apply terminal owner required")
+    prior = committed_owner(record)
+    if (operation is not None and operation in
+            (prior["id"], record["detail"]["id"], (record.get("previous") or {}).get("id"))):
+        raise SharedOperationError("bound stopped List Apply reused ID")
+    if restored_inert_owner(record) and _attest_restored_inert_layout(record)[1:3] != (None, None):
+        raise SharedOperationError("bound stopped List Apply unresolved residue")
+    if native_bound_inert_saved_state(prior["id"], prior["page"]) not in ("on-stopped","off-stopped"):
+        raise SharedOperationError("bound stopped List Apply requires STOPPED")
+    if operation is not None:
+        native_bound_prepare_gate(operation, stopped_inert=True)
+    if store.read() != record:
+        raise SharedOperationError("bound stopped List Apply owner changed")
+    return record
 
 
 def native_bound_list_running_gate(operation: str | None = None) -> dict:
@@ -4059,6 +4143,12 @@ def native_lifecycle_gate(action: str | None = None, *,
 def main(argv: list[str]) -> int:
     inspection = len(argv) == 2 and argv[1] == "inspect"
     found_pending = len(argv) == 2 and argv[1] == "found-pending"
+    bound_list_stopped_stage = argv[1:] == ["native-gate", "common-bound-list-stopped-stage"]
+    bound_list_stopped_build = (len(argv) == 4 and
+        argv[1:3] == ["native-gate", "common-bound-list-stopped-build"] and bool(OP_ID.fullmatch(argv[3])))
+    bound_inert_saved = (len(argv) == 5 and
+        argv[1:3] == ["native-gate", "common-bound-inert-saved-state"] and
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] == "strategies")
     bound_list_stage = argv[1:] == ["native-gate", "common-bound-list-running-stage"]
     bound_list_build = (len(argv) == 4 and
                         argv[1:3] == ["native-gate", "common-bound-list-running-build"] and
@@ -4172,6 +4262,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
+            bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
             bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
@@ -4252,6 +4343,10 @@ def main(argv: list[str]) -> int:
             force = argv[2] == "common-bound-force-start"
             print(("bound-force-start=" if force else "bound-start=") +
                   native_bound_start_preflight(argv[3], argv[4], force=force))
+        elif bound_inert_saved:
+            print("bound-inert-saved=" + native_bound_inert_saved_state(argv[3], argv[4]))
+        elif bound_list_stopped_stage or bound_list_stopped_build:
+            native_bound_list_stopped_gate(None if bound_list_stopped_stage else argv[3])
         elif bound_list_stage or bound_list_build:
             native_bound_list_running_gate(None if bound_list_stage else argv[3])
         elif bound_no_change_stage or bound_no_change_work:
