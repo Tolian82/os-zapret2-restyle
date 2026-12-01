@@ -2328,7 +2328,8 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
 
 
 def native_bound_start_preflight(operation: str, page: str, *, force: bool = False,
-                                 _retirement_only: bool = False) -> str:
+                                 _retirement_only: bool = False,
+                                 _inert_stop_only: bool = False) -> str:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -2340,7 +2341,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
     from auto_detect_owner import (
         attest_learning_running_generation, attest_learning_stopped_generation,
     )
-    from neutral_root_stage import verify_original_operation_pins
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_previous_physical import (
         _full_prior_tree, _running_executable_identity, _running_native,
     )
@@ -2357,6 +2358,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
 
     stage = "owner"
     epoch_point = "unclassified"
+    runtime_point = "unclassified"
+    runtime_state = "unclassified"
     try:
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
@@ -2374,6 +2377,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         work = WORK / operation
         release = work / "release"
         learning = pin["schema"] == 2
+        if _inert_stop_only and (learning or force or _retirement_only or restored):
+            raise SharedOperationError("inert Stop requires ordinary committed schema1")
         if force and (not learning or page != "strategies" or restored):
             raise SharedOperationError("force Start requires committed Auto owner")
         # Private read-only C3B1 proof, not a Start admission. The caller
@@ -2382,16 +2387,17 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             raise SharedOperationError("retirement-only bound committed owner required")
 
         def observe():
-            nonlocal stage, epoch_point
+            nonlocal stage, epoch_point, runtime_point, runtime_state
             stage = "owner"
             require_lifecycle_lock()
             if store.read() != record:
                 raise SharedOperationError("Start journal changed")
             stage = "config"
-            config = _native_call((_PHP, _CONFIG, "saved", operation, page))
-            expected = {"result": "committed", "snapshot": detail["candidate"], "enabled": "1"}
-            if config.count(b"\n") != 1 or not config.endswith(b"\n") or json.loads(config) != expected:
-                raise SharedOperationError("saved Start owner changed or disabled")
+            if not _inert_stop_only:
+                config = _native_call((_PHP, _CONFIG, "saved", operation, page))
+                expected = {"result": "committed", "snapshot": detail["candidate"], "enabled": "1"}
+                if config.count(b"\n") != 1 or not config.endswith(b"\n") or json.loads(config) != expected:
+                    raise SharedOperationError("saved Start owner changed or disabled")
             stage = "engine"
             engine = _s10_native_bound_engine_readback()
             stage = "release"
@@ -2416,19 +2422,30 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                 detail=detail, binding=pin, parent=WORK,
                 sources=Path(__file__).resolve().parent, owner_uid=0,
                 engine_version=engine["engine_version"])
-            if not enabled:
+            if _inert_stop_only:
+                root = json.loads(_verify_original_pinned_root(
+                    detail=detail, binding=pin, parent=WORK, owner_uid=0))
+                if root["service"]["target_mode"] not in ("all", "list"):
+                    raise SharedOperationError("inert Stop requires All/List owner")
+            if not enabled and not _inert_stop_only:
                 raise SharedOperationError("sealed Start owner disabled")
             tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             capture = json.loads(_read(release / "voice-plan.json", 0, 1_048_576))["capture"]
             stage = "wan"
-            if _native_wan() != capture["wan"]:
+            if not _inert_stop_only and _native_wan() != capture["wan"]:
                 raise SharedOperationError("native WAN differs from sealed capture")
             stage = "firewall"
             manifest = shared_release_manifest(release)
             if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
                 raise SharedOperationError("sealed ordinary IPFW range changed")
             stage = "runtime"
+            runtime_point, runtime_state = "inspect", "unclassified"
             state = examine_shared(record)
+            if type(state) is dict:
+                observed = state.get("state")
+                if observed in ("ready", "stopped", "interrupted", "foreign-or-modified-rules"):
+                    runtime_state = observed
+            runtime_point = "owner-source"
             if type(state) is not dict or state.get("source") != "native-common":
                 raise SharedOperationError("native runtime has no matching owner")
             if (force and state.get("state") == "interrupted" and
@@ -2451,18 +2468,25 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                         store.read() != record):
                     raise SharedOperationError("force Start partial owner changed")
                 return ("blocked", partial, executable), engine, manifest, effective, tree
+            runtime_point = "owner-digest"
             if state.get("config_digest") != detail["candidate"]:
                 raise SharedOperationError("native runtime has no matching owner")
+            runtime_point = "state"
             if state["state"] == "ready":
+                if not enabled:
+                    raise SharedOperationError("disabled sealed owner unexpectedly running")
                 if restored:
                     raise SharedOperationError("restored linked Start requires STOPPED")
+                runtime_point = "running-process"
                 running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
                                           monitor_pidfile=MONITOR_PID)
+                runtime_point = "running-executable"
                 executable = _running_executable_identity(
                     running.pid, engine["engine_sha256"], executable=Path(CHILD_EXEC),
                     runner=subprocess.run)
                 runtime = ("running", running, executable)
             elif state["state"] == "stopped":
+                runtime_point = "stopped-process"
                 _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
                 stage = "firewall"
                 runtime = ("stopped", _empty_kernel(release))
@@ -2552,6 +2576,11 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                 print(f"S11_EPOCH_DIAGNOSTIC={index}:{type(node).__name__}:{token}",
                       file=sys.stderr, flush=True)
                 node = node.__cause__
+        if (stage == "runtime" and
+                os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1"):
+            # No extra process/Config reads, no paths or raw exception text.
+            print("S11_RUNTIME_REFUSAL_POINT=" + runtime_point + ":" + runtime_state,
+                  file=sys.stderr, flush=True)
         raise SharedOperationError("bound-start-preflight:" + stage) from None
 
 
@@ -3796,6 +3825,9 @@ def main(argv: list[str]) -> int:
             "common-bound-auto-stop-cleanup-begin", "common-bound-auto-stop-cleanup-inspect",
             "common-bound-auto-stop-cleanup-resume", "common-bound-auto-stop-cleanup-finish") and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_inert_stop_request = (
+        len(argv) == 5 and argv[1:3] == ["native-gate", "common-bound-inert-stop"] and
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("strategies", "voice"))
     bound_start_request = (
         len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-bound-start", "common-bound-force-start") and
@@ -3857,7 +3889,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3919,6 +3951,9 @@ def main(argv: list[str]) -> int:
             action = argv[2].rsplit("-", 1)[1]
             native_bound_stop_cleanup(argv[3], action)
             print("native-common-stop-cleanup=" + action)
+        elif bound_inert_stop_request:
+            print("bound-inert-stop=" + native_bound_start_preflight(
+                argv[3], argv[4], _inert_stop_only=True))
         elif bound_start_request:
             force = argv[2] == "common-bound-force-start"
             print(("bound-force-start=" if force else "bound-start=") +

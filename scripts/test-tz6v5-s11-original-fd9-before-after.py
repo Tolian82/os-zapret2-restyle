@@ -185,6 +185,7 @@ shared_apply_status_observe_service() {{
         cases = [
                 ("ok", 0, ["stop", "start"]),
                 ("stopped", 69, []),
+                ("inert", 69, []),
                 ("pre", 69, []),
                 ("foreign", 69, []),
                 ("status", 69, []),
@@ -205,6 +206,10 @@ shared_apply_inspect_service() {{
     else echo "committed $OLD strategies"; fi
 }}
 preflight_shared_apply_journal() {{
+    if [ "$1:$2" = "common-bound-auto-stop:$OLD" ]; then
+        [ "$FAULT" != inert ] || return 69
+        return 0
+    fi
     [ "$1:$2:$3" = "common-bound-start:$OLD:strategies" ] || return 69
     [ "$FAULT" != pre ] || return 69
     if [ "$FAULT" = stopped ]; then echo bound-start=stopped

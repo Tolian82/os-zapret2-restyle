@@ -2161,11 +2161,35 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                 record = json.loads(JOURNAL.read_bytes())
                 operation = record["detail"]["id"]
                 lines = result.stdout.splitlines()
-                if result.returncode != 0 and label == "STOPPED":
-                    # A failed original retirement is NOT permission to
-                    # mutate its journal or producer. Collect only inert FD
-                    # evidence after the original shell has released FD9.
-                    stopped_source_fd_diagnostic()
+                if result.returncode != 0:
+                    # Report the actual failed physical boundary, not just
+                    # an old stopped-epoch probe after a possible new launch.
+                    # No retry, restoration, signal or Config write here.
+                    evidence = {
+                        "rc": result.returncode,
+                        "wal_phase": record.get("phase"),
+                        "same_owner": operation == predecessor["detail"]["id"],
+                        "direct_predecessor": record.get("previous") == predecessor["detail"],
+                        "same_candidate": record["detail"]["candidate"] == predecessor["detail"]["candidate"],
+                        "config_unchanged": CONFIG.read_bytes() == saved_image,
+                        "config_identity_unchanged": config_identity(CONFIG.lstat()) == saved_meta,
+                        "pidfile_present": PID.exists(),
+                        "monitor_pidfile_present": Path("/var/run/zapret2-supervisor-monitor.pid").exists(),
+                        "candidate_epoch_present": (EPOCHS / operation).is_dir(),
+                        "owned_rules_match": g04_runtime.owned_rules() == active_rules,
+                        "foreign_rules_unchanged": foreign_rules() == foreign_before,
+                        "status_rc": command(str(SERVICE), "status", timeout=60).returncode,
+                        "markers": re.findall(
+                            r"(?m)^(?:S11_FD3_FD4_TRACE=[0-9]{2}|"
+                            r"S11_RUNTIME_REFUSAL_POINT=[a-z-]+:[a-z-]+|"
+                            r"S11_EPOCH_REFUSAL_POINT=[a-z-]+|"
+                            r"ERROR: shared Apply operation cannot advance: bound-start-preflight:[a-z-]+)$",
+                            result.stderr)[-20:],
+                    }
+                    print("S11_NATIVE_FORCE_START_FAILURE_SCOPE=" +
+                          json.dumps(evidence, sort_keys=True), flush=True)
+                    if label == "STOPPED" and not evidence["pidfile_present"]:
+                        stopped_source_fd_diagnostic()
                 require(result.returncode == 0 and lines[-1:] == ["native-common-boot=" + operation] and
                         lines.count("native-common-stop-force=killed") == int(expect_stop) and
                         lines.count("native-common-stopped=" + predecessor["detail"]["id"]) == int(expect_stop) and

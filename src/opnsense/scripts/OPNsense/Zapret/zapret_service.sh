@@ -1376,11 +1376,22 @@ shared_apply_stop_service()
     # This read-only positive gate never replaces original Stop; all native
     # process/IPFW/epoch checks below remain mandatory and in the same FD9.
     _shared_stop_bound=0
+    _shared_stop_inert=0
     _shared_stop_resume=0
     if [ "$_shared_stop_force" = 1 ] ||
        ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         [ "$#" -eq 1 ] || return 69
-        if preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
+        if [ "$_shared_stop_force" = 0 ] &&
+           _shared_stop_inert_pre=$(preflight_shared_apply_journal common-bound-inert-stop \
+                "$_shared_stop_id" "$_shared_stop_page" 2>/dev/null); then
+            case "$_shared_stop_inert_pre" in
+                bound-inert-stop=stopped)
+                    printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+                    return 0 ;;
+                bound-inert-stop=running) _shared_stop_inert=1 ;;
+                *) return 69 ;;
+            esac
+        elif preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
             :
         elif [ "$_shared_stop_operator" = 1 ]; then
             # An interrupted graceful Stop may have removed its monitor
@@ -1418,7 +1429,7 @@ shared_apply_stop_service()
         else
             return 69
         fi
-        _shared_stop_bound=1
+        [ "$_shared_stop_inert" = 1 ] || _shared_stop_bound=1
     fi
     shared_apply_require_tools || return 69
     shared_apply_bundle_service verify "$_shared_stop_id" || return 69
@@ -1524,6 +1535,13 @@ shared_apply_stop_service()
     # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
     _shared_stop_current=$(shared_apply_inspect_service) || return 69
     [ "$_shared_stop_current" = "$1" ] || return 69
+    # The inert owner uses the same physical Stop pair, not the Auto
+    # continuation/retirement path. Re-prove it without reading saved Config.
+    if [ "$_shared_stop_inert" = 1 ]; then
+        [ "$_shared_stop_observer:$_shared_stop_engine:$_shared_stop_monitor" = 0:1:1 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+            "$_shared_stop_id" "$_shared_stop_page")" = bound-inert-stop=running ] || return 69
+    fi
     _shared_stop_continuation=
     if [ "$_shared_stop_resume" = 4 ]; then
         _shared_stop_force_result=$(preflight_shared_apply_journal \
@@ -1636,6 +1654,10 @@ shared_apply_stop_service()
             common-bound-auto-stop-cleanup-finish "$_shared_stop_id") || return 70
         [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=finish ] || return 70
     fi
+    if [ "$_shared_stop_inert" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+            "$_shared_stop_id" "$_shared_stop_page")" = bound-inert-stop=stopped ] || return 70
+    fi
     # Additive fixed diagnostic only after the entire original Stop verified.
     [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
     case "$_shared_stop_resume" in
@@ -1710,6 +1732,7 @@ shared_apply_boot_service()
     case "$_shared_boot_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_boot_id}" -eq 32 ] || return 69
     case "$_shared_boot_page" in voice|strategies) ;; *) return 69 ;; esac
+    _shared_boot_inert=0
     if [ "${2:-}" = start ]; then
         if ! preflight_shared_apply_journal common-apply 2>/dev/null; then
             _shared_boot_preflight=$(preflight_shared_apply_journal common-bound-start \
@@ -1719,13 +1742,19 @@ shared_apply_boot_service()
                     printf 'native-common-boot=%s\n' "$_shared_boot_id"
                     return 0 ;;
                 bound-start=stopped)
-                    # The private saved Start coordinator accepts only a
-                    # linked Strategies Auto predecessor. No old Boot fallback.
-                    [ "$_shared_boot_page" = strategies ] || return 69
-                    shared_apply_saved_start_public_service "$_shared_boot_id"
-                    return $? ;;
+                    # Exact stopped inert owner may reuse its sealed runtime;
+                    # Auto must instead open a new original learning epoch.
+                    if _shared_boot_inert_pre=$(preflight_shared_apply_journal common-bound-inert-stop \
+                            "$_shared_boot_id" "$_shared_boot_page" 2>/dev/null); then
+                        [ "$_shared_boot_inert_pre" = bound-inert-stop=stopped ] || return 69
+                        _shared_boot_inert=1
+                    else
+                        [ "$_shared_boot_page" = strategies ] || return 69
+                        shared_apply_saved_start_public_service "$_shared_boot_id"
+                        return $?
+                    fi ;;
+                *) return 69 ;;
             esac
-            return 69
         fi
     else
         preflight_shared_apply_journal common-apply || return 69
@@ -1754,6 +1783,8 @@ shared_apply_boot_service()
     supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" && _shared_boot_monitor=1
     [ "$_shared_boot_engine" = "$_shared_boot_monitor" ] || return 69
     if [ "$_shared_boot_engine" = 1 ]; then
+        # A stopped inert admission cannot silently become a running no-op.
+        [ "$_shared_boot_inert" = 0 ] || return 69
         [ "$_shared_boot_mode" = 1 ] || return 69
         [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
         atomic_verify_tree "$_shared_boot_dir/release" "$ACTIVE_DIR" || return 69
@@ -1848,6 +1879,11 @@ shared_apply_boot_service()
         prepare_firewall_prerequisites || return 70
     fi
 
+    if [ "$_shared_boot_inert" = 1 ]; then
+        [ "$_shared_boot_mode:$_shared_boot_prior_observer" = 1:0 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-start \
+            "$_shared_boot_id" "$_shared_boot_page")" = bound-start=stopped ] || return 69
+    fi
     # A partial failure is never a successful boot.
     apply_runtime_activate "$_shared_boot_dir/release" "$_shared_boot_mode" || {
         echo "native-common-boot-guard=ordinary-activate" >&2
@@ -1877,6 +1913,10 @@ shared_apply_boot_service()
         # rollback or print a successful boot receipt after uncertain state.
         common_error "native common boot: committed runtime or IPFW not verified"
         return 70
+    fi
+    if [ "$_shared_boot_inert" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-start \
+            "$_shared_boot_id" "$_shared_boot_page")" = bound-start=running ] || return 70
     fi
     if [ "$_shared_boot_mode" = 1 ]; then
         "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
@@ -3331,6 +3371,10 @@ shared_apply_restart_bound_service()
         "$_s12_restart_old" strategies) || return 69
     [ "$_s12_restart_pre" = bound-start=running ] || return 69
     [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    # The linked Restart executor requires positive schema2 Auto evidence.
+    # Never infer Auto from a failed inert probe, then stop a schema1 owner
+    # which the saved learning Start cannot restore.
+    preflight_shared_apply_journal common-bound-auto-stop "$_s12_restart_old" >/dev/null || return 69
     # Force is an explicit operator choice, never an automatic retry.
     # The same Stop actuator still owns graceful TERM, escalation and cleanup.
     shared_apply_stop_service "$1" "${2:-operator-stop}" || return $?

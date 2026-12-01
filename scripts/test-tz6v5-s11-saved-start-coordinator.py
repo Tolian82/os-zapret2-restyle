@@ -215,6 +215,66 @@ class Coordinator(unittest.TestCase):
             with self.assertRaises(op.SharedOperationError):
                 op.native_bound_start_preflight(OLD,'strategies')
             self.assertEqual(self.store.read(),restored)
+    def test_inert_stop_preflight_is_independent_of_current_config_and_wan(self):
+        record = {"schema":1,"phase":"committed","detail":detail(OLD),
+                  "manifest":{**pin(OLD,OLD_ROOT),"schema":1}}
+        self.store._persist_record(record)
+        state = {"state":"ready","source":"native-common","config_digest":DIG}
+        root = {"service":{"enabled":True,"target_mode":"list"}}
+        token = types.SimpleNamespace(pid=123, started="original")
+        enabled = [True]
+        import json
+        import auto_detect_minute as minute
+        with contextlib.ExitStack() as stack:
+            for module,name,value in (
+                (source,'_s10_native_bound_engine_readback',lambda:{'engine_version':'v1.0.7','engine_sha256':DIG}),
+                (source,'_read_pinned_effective',lambda **kw:({},enabled[0])),
+                (source,'_read',lambda *a:b'{"capture":{"wan":"lo0"}}'),
+                (roots,'_verify_original_pinned_root',lambda **kw:json.dumps(root).encode()),
+                (live,'examine_shared',lambda record:state),
+                (physical,'_running_native',lambda *a,**kw:token),
+                (physical,'_running_executable_identity',lambda *a,**kw:("binary",)),
+                (minute,'inspect_inert_release',lambda *a,**kw:'inactive'),
+                (q,'_observe_idle_producer',lambda *a:self.idle),
+            ): stack.enter_context(patch.object(module,name,value))
+            config = stack.enter_context(patch.object(wan,'_native_call',
+                side_effect=ValueError("Config drift")))
+            wan_read = stack.enter_context(patch.object(wan,'_native_wan',
+                side_effect=ValueError("WAN missing")))
+            self.assertEqual(op.native_bound_start_preflight(OLD,'strategies',
+                _inert_stop_only=True),'running')
+            config.assert_not_called(); wan_read.assert_not_called()
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies')
+            state['state']='stopped'
+            self.assertEqual(op.native_bound_start_preflight(OLD,'strategies',
+                _inert_stop_only=True),'stopped')
+            enabled[0]=False; root['service']['enabled']=False
+            self.assertEqual(op.native_bound_start_preflight(OLD,'strategies',
+                _inert_stop_only=True),'stopped')
+            state['state']='ready'
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies',_inert_stop_only=True)
+            enabled[0]=True; root['service']['enabled']=True
+            state['state']='partial'
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies',_inert_stop_only=True)
+            state['state']='ready'
+            root['service']['target_mode']='auto'
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies',_inert_stop_only=True)
+            root['service']['target_mode']='all'
+            self.assertEqual(op.native_bound_start_preflight(OLD,'strategies',
+                _inert_stop_only=True),'running')
+            for operation, page, options in ((NEW,'strategies',{}),(OLD,'voice',{}),
+                    (OLD,'strategies',{'force':True}),(OLD,'strategies',{'_retirement_only':True})):
+                with self.assertRaises(op.SharedOperationError):
+                    op.native_bound_start_preflight(operation,page,_inert_stop_only=True,**options)
+            self.store._persist_record({**record,'manifest':pin(OLD,OLD_ROOT)})
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_start_preflight(OLD,'strategies',_inert_stop_only=True)
+            self.assertEqual(self.config.read_bytes(),b'<config/>')
+
     def test_foreign_candidate_pin_rejected(self):
         restored={**self.initial,'phase':'restored'}
         restored['manifest']={**restored['manifest'],'generation':OLD}
