@@ -101,6 +101,67 @@ def _full_prior_tree(previous_work: Path, active: Path,
     return active_digest
 
 
+def _native_common_process_census(runner) -> tuple:
+    """One bounded native census for live and post-ready exited owners."""
+    census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
+    if len(census) > MAX_NATIVE_CENSUS:
+        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_OVERSIZE")
+    engines, monitors, seen = [], [], set()
+    for line in census.splitlines():
+        tokens = line.split()
+        if not tokens or not tokens[0].isdigit():
+            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+        pid = int(tokens[0])
+        if pid in seen or (len(tokens) < 2 and pid not in (0, 1)):
+            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+        seen.add(pid)
+        if len(tokens) < 2:
+            continue
+        executable = tokens[1]
+        if executable == CHILD_EXEC:
+            engines.append(pid)
+        if executable == MONITOR_EXEC or (
+                len(tokens) > 2 and executable == "/bin/sh" and tokens[2] == MONITOR_EXEC):
+            monitors.append(pid)
+    if not seen:
+        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+    return engines, monitors, seen
+
+
+def _exited_native_callback(child: int, monitor: int, *, child_pidfile: Path,
+                            monitor_pidfile: Path, runner=subprocess.run,
+                            argv_reader=None) -> tuple:
+    """Actual live original monitor pinned to an absent, unreused child."""
+    if argv_reader is None:
+        argv_reader = _freebsd_argv
+    if (type(child) is not int or type(monitor) is not int or
+            not 1 < child < (1 << 31) or not 1 < monitor < (1 << 31) or child == monitor):
+        raise PreviousPhysicalRefused("EXITED_CALLBACK_PID_INVALID")
+
+    def observe():
+        from neutral_schema3_quiescent_preimage import _present
+        if _pid(monitor_pidfile, 0) != monitor:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_CHANGED")
+        if _present(child_pidfile) and _pid(child_pidfile, 0) != child:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_CHILD_CHANGED")
+        birth, shown = _snapshot(runner, monitor)
+        argv = argv_reader(monitor)
+        if (not _START.fullmatch(birth) or not shown or shown[-1] != str(child) or
+                not _exact_common_supervisor_argv(shown, child_pidfile, child) or
+                type(argv) is not list or not argv or argv[-1] != str(child) or
+                not _exact_common_supervisor_argv(argv, child_pidfile, child)):
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_IDENTITY")
+        engines, monitors, seen = _native_common_process_census(runner)
+        if engines or monitors != [monitor] or child in seen:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_PROCESS_CENSUS")
+        return birth, tuple(argv)
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_RACED")
+    return first
+
+
 def _running_native(previous_release: Path, *,
                     owner_uid: int, child_pidfile: Path,
                     monitor_pidfile: Path,
@@ -133,26 +194,7 @@ def _running_native(previous_release: Path, *,
     if type(first) is not list or first != expected:
         raise PreviousPhysicalRefused("PREVIOUS_KERNEL_ARGV_MISMATCH")
     # Reuse the original full native census rather than trusting pidfile alone.
-    census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
-    if len(census) > MAX_NATIVE_CENSUS:
-        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_OVERSIZE")
-    engines = []
-    monitors = []
-    for line in census.splitlines():
-        tokens = line.split()
-        if not tokens or not tokens[0].isdigit():
-            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
-        if len(tokens) < 2:
-            if int(tokens[0]) in (0, 1):
-                continue
-            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
-        executable = tokens[1]
-        if executable == CHILD_EXEC:
-            engines.append(int(tokens[0]))
-        if executable == MONITOR_EXEC or (
-                len(tokens) > 2 and executable == "/bin/sh" and
-                tokens[2] == MONITOR_EXEC):
-            monitors.append(int(tokens[0]))
+    engines, monitors, _ = _native_common_process_census(runner)
     if engines != [pid] or monitors != [monitor]:
         raise PreviousPhysicalRefused("PREVIOUS_FOREIGN_PROCESS_CENSUS")
     token = OwnerToken(pid, birth, CHILD_EXEC)

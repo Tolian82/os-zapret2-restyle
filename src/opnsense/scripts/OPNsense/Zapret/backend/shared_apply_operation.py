@@ -508,7 +508,7 @@ def _validate_record(record: object) -> dict:
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
-                                      ("committed", "requires-review") or
+                                      ("committed", "requires-review", "restored") or
                                       "found" in record)) or
             type(record["schema"]) is not int or record["schema"] != SCHEMA or
             record["phase"] not in PHASES):
@@ -571,7 +571,8 @@ def _validate_record(record: object) -> dict:
         _validate_stop_cleanup(record["stop_cleanup"], record)
     if "failure" in record:
         failure = record["failure"]
-        late = record["phase"] == "committed"
+        late_restored = _restored_inert_shape(record)
+        late = record["phase"] == "committed" or late_restored
         early = record["phase"] == "requires-review"
         base_fields = {"schema", "code", "action", "operation_id",
                        "observed_at", "exit_status"}
@@ -587,7 +588,7 @@ def _validate_record(record: object) -> dict:
                        (failure["code"] == "IPFW_ATTACH_FAILED" and
                         failure["action"] == "ipfw-attach" and
                         failure["cause"] in IPFW_ATTACH_CAUSES)))) or
-                failure["operation_id"] != record["detail"]["id"] or
+                failure["operation_id"] != record["previous" if late_restored else "detail"]["id"] or
                 failure["exit_status"] is not None or
                 type(failure["observed_at"]) is not str or
                 len(failure["observed_at"]) != 20):
@@ -1671,8 +1672,9 @@ class SharedApplyOperation:
         if type(operation_id) is not str or not OP_ID.fullmatch(operation_id):
             raise SharedOperationError("invalid original runtime failure ID")
         before = self.read()
-        if (before is None or before["phase"] != "committed" or
-                before["detail"]["id"] != operation_id):
+        if (before is None or
+                (before["phase"] != "committed" and not restored_inert_owner(before)) or
+                committed_owner(before)["id"] != operation_id):
             raise SharedOperationError("original runtime failure owner changed")
         if "failure" in before:
             return before  # duplicate callback never overwrites the first event
@@ -2187,18 +2189,13 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
     return {"state": "trial", "old": owner, "trial": trial["id"]}
 
 
-def restored_inert_owner(record: dict | None) -> bool:
-    """Only a restored pinned Strategies All/List predecessor, not a permit.
-
-    Physical admission must additionally verify BOTH sealed roots, actual
-    saved Config when starting, the complete old tree, process and IPFW.
-    """
+def _restored_inert_shape(record: dict | None) -> bool:
+    """Structural scope usable by the original validator without recursion."""
     if type(record) is not dict or record.get("phase") != "restored":
         return False
     try:
-        _validate_record(record)
-        if set(record) != {"schema", "phase", "detail", "previous",
-                           "manifest", "previous_manifest"}:
+        if set(record) - {"failure"} != {"schema", "phase", "detail", "previous",
+                                        "manifest", "previous_manifest"}:
             return False
         failed, prior = record["detail"], record["previous"]
         return (record["manifest"]["schema"] == 1 and
@@ -2210,6 +2207,29 @@ def restored_inert_owner(record: dict | None) -> bool:
                 failed["id"] != prior["id"])
     except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
+
+
+def restored_inert_owner(record: dict | None) -> bool:
+    """Only a restored pinned Strategies All/List predecessor, not a permit."""
+    if not _restored_inert_shape(record):
+        return False
+    try:
+        _validate_record(record)
+        return True
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+
+def _bound_inert_failure_scope(record: dict | None) -> bool:
+    """Only late failure on the selected schema1 Strategies owner."""
+    if type(record) is not dict or record.get("phase") not in ("committed", "restored"):
+        return False
+    if record["phase"] == "restored" and not restored_inert_owner(record):
+        return False
+    owner, pin = committed_owner(record), committed_manifest(record)
+    return (type(owner) is dict and owner["page"] == "strategies" and
+            type(pin) is dict and pin["schema"] == 1 and
+            not ({"found", "stop_force", "stop_cleanup"} & record.keys()))
 
 
 def _attest_restored_inert_layout(record: dict) -> tuple:
@@ -2496,6 +2516,73 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     return pin["schema"]
 
 
+def native_bound_inert_exit_gate(operation: str, page: str, child: int, monitor: int,
+                                 *, exited: bool = False) -> None:
+    """Original FD9 proof before monitor Stop and after zero processes.
+
+    No saved Config or WAN dependency. Callback may never signal a child
+    or clean a different generation's kernel. The existing Stop actuator
+    checks the daemon-parent relationship and performs the only mutations.
+    """
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_schema3_previous_physical import _full_prior_tree, _exited_native_callback
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, CHILD_PID, MONITOR_PID, DAEMON_PID, EPOCH_ROOT, PRODUCER_ROOT,
+        _observe_idle_producer, _present)
+    from auto_detect_minute import inspect_inert_release
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock, shared_release_manifest, FreeBSDIPFWAdapter
+    from voice_firewall_transaction import verify_prior_state
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            page != "strategies" or type(exited) is not bool):
+        raise SharedOperationError("bound inert callback native scope")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if not _bound_inert_failure_scope(record) or "failure" in record:
+        raise SharedOperationError("bound inert callback terminal owner required")
+    owner, pin = committed_owner(record), committed_manifest(record)
+    if owner["id"] != operation:
+        raise SharedOperationError("bound inert callback owner changed")
+    work = WORK / operation
+    release = work / "release"
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("bound inert callback journal changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        root = json.loads(_verify_original_pinned_root(detail=owner, binding=pin, parent=WORK, owner_uid=0))
+        if (root["service"]["target_mode"] not in ("all", "list") or
+                root["service"]["enabled"] is not True or
+                inspect_inert_release(release, owner_uid=0) != "inactive" or
+                _present(EPOCH_ROOT / operation)):
+            raise SharedOperationError("bound inert callback release refused")
+        layout = _attest_restored_inert_layout(record) if record["phase"] == "restored" else None
+        tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        idle = _observe_idle_producer(PRODUCER_ROOT, 0)
+        manifest = shared_release_manifest(release)
+        if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+            raise SharedOperationError("bound inert callback IPFW scope")
+        if exited:
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            token = None
+        else:
+            token = _exited_native_callback(child, monitor, child_pidfile=CHILD_PID,
+                                            monitor_pidfile=MONITOR_PID)
+        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), manifest, manifest)
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("bound inert callback journal changed")
+        return tree, idle, manifest, layout, token
+
+    first = observe()
+    if observe() != first:
+        raise SharedOperationError("bound inert callback preimage changed")
+
+
 def native_bound_start_preflight(operation: str, page: str, *, force: bool = False,
                                  _retirement_only: bool = False,
                                  _inert_stop_only: bool = False) -> str:
@@ -2539,7 +2626,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
             raise SharedOperationError("original Stop force intent blocks Start")
         if (record is None or (record["phase"] != "committed" and not restored) or
-                "found" in record or "failure" in record):
+                "found" in record or ("failure" in record and
+                    (force or _retirement_only or not _bound_inert_failure_scope(record)))):
             raise SharedOperationError("committed ordinary owner required")
         detail, pin = committed_owner(record), committed_manifest(record)
         if (detail["id"] != operation or detail["page"] != page or
@@ -4014,6 +4102,12 @@ def main(argv: list[str]) -> int:
             "common-bound-auto-stop-cleanup-begin", "common-bound-auto-stop-cleanup-inspect",
             "common-bound-auto-stop-cleanup-resume", "common-bound-auto-stop-cleanup-finish") and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_inert_exit_request = (
+        len(argv) == 7 and argv[1] == "native-gate" and
+        argv[2] in ("common-bound-inert-exit", "common-bound-inert-exited") and
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] == "strategies" and
+        all(re.fullmatch(r"[1-9][0-9]{0,9}", value) and
+            1 < int(value) < (1 << 31) for value in argv[5:7]) and argv[5] != argv[6])
     bound_inert_stop_request = (
         len(argv) == 5 and argv[1:3] == ["native-gate", "common-bound-inert-stop"] and
         bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("strategies", "voice"))
@@ -4078,7 +4172,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -4094,16 +4188,18 @@ def main(argv: list[str]) -> int:
             original = store.read()
             observed = examine_shared(original)
             expected = "stopped" if runtime_record else "ready"
-            restored_clear = runtime_clear and restored_inert_owner(original)
+            inert = _bound_inert_failure_scope(original)
             if (original is None or
-                    (original["phase"] != "committed" and not restored_clear) or
+                    (original["phase"] != "committed" and not inert) or
                     committed_owner(original)["id"] != argv[2] or
-                    (restored_clear and
-                     native_bound_start_preflight(argv[2], "strategies") != "running") or
+                    (inert and native_bound_start_preflight(argv[2], "strategies",
+                        _inert_stop_only=runtime_record) != ("stopped" if runtime_record else "running")) or
                     type(observed) is not dict or
                     observed.get("source") != "native-common" or
                     observed.get("state") != expected):
                 raise SharedOperationError("original runtime receipt missing live owner proof")
+            if store.read() != original:
+                raise SharedOperationError("original runtime receipt owner changed")
             if runtime_record:
                 store.record_runtime_exit(argv[2])
                 print("original-runtime-exit=recorded")
@@ -4144,6 +4240,11 @@ def main(argv: list[str]) -> int:
             action = argv[2].rsplit("-", 1)[1]
             native_bound_stop_cleanup(argv[3], action)
             print("native-common-stop-cleanup=" + action)
+        elif bound_inert_exit_request:
+            native_bound_inert_exit_gate(argv[3], argv[4], int(argv[5]), int(argv[6]),
+                                        exited=argv[2] == "common-bound-inert-exited")
+            print("bound-inert-exit=exited" if argv[2] == "common-bound-inert-exited" else
+                  "bound-inert-exit=qualified")
         elif bound_inert_stop_request:
             print("bound-inert-stop=" + native_bound_start_preflight(
                 argv[3], argv[4], _inert_stop_only=True))
