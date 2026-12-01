@@ -379,6 +379,10 @@ apply_runtime_preflight()
     apply_runtime_probe "$1" "$2" || return $?
     # Includes a stopped predecessor with retained old-generation data.
     apply_runtime_observer_previous_preflight ${3:+"$3"} || return 69
+    if [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ]; then
+        [ "$_apply_engine" = 0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+    fi
     # The decision was made before PREPARED. If the read-only original
     # probe no longer proves STOPPED, do not convert SAVE_ONLY into STOP
     # or any other physical action. No install or signal has happened.

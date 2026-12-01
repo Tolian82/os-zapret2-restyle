@@ -2125,6 +2125,62 @@ class OriginalQuiescentTests(unittest.TestCase):
             bound.assert_not_called()
 
 
+class StoppedBoundPhysicalTests(unittest.TestCase):
+    def test_stopped_bound_install_joins_one_original_actuator_and_pins_backup(self):
+        import subprocess
+        old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
+        record = {"schema":1,"phase":"activating",
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                      "changed_fields":["general.enabled"]},
+            "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":digest}}
+        for enabled in (False, True):
+            for fault in ("ok", "preimage", "actuator", "bad-receipt", "backup", "running", "readback"):
+                with self.subTest(enabled=enabled, fault=fault), ExitStack() as stack:
+                    proof = gate.QuiescentPreimage(op,digest,old,digest,base,candidate,
+                        "tun0" if enabled else None,"committed-stopped",
+                        "native-managed-kernel-empty","inert-no-producer-data")
+                    result = {**record,"phase":"activated"}
+                    receipt = gate.StagedBoundRuntimeReceipt(op,digest,base,digest,
+                        "f"*64 if fault=="backup" else digest,
+                        object() if enabled != (fault=="running") else None,
+                        "native-managed-kernel-staged" if enabled else proof.kernel_state,
+                        base)
+                    store = Mock(read=Mock(return_value=record))
+                    def activate(*a, **kw):
+                        if fault != "readback":
+                            store.read.return_value = result
+                        return result, receipt
+                    store._record_native_bound_activated.side_effect = activate
+                    stack.enter_context(patch("sys.platform","freebsd15"))
+                    stack.enter_context(patch("os.geteuid",return_value=0))
+                    stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                    stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                    stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                    guard = stack.enter_context(patch.object(gate,"native_guard_stopped_bound_shell_locked",
+                        return_value=replace(proof,previous_release_sha256="f"*64) if fault=="preimage" else proof))
+                    joined = stack.enter_context(patch.object(gate,"_run_bound_restore_joined",
+                        return_value=subprocess.CompletedProcess([],70 if fault=="actuator" else 0,
+                            b"wrong\n" if fault=="bad-receipt" else b"stopped-bound-physical=activated\n",b"")))
+                    def call():
+                        return gate.native_install_stopped_bound_locked(record,
+                            preimage=proof,config_fd=4,config_digest=base)
+                    if fault == "ok":
+                        self.assertEqual(call(),(result,receipt))
+                    else:
+                        with self.assertRaises(gate.QuiescentPreimageRefused):
+                            call()
+                    if fault == "preimage":
+                        joined.assert_not_called()
+                    else:
+                        joined.assert_called_once()
+                        self.assertEqual(joined.call_args.args[0][-4:],
+                            ("shared-apply-stopped-bound-physical",op,candidate,"1" if enabled else "0"))
+                        self.assertEqual(joined.call_args.kwargs["pass_fds"],(9,4))
+                    if fault in ("preimage","actuator","bad-receipt"):
+                        store._record_native_bound_activated.assert_not_called()
+
+
 class StagedQuiescentTests(unittest.TestCase):
     def test_exact_stopped_preimage_and_rollback_stage_required(self):
         import json

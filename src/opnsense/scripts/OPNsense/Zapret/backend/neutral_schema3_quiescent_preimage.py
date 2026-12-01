@@ -1967,6 +1967,154 @@ def native_install_first_enabled_bound_locked(record: dict, *, preimage: Quiesce
     return result, receipt
 
 
+def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
+                                            enabled: str, *, config_fd: int = 4) -> QuiescentPreimage:
+    """Re-observe the exact STOPPED inert predecessor under the original FD9/FD4.
+
+    Private physical prerequisite only. The original PHP Config coordinator
+    must independently qualify the saved base and the candidate plan.
+    Neither a first install nor a previously RUNNING WAL may use this gate.
+    """
+    import json
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked, _DEVICE
+    from shared_apply_operation import OP_ID, DIGEST
+    from shared_apply_seal import verify_seal
+    from auto_detect_owner import _secure_bytes
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate) or
+            enabled not in ("0", "1") or type(config_fd) is not int or
+            config_fd < 3 or config_fd == 9):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    record = store.read()
+    if (type(record) is not dict or set(record) != {
+            "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            record["phase"] != "activating" or
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_REQUIRED")
+    detail, prior = record["detail"], record["previous"]
+    if (detail["id"] != operation or detail["candidate"] != candidate or
+            detail["base"] == candidate or not detail["changed_fields"] or
+            prior["id"] == operation or prior["candidate"] != detail["base"] or
+            detail["page"] != "strategies" or prior["page"] != "strategies"):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_CONFIG_REQUIRED")
+    work, old_work = WORK / operation, WORK / prior["id"]
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
+        # Existing complete cold proof: both pins, actual old tree, empty
+        # kernel/census, original Config lock and no unowned producer bytes.
+        attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd,
+            config_digest=detail["base"])
+        roots = [json.loads(_verify_original_pinned_root(detail=d, binding=p,
+                    parent=WORK, owner_uid=0))
+                 for d, p in ((prior, record["previous_manifest"]),
+                              (detail, record["manifest"]))]
+        if (any(root["service"]["target_mode"] not in ("all", "list") or
+                type(root["service"]["enabled"]) is not bool for root in roots) or
+                roots[1]["service"]["enabled"] is not (enabled == "1")):
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_MODE_CHANGED")
+        old_seal, seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
+        old_hash, new_hash = old_seal["sha256"]["release"], seal["sha256"]["release"]
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            _attest_managed_unchanged_found_locked(work, seal, 0)
+        name = COMMON_ACTIVE.name
+        # A fresh physical activation may not resume any rename prefix.
+        # The existing recovery route, not another activation, owns residue.
+        if (any(item.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                      f"{name}.rollback-old."))
+                for item in COMMON_ACTIVE.parent.iterdir()) or
+                _present(COMMON_ACTIVE.with_name("runtime-v2-backups") /
+                         f"{name}-{operation}-aborted-stage") or
+                _cold_recovery_trees(COMMON_ACTIVE, operation, old_hash, new_hash,
+                    phase="activating", restored=True, owner_uid=0) !=
+                    (old_hash, None, None, None)):
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_RESIDUE")
+        if any((shared_release_manifest(w / "release")["rule_base"],
+                shared_release_manifest(w / "release")["rule_max"]) != (19000, 19099)
+               for w in (old_work, work)):
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_KERNEL_SCOPE")
+        kernel = _empty_kernel(work / "release")
+        if _empty_kernel(old_work / "release") != kernel:
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_KERNEL_CHANGED")
+        wan = None
+        if enabled == "1":
+            capture = json.loads(_secure_bytes(work / "release/voice-plan.json", 1048576, 0))["capture"]
+            wan = _native_wan_locked(config_fd)
+            if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
+                    capture["wan"] != wan):
+                raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
+        _safe_empty_directory(PRODUCER_ROOT, 0)
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        if store.read() != record:
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
+        return QuiescentPreimage(operation, record["manifest"]["root_sha256"],
+            prior["id"], old_hash, detail["base"], candidate, wan, "committed-stopped",
+            kernel, "inert-no-producer-data")
+
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_PREIMAGE_RACED")
+    return first
+
+
+def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPreimage,
+                                        config_fd: int, config_digest: str) -> tuple:
+    """Join the existing physical actuator once, retaining the old sealed owner.
+
+    No Config save or terminal success here. The original coordinator must
+    retain the exact receipt and complete or recover this WAL transaction.
+    """
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(record) is not dict or record.get("phase") != "activating" or
+            type(preimage) is not QuiescentPreimage or
+            type(config_fd) is not int or config_fd != 4 or
+            config_digest != record["detail"]["base"]):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    detail = record["detail"]
+    enabled = "1" if preimage.verified_wan_device is not None else "0"
+    if (store.read() != record or native_guard_stopped_bound_shell_locked(
+            detail["id"], detail["candidate"], enabled, config_fd=config_fd) != preimage or
+            store.read() != record):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_PREIMAGE_REQUIRED")
+    command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+               "shared-apply-stopped-bound-physical", detail["id"], detail["candidate"], enabled)
+    reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+                                      budget=120, capture_output=True)
+    if reply.returncode != 0 or reply.stdout != b"stopped-bound-physical=activated\n":
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OUTCOME_UNCERTAIN")
+    result, receipt = store._record_native_bound_activated(record, preimage=preimage,
+        config_fd=config_fd, config_digest=config_digest)
+    if (result != {**record, "phase": "activated"} or store.read() != result or
+            type(receipt) is not StagedBoundRuntimeReceipt or
+            (receipt.running is not None) != (enabled == "1") or
+            receipt.backup_sha256 != preimage.previous_release_sha256 or
+            receipt.pretraffic_sha256 is not None or
+            (enabled == "1" and receipt.kernel_state != "native-managed-kernel-staged") or
+            (enabled == "0" and receipt.kernel_state != preimage.kernel_state)):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_READBACK_REQUIRED")
+    return result, receipt
+
+
 def native_install_first_disabled_bound_locked(record: dict, *, preimage: QuiescentPreimage,
                                                config_fd: int, config_digest: str) -> tuple:
     """Install only a first disabled bound release under the original locks.
