@@ -1378,7 +1378,9 @@ final class SharedApplyConfigWorker
                     self::requireReadableConfig();
                     $image = self::classifyManagedConfigImage($plan, $factory()->getNodes());
                     $sha = null;
-                    if (!in_array($image['image'], ['base-image', 'candidate-image'], true) ||
+                    $unchanged = $image['image'] === 'base-equals-candidate' &&
+                        $image['enabled'] === '1' && $plan['changed_fields'] === [];
+                    if ((!$unchanged && !in_array($image['image'], ['base-image', 'candidate-image'], true)) ||
                         self::readPlan($argv[2], self::ROOT, 0, $sha) !== $plan || $sha !== $planSha ||
                         self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original RUNNING recovery Config changed');
@@ -1387,7 +1389,10 @@ final class SharedApplyConfigWorker
                     $reply = self::originalLockedFileEvidence($config, $argv[2],
                         'recover-running-bound-config-locked', hash('sha256', $digest . "\0" . $image['snapshot']));
                     $expected = $image['image'] === 'candidate-image' ? 'committed' : 'restored';
-                    if ($reply !== ['result'=>$expected, 'id'=>$argv[2]] ||
+                    if (($unchanged
+                            ? !in_array($reply, [['result'=>'committed', 'id'=>$argv[2]],
+                                                ['result'=>'restored', 'id'=>$argv[2]]], true)
+                            : $reply !== ['result'=>$expected, 'id'=>$argv[2]]) ||
                         self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original RUNNING recovery receipt changed');
                     }
@@ -1580,6 +1585,39 @@ final class SharedApplyConfigWorker
                 return self::originalLockedFileEvidence($config, $id, $mode, $digest) ===
                     ['result'=>$phase, 'id'=>$id];
             };
+            if ($runningBound && $plan['changed_fields'] === [] &&
+                hash_equals($plan['dependencies'], VoiceSettingsSnapshot::digest($plan['candidate']))) {
+                // Explicit unchanged Restart: the same original physical
+                // WAL coordinator, but never invoke Config::save. Hold the
+                // real Config lock across both child receipts.
+                $config->lock();
+                try {
+                    self::requireReadableConfig();
+                    $image = self::classifyManagedConfigImage($plan, $factory()->getNodes());
+                    $sha = null;
+                    if ($image['image'] !== 'base-equals-candidate' || $image['enabled'] !== '1' ||
+                        self::readPlan($id, self::ROOT, 0, $sha) !== $plan || $sha !== $planSha) {
+                        throw new \RuntimeException('Original unchanged Restart Config refused');
+                    }
+                    $digest = $image['snapshot'];
+                    if (!$attest('begin-managed-config-save-locked', $digest, $digest, 'activated') ||
+                        self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image ||
+                        !$attest('confirm-managed-config-save-locked', $digest, $digest, 'committed') ||
+                        self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image) {
+                        throw new \RuntimeException('Original unchanged Restart outcome uncertain');
+                    }
+                    self::requireReadableConfig();
+                    $result = ['result'=>'unchanged', 'saved'=>false, 'applied'=>false,
+                        'snapshot'=>$digest, 'change_count'=>0];
+                } finally {
+                    $config->unlock();
+                }
+                $receipt = self::postSaveReceipt($result);
+                if (fwrite(STDOUT, $receipt) !== strlen($receipt)) {
+                    throw new SharedConfigSaveUncertain('Original unchanged Restart receipt uncertain');
+                }
+                return 0;
+            }
             $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound;
             if ($firstEnabled) { @fwrite(STDERR, "S10_FIRST_TRACE=D00\n"); }
             $modelPlan = ($managedApply || $runningBound) ? self::managedModelPlan($plan) : $plan;

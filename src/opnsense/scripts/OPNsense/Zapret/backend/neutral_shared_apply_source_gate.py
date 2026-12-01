@@ -1449,6 +1449,30 @@ def _running_lifecycle_proposal(enabled: bool, decision: EffectiveDecision) -> s
     }[decision.kind])
 
 
+def _unchanged_running_restart(detail: dict) -> bool:
+    return detail["base"] == detail["candidate"] and detail["changed_fields"] == []
+
+
+def _running_transaction_proposal(detail: dict, enabled: bool, decision: EffectiveDecision) -> str:
+    # Called ONLY by the explicitly selected running transaction, not the
+    # analytic classifier or ordinary unchanged Apply.
+    if _unchanged_running_restart(detail):
+        if enabled is not True or decision.kind != "NO_CHANGE":
+            raise OriginalSourceGateRefused("S13_UNCHANGED_RESTART_SCOPE")
+        return "RESTART"
+    return _running_lifecycle_proposal(enabled, decision)
+
+
+def _attest_unchanged_restart_releases(record: dict) -> None:
+    from shared_apply_seal import WORK
+    if not _unchanged_running_restart(record["detail"]):
+        return
+    old = verify_seal(WORK / record["previous"]["id"], owner=0)["sha256"]["release"]
+    new = verify_seal(WORK / record["detail"]["id"], owner=0)["sha256"]["release"]
+    if old != new:
+        raise OriginalSourceGateRefused("S13_UNCHANGED_RESTART_RELEASE_CHANGED")
+
+
 def native_plan_original_prepared_fd9(source: SourceGateReceipt) -> OriginalSemanticReceipt:
     """Classify an original bound PREPARED by exact old-owner state, never act.
 
@@ -1726,8 +1750,13 @@ def native_recheck_running_prepared_fd9(
             if candidate != (fresh.effective, fresh.requested_enabled) or old[1] is not True:
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_EFFECTIVE_CHANGED")
             decision = _ordinary_effective_decision(old, candidate)
-            if (decision != semantic.decision or
-                    _running_lifecycle_proposal(fresh.requested_enabled, decision) != semantic.lifecycle_proposal):
+            unchanged_restart = (_unchanged_running_restart(detail) and
+                                 semantic.lifecycle_proposal == "RESTART")
+            proposal = (_running_transaction_proposal(detail, fresh.requested_enabled, decision)
+                        if unchanged_restart else _running_lifecycle_proposal(fresh.requested_enabled, decision))
+            if unchanged_restart:
+                _attest_unchanged_restart_releases(before)
+            if (decision != semantic.decision or proposal != semantic.lifecycle_proposal):
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_DECISION_CHANGED")
             physical = attest_bound_running_predecessor_under_fd9(
                 before, preimage=semantic.previous_physical,
@@ -1744,7 +1773,7 @@ def native_recheck_running_prepared_fd9(
                 physical.running.pid, engine["engine_sha256"],
                 executable=Path(CHILD_EXEC), runner=subprocess.run)
             managed = None
-            if fresh.requested_enabled and decision.kind in (
+            if not unchanged_restart and fresh.requested_enabled and decision.kind in (
                     "NO_CHANGE", "SAVE_ONLY", "RELOAD_SAFE_CANDIDATE"):
                 managed = _managed_change_preimages(
                     old[0], candidate[0], decision,
@@ -1798,8 +1827,6 @@ def native_begin_running_bound_promotion_fd9(
             type(semantic) is not OriginalSemanticReceipt or semantic.generation != operation or
             type(semantic.previous_physical) is not CompletePriorPreimage or
             semantic.lifecycle_proposal not in ("RESTART", "STOP") or
-            _running_lifecycle_proposal(source.requested_enabled, semantic.decision) !=
-                semantic.lifecycle_proposal or
             decode_pipe(raw_pipe)["mode"] != source.mode.encode("ascii")):
         raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_SCOPE_REQUIRED")
     require_lifecycle_lock()
@@ -1811,9 +1838,12 @@ def native_begin_running_bound_promotion_fd9(
             before.get("manifest", {}).get("schema") != 1 or
             before.get("previous_manifest", {}).get("schema") != 1 or
             before["detail"]["id"] != operation or before["detail"]["base"] != config_digest or
-            before["detail"]["base"] == before["detail"]["candidate"] or
-            not before["detail"]["changed_fields"]):
+            ((before["detail"]["base"] == before["detail"]["candidate"]) !=
+             (before["detail"]["changed_fields"] == [])) or
+            _running_transaction_proposal(before["detail"], source.requested_enabled,
+                semantic.decision) != semantic.lifecycle_proposal):
         raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_OWNER_REQUIRED")
+    _attest_unchanged_restart_releases(before)
 
     def observe():
         require_lifecycle_lock()
@@ -2006,21 +2036,23 @@ def _managed_handoff_digest(value) -> str:
     return hashlib.sha256(_managed_handoff_json(asdict(value))).hexdigest()
 
 
-def _managed_handoff_scope(record, operation: str) -> dict:
+def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> dict:
     if (type(record) is not dict or record.get("phase") != "prepared" or
             "found" in record or record.get("manifest", {}).get("schema") != 1 or
             record.get("previous_manifest", {}).get("schema") != 1 or
             record["detail"]["id"] != operation or
             record["detail"]["page"] != "strategies" or
-            record["detail"]["base"] == record["detail"]["candidate"] or
-            not record["detail"]["changed_fields"] or
+            ((record["detail"]["base"] == record["detail"]["candidate"]) !=
+             (record["detail"]["changed_fields"] == [])) or
+            (not running and not record["detail"]["changed_fields"]) or
             record["previous"]["candidate"] != record["detail"]["base"]):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SCOPE_REQUIRED")
     return record["detail"]
 
 
 def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
-                          raw_pipe: bytes, *, running: bool = False) -> bytes:
+                          raw_pipe: bytes, *, running: bool = False,
+                          unchanged_restart: bool = False) -> bytes:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage
 
@@ -2029,7 +2061,9 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
             type(running) is not bool or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
             type(source.requested_enabled) is not bool or source.generation != semantic.generation or
-            (running and (semantic.lifecycle_proposal not in ("RESTART", "STOP") or
+            (unchanged_restart and (not running or source.requested_enabled is not True or
+                semantic.decision.kind != "NO_CHANGE" or semantic.lifecycle_proposal != "RESTART")) or
+            (running and not unchanged_restart and (semantic.lifecycle_proposal not in ("RESTART", "STOP") or
                 _running_lifecycle_proposal(source.requested_enabled, semantic.decision) != semantic.lifecycle_proposal)) or
             (not running and (source.requested_enabled is not True or
                 _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None)) or
@@ -2066,7 +2100,7 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    detail = _managed_handoff_scope(before, operation)
+    detail = _managed_handoff_scope(before, operation, running=running)
     if witness != _config_save_witness(detail, verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_CONFIG_CHANGED")
     line = stream.readline(8194)
@@ -2105,8 +2139,12 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     decision = _ordinary_effective_decision(old, candidate)
     semantic = OriginalSemanticReceipt(operation, before["previous"]["id"],
         pin["root_sha256"], old_pin["root_sha256"], decision, physical,
-        lifecycle_proposal=_running_lifecycle_proposal(source.requested_enabled, decision))
-    wire = (_managed_handoff_wire(source, semantic, raw, running=True) if running else
+        lifecycle_proposal=(_running_transaction_proposal(detail, source.requested_enabled, decision)
+                            if running else _running_lifecycle_proposal(source.requested_enabled, decision)))
+    if running:
+        _attest_unchanged_restart_releases(before)
+    wire = (_managed_handoff_wire(source, semantic, raw, running=True,
+                unchanged_restart=_unchanged_running_restart(detail)) if running else
             _managed_handoff_wire(source, semantic, raw))
     if (_managed_handoff_digest(semantic) != header["semantic"] or
             wire != line + raw or store.read() != before):
@@ -2193,7 +2231,9 @@ def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: s
     detail = record["detail"]
     base, candidate = detail["base"], detail["candidate"]
     if base == candidate:
-        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_IMAGE_AMBIGUOUS")
+        if not _unchanged_running_restart(detail):
+            raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_IMAGE_AMBIGUOUS")
+        _attest_unchanged_restart_releases(record)
     plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
     witness = (_config_observation_witness(detail, plan, candidate) if saved else
                _config_save_witness(detail, plan))
@@ -2269,9 +2309,11 @@ def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: in
     detail = record["detail"]
     base, candidate = detail["base"], detail["candidate"]
     if base == candidate:
-        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_AMBIGUOUS_CONFIG")
+        if not _unchanged_running_restart(detail):
+            raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_AMBIGUOUS_CONFIG")
+        _attest_unchanged_restart_releases(record)
     plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
-    images = [image for image in (base, candidate)
+    images = [image for image in dict.fromkeys((base, candidate))
               if _config_observation_witness(detail, plan, image) == witness]
     if len(images) != 1 or store.read() != record:
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_CONFIG_IMAGE")
@@ -2332,7 +2374,8 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
 
     observe(record)
     current = record
-    if image == record["detail"]["base"]:
+    if (image == record["detail"]["base"] and
+            (not _unchanged_running_restart(record["detail"]) or record["phase"] == "activating")):
         if not _restore_bound_parked_cold_locked(record, config_fd=config_fd,
                 config_digest=image, queue_fd=None, running_cold=True):
             _restore_bound_installed_cold_locked(record, config_fd=config_fd,
@@ -2389,7 +2432,8 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
         pass
     else:
         return _finish_running_bound_cold_locked(store, record, image, config_fd=config_fd)
-    if image == detail["candidate"]:
+    if image == detail["candidate"] and (
+            not _unchanged_running_restart(detail) or record["phase"] != "activating"):
         if record["phase"] not in ("activated", "config-saved"):
             raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_UNPROVEN_SAVE")
         return native_checkpoint_running_bound_config_fd9(operation, witness,
@@ -2453,8 +2497,11 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    detail = _managed_handoff_scope(before, operation)
-    wire = _managed_handoff_wire(source, semantic, raw_pipe, running=True)
+    detail = _managed_handoff_scope(before, operation, running=True)
+    unchanged = _unchanged_running_restart(detail)
+    _attest_unchanged_restart_releases(before)
+    wire = _managed_handoff_wire(source, semantic, raw_pipe, running=True,
+                                 unchanged_restart=unchanged)
     if (source.generation != operation or semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
             semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
             store.read() != before):
@@ -2464,7 +2511,7 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     reply = _run_bound_restore_joined(command, budget=180, capture_output=True,
                                       pass_fds=(9,), input_data=wire)
     expected = {**before, "phase": "committed"}
-    receipt = {"result": "saved", "saved": True, "applied": False,
+    receipt = {"result": "unchanged" if unchanged else "saved", "saved": not unchanged, "applied": False,
                "snapshot": detail["candidate"], "change_count": len(detail["changed_fields"])}
     require_lifecycle_lock()
     if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 16384 or
@@ -2807,6 +2854,14 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
             store.read() != bound):
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
     if running_choice is not None:
+        unchanged = running_choice == "RESTART_UNCHANGED"
+        if unchanged:
+            if (not _unchanged_running_restart(bound["detail"]) or
+                    semantic.lifecycle_proposal != "NO_CHANGE" or source.requested_enabled is not True):
+                raise OriginalSourceGateRefused("S13_UNCHANGED_RESTART_CHOICE_CHANGED")
+            _attest_unchanged_restart_releases(bound)
+            semantic = replace(semantic, lifecycle_proposal="RESTART")
+            running_choice = "RESTART"
         # Only the public detached structural selector opts in. Require the
         # exact same choice after the immutable bind and native observation.
         # No retry or managed/legacy fallback after any uncertain actuator.
@@ -2815,11 +2870,11 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                 type(semantic.previous_physical) is not CompletePriorPreimage or
                 type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
                 type(source.requested_enabled) is not bool or
-                _running_lifecycle_proposal(source.requested_enabled, semantic.decision) != running_choice or
+                _running_transaction_proposal(bound["detail"], source.requested_enabled, semantic.decision) != running_choice or
                 inputs["mode"] not in (b"all", b"list") or
                 bound["manifest"]["schema"] != 1 or bound.get("previous_manifest", {}).get("schema") != 1 or
                 bound["detail"]["page"] != "strategies" or
-                bound["detail"]["base"] == bound["detail"]["candidate"] or not bound["detail"]["changed_fields"]):
+                unchanged != _unchanged_running_restart(bound["detail"])):
             raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
         result = native_run_running_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic)
         require_lifecycle_lock()
@@ -2908,7 +2963,8 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
     raise BoundListChoiceRefused("S13_LIST_APPLY_SCOPE_REQUIRED")
 
 
-def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[str, str]:
+def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
+                                    explicit_restart: bool = False) -> tuple[str, str]:
     """Select before PREPARED; execute only the existing S10 managed transaction.
 
     The native engine's documented list reread needs no new signal. Never
@@ -2993,6 +3049,10 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         choice = _bound_list_apply_choice(old, candidate,
             config_changed=bool(detail["changed_fields"]), old_hash=old_hash,
             new_hash=new_hash, projected_hash=projected)
+        if explicit_restart:
+            if choice != "NO_CHANGE":
+                raise BoundListChoiceRefused("S13_UNCHANGED_RESTART_NOT_UNCHANGED")
+            choice = "RESTART"
         if choice in ("RESTART", "STOP"):
             # Preserve the private physical coordinator's intentionally
             # narrow producer and WAN scope BEFORE creating any WAL.
@@ -3028,7 +3088,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
     structural = choice in ("RESTART", "STOP")
     if structural:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(
-            operation, raw_pipe, running_choice=choice)
+            operation, raw_pipe, running_choice="RESTART_UNCHANGED" if explicit_restart else choice)
     else:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
     require_lifecycle_lock()
@@ -3117,11 +3177,14 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if "--bound-list-apply" in args:
-        if len(args) != 2 or args[-1] != "--bound-list-apply":
+    if "--bound-list-apply" in args or "--bound-list-restart" in args:
+        if len(args) != 2 or args[-1] not in ("--bound-list-apply", "--bound-list-restart"):
             return 64
         try:
-            choice, applied = native_bound_list_gui_apply_fd9(args[0], sys.stdin.buffer.read(MAX_PIPE + 1))
+            raw = sys.stdin.buffer.read(MAX_PIPE + 1)
+            choice, applied = (native_bound_list_gui_apply_fd9(args[0], raw, explicit_restart=True)
+                               if args[-1] == "--bound-list-restart" else
+                               native_bound_list_gui_apply_fd9(args[0], raw))
             print("apply-decision=" + choice + "\napplied-id=" + applied)
             return 0
         except BoundListChoiceRefused:

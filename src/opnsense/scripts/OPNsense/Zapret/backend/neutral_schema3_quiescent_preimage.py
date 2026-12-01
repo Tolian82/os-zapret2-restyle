@@ -780,9 +780,11 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             detail = record["detail"]
             if running_cold:
-                if (detail["base"] == detail["candidate"] or
-                        (config_digest == detail["base"] and record["phase"] == "config-saved") or
-                        (config_digest == detail["candidate"] and
+                equal = detail["base"] == detail["candidate"]
+                if ((equal and (detail["changed_fields"] != [] or
+                                restored != (restored and record["phase"] == "activating"))) or
+                        (not equal and config_digest == detail["base"] and record["phase"] == "config-saved") or
+                        (not equal and config_digest == detail["candidate"] and
                          (restored or record["phase"] not in ("activated", "config-saved"))) or
                         config_digest not in (detail["base"], detail["candidate"])):
                     raise QuiescentPreimageRefused("RUNNING_COLD_CONFIG_OUTCOME_UNCERTAIN")
@@ -819,6 +821,10 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                 detail=old, binding=record["previous_manifest"], parent=WORK, owner_uid=0))
             new_root = json.loads(_verify_original_pinned_root(
                 detail=new, binding=record["manifest"], parent=WORK, owner_uid=0))
+            if (old["candidate"] == new["candidate"] and
+                    (new["changed_fields"] != [] or new_root["service"]["enabled"] is not True or
+                     seals[0]["sha256"]["release"] != seals[1]["sha256"]["release"])):
+                raise QuiescentPreimageRefused("RUNNING_COLD_UNCHANGED_RESTART_SCOPE")
             if (old_root["service"]["enabled"] is not True or
                     type(new_root["service"]["enabled"]) is not bool or
                     any(root["service"]["target_mode"] not in ("all", "list")
@@ -863,8 +869,9 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                    for work in (old_work, new_work)):
                 raise QuiescentPreimageRefused("RUNNING_COLD_KERNEL_SCOPE")
             kernel = (_empty_kernel(old_work / "release"), _empty_kernel(new_work / "release"))
-            if config_digest == new["candidate"] and trees != (
-                    seals[1]["sha256"]["release"], None, None, seals[0]["sha256"]["release"]):
+            if (config_digest == new["candidate"] and
+                    (new["base"] != new["candidate"] or record["phase"] != "activating") and trees != (
+                    seals[1]["sha256"]["release"], None, None, seals[0]["sha256"]["release"])):
                 raise QuiescentPreimageRefused("RUNNING_COLD_SAVED_TREE_REQUIRED")
         if restored:
             active_hash = _full_prior_tree(old_work, COMMON_ACTIVE, 0)

@@ -2205,7 +2205,8 @@ def restored_inert_owner(record: dict | None) -> bool:
                 record["previous_manifest"]["schema"] == 1 and
                 failed["page"] == prior["page"] == "strategies" and
                 failed["base"] == prior["candidate"] and
-                failed["base"] != failed["candidate"] and
+                ((failed["base"] == failed["candidate"]) ==
+                 (failed["changed_fields"] == [])) and
                 failed["id"] != prior["id"])
     except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
@@ -2236,9 +2237,11 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
                 _present(EPOCH_ROOT / detail["id"])):
             raise SharedOperationError("restored inert sealed owner changed")
         hashes.append(verify_seal(work, owner=0)["sha256"]["release"])
+    if new["base"] == new["candidate"] and hashes[0] != hashes[1]:
+        raise SharedOperationError("restored unchanged Restart release changed")
     _reject_cold_recovery_residue(COMMON_ACTIVE)
     name = COMMON_ACTIVE.name
-    allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"}
+    allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"} 
     if any(item.name.startswith((f".{name}.stage.", f".{name}.old.")) and
            item.name not in allowed for item in COMMON_ACTIVE.parent.iterdir()):
         raise SharedOperationError("restored inert foreign atomic residue")
