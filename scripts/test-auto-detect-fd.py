@@ -160,13 +160,19 @@ class FDPortable(unittest.TestCase):
 
     def test_retiring_refusal_diagnostics_preserve_fail_closed(self):
         proof = SimpleNamespace(owner=self.owner)
+        # The real attester returns a typed proof or raises; it never
+        # returns None. Exercise a mismatched owner and refused attestation.
+        stale = SimpleNamespace(owner=mod.OwnerToken(
+            self.owner.pid + 1, self.owner.started, self.owner.executable))
         for runner, attest, expected in (
                 (FakeRunner(rc=1), mock.Mock(return_value=proof), "fd-census-rc"),
                 (FakeRunner(stderr="private.example"), mock.Mock(return_value=proof), "fd-census-stderr"),
                 (FakeRunner(fstat="bad header\n"), mock.Mock(return_value=proof), "fd-census-header"),
                 (FakeRunner(fstat=HEADER + "private.example\n"), mock.Mock(return_value=proof), "fd-census-row"),
-                (FakeRunner(), mock.Mock(return_value=None), "fd-owner-pre"),
-                (FakeRunner(), mock.Mock(side_effect=[proof, None]), "fd-owner-post")):
+                (FakeRunner(), mock.Mock(return_value=stale), "fd-owner-pre"),
+                (FakeRunner(), mock.Mock(side_effect=[proof, stale]), "fd-owner-post"),
+                (FakeRunner(), mock.Mock(side_effect=RuntimeError("attestation refused")), "fd-owner-pre"),
+                (FakeRunner(), mock.Mock(side_effect=[proof, RuntimeError("attestation refused")]), "fd-owner-post")):
             with self.subTest(expected=expected):
                 codes = []
                 state = self.stopped_probe(runner, attest, learning=True, retiring=True,
