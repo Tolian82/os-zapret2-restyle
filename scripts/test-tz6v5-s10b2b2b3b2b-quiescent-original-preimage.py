@@ -1354,6 +1354,77 @@ class OriginalQuiescentTests(unittest.TestCase):
                 with self.assertRaises(gate.QuiescentPreimageRefused):
                     gate.attest_inert_bound_cold_recovery(forbidden, restored=False)
 
+    def test_running_rollback_residue_retains_exact_trees_and_retries(self):
+        from tempfile import TemporaryDirectory
+        from shared_apply_seal import _release_hash
+        old_id, new_id = "a"*32, "b"*32
+        record = {"phase":"activating","previous":{"id":old_id},
+                  "detail":{"id":new_id,"base":"c"*64},"running_predecessor":{}}
+        for case in ("parked","backup","stage-only","already-archived","foreign","collision","rename-gap"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                parent = Path(folder)
+                active = parent/"runtime-v2"
+                backups = parent/"runtime-v2-backups"
+                stage = parent/f".runtime-v2.stage.{new_id}"
+                parked = parent/f".runtime-v2.old.{new_id}"
+                backup = backups/f"runtime-v2-{new_id}"
+                archived = backups/f"runtime-v2-{new_id}-aborted-stage"
+                def tree(path, content):
+                    path.mkdir()
+                    (path/"runtime.txt").write_text(content)
+                backups.mkdir()
+                tree(active, "old")
+                tree(archived if case=="already-archived" else stage,"new")
+                if case in ("parked","foreign","collision","rename-gap"):
+                    tree(parked,"old")
+                if case in ("backup","already-archived","collision"):
+                    tree(backup,"old")
+                if case=="foreign":
+                    tree(parent/(".runtime-v2.stage."+"d"*32),"foreign")
+                # Test real moves and fsync on the temporary filesystem;
+                # native Config/physical attestation is the only mocked gate.
+                uid=os.geteuid()
+                old_hash=_release_hash(active,uid)
+                new_hash=_release_hash(archived if case=="already-archived" else stage,uid)
+                from shared_apply_seal import _stat
+                stack.enter_context(patch.object(gate,"COMMON_ACTIVE",active))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                attested=stack.enter_context(patch.object(gate,"attest_inert_bound_cold_recovery"))
+                stack.enter_context(patch("shared_apply_seal._stat",side_effect=lambda path, owner, **kw:_stat(path,uid,**kw)))
+                stack.enter_context(patch("shared_apply_seal._release_hash",side_effect=lambda path, owner:_release_hash(path,uid)))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",side_effect=lambda work, **kw:{
+                    "sha256":{"release":old_hash if work.name==old_id else new_hash}}))
+                def run():
+                    gate._retire_running_rollback_residue_locked(record,config_fd=4,config_digest="c"*64)
+                if case in ("foreign","collision"):
+                    with self.assertRaises(ValueError):
+                        run()
+                    self.assertTrue(stage.is_dir())
+                    self.assertTrue(parked.is_dir())
+                    continue
+                if case=="rename-gap":
+                    rename=os.rename
+                    def interrupted(src,dst):
+                        if src==stage:
+                            raise OSError("interrupted between renames")
+                        return rename(src,dst)
+                    with patch.object(os,"rename",side_effect=interrupted):
+                        with self.assertRaises(OSError):
+                            run()
+                    self.assertTrue(backup.is_dir())
+                    self.assertTrue(stage.is_dir())
+                    self.assertFalse(parked.exists())
+                run()
+                run()
+                self.assertFalse(stage.exists())
+                self.assertFalse(parked.exists())
+                self.assertEqual((active/"runtime.txt").read_text(),"old")
+                self.assertEqual((archived/"runtime.txt").read_text(),"new")
+                if case!="stage-only":
+                    self.assertEqual((backup/"runtime.txt").read_text(),"old")
+                self.assertGreaterEqual(attested.call_count,4)
+
     def test_running_wal_cold_observation_requires_both_empty_manifests(self):
         import json
         old = {"id": "a" * 32, "page": "strategies", "base": "b" * 64,

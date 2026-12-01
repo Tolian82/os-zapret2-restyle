@@ -886,18 +886,25 @@ class OriginalFd9SourceGate(unittest.TestCase):
         inactive = replace(old, unlinked=(("hostlist-exclude.txt", "4"*64),))
         prior = {"id": old_id, "page": "strategies", "candidate": base,
                  "base": base, "changed_fields": []}
-        pin = {"schema": 1, "generation": old_id}
-        before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
-        for case in ("nochange", "reload", "found-preview", "found-write", "projection",
+        pin = {"schema": 1, "generation": old_id, "root_sha256":"a"*64,
+               "seal_sha256":"b"*64, "candidate_sha256":base}
+        normal = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
+        abandoned = {**prior, "id":"f"*32, "candidate":candidate, "changed_fields":["general.enabled"]}
+        restored = {"schema":1,"phase":"restored","detail":abandoned,
+                    "manifest":{**pin,"generation":abandoned["id"],"candidate_sha256":candidate},
+                    "previous":prior,"previous_manifest":pin}
+        for case in ("restored-nochange","restored-reload","restored-restart","restored-aborted-id",
+                     "nochange", "reload", "found-preview", "found-write", "projection",
                      "uncertain", "pid-drift", "save-only", "save-projection", "save-pid-drift",
                      "save-uncertain", "save-wrong-receipt", "restart", "off",
                      "restart-wan", "restart-producer", "restart-pid-same", "off-running",
                      "restart-uncertain", "explicit-restart", "explicit-pid-same",
                      "explicit-config-drift", "explicit-tree-drift"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                before = restored if case.startswith("restored-") else normal
                 saving = case.startswith("save-")
-                explicit = case.startswith("explicit-")
-                equal = case == "nochange" or explicit and case != "explicit-config-drift"
+                explicit = case.startswith("explicit-") or case == "restored-restart"
+                equal = case in ("nochange","restored-nochange") or explicit and case != "explicit-config-drift"
                 structural = case.startswith(("restart", "off")) or explicit
                 enabled = not case.startswith("off")
                 new = (old if equal else replace(changed, structural_sha256="9"*64) if structural and enabled else
@@ -978,23 +985,27 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     if case in ("uncertain", "save-uncertain", "restart-uncertain"):
                         raise gate.OriginalSourceGateRefused("uncertain")
                     state[0] = committed
-                    if case in ("pid-drift", "save-pid-drift", "restart", "explicit-restart"):
+                    if case in ("pid-drift", "save-pid-drift", "restart", "explicit-restart","restored-restart"):
                         proc.return_value = SimpleNamespace(pid=456,monitor_pid=457,birth="replacement")
                     return "running-committed" if structural else "managed-committed", committed, source, SimpleNamespace(
                         decision=decision, lifecycle_proposal="RELOAD" if case == "save-wrong-receipt" else proposal)
                 run = stack.enter_context(patch.object(gate, "native_coordinate_original_prepared_fd9",
                                                        side_effect=coordinate))
-                if case == "nochange":
+                if case in ("nochange","restored-nochange"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      ("NO_CHANGE",old_id))
-                elif case in ("reload", "found-preview", "save-only", "restart", "off", "explicit-restart"):
+                elif case == "restored-aborted-id":
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_bound_list_gui_apply_fd9(abandoned["id"],b"frame")
+                elif case in ("reload", "found-preview", "save-only", "restart", "off", "explicit-restart",
+                              "restored-reload","restored-restart"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit),
                                      (proposal,operation))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit)
                 if case in ("projection","nochange","found-write","save-projection","restart-wan","restart-producer",
-                            "explicit-config-drift","explicit-tree-drift"):
+                            "explicit-config-drift","explicit-tree-drift","restored-nochange","restored-aborted-id"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)
@@ -1599,8 +1610,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 installed = stack.enter_context(patch.object(cold,"_restore_bound_installed_cold_locked",
                     side_effect=cold.QuiescentPreimageRefused("uncertain restore")
                         if case == "cold-restore-fail" else None, return_value=True))
-                remove = stack.enter_context(patch.object(cold,"_remove_bound_pristine_stage_locked",
-                    return_value=False))
+                remove = stack.enter_context(patch.object(cold,"_retire_running_rollback_residue_locked"))
                 image = candidate if case in ("saved","save-unproven","cold-saved","cold-config-saved") else base
                 witness = journal._config_observation_witness(case_detail,plan,image)
                 if case=="foreign":

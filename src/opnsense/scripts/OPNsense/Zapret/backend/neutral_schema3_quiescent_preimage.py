@@ -837,6 +837,18 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             with exclusive_destination_lock(AUTO_LOCK, 0):
                 _attest_managed_unchanged_found_locked(new_work, seals[1], 0)
             _reject_cold_recovery_residue(COMMON_ACTIVE)
+            name = COMMON_ACTIVE.name
+            allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"}
+            if any(item.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                          f"{name}.rollback-old.")) and item.name not in allowed
+                   for item in COMMON_ACTIVE.parent.iterdir()):
+                raise QuiescentPreimageRefused("RUNNING_COLD_FOREIGN_ATOMIC_RESIDUE")
+            from shared_apply_seal import _release_hash
+            archived = COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{new['id']}-aborted-stage"
+            if _present(archived) and (_release_hash(archived, 0) != seals[1]["sha256"]["release"] or
+                    _present(COMMON_ACTIVE.parent / f".{name}.stage.{new['id']}") or
+                    config_digest != new["base"]):
+                raise QuiescentPreimageRefused("RUNNING_COLD_ARCHIVED_STAGE_CHANGED")
         saved_raw = saved = None
         if not locked:
             saved_raw = _native_call((
