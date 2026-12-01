@@ -450,9 +450,12 @@ def build():
         else:
             os.environ.pop("ZAPRET2_CURL_PIN_VERSION", None)
         try:
-            private_dir, bundle = private.prepare_private(
-                plugin, Path(scratch), cache_pin=(lock["source_pkg_sha256"]
-                    if lock["selection"] == "pinned" else None))
+            if (os.environ.get("ZAPRET2_CURL_CI_CACHE") == "1" and
+                    lock["selection"] == "pinned"):
+                private_dir, bundle = private.prepare_private(
+                    plugin, Path(scratch), cache_pin=lock["source_pkg_sha256"])
+            else:
+                private_dir, bundle = private.prepare_private(plugin, Path(scratch))
         finally:
             if previous_version is None:
                 os.environ.pop("ZAPRET2_CURL_PIN_VERSION", None)

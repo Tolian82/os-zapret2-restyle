@@ -90,9 +90,16 @@ if "rquery" in args:
 if "fetch" in args:
     assert "-U" in args
     p = Path(args[args.index("-o", args.index("fetch"))+1])
-    assert (p/"All"/"curl-impersonate-2.3.2.pkg").read_bytes() == b"fixture pinned bytes"
-    Path(os.environ["CAPTURE"]).write_text("fetch invoked with seed")
-    sys.exit(42)
+    archive = p/"All"/"curl-impersonate-2.3.2.pkg"
+    mode = os.environ.get("FETCH_MODE", "seed")
+    if mode == "seed":
+        assert archive.read_bytes() == b"fixture pinned bytes"
+        Path(os.environ["CAPTURE"]).write_text("fetch invoked with seed")
+        sys.exit(42)
+    assert not archive.exists()
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_bytes(b"fixture pinned bytes" if mode == "miss" else b"wrong bytes")
+    sys.exit(0)
 sys.exit(99)
 """)
             pkg.chmod(0o755)
@@ -103,7 +110,11 @@ from pathlib import Path
 print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
 """)
             sha.chmod(0o755)
+            tar = root/"tar"
+            tar.write_text("#!/bin/sh\nprintf 'tar invoked' > \"$TAR_CAPTURE\"\nexit 43\n")
+            tar.chmod(0o755)
             env = dict(os.environ, PATH=td+os.pathsep+os.environ["PATH"],
+                       TAR_CAPTURE=str(root/"tar-capture"), FETCH_MODE="seed",
                        CAPTURE=str(root/"capture"), GITHUB_ACTIONS="true",
                        ZAPRET2_NATIVE_BUILD_CI="1", ZAPRET2_CURL_CI_DIRECT="1",
                        ZAPRET2_CURL_CI_PROGRESS="1", ZAPRET2_CURL_PIN_VERSION="2.3.2",
@@ -120,6 +131,23 @@ print(hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest())
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("cache archive pin mismatch", result.stderr)
             self.assertFalse((root/"capture").exists())
+            self.assertFalse((root/"dest").exists())
+            self.assertFalse((root/"tar-capture").exists())
+            file.unlink()
+            cache.rmdir()
+            cache.parent.rmdir()
+            env["FETCH_MODE"] = "bad-download"
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("CI fetched archive pin or layout mismatch", result.stderr)
+            self.assertFalse(cache.exists())
+            self.assertFalse((root/"tar-capture").exists())
+            env["FETCH_MODE"] = "miss"
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 43, result.stderr)
+            self.assertIn("cache-archive-verified", result.stderr)
+            self.assertEqual(file.read_bytes(), archive)
+            self.assertTrue((root/"tar-capture").exists())
             self.assertFalse((root/"dest").exists())
 
     def test_default_srv_unchanged(self):
