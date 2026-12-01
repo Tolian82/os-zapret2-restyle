@@ -500,14 +500,9 @@ def read_confirmation_from_tty():
         raise Refusal("invalid terminal confirmation encoding; no changes") from error
 
 
-def purge(keep_repo, yes_disposable):
-    check_platform()
-    snapshot = inventory(keep_repo)
-    installed, status, marker, repo, paths, rules, tables, pids = snapshot
-    # No status invocation, lock creation or mutation is permitted during
-    # the read-only pre-confirmation inventory.
-    if pids and status in ("missing", "unverified-lock-absent"):
-        raise Refusal("native process exists without verifiable installed lock/service")
+def authorize_purge(yes_disposable, force):
+    if yes_disposable and force:
+        raise Refusal("choose one noninteractive confirmation mode")
     if yes_disposable:
         if (os.environ.get("ZAPRET2_PURGE_DISPOSABLE_GUEST") != "1" or
                 os.environ.get("ZAPRET2_G01_DISPOSABLE_NATIVE") != "1" or
@@ -516,10 +511,27 @@ def purge(keep_repo, yes_disposable):
         guest = run(["/sbin/sysctl", "-n", "kern.vm_guest"]).stdout.strip().lower()
         if guest in ("", "none", "unknown"):
             raise Refusal("noninteractive purge refused on a non-virtual host")
+    elif force:
+        # Explicit operator authorization on a KVM test guest, not a bypass
+        # of platform, ownership, backup, process, FD9 or IPFW checks.
+        guest = run(["/sbin/sysctl", "-n", "kern.vm_guest"]).stdout.strip().lower()
+        if guest != "kvm":
+            raise Refusal("--force requires a KVM test guest; use interactive purge")
     else:
         phrase = read_confirmation_from_tty()
         if phrase != "PURGE OS-ZAPRET2-RESTYLE":
             raise Refusal("confirmation did not match; no changes")
+
+
+def purge(keep_repo, yes_disposable, force=False):
+    check_platform()
+    snapshot = inventory(keep_repo)
+    installed, status, marker, repo, paths, rules, tables, pids = snapshot
+    # No status invocation, lock creation or mutation is permitted during
+    # the read-only pre-confirmation inventory.
+    if pids and status in ("missing", "unverified-lock-absent"):
+        raise Refusal("native process exists without verifiable installed lock/service")
+    authorize_purge(yes_disposable, force)
     # Avoid partially deleting an installed package when the required native
     # registrar or Config API is unavailable.
     if not REGISTRAR.is_file() or not os.access(REGISTRAR, os.X_OK):
@@ -631,14 +643,18 @@ def main():
     group.add_argument("--purge", action="store_true", help="destructively remove only verified Zapret2 resources")
     group.add_argument("--dry-run", action="store_true", help="inventory only (default)")
     cli.add_argument("--keep-repo", action="store_true", help="leave repository config for GUI reinstall")
-    cli.add_argument("--yes-disposable", action="store_true", help="noninteractive only with ZAPRET2_PURGE_DISPOSABLE_GUEST=1")
+    confirmation = cli.add_mutually_exclusive_group()
+    confirmation.add_argument("--yes-disposable", action="store_true", help="noninteractive only with ZAPRET2_PURGE_DISPOSABLE_GUEST=1")
+    confirmation.add_argument("--force", action="store_true", help="skip terminal confirmation on an explicitly approved KVM test guest; all safety checks remain")
     args = cli.parse_args()
     try:
         if args.purge:
-            purge(args.keep_repo, args.yes_disposable)
+            purge(args.keep_repo, args.yes_disposable, args.force)
         else:
             if args.yes_disposable:
                 raise Refusal("--yes-disposable requires --purge")
+            if args.force:
+                raise Refusal("--force requires --purge")
             inventory(args.keep_repo)
             print("DRY RUN: no mutations; to erase data use --purge with explicit confirmation")
         return 0

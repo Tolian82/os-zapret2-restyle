@@ -4,6 +4,8 @@
 Must not invoke the destructive path on Linux or a real OPNsense host.
 Full native purge requires a separately isolated disposable OPNsense guest.
 """
+import contextlib
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("purge-os-zapret2-restyle.sh")
 source = SCRIPT.read_text().split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
@@ -417,7 +420,7 @@ class PurgeFastTest(unittest.TestCase):
                 module.update(saved)
 
     def test_native_status_is_only_after_backup_before_pkg_delete(self):
-        purge = source.split("def purge(keep_repo, yes_disposable):", 1)[1]
+        purge = source.split("def purge(keep_repo, yes_disposable, force=False):", 1)[1]
         self.assertLess(purge.index("backup = backup_config()"),
                         purge.index("status = native_service_status()"))
         self.assertLess(purge.index("status = native_service_status()"),
@@ -441,7 +444,7 @@ class PurgeFastTest(unittest.TestCase):
             self.assertEqual([], module["voice_tables"]())
 
     def test_original_fd9_inode_is_unlinked_before_unlock(self):
-        purge = source.split("def purge(keep_repo, yes_disposable):", 1)[1]
+        purge = source.split("def purge(keep_repo, yes_disposable, force=False):", 1)[1]
         self.assertIn("os.fstat(lockfd)", purge)
         self.assertIn("current.st_ino != held.st_ino", purge)
         self.assertLess(purge.index("os.unlink(LOCK)"),
@@ -452,6 +455,58 @@ class PurgeFastTest(unittest.TestCase):
     def test_fd9_creates_have_nofollow(self):
         self.assertIn("os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW", source)
         self.assertIn("os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", source)
+
+
+class ForceAuthorizationTest(unittest.TestCase):
+    def test_force_kvm_skips_tty(self):
+        run = mock.Mock(return_value=types.SimpleNamespace(stdout="kvm\n"))
+        tty = mock.Mock(side_effect=AssertionError("must not read tty"))
+        with mock.patch.dict(module, {"run": run, "read_confirmation_from_tty": tty}):
+            module["authorize_purge"](False, True)
+        run.assert_called_once_with(["/sbin/sysctl", "-n", "kern.vm_guest"])
+        tty.assert_not_called()
+
+    def test_force_refuses_other_platforms(self):
+        for guest in ("none", "unknown", "", "vmware"):
+            with self.subTest(guest=guest), mock.patch.dict(module, {
+                "run": mock.Mock(return_value=types.SimpleNamespace(stdout=guest)),
+                "read_confirmation_from_tty": mock.Mock(side_effect=AssertionError("tty")),
+            }):
+                with self.assertRaisesRegex(module["Refusal"], "requires a KVM"):
+                    module["authorize_purge"](False, True)
+
+    def test_confirmation_modes_do_not_weaken_existing_contract(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.dict(module, {
+            "run": mock.Mock(return_value=types.SimpleNamespace(stdout="kvm")),
+            "read_confirmation_from_tty": mock.Mock(return_value="incorrect"),
+        }):
+            with self.assertRaisesRegex(module["Refusal"], "isolated native CI opt-in"):
+                module["authorize_purge"](True, False)
+            with self.assertRaisesRegex(module["Refusal"], "confirmation did not match"):
+                module["authorize_purge"](False, False)
+            with self.assertRaisesRegex(module["Refusal"], "choose one"):
+                module["authorize_purge"](True, True)
+        with mock.patch.dict(module, {"read_confirmation_from_tty": mock.Mock(return_value="PURGE OS-ZAPRET2-RESTYLE")}):
+            module["authorize_purge"](False, False)
+
+    def test_force_requires_explicit_purge(self):
+        for args in (["--force"], ["--dry-run", "--force"]):
+            with self.subTest(args=args), mock.patch.object(sys, "argv", ["purge", *args]), mock.patch.dict(module, {
+                "purge": mock.Mock(side_effect=AssertionError("purge")),
+                "inventory": mock.Mock(side_effect=AssertionError("inventory")),
+            }), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(75, module["main"]())
+                self.assertIn("--force requires --purge", err.getvalue())
+
+    def test_force_dispatch_and_exclusive_flags(self):
+        purge = mock.Mock()
+        with mock.patch.dict(module, {"purge": purge}), mock.patch.object(sys, "argv", ["purge", "--purge", "--force"]):
+            self.assertEqual(0, module["main"]())
+        purge.assert_called_once_with(False, False, True)
+        with mock.patch.object(sys, "argv", ["purge", "--purge", "--force", "--yes-disposable"]), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as exc:
+                module["main"]()
+            self.assertEqual(2, exc.exception.code)
 
 
 if __name__ == "__main__":
