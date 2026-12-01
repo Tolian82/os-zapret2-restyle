@@ -429,6 +429,62 @@ def _validate_stop_cleanup(value: object, record: dict) -> None:
     _validate_stop_force_intent(projected, record)
 
 
+def _validate_running_predecessor(record: dict) -> None:
+    """Durable RUNNING preimage in the original WAL, never a launch permit."""
+    value = record["running_predecessor"]
+    prior = record.get("previous")
+    old_pin = record.get("previous_manifest")
+    if (type(value) is not dict or set(value) != {
+            "schema", "state", "previous_id", "root_sha256", "release_sha256",
+            "config_sha256", "proof_sha256"} or
+            type(value["schema"]) is not int or value["schema"] != 1 or
+            value["state"] != "running" or record["phase"] != "activating" or
+            {"found", "managed", "failure", "first_running_sha256",
+             "first_pretraffic_sha256", "first_retry_archive", "stop_force",
+             "stop_cleanup"} & record.keys() or
+            record.get("manifest", {}).get("schema") != 1 or
+            type(prior) is not dict or type(old_pin) is not dict or old_pin["schema"] != 1 or
+            value["previous_id"] != prior["id"] or value["root_sha256"] != old_pin["root_sha256"] or
+            value["config_sha256"] != prior["candidate"] or
+            value["config_sha256"] != record["detail"]["base"] or
+            any(type(value[key]) is not str or not DIGEST.fullmatch(value[key])
+                for key in ("root_sha256", "release_sha256", "config_sha256", "proof_sha256"))):
+        raise SharedOperationError("untrusted original RUNNING predecessor checkpoint")
+
+
+def _running_predecessor_pin(record: dict, proof) -> dict:
+    from dataclasses import asdict
+    from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
+
+    prior = record.get("previous", {})
+    old_pin = record.get("previous_manifest", {})
+    token = getattr(proof, "running", None)
+    if (type(proof) is not LockedRunningPredecessor or
+            proof.generation != record["detail"]["id"] or
+            proof.previous_generation != prior.get("id") or
+            proof.previous_root_sha256 != old_pin.get("root_sha256") or
+            proof.config_base_sha256 != record["detail"]["base"] or
+            proof.authorization != "NONE" or proof.physical_transition_allowed is not False or
+            proof.epoch_sha256 is not None or proof.managed_preimages is not None or
+            type(token) is not PriorRunningToken or
+            any(type(pid) is not int or not 1 < pid < (1 << 31)
+                for pid in (token.pid, token.monitor_pid)) or token.pid == token.monitor_pid or
+            any(type(birth) is not str or not 0 < len(birth) <= 128 or
+                not birth.isascii() or not birth.isprintable()
+                for birth in (token.started, token.monitor_started)) or
+            type(token.argv_sha256) is not str or not DIGEST.fullmatch(token.argv_sha256) or
+            type(proof.executable_identity) is not tuple or len(proof.executable_identity) != 10 or
+            any(type(part) is not int or part < 0 for part in proof.executable_identity[:-1]) or
+            type(proof.executable_identity[-1]) is not str or
+            not DIGEST.fullmatch(proof.executable_identity[-1])):
+        raise SharedOperationError("bound RUNNING predecessor proof refused")
+    return {"schema": 1, "state": "running", "previous_id": proof.previous_generation,
+            "root_sha256": proof.previous_root_sha256, "release_sha256": proof.release_sha256,
+            "config_sha256": proof.config_base_sha256,
+            "proof_sha256": hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
+                separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()}
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -444,7 +500,8 @@ def _validate_record(record: object) -> dict:
     )
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
-                     "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup"}) not in allowed or
+                     "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
+                     "running_predecessor"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review") or
                                       "found" in record)) or
@@ -501,6 +558,8 @@ def _validate_record(record: object) -> dict:
     if "managed" in record:
         _validate_managed_write(record)
     _validate_first_running_pin(record)
+    if "running_predecessor" in record:
+        _validate_running_predecessor(record)
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
     if "stop_cleanup" in record:
@@ -1101,7 +1160,8 @@ class SharedApplyOperation:
     def _advance_bound_ordinary(self, phase: str, expected: dict, attest, *,
                                 shared_work_parent: Path | None = None,
                                 first_running_sha256: str | None = None,
-                                first_pretraffic_sha256: str | None = None) -> dict:
+                                first_pretraffic_sha256: str | None = None,
+                                running_predecessor=None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1118,6 +1178,7 @@ class SharedApplyOperation:
         before = self.read()
         if (type(expected) is not dict or before != expected or
                 type(before) is not dict or "found" in before or
+                "running_predecessor" in before or
                 "manifest" not in before or not isinstance(parent, Path) or
                 phase not in NEXT.get(before["phase"], frozenset()) or
                 (before["phase"] == "prepared" and phase != "activating") or
@@ -1128,6 +1189,12 @@ class SharedApplyOperation:
             raise SharedOperationError("bound ordinary predecessor Config mismatch")
 
         next_record = {**before, "phase": phase}
+        if running_predecessor is not None:
+            if (phase != "activating" or before["phase"] != "prepared" or
+                    first_running_sha256 is not None or first_pretraffic_sha256 is not None):
+                raise SharedOperationError("bound RUNNING predecessor checkpoint scope refused")
+            next_record["running_predecessor"] = _running_predecessor_pin(before, running_predecessor)
+            _validate_running_predecessor(next_record)
         if first_running_sha256 is not None or first_pretraffic_sha256 is not None:
             if (phase != "activated" or before["phase"] != "activating" or
                     not _first_running_pin_scope(before) or
@@ -3722,6 +3789,11 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
+    if "running_predecessor" in record:
+        # A previous RUNNING owner must not be reconciled by the existing
+        # STOPPED-only cold restore, even when both processes are now absent.
+        return {"state": "blocked", "reason": "bound-running-recovery-required",
+                "phase": phase, "safe_to_mutate": False}
     if restored_first_learning(record) or restored_first_retry(record):
         # Retain the aborted seed/producer and immutable work. A subsequent
         # first Apply needs a separately qualified admission, not legacy Start.

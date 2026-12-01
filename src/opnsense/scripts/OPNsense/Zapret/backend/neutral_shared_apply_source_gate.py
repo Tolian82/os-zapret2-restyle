@@ -1775,6 +1775,71 @@ def native_recheck_running_prepared_fd9(
         raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_PRECHECK_REFUSED") from None
 
 
+def native_begin_running_bound_promotion_fd9(
+        operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str) -> tuple:
+    """Original locked RUNNING checkpoint before a structural RESTART/STOP.
+
+    This is a private transaction prerequisite, not a physical executor.
+    Until its matching rollback and commit are implemented, no public caller
+    may select it. The durable marker fences every older cold restore route.
+    """
+    from shared_apply_operation import SharedApplyOperation
+    from neutral_schema3_previous_physical import LockedRunningPredecessor, CompletePriorPreimage
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
+            type(source) is not SourceGateReceipt or source.generation != operation or
+            source.mode not in ("all", "list") or type(source.requested_enabled) is not bool or
+            type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
+            type(semantic) is not OriginalSemanticReceipt or semantic.generation != operation or
+            type(semantic.previous_physical) is not CompletePriorPreimage or
+            semantic.lifecycle_proposal not in ("RESTART", "STOP") or
+            _running_lifecycle_proposal(source.requested_enabled, semantic.decision) !=
+                semantic.lifecycle_proposal or
+            decode_pipe(raw_pipe)["mode"] != source.mode.encode("ascii")):
+        raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "prepared" or
+            "found" in before or "running_predecessor" in before or
+            before.get("manifest", {}).get("schema") != 1 or
+            before.get("previous_manifest", {}).get("schema") != 1 or
+            before["detail"]["id"] != operation or before["detail"]["base"] != config_digest or
+            before["detail"]["base"] == before["detail"]["candidate"] or
+            not before["detail"]["changed_fields"]):
+        raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_OWNER_REQUIRED")
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != before:
+            raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_OWNER_CHANGED")
+        proof = native_recheck_running_prepared_fd9(
+            operation, raw_pipe, source=source, semantic=semantic,
+            config_fd=config_fd, config_digest=config_digest)
+        if (type(proof) is not LockedRunningPredecessor or proof.epoch_sha256 is not None or
+                proof.managed_preimages is not None or proof.executable_identity is None or
+                store.read() != before):
+            raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_PREIMAGE_REQUIRED")
+        return proof
+
+    first = observe()
+    record = store._advance_bound_ordinary("activating", before,
+        lambda: observe() == first, running_predecessor=first)
+    if (store.read() != record or record["phase"] != "activating" or
+            record.get("running_predecessor", {}).get("state") != "running" or
+            {k: v for k, v in record.items() if k != "running_predecessor"} !=
+                {**before, "phase": "activating"}):
+        raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_READBACK_REQUIRED")
+    return record, first
+
+
 def _managed_running_digest(running, executable: tuple) -> str:
     from dataclasses import astuple
 

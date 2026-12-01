@@ -754,6 +754,7 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
     if (type(restored) is not bool or type(record) is not dict or
             store.read() != record or record.get("phase") not in (
                 "activating", "activated") or "found" in record or
+            "running_predecessor" in record or
             record.get("manifest", {}).get("schema") != 1 or
             ("previous_manifest" in record and
              record["previous_manifest"]["schema"] not in (1, 2)) or
@@ -2332,6 +2333,7 @@ def finish_bound_cold_restore_locked(operation: str, config_digest: str, *,
     record = store.read()
     if (type(record) is not dict or record["detail"]["id"] != operation or
             record["phase"] not in ("activating", "activated", MANAGED_WRITING) or
+            "running_predecessor" in record or
             "found" in record or record.get("manifest", {}).get("schema") != 1 or
             record["detail"]["base"] != config_digest):
         raise QuiescentPreimageRefused("BOUND_COLD_RESTORE_ORIGINAL_OWNER_REQUIRED")

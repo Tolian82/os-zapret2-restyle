@@ -1105,6 +1105,106 @@ class OriginalFd9SourceGate(unittest.TestCase):
             store.return_value._advance_bound_ordinary.assert_not_called()
             nested.assert_not_called()
 
+    def test_s13_running_promotion_checkpoints_original_wal_before_any_stop(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import neutral_schema3_quiescent_preimage as cold
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_schema3_previous_physical import (
+            CompletePriorPreimage, LockedRunningPredecessor, PriorRunningToken)
+        op, old_id = "a" * 32, "b" * 32
+        base, candidate, seal, root, old_root = (c * 64 for c in "cdef1")
+        old = EffectiveSnapshot("2" * 64, "3" * 64, (), (), 0)
+        new = replace(old, structural_sha256="4" * 64)
+        prior = {"id": old_id, "page": "strategies", "base": "5" * 64,
+                 "candidate": base, "changed_fields": ["strategy.trafficargs"]}
+        detail = {"id": op, "page": "strategies", "base": base,
+                  "candidate": candidate, "changed_fields": ["strategy.trafficargs"]}
+        def pin(d, r, s):
+            return {"schema": 1, "generation": d["id"], "root_sha256": r,
+                    "seal_sha256": s, "candidate_sha256": d["candidate"]}
+        before = {"schema": 1, "phase": "prepared", "detail": detail, "previous": prior,
+                  "manifest": pin(detail, root, seal),
+                  "previous_manifest": pin(prior, old_root, "6" * 64)}
+        source = gate.SourceGateReceipt("list", "6" * 64, (), generation=op,
+            original_seal_sha256=seal, effective=new, requested_enabled=True)
+        preimage = CompletePriorPreimage(op, root, old_id, "7" * 64, "7" * 64,
+            base, "tun0", 5432, "birth", 6543, "monitor-birth", "8" * 64)
+        semantic = gate.OriginalSemanticReceipt(op, old_id, root, old_root,
+            gate._ordinary_effective_decision((old, True), (new, True)), preimage,
+            lifecycle_proposal="RESTART")
+        physical = LockedRunningPredecessor(op, old_id, old_root, base, "7" * 64,
+            PriorRunningToken(5432, "birth", 6543, "monitor-birth", "8" * 64),
+            None, executable_identity=(1, 2, 33261, 0, 0, 1, 100, 4, 5, "9" * 64))
+        for case in ("restart", "off", "race", "wrong-owner", "reload", "missing-exe",
+                     "foreign-epoch", "wrong-fd"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                store = SharedApplyOperation(Path(folder) / "journal")
+                store._persist_record(before)
+                original = (store.root / "operation.json").read_bytes()
+                stack.enter_context(patch.object(gate.sys, "platform", "freebsd15"))
+                stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(journal, "SharedApplyOperation", return_value=store))
+                stack.enter_context(patch.object(cold, "SharedApplyOperation", return_value=store))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(cold, "require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode": b"list"}))
+                recheck = stack.enter_context(patch.object(gate, "native_recheck_running_prepared_fd9",
+                    return_value=physical))
+                proposal, current = semantic, source
+                if case == "off":
+                    current = replace(source, requested_enabled=False)
+                    proposal = replace(semantic, lifecycle_proposal="STOP",
+                                       previous_physical=replace(preimage, resolved_wan_device=None))
+                elif case == "race":
+                    recheck.side_effect = (physical, replace(physical, running=replace(
+                        physical.running, pid=5433)))
+                elif case == "wrong-owner":
+                    recheck.return_value = replace(physical, previous_generation="0" * 32)
+                elif case == "reload":
+                    proposal = replace(semantic, lifecycle_proposal="RELOAD")
+                elif case == "missing-exe":
+                    recheck.return_value = replace(physical, executable_identity=None)
+                elif case == "foreign-epoch":
+                    recheck.return_value = replace(physical, epoch_sha256="0" * 64)
+
+                def run():
+                    return gate.native_begin_running_bound_promotion_fd9(op, b"frame",
+                        source=current, semantic=proposal, config_fd=9 if case == "wrong-fd" else 4,
+                        config_digest=base)
+
+                if case not in ("restart", "off"):
+                    with self.assertRaises((OriginalSourceGateRefused, SharedOperationError)):
+                        run()
+                    self.assertEqual((store.root / "operation.json").read_bytes(), original)
+                    continue
+                record, actual = run()
+                self.assertEqual(actual, physical)
+                self.assertEqual(record["phase"], "activating")
+                self.assertEqual(record["running_predecessor"]["state"], "running")
+                self.assertEqual(record["running_predecessor"]["previous_id"], old_id)
+                self.assertEqual(record["running_predecessor"]["root_sha256"], old_root)
+                self.assertEqual(record["running_predecessor"]["config_sha256"], base)
+                self.assertEqual(record["running_predecessor"]["release_sha256"], physical.release_sha256)
+                self.assertEqual(store.read(), record)
+                self.assertEqual(recheck.call_count, 2)
+                self.assertFalse(journal.native_lifecycle_gate(
+                    "common-recover-activating", root=store.root)["safe_to_mutate"])
+                with self.assertRaises(cold.QuiescentPreimageRefused):
+                    cold.attest_inert_bound_cold_recovery(record, restored=False)
+                with self.assertRaises(cold.QuiescentPreimageRefused):
+                    cold.finish_bound_cold_restore_locked(op, base, config_fd=4)
+                for phase in ("activated", "restored", "committed"):
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary(phase, record, lambda: True)
+                with self.assertRaises(SharedOperationError):
+                    store._persist_record({**record, "running_predecessor": {
+                        **record["running_predecessor"], "previous_id": op}})
+                self.assertEqual(store.read(), record)
+
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy
         from unittest.mock import patch
