@@ -3102,6 +3102,7 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
         # Equal release hashes with alleged managed byte changes remain
         # inconsistent and must never acquire a physical permit here.
         structural_only = (old[0].structural_sha256 != candidate[0].structural_sha256 and
+                           old[0].argv_sha256 == candidate[0].argv_sha256 and
                            not decision.changed_active and not decision.changed_inactive)
         if old_hash != new_hash or structural_only:
             return "RESTART"

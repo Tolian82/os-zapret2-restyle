@@ -744,6 +744,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
         with self.assertRaises(gate.BoundListChoiceRefused):
             select(replace(same_release_structural, external_ref_count=1),
                    final="old", projected=None)
+        with self.assertRaises(gate.BoundListChoiceRefused):
+            select(replace(same_release_structural, argv_sha256="0" * 64),
+                   final="old", projected=None)
         self.assertEqual(select(single, enabled=False), "STOP")
         self.assertEqual(select(inactive, enabled=False), "STOP")
         self.assertEqual(select(old, enabled=False, final="old"), "STOP")
