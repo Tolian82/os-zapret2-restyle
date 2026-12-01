@@ -39,12 +39,43 @@ _DEVICE = re.compile(r"^0x[0-9a-fA-F]+$", re.ASCII)
 _FD = re.compile(r"^\d+$", re.ASCII)
 
 
+def _census_stderr_category(stderr: str) -> str:
+    """Fixed diagnostic only; never authorize a partial kernel census.
+
+    FreeBSD 15 fstat/libprocstat can warn while enumerating processes.
+    Match the complete lines, not substrings; no PID, filename, errno text,
+    or arbitrary warning can be transported through this classification.
+    """
+    if not isinstance(stderr, str) or not stderr or len(stderr) > 8192:
+        return "fd_census_stderr"
+    lines = stderr.splitlines()
+    if not lines or len(lines) > 32:
+        return "fd_census_stderr"
+    categories = set()
+    for line in lines:
+        if line == "fstat: kinfo_getfile(): No such process":
+            categories.add("fd_census_stderr_process_gone")
+        elif line == "fstat: kinfo_getfile(): No such file or directory":
+            categories.add("fd_census_stderr_file_gone")
+        elif re.fullmatch(r"fstat: kinfo_getfile\(\): (?:Permission denied|Operation not permitted)", line):
+            categories.add("fd_census_stderr_permission")
+        elif line == "fstat: kinfo_getfile(): Cannot allocate memory":
+            categories.add("fd_census_stderr_memory")
+        elif re.fullmatch(r"unknown file type [0-9]+ for file -?[0-9]+ of pid [0-9]+", line):
+            categories.add("fd_census_stderr_file_type")
+        elif line == "fstat: sysctl(kern.proc): No such process":
+            categories.add("fd_census_stderr_process_table")
+        else:
+            return "fd_census_stderr"
+    return next(iter(categories)) if len(categories) == 1 else "fd_census_stderr_mixed"
+
+
 def _command(args: list[str], runner, *, diagnostic=None) -> str:
     reply = runner(args, capture_output=True, text=True, timeout=5, check=False)
     if reply.returncode != 0 or reply.stderr or len(reply.stdout) > 131072 or not reply.stdout:
         if diagnostic is not None:
             diagnostic("fd_census_rc" if reply.returncode != 0 else
-                       "fd_census_stderr" if reply.stderr else
+                       _census_stderr_category(reply.stderr) if reply.stderr else
                        "fd_census_size" if len(reply.stdout) > 131072 else "fd_census_empty")
         raise ValueError("native_command_untrusted")
     return reply.stdout

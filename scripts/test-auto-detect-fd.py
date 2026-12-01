@@ -300,6 +300,34 @@ class FDPortable(unittest.TestCase):
         self.assertEqual(self.probe(FakeRunner(rc=1)), mod.FDState.UNKNOWN)
         self.assertEqual(self.probe(FakeRunner(stderr="incomplete vnode\n")), mod.FDState.UNKNOWN)
 
+    def test_stopped_census_warning_categories_never_grant_drain(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process"
+        for stderr, category in (
+            (gone + "\n", "process_gone"),
+            (gone + "\n" + gone + "\n", "process_gone"),
+            ("fstat: kinfo_getfile(): No such file or directory\n", "file_gone"),
+            ("fstat: kinfo_getfile(): Permission denied\n", "permission"),
+            ("fstat: kinfo_getfile(): Cannot allocate memory\n", "memory"),
+            ("unknown file type 12 for file 3 of pid 123\n", "file_type"),
+            ("fstat: sysctl(kern.proc): No such process\n", "process_table"),
+            (gone + "\nunknown file type 12 for file 3 of pid 123\n", "mixed"),
+            (gone + " private.example\n", ""),
+            (gone + "\n/private/path\n", ""),
+            ("x" * 8193, ""),
+        ):
+            with self.subTest(category=category):
+                stages = []
+                state = self.stopped_probe(FakeRunner(stderr=stderr),
+                    mock.Mock(return_value=proof), learning=True,
+                    _s13_ci_step=stages.append)
+                expected = "fd_census_stderr" + ("_" + category if category else "")
+                self.assertEqual(state, mod.FDState.UNKNOWN)
+                self.assertEqual(stages[-1], expected)
+                self.assertNotIn("private.example", repr(stages))
+                self.assertNotIn("/private/path", repr(stages))
+                self.assertNotIn("123", repr(stages))
+
     def test_platform_and_bad_owner_refuse(self):
         r = FakeRunner()
         self.assertEqual(mod.probe_pending_fd(self.segment, self.stat.st_dev, self.stat.st_ino,

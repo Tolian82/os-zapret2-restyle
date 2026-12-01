@@ -2129,7 +2129,14 @@ class CursorChain:
                     known = {"fd_open_pre", "fd_open", "fd_owner_pre", "fd_owner",
                              "fd_census_pre", "fd_census", "fd_owner2_pre", "fd_owner2",
                              "fd_inode", "fd_census_rc", "fd_census_stderr",
-                             "fd_census_empty", "fd_census_size"}
+                             "fd_census_empty", "fd_census_size",
+                             "fd_census_stderr_process_gone",
+                             "fd_census_stderr_file_gone",
+                             "fd_census_stderr_permission",
+                             "fd_census_stderr_memory",
+                             "fd_census_stderr_file_type",
+                             "fd_census_stderr_process_table",
+                             "fd_census_stderr_mixed"}
                     reason = fd_step if fd_step in known else "unclassified"
                     raise CursorChainRefused("learning_cycle_sealed_native_unknown_" + reason)
                 observe("prefix_scan_fd")
