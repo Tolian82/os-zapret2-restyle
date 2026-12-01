@@ -1218,20 +1218,24 @@ shared_apply_recover_running_service()
     IFS=' ' read -r _running_phase _running_id _running_page _running_old _running_old_page <<EOF_RUNNING
 $1
 EOF_RUNNING
-    case "$_running_phase" in running-activating|running-activated|running-config-saved) ;; *) return 69 ;; esac
+    case "$_running_phase" in
+        running-activating|running-activated|running-config-saved) _running_recover_action=running-bound-recover ;;
+        stopped-activating|stopped-activated|stopped-config-saved) _running_recover_action=stopped-bound-recover ;;
+        *) return 69 ;;
+    esac
     [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
     [ "$1" = "$_running_phase $_running_id strategies $_running_old strategies" ] || return 69
     case "$_running_id:$_running_old" in *[!a-f0-9:]*) return 69 ;; esac
     [ "${#_running_id}" -eq 32 ] && [ "${#_running_old}" -eq 32 ] &&
         [ "$_running_id" != "$_running_old" ] || return 69
     [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
-    _running_reply=$(shared_apply_native_config running-bound-recover "$_running_id" strategies) || return 70
+    _running_reply=$(shared_apply_native_config "$_running_recover_action" "$_running_id" strategies) || return 70
     case "$_running_reply" in
         "{\"result\":\"restored\",\"id\":\"$_running_id\"}")
-            [ "$_running_phase" != running-config-saved ] || return 70
+            [ "${_running_phase#*-}" != config-saved ] || return 70
             _running_expected="committed $_running_old strategies" ;;
         "{\"result\":\"committed\",\"id\":\"$_running_id\"}")
-            [ "$_running_phase" != running-activating ] || return 70
+            [ "${_running_phase#*-}" != activating ] || return 70
             _running_expected="committed $_running_id strategies" ;;
         *) return 70 ;;
     esac
@@ -5145,6 +5149,29 @@ service_dispatch()
             [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
             printf '%s\n' saved-start-physical=activated
             ;;
+        shared-apply-stopped-bound-restore-physical)
+            [ "$#" -eq 3 ] || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-stopped-bound-restore-shell "$2" "$3") || return 69
+            [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
+            apply_runtime_clear
+            APPLY_PHASE=activated
+            APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+            APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            APPLY_OLD=-
+            APPLY_OLD_RUNNING=0
+            APPLY_NEW_RUNNING=1
+            APPLY_NEW="$ACTIVE_DIR"
+            APPLY_IPFW_INSTALLED=1
+            apply_runtime_restore >/dev/null 4<&- || return 70
+            [ "$APPLY_PHASE" = idle ] || return 70
+            printf '%s\n' stopped-bound-physical=restored
+            ;;
         shared-apply-running-bound-restore-physical)
             # Original inherited FD9 and FD4, exact base Config witness and
             # durable staged receipt. No new Stop/Start executor.
@@ -5746,7 +5773,7 @@ EOF_FIRST
                    "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 &&
                    _first_pending=$(shared_apply_inspect_service); then
                     case "$_first_pending" in
-                        running-activating\ *|running-activated\ *|running-config-saved\ *)
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *)
                             _wan_response=
                             if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
                                 extra_resources_block_pending_start_service || return 69
@@ -5847,7 +5874,7 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-activating\ *|running-activated\ *|running-config-saved\ *)
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *)
                             shared_apply_resume_running_service "$_shared_owner" "$1"
                             service_api_complete "$?"
                             return $?

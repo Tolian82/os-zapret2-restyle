@@ -2140,13 +2140,17 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                     proof = gate.QuiescentPreimage(op,digest,old,digest,base,candidate,
                         "tun0" if enabled else None,"committed-stopped",
                         "native-managed-kernel-empty","inert-no-producer-data")
-                    result = {**record,"phase":"activated"}
+                    current = {**record,"stopped_predecessor":{"enabled":enabled}}
+                    marker = {"enabled":enabled}
+                    if enabled:
+                        marker["running_sha256"] = digest
+                    result = {**current,"phase":"activated","stopped_predecessor":marker}
                     receipt = gate.StagedBoundRuntimeReceipt(op,digest,base,digest,
                         "f"*64 if fault=="backup" else digest,
                         object() if enabled != (fault=="running") else None,
                         "native-managed-kernel-staged" if enabled else proof.kernel_state,
                         base)
-                    store = Mock(read=Mock(return_value=record))
+                    store = Mock(read=Mock(return_value=current))
                     def activate(*a, **kw):
                         if fault != "readback":
                             store.read.return_value = result
@@ -2157,13 +2161,14 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                     stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
                     stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
                     stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                    stack.enter_context(patch.object(gate,"_first_running_digest",return_value=digest))
                     guard = stack.enter_context(patch.object(gate,"native_guard_stopped_bound_shell_locked",
                         return_value=replace(proof,previous_release_sha256="f"*64) if fault=="preimage" else proof))
                     joined = stack.enter_context(patch.object(gate,"_run_bound_restore_joined",
                         return_value=subprocess.CompletedProcess([],70 if fault=="actuator" else 0,
                             b"wrong\n" if fault=="bad-receipt" else b"stopped-bound-physical=activated\n",b"")))
                     def call():
-                        return gate.native_install_stopped_bound_locked(record,
+                        return gate.native_install_stopped_bound_locked(current,
                             preimage=proof,config_fd=4,config_digest=base)
                     if fault == "ok":
                         self.assertEqual(call(),(result,receipt))
@@ -2179,6 +2184,93 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         self.assertEqual(joined.call_args.kwargs["pass_fds"],(9,4))
                     if fault in ("preimage","actuator","bad-receipt"):
                         store._record_native_bound_activated.assert_not_called()
+
+
+    def test_stopped_predecessor_marker_scope(self):
+        from shared_apply_operation import _validate_stopped_predecessor
+        old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
+        record = {"schema":1,"phase":"activating",
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                      "changed_fields":["general.enabled"]},
+            "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":digest}}
+        for enabled in (False, True):
+            for phase in ("activating","activated","config-saved"):
+                with self.subTest(enabled=enabled, phase=phase):
+                    marker = {"enabled":enabled}
+                    if enabled and phase != "activating":
+                        marker["running_sha256"] = digest
+                    current = {**record,"phase":phase,"stopped_predecessor":marker}
+                    _validate_stopped_predecessor(current)
+                    for bad in ({**current,"phase":"committed"},
+                                {**current,"running_predecessor":{}},
+                                {**current,"found":{}},
+                                {**current,"stopped_predecessor":{**marker,"enabled":1}},
+                                {**current,"previous_manifest":{"schema":2}},
+                                {**current,"detail":{**record["detail"],"candidate":base}},
+                                {**current,"stopped_predecessor":{**marker,"extra":True}}):
+                        with self.assertRaises(SharedOperationError):
+                            _validate_stopped_predecessor(bad)
+
+    def test_stopped_saved_config_checkpoint_requires_same_physical_owner(self):
+        old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
+        for enabled in (False,True):
+            for phase in ("activated","config-saved"):
+                for fault in ("ok","drift","wrong-image","cold-running"):
+                    with self.subTest(enabled=enabled,phase=phase,fault=fault), ExitStack() as stack:
+                        marker = {"enabled":enabled}
+                        if enabled:
+                            marker["running_sha256"] = digest
+                        current = {"schema":1,"phase":phase,
+                            "previous":{"id":old,"page":"strategies","candidate":base},
+                            "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                                      "changed_fields":["general.enabled"]},
+                            "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":digest},
+                            "stopped_predecessor":marker}
+                        store = Mock(read=Mock(return_value=current))
+                        image = base if fault=="wrong-image" else candidate
+                        stack.enter_context(patch.object(gate,"_stopped_bound_config_scope",
+                            return_value=(store,current,image)))
+                        trees = (digest,None,None,digest)
+                        before = (trees,("running",digest,())) if enabled else (trees,("cold","native-managed-kernel-empty"))
+                        observe = stack.enter_context(patch.object(gate,"_stopped_bound_installed",
+                            return_value=before))
+                        if fault == "drift":
+                            observe.side_effect = [before,(trees,("foreign",))]
+                        if fault == "cold-running" and enabled:
+                            def cold(*a,**kw):
+                                self.assertFalse(kw["cold_allowed"])
+                                raise gate.QuiescentPreimageRefused("cold owner")
+                            observe.side_effect = cold
+                        stack.enter_context(patch.object(gate.os,"fsync"))
+                        stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                        stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                        stack.enter_context(patch.object(gate,"_first_inert_staged_manifests",return_value=({},{})))
+                        stack.enter_context(patch.object(gate,"FreeBSDIPFWAdapter"))
+                        cleanup = stack.enter_context(patch("voice_firewall_transaction.cleanup_committed"))
+                        def advance(next_phase,expected,attest):
+                            self.assertEqual(store.read(),expected)
+                            if not attest():
+                                raise gate.QuiescentPreimageRefused("drift")
+                            out = {**expected,"phase":next_phase}
+                            if next_phase=="committed":
+                                out.pop("stopped_predecessor")
+                            store.read.return_value = out
+                            return out
+                        store._advance_bound_ordinary.side_effect=advance
+                        def call():
+                            return gate.native_finish_stopped_bound_config_locked(op,digest,config_fd=4)
+                        if fault=="ok" or (fault=="cold-running" and not enabled):
+                            expected={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                            expected["phase"]="committed"
+                            self.assertEqual(call(),expected)
+                            self.assertEqual(store._advance_bound_ordinary.call_count,2 if phase=="activated" else 1)
+                            self.assertEqual(cleanup.call_count,int(enabled))
+                        else:
+                            with self.assertRaises(gate.QuiescentPreimageRefused):
+                                call()
+                            store._advance_bound_ordinary.assert_not_called()
+                            cleanup.assert_not_called()
 
 
 class StagedQuiescentTests(unittest.TestCase):

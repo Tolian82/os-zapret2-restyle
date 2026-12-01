@@ -514,10 +514,11 @@ final class SharedApplyConfigWorker
         if ($firstTrace) { @fwrite(STDERR, "S10_FIRST_TRACE=D01\n"); }
         $boundBegin = $mode === 'begin-bound-found-save-locked';
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
-        $runningBoundWrite = $mode === 'write-running-bound-handoff-locked';
+        $runningBoundWrite = in_array($mode, ['write-running-bound-handoff-locked',
+            'write-stopped-bound-handoff-locked'], true);
         $managedWrite = in_array($mode, ['write-managed-handoff-locked',
             'write-first-disabled-handoff-locked', 'write-first-enabled-handoff-locked',
-            'write-running-bound-handoff-locked'], true);
+            'write-running-bound-handoff-locked', 'write-stopped-bound-handoff-locked'], true);
         $savedStartExecute = $mode === 'execute-saved-start-locked';
         $joined = in_array($mode, ['recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
@@ -525,7 +526,8 @@ final class SharedApplyConfigWorker
             'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
             'attest-saved-start-locked', 'execute-saved-start-locked',
             'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
-            'recover-running-bound-config-locked'], true);
+            'recover-running-bound-config-locked', 'write-stopped-bound-handoff-locked',
+            'confirm-stopped-bound-config-locked', 'recover-stopped-bound-config-locked'], true);
         if (($mode === 'classify-locked' ? $configDigest !== null :
                 (!is_string($configDigest) ||
                  !preg_match('/^[a-f0-9]{64}$/D', $configDigest))) ||
@@ -609,7 +611,7 @@ final class SharedApplyConfigWorker
             try {
                 if ($joined) {
                     [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes,
-                        ($savedStartExecute || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
+                        ($savedStartExecute || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
@@ -1204,10 +1206,10 @@ final class SharedApplyConfigWorker
                 $queueOther) ? 5 : 4);
         if (($action === 'saved-start-locked-execute' && (!$queueOther || $queueFd !== 3)) ||
             ($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
-            !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover',
+            !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover',
                 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'managed-save-recover',
                 'saved-start-locked-preflight', 'saved-start-locked-execute', ...$foundActions], true) ||
-            !in_array($argv[3], $found || in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply', 'running-bound-apply', 'running-bound-recover'], true)
+            !in_array($argv[3], $found || in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover'], true)
                 ? ['strategies'] : ($savedStart
                     ? ['strategies'] : ['voice', 'strategies']), true)) {
             fwrite(STDERR, "usage: shared_apply_config.php preflight|save ID voice|strategies\n");
@@ -1245,7 +1247,7 @@ final class SharedApplyConfigWorker
             }
             if ($retry || $archive || $found || $savedStart || in_array($action, ['ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
                 'save', 'saved', 'managed-save', 'managed-save-recover', 'managed-apply',
-                'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover'], true)) {
+                'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover'], true)) {
                 // Core may repair unreadable Config from a backup on load.
                 // A recovery reader must not trigger such implicit mutation.
                 self::requireReadableConfig();
@@ -1370,7 +1372,8 @@ final class SharedApplyConfigWorker
                 echo json_encode($reply, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
                 return 0;
             }
-            if ($action === 'running-bound-recover') {
+            if (in_array($action, ['running-bound-recover', 'stopped-bound-recover'], true)) {
+                $stoppedRecovery = $action === 'stopped-bound-recover';
                 // Observe actual saved Config under the original lock, never
                 // call Config::save again. Keep the full sealed P1 plan.
                 $config->lock();
@@ -1378,7 +1381,7 @@ final class SharedApplyConfigWorker
                     self::requireReadableConfig();
                     $image = self::classifyManagedConfigImage($plan, $factory()->getNodes());
                     $sha = null;
-                    $unchanged = $image['image'] === 'base-equals-candidate' &&
+                    $unchanged = !$stoppedRecovery && $image['image'] === 'base-equals-candidate' &&
                         $image['enabled'] === '1' && $plan['changed_fields'] === [];
                     if ((!$unchanged && !in_array($image['image'], ['base-image', 'candidate-image'], true)) ||
                         self::readPlan($argv[2], self::ROOT, 0, $sha) !== $plan || $sha !== $planSha ||
@@ -1387,7 +1390,8 @@ final class SharedApplyConfigWorker
                     }
                     $digest = self::configSaveWitness($plan, $planSha, $image['base'], $image['candidate']);
                     $reply = self::originalLockedFileEvidence($config, $argv[2],
-                        'recover-running-bound-config-locked', hash('sha256', $digest . "\0" . $image['snapshot']));
+                        $stoppedRecovery ? 'recover-stopped-bound-config-locked' : 'recover-running-bound-config-locked',
+                        hash('sha256', $digest . "\0" . $image['snapshot']));
                     $expected = $image['image'] === 'candidate-image' ? 'committed' : 'restored';
                     if (($unchanged
                             ? !in_array($reply, [['result'=>'committed', 'id'=>$argv[2]],
@@ -1543,15 +1547,27 @@ final class SharedApplyConfigWorker
             $page = $argv[3];
             $managedApply = $action === 'managed-apply';
             $runningBound = $action === 'running-bound-apply';
+            $stoppedBound = $action === 'stopped-bound-apply';
             $firstDisabled = $action === 'first-disabled-apply';
             $firstEnabled = $action === 'first-enabled-apply';
             $attest = static function (string $mode, string $base, string $candidate, string $phase)
-                use ($config, $id, $plan, $planSha, $managedApply, $firstDisabled, $firstEnabled, $runningBound, $queueStream): bool {
+                use ($config, $id, $plan, $planSha, $managedApply, $firstDisabled, $firstEnabled, $runningBound, $stoppedBound, $queueStream): bool {
                 // Hash the same parsed plan bytes and native Model snapshots on both sides of FD4.
                 if ($mode === 'confirm-managed-config-save-locked') {
                     self::requireReadableConfig();
                 }
                 $digest = self::configSaveWitness($plan, $planSha, $base, $candidate);
+                if ($stoppedBound && $mode === 'begin-managed-config-save-locked') {
+                    return self::originalLockedFileEvidence(
+                        $config, $id, 'write-stopped-bound-handoff-locked', $digest)
+                        === ['result'=>'activated', 'id'=>$id];
+                }
+                if ($stoppedBound && $mode === 'confirm-managed-config-save-locked') {
+                    return self::originalLockedFileEvidence(
+                        $config, $id, 'confirm-stopped-bound-config-locked',
+                        hash('sha256', $digest . "\0" . $candidate))
+                        === ['result'=>'committed', 'id'=>$id];
+                }
                 if ($runningBound && $mode === 'begin-managed-config-save-locked') {
                     return self::originalLockedFileEvidence(
                         $config, $id, 'write-running-bound-handoff-locked', $digest)
@@ -1618,9 +1634,9 @@ final class SharedApplyConfigWorker
                 }
                 return 0;
             }
-            $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound;
+            $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
             if ($firstEnabled) { @fwrite(STDERR, "S10_FIRST_TRACE=D00\n"); }
-            $modelPlan = ($managedApply || $runningBound) ? self::managedModelPlan($plan) : $plan;
+            $modelPlan = ($managedApply || $runningBound || $stoppedBound) ? self::managedModelPlan($plan) : $plan;
             $result = SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
                 $managed
                     ? static fn(string $base, string $candidate): bool => $attest(
@@ -1654,7 +1670,7 @@ final class SharedApplyConfigWorker
                 self::managedPhpRefusalTrace($error);
             }
             if (in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply',
-                    'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'found-bound-finish', 'found-bound-recover'], true)) {
+                    'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'found-bound-finish', 'found-bound-recover'], true)) {
                 // A joined child may have fsynced its phase before losing the receipt.
                 fwrite(STDERR, "ERROR: original managed Config outcome requires journal review\n");
                 return 70;

@@ -490,6 +490,25 @@ def _running_predecessor_pin(record: dict, proof) -> dict:
                 separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()}
 
 
+def _validate_stopped_predecessor(record: dict) -> None:
+    marker = record["stopped_predecessor"]
+    phase = record["phase"]
+    detail, prior = record["detail"], record.get("previous", {})
+    if (type(marker) is not dict or type(marker.get("enabled")) is not bool or
+            phase not in ("activating", "activated", "config-saved") or
+            set(marker) != ({"enabled", "running_sha256"} if
+                marker["enabled"] and phase != "activating" else {"enabled"}) or
+            ("running_sha256" in marker and (type(marker["running_sha256"]) is not str or
+                                            not DIGEST.fullmatch(marker["running_sha256"]))) or
+            set(record) != {"schema", "phase", "detail", "previous", "manifest",
+                            "previous_manifest", "stopped_predecessor"} or
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+            detail["page"] != "strategies" or prior.get("page") != "strategies" or
+            prior.get("candidate") != detail["base"] or
+            detail["base"] == detail["candidate"] or not detail["changed_fields"]):
+        raise SharedOperationError("invalid original STOPPED predecessor checkpoint")
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -506,7 +525,7 @@ def _validate_record(record: object) -> dict:
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
-                     "running_predecessor"}) not in allowed or
+                     "running_predecessor", "stopped_predecessor"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -565,6 +584,8 @@ def _validate_record(record: object) -> dict:
     _validate_first_running_pin(record)
     if "running_predecessor" in record:
         _validate_running_predecessor(record)
+    if "stopped_predecessor" in record:
+        _validate_stopped_predecessor(record)
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
     if "stop_cleanup" in record:
@@ -1167,7 +1188,9 @@ class SharedApplyOperation:
                                 shared_work_parent: Path | None = None,
                                 first_running_sha256: str | None = None,
                                 first_pretraffic_sha256: str | None = None,
-                                running_predecessor=None) -> dict:
+                                running_predecessor=None,
+                                stopped_enabled: bool | None = None,
+                                stopped_running_sha256: str | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1201,6 +1224,27 @@ class SharedApplyOperation:
                 raise SharedOperationError("bound RUNNING predecessor checkpoint scope refused")
             next_record["running_predecessor"] = _running_predecessor_pin(before, running_predecessor)
             _validate_running_predecessor(next_record)
+        if stopped_enabled is not None:
+            if (type(stopped_enabled) is not bool or phase != "activating" or
+                    before["phase"] != "prepared" or running_predecessor is not None or
+                    "stopped_predecessor" in before):
+                raise SharedOperationError("bound STOPPED predecessor checkpoint scope refused")
+            next_record["stopped_predecessor"] = {"enabled": stopped_enabled}
+        elif "stopped_predecessor" in before:
+            if phase == "activated" and before["phase"] == "activating":
+                if before["stopped_predecessor"]["enabled"]:
+                    next_record["stopped_predecessor"] = {
+                        **before["stopped_predecessor"], "running_sha256": stopped_running_sha256}
+                elif stopped_running_sha256 is not None:
+                    raise SharedOperationError("disabled STOPPED activation running pin refused")
+            elif phase in ("restored", "committed"):
+                next_record.pop("stopped_predecessor")
+            elif phase != "config-saved":
+                raise SharedOperationError("bound STOPPED transition scope refused")
+        elif stopped_running_sha256 is not None:
+            raise SharedOperationError("unscoped STOPPED running pin")
+        if "stopped_predecessor" in next_record:
+            _validate_stopped_predecessor(next_record)
         if first_running_sha256 is not None or first_pretraffic_sha256 is not None:
             if (phase != "activated" or before["phase"] != "activating" or
                     not _first_running_pin_scope(before) or
@@ -1298,7 +1342,26 @@ class SharedApplyOperation:
                     receipt.observed_config_sha256 == config_digest and
                     (receipt.pretraffic_sha256 is not None) == (record["manifest"]["schema"] == 2))
 
-        if _first_running_pin_scope(record):
+        if "stopped_predecessor" in record:
+            if not attest():
+                raise SharedOperationError("STOPPED activated physical witness refused")
+            initial = receipt
+            enabled = record["stopped_predecessor"]["enabled"]
+            if ((initial.running is not None) != enabled or initial.pretraffic_sha256 is not None):
+                raise SharedOperationError("STOPPED activated mode changed")
+            from neutral_schema3_quiescent_preimage import _first_running_digest
+            from shared_apply_seal import WORK
+            release = WORK / record["detail"]["id"] / "release"
+            digest = _first_running_digest(release, initial.running, config_fd=config_fd) if enabled else None
+
+            def attest_stopped():
+                return (attest() and receipt == initial and
+                        (not enabled or _first_running_digest(release, receipt.running,
+                                                               config_fd=config_fd) == digest))
+
+            result = self._advance_bound_ordinary("activated", record, attest_stopped,
+                stopped_running_sha256=digest)
+        elif _first_running_pin_scope(record):
             if not attest():
                 raise SharedOperationError("first activated physical witness refused")
             initial = receipt
@@ -4472,6 +4535,10 @@ def main(argv: list[str]) -> int:
                     # Returning 'restored' here would send the ordinary
                     # service to LEGACY boot over the preceding common owner.
                     print("committed " + prior["id"] + " " + prior["page"])
+            elif "stopped_predecessor" in record:
+                detail, previous = record["detail"], record["previous"]
+                print("stopped-" + record["phase"] + " " + detail["id"] + " " + detail["page"] +
+                      " " + previous["id"] + " " + previous["page"])
             elif "running_predecessor" in record:
                 # This original WAL must NEVER select a STOPPED-only cold
                 # actuator. The outer original FD9 invokes its PHP owner.

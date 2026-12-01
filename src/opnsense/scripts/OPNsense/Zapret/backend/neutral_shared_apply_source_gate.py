@@ -2572,7 +2572,7 @@ def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
 
 
 def native_begin_quiescent_bound_promotion_fd9(
-        operation: str, raw_pipe: bytes) -> tuple[dict, "QuiescentPreimage"]:
+        operation: str, raw_pipe: bytes, *, stopped: bool = False) -> tuple[dict, "QuiescentPreimage"]:
     """Durable first ordinary bound checkpoint, under the existing FD9.
 
     Internal coordinator only: no new command or lifecycle action. A
@@ -2623,8 +2623,23 @@ def native_begin_quiescent_bound_promotion_fd9(
             return source, semantic
 
         first = observe()
+        options = {}
+        if stopped:
+            source, semantic = first
+            physical = semantic.previous_physical
+            if (physical.old_state != "committed-stopped" or
+                    physical.retirement_state != "inert-no-producer-data" or
+                    physical.idle_producer is not None or physical.retired_ready_sha256 is not None or
+                    before.get("previous_manifest", {}).get("schema") != 1 or
+                    before["manifest"]["schema"] != 1 or before["detail"]["page"] != "strategies" or
+                    before["previous"]["page"] != "strategies" or
+                    before["detail"]["base"] == before["detail"]["candidate"] or
+                    not before["detail"]["changed_fields"] or source.mode not in ("all", "list") or
+                    type(source.requested_enabled) is not bool):
+                raise OriginalSourceGateRefused("S13_STOPPED_PROMOTION_SCOPE_REQUIRED")
+            options["stopped_enabled"] = source.requested_enabled
         record = store._advance_bound_ordinary(
-            "activating", before, lambda: observe() == first)
+            "activating", before, lambda: observe() == first, **options)
         return record, first[1].previous_physical
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         raise OriginalSourceGateRefused("S10_BOUND_PROMOTION_PRECHECK_REFUSED") from None
@@ -2807,6 +2822,66 @@ def native_run_first_disabled_apply_fd9(operation: str, raw_pipe: bytes, *,
             store.read() != committed):
         raise OriginalSourceGateRefused("S10_FIRST_DISABLED_APPLY_OUTCOME_UNCERTAIN")
     return committed
+
+
+def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
+                                        source: SourceGateReceipt,
+                                        semantic: OriginalSemanticReceipt) -> dict:
+    """Private changed STOPPED transaction through the sole original PHP writer."""
+    from dataclasses import asdict
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage, _run_bound_restore_joined
+    from shared_apply_operation import SharedApplyOperation
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "prepared" or
+            before["detail"]["id"] != operation or "found" in before or
+            before.get("manifest", {}).get("schema") != 1 or
+            before.get("previous_manifest", {}).get("schema") != 1 or
+            before["detail"]["page"] != "strategies" or before["previous"]["page"] != "strategies" or
+            before["detail"]["base"] == before["detail"]["candidate"] or
+            not before["detail"]["changed_fields"] or
+            type(source) is not SourceGateReceipt or source.generation != operation or
+            source.mode not in ("all", "list") or type(source.requested_enabled) is not bool or
+            type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
+            source.original_seal_sha256 != before["manifest"]["seal_sha256"] or
+            type(semantic) is not OriginalSemanticReceipt or semantic.generation != operation or
+            type(semantic.previous_physical) is not QuiescentPreimage or
+            semantic.previous_physical.old_state != "committed-stopped" or
+            semantic.previous_physical.retirement_state != "inert-no-producer-data" or
+            semantic.previous_generation != before["previous"]["id"] or
+            semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
+            semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
+            semantic.lifecycle_proposal != ("START" if source.requested_enabled else "SAVE_ONLY") or
+            semantic.authorization != "NONE" or semantic.physical_transition_allowed or
+            semantic.promotion_allowed or not semantic.final_original_fd9_reattest_required or
+            store.read() != before):
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_SCOPE_REQUIRED")
+    activating, physical = native_begin_quiescent_bound_promotion_fd9(operation, raw_pipe, stopped=True)
+    if (physical != semantic.previous_physical or activating != {
+            **before, "phase":"activating", "stopped_predecessor":{"enabled":source.requested_enabled}} or
+            store.read() != activating):
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_PREIMAGE_CHANGED")
+    wire = (json.dumps(asdict(physical), sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+    if len(wire) > 4096:
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_WIRE_TOO_LARGE")
+    command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
+               "stopped-bound-apply", operation, "strategies"]
+    reply = _run_bound_restore_joined(command, pass_fds=(9,), budget=180,
+                                      capture_output=True, input_data=wire)
+    expected = {**before, "phase":"committed"}
+    receipt = {"result":"saved", "saved":True, "applied":False,
+               "snapshot":before["detail"]["candidate"],
+               "change_count":len(before["detail"]["changed_fields"])}
+    require_lifecycle_lock()
+    if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
+            _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
+            store.read() != expected):
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN")
+    return expected
 
 
 def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,

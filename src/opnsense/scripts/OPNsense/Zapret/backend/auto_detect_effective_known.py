@@ -2213,6 +2213,28 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             print("ERROR: original RUNNING bound shell guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] in ("write-stopped-bound-handoff-locked", "confirm-stopped-bound-config-locked",
+                            "recover-stopped-bound-config-locked", "guard-stopped-bound-restore-shell"):
+        if len(argv) != 3:
+            return 64
+        try:
+            from neutral_schema3_quiescent_preimage import (
+                native_write_stopped_bound_handoff_locked, native_finish_stopped_bound_config_locked,
+                native_guard_stopped_bound_restore_shell_locked)
+            if argv[0] == "guard-stopped-bound-restore-shell":
+                native_guard_stopped_bound_restore_shell_locked(argv[1], argv[2], config_fd=4)
+                print("stopped-bound-restore-shell=qualified")
+                return 0
+            if argv[0] == "write-stopped-bound-handoff-locked":
+                record = native_write_stopped_bound_handoff_locked(argv[1], argv[2], sys.stdin.buffer, config_fd=4)
+            else:
+                record = native_finish_stopped_bound_config_locked(argv[1], argv[2], config_fd=4,
+                    recovery=argv[0] == "recover-stopped-bound-config-locked")
+            print(json.dumps({"result":record["phase"], "id":record["detail"]["id"]}, separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original STOPPED bound Config outcome refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "guard-stopped-bound-shell":
         if len(argv) != 4:
             return 64
