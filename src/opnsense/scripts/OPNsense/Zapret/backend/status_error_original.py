@@ -84,7 +84,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stopped = facts["runtime"] == "STOPPED" and facts["manifest"] == "valid"
     if not (pending or stopped):
         return _read_setup_failure(facts)
-    from shared_apply_operation import SharedApplyOperation, _validate_record
+    from shared_apply_operation import SharedApplyOperation, _validate_record, restored_inert_owner
     if reader is None:
         reader = lambda: SharedApplyOperation(owner=0).read()
     first = reader()
@@ -93,7 +93,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stable = _validate_record(first)
     phase = stable["phase"]
     if stopped:
-        if phase != "committed" or "failure" not in stable:
+        if (phase != "committed" and not restored_inert_owner(stable)) or "failure" not in stable:
             return None
         if reader() != first:
             raise ValueError("S05B_RACING_ORIGINAL_EXIT_JOURNAL")

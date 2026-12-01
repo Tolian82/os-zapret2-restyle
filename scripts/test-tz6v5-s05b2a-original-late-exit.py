@@ -87,6 +87,28 @@ class LateExitOriginalWriter(unittest.TestCase):
                 self.assertIsNone(error_reader.read_qualified_failure(
                     facts(runtime, manifest), reader=store.read))
 
+    def test_restored_owner_reports_its_own_late_exit_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = SharedApplyOperation(Path(temp)/"journal", owner=os.geteuid())
+            prior = {**detail(),"changed_fields":["general.enabled"]}
+            failed = {**prior,"id":"a"*32,"base":prior["candidate"],"candidate":"b"*64}
+            def pin(d):
+                return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                        "root_sha256":"f"*64,"seal_sha256":"1"*64}
+            restored = {"schema":1,"phase":"restored","detail":failed,"previous":prior,
+                        "manifest":pin(failed),"previous_manifest":pin(prior)}
+            store._persist_record(restored)
+            self.assertIsNone(error_reader.read_qualified_failure(facts(),reader=store.read))
+            row = store.record_runtime_exit(prior["id"])
+            event = error_reader.read_qualified_failure(facts(),reader=store.read)
+            self.assertEqual(event["operation_id"],prior["id"])
+            self.assertEqual(event["code"],"ENGINE_EXIT_AFTER_READY")
+            self.assertIsNone(event["exit_status"])
+            self.assertIsNone(error_reader.read_qualified_failure(facts("RUNNING"),reader=store.read))
+            self.assertEqual(store.read(),row)
+            self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+            self.assertIsNone(error_reader.read_qualified_failure(facts(),reader=store.read))
+
     def test_successful_original_new_run_clears_not_fakes_error(self):
         with tempfile.TemporaryDirectory() as temp:
             store, d = original_committed(temp)
