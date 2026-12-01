@@ -770,7 +770,7 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
         require(current == foreign and bool(owned) == enabled,
                 "S13_STOPPED_LIST_KERNEL_CHANGED:owned=" + str(len(owned)) +
                 ":foreign_equal=" + str(current == foreign))
-    def apply(label, fields, enabled, mode):
+    def apply(label, fields, enabled, mode, *, stop_after=True):
         nonlocal previous
         require(not PID.exists(), "S13_STOPPED_LIST_PREDECESSOR_NOT_STOPPED")
         check_process(False)
@@ -836,7 +836,7 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
         previous = record
         results.append({"case":label, "generation":ident, "pid":pid, "decision":choice})
         print("S13_NATIVE_STOPPED_LIST_" + label + "=PASS", flush=True)
-        if enabled:
+        if enabled and stop_after:
             saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
             service_action("stop")
             check_process(False)
@@ -956,13 +956,215 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             "S13_STOPPED_LIST_EARLY_EXIT_OLD_OWNER_NOT_RESTORED")
     kernel(False)
     print("S13_NATIVE_STOPPED_LIST_EARLY_EXIT_RESTORED=PASS", flush=True)
-    apply("RESTORED_RETRY", {"general":{"enabled":"1"},"hostlist":{"mode":"all"}}, True, "all")
+    apply("RESTORED_RETRY", {"general":{"enabled":"1"},"hostlist":{"mode":"all"}},
+          True, "all", stop_after=False)
     require(previous["detail"]["id"] not in (old_id, aborted) and results[-1]["pid"] != fresh,
             "S13_STOPPED_LIST_RETRY_REUSED_ABORTED_OWNER")
     print("S13_NATIVE_STOPPED_LIST_RESTORED_RETRY=PASS", flush=True)
-    return {"status":"PASS_S13_NATIVE_STOPPED_LIST_MATRIX","source_sha":head,"cases":results,
-            "early_exit_restored":True,"aborted_generation":aborted,
-            "old_generation":old_id,"aborted_pid":fresh}
+    # Ordinary public RUNNING actions on the very same installed schema1
+    # owner. No fake live witness, forced restart, or direct Config changes.
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def file_image(path):
+        require(path.is_file() and not path.is_symlink(),
+                "S13_RUNNING_LIST_WITNESS_MISSING")
+        st = path.stat()
+        return (path.read_bytes(), st.st_dev, st.st_ino, st.st_size,
+                st.st_mtime_ns, st.st_ctime_ns)
+
+    def running_image():
+        pid = check_process(True)
+        require(pid is not None, "S13_RUNNING_LIST_PID_MISSING")
+        mon = file_image(monitor)
+        mon_raw = mon[0].strip()
+        require(mon_raw.isdigit() and int(mon_raw) > 1 and int(mon_raw) != pid,
+                "S13_RUNNING_LIST_MONITOR_PID_MISSING")
+        birth = command("/bin/ps", "-ww", "-p", str(pid),
+                        "-o", "lstart=", "-o", "command=", timeout=10)
+        mon_birth = command("/bin/ps", "-ww", "-p", mon_raw.decode("ascii"),
+                            "-o", "lstart=", "-o", "command=", timeout=10)
+        require(birth.returncode == mon_birth.returncode == 0 and
+                birth.stdout.strip() and mon_birth.stdout.strip(),
+                "S13_RUNNING_LIST_BIRTH_UNREADABLE")
+        kernel(True)
+        rules = stopped_list_kernel_census()
+        require(rules is not None and bool(rules[0]) and rules[1] == foreign,
+                "S13_RUNNING_LIST_CENSUS_DRIFT")
+        return {"pid":pid,"monitor":int(mon_raw),"config":file_image(CONFIG),
+                "wal":file_image(JOURNAL),"pidfile":file_image(PID),
+                "monitor_file":mon,"birth":birth.stdout,"monitor_birth":mon_birth.stdout,
+                "rules":rules,"release":_release_hash(ACTIVE, 0)}
+
+    def public_apply(fields):
+        return subprocess.run([str(SERVICE), "shared-apply-run", "strategies",
+                               envelope(fields, baseline)], env=owner_service_environment(),
+                              capture_output=True, text=True, timeout=420, check=False)
+
+    def exact_apply_receipt(reply, choice, ident):
+        require(reply.returncode == 0 and reply.stdout.splitlines() ==
+                ["apply-decision=" + choice, "applied-id=" + ident],
+                "S13_RUNNING_LIST_" + choice + "_REFUSED:rc=" + str(reply.returncode))
+
+    def verify_running_successor(prior, before, reply, choice, mode, *, unchanged=False):
+        ident = committed_id() if reply.returncode == 0 else ""
+        exact_apply_receipt(reply, choice, ident)
+        record = json.loads(JOURNAL.read_bytes())
+        require(ident != prior["detail"]["id"] and
+                record["previous"] == prior["detail"] and
+                record["previous_manifest"] == prior["manifest"] and
+                record["manifest"]["schema"] == 1 and record["manifest"]["generation"] == ident and
+                record["manifest"]["candidate_sha256"] == record["detail"]["candidate"] and
+                record["detail"]["base"] == prior["detail"]["candidate"] and
+                not any(key in record for key in ("running_predecessor","stopped_predecessor","found")),
+                "S13_RUNNING_LIST_" + choice + "_WAL_SCOPE")
+        release = verify_seal(WORK / ident, owner=0)["sha256"]["release"]
+        backup = ACTIVE.with_name("runtime-v2-backups") / (ACTIVE.name + "-" + ident)
+        require(_release_hash(ACTIVE, 0) == release and
+                _release_hash(backup, 0) == before["release"] and
+                verify_seal(WORK / prior["detail"]["id"], owner=0)["sha256"]["release"] ==
+                before["release"], "S13_RUNNING_LIST_" + choice + "_TREE_CHANGED")
+        root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(root is not None and root.findtext("general/enabled") ==
+                ("0" if choice == "STOP" else "1") and
+                root.findtext("general/waninterface") == "lo0" and
+                root.findtext("hostlist/mode") == mode,
+                "S13_RUNNING_LIST_" + choice + "_CONFIG_CHANGED")
+        if unchanged:
+            require(file_image(CONFIG) == before["config"] and release == before["release"] and
+                    record["detail"]["candidate"] == prior["detail"]["candidate"] and
+                    record["detail"]["changed_fields"] == [],
+                    "S13_RUNNING_LIST_UNCHANGED_RESTART_SAVED_CONFIG")
+        else:
+            require(record["detail"]["candidate"] != prior["detail"]["candidate"],
+                    "S13_RUNNING_LIST_CHANGED_CANDIDATE_NOT_CHANGED")
+        if choice == "STOP":
+            require(check_process(False) is None and not monitor.exists(),
+                    "S13_RUNNING_LIST_STOP_NOT_STOPPED")
+            kernel(False)
+            pid = None
+        else:
+            after = running_image()
+            require(after["pid"] != before["pid"] and after["monitor"] != before["monitor"],
+                    "S13_RUNNING_LIST_RESTART_REUSED_PROCESS")
+            pid = after["pid"]
+        require(committed_id() == ident, "S13_RUNNING_LIST_OWNER_CHANGED")
+        return record, pid
+
+    before = running_image()
+    nc = public_apply({"general":{"enabled":"1","waninterface":"lo0"},
+                       "hostlist":{"mode":"all"}})
+    exact_apply_receipt(nc, "NO_CHANGE", previous["detail"]["id"])
+    after = running_image()
+    require(after == before, "S13_RUNNING_LIST_NO_CHANGE_MUTATED:" +
+            ",".join(key for key in before if before[key] != after[key]))
+    print("S13_NATIVE_RUNNING_LIST_NO_CHANGE=PASS", flush=True)
+
+    reply = subprocess.run([str(SERVICE), "restart"], env=owner_service_environment(),
+                           capture_output=True, text=True, timeout=420, check=False)
+    previous, pid = verify_running_successor(previous, before, reply, "RESTART", "all",
+                                              unchanged=True)
+    results.append({"case":"RUNNING_EXPLICIT_RESTART","generation":previous["detail"]["id"],
+                    "pid":pid,"decision":"RESTART"})
+    print("S13_NATIVE_RUNNING_LIST_EXPLICIT_RESTART=PASS", flush=True)
+
+    before = running_image()
+    reply = public_apply({"hostlist":{"mode":"list"}})
+    previous, pid = verify_running_successor(previous, before, reply, "RESTART", "list")
+    results.append({"case":"RUNNING_STRUCTURAL_RESTART","generation":previous["detail"]["id"],
+                    "pid":pid,"decision":"RESTART"})
+    print("S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS", flush=True)
+
+    # Establish one explicit ordinary IPSET selector using the same public
+    # structural transaction. Test-only RFC5737 prefixes, no Voice profile
+    # or actual external traffic. Discord remains an inactive draft list.
+    before = running_image()
+    custom = "ipset-custom.txt"
+    inactive = "ipset-discord.txt"
+    reply = public_apply({
+        "strategy":{"trafficargs":"--filter-tcp=443\n<IPSET:custom>\n--lua-desync=fake"},
+        "hostlist":{"customips":"198.51.100.0/24","discordips":"192.0.2.0/24"}})
+    previous, pid = verify_running_successor(previous, before, reply, "RESTART", "list")
+    args = (ACTIVE / "dvtws.args").read_text()
+    require("--ipset=" + str(ACTIVE / "managed" / custom) in args and
+            str(ACTIVE / "managed" / inactive) not in args and
+            (ACTIVE / "managed" / custom).read_text().splitlines() == ["198.51.100.0/24"] and
+            (ACTIVE / "managed" / inactive).read_text().splitlines() == ["192.0.2.0/24"],
+            "S13_RUNNING_LIST_MANAGED_FIXTURE_NOT_QUALIFIED")
+    results.append({"case":"RUNNING_MANAGED_SEED","generation":previous["detail"]["id"],
+                    "pid":pid,"decision":"RESTART"})
+    print("S13_NATIVE_RUNNING_LIST_MANAGED_SEED=PASS", flush=True)
+
+    def verify_single_managed_change(prior, name, field, value, choice):
+        require((name, field, choice) in (
+            (custom, "customips", "RELOAD"), (inactive, "discordips", "SAVE_ONLY")),
+            "S13_RUNNING_LIST_MANAGED_CASE_INVALID")
+        before = running_image()
+        old_id = prior["detail"]["id"]
+        prior_seal = verify_seal(WORK / old_id, owner=0)
+        old_file = WORK / old_id / "release" / "managed" / name
+        active_file = ACTIVE / "managed" / name
+        former = old_file.read_bytes()
+        require(active_file.read_bytes() == former and
+                before["release"] == prior_seal["sha256"]["release"],
+                "S13_RUNNING_LIST_MANAGED_OLD_BYTES_CHANGED")
+        reply = public_apply({"hostlist":{field:value}})
+        ident = committed_id() if reply.returncode == 0 else ""
+        exact_apply_receipt(reply, choice, ident)
+        record = json.loads(JOURNAL.read_bytes())
+        require(ident != old_id and record["previous"] == prior["detail"] and
+                record["previous_manifest"] == prior["manifest"] and
+                record["manifest"]["schema"] == 1 and
+                record["manifest"]["generation"] == ident and
+                record["manifest"]["candidate_sha256"] == record["detail"]["candidate"] and
+                record["detail"]["base"] == prior["detail"]["candidate"] and
+                record["detail"]["candidate"] != prior["detail"]["candidate"] and
+                record["detail"]["changed_fields"] == ["hostlist." + field] and
+                not any(key in record for key in ("running_predecessor","stopped_predecessor","found","managed")),
+                "S13_RUNNING_LIST_MANAGED_WAL_SCOPE")
+        wanted = active_file.read_bytes()
+        candidate_seal = verify_seal(WORK / ident, owner=0)
+        require(former != wanted and wanted.decode("ascii").splitlines() == [value] and
+                (WORK / ident / "release" / "managed" / name).read_bytes() == wanted and
+                old_file.read_bytes() == former and verify_seal(WORK / old_id, owner=0) == prior_seal,
+                "S13_RUNNING_LIST_MANAGED_FILE_NOT_EXACT")
+        projected = _release_hash(WORK / old_id / "release", 0,
+            replacement=("managed/" + name, hashlib.sha256(former).hexdigest(),
+                         hashlib.sha256(wanted).hexdigest()))
+        after = running_image()
+        require(after["release"] == projected == candidate_seal["sha256"]["release"],
+                "S13_RUNNING_LIST_MANAGED_NOT_ONE_FILE")
+        stable = ("pid","monitor","pidfile","monitor_file","birth","monitor_birth","rules")
+        require(all(after[key] == before[key] for key in stable),
+                "S13_RUNNING_LIST_MANAGED_RESTART_OR_KERNEL_DRIFT:" +
+                ",".join(key for key in stable if after[key] != before[key]))
+        saved = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(saved is not None and saved.findtext("general/enabled") == "1" and
+                saved.findtext("general/waninterface") == "lo0" and
+                saved.findtext("hostlist/mode") == "list" and
+                (saved.findtext("hostlist/" + field) or "").splitlines() == [value] and
+                after["config"][0] != before["config"][0] and committed_id() == ident,
+                "S13_RUNNING_LIST_MANAGED_CONFIG_CHANGED")
+        results.append({"case":"RUNNING_" + choice,"generation":ident,
+                        "pid":after["pid"],"decision":choice})
+        print("S13_NATIVE_RUNNING_LIST_" + choice + "=PASS", flush=True)
+        return record
+
+    previous = verify_single_managed_change(previous, custom, "customips",
+                                            "203.0.113.0/24", "RELOAD")
+    previous = verify_single_managed_change(previous, inactive, "discordips",
+                                            "198.51.100.0/24", "SAVE_ONLY")
+
+    before = running_image()
+    reply = public_apply({"general":{"enabled":"0"}})
+    previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
+    results.append({"case":"RUNNING_DISABLE","generation":previous["detail"]["id"],
+                    "pid":pid,"decision":"STOP"})
+    print("S13_NATIVE_RUNNING_LIST_DISABLE=PASS", flush=True)
+    return {"status":"PASS_S13_NATIVE_STOPPED_AND_RUNNING_LIST_MATRIX","source_sha":head,
+            "cases":results,"early_exit_restored":True,"aborted_generation":aborted,
+            "old_generation":old_id,"aborted_pid":fresh,
+            "running_no_change":True,"running_explicit_restart":True,
+            "running_structural_restart":True,"running_disable":True,
+            "running_managed_reload":True,"running_managed_save_only":True}
 
 
 
