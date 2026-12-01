@@ -1807,10 +1807,21 @@ def _native_managed_running_digest(prior_release: Path, config_fd: int) -> str:
     return _managed_running_digest(observed, executable)
 
 
+def _single_managed_name(decision: EffectiveDecision, proposal: str) -> str | None:
+    """One exact managed delta, either active RELOAD or inactive SAVE_ONLY."""
+    if (proposal == "RELOAD" and decision.kind == "RELOAD_SAFE_CANDIDATE" and
+            len(decision.changed_active) == 1 and not decision.changed_inactive):
+        return decision.changed_active[0]
+    if (proposal == "SAVE_ONLY" and decision.kind == "SAVE_ONLY" and
+            not decision.changed_active and len(decision.changed_inactive) == 1):
+        return decision.changed_inactive[0]
+    return None
+
+
 def native_write_running_managed_file_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str) -> dict:
-    """Stage and replace one referenced list under the original three locks."""
+    """Stage and replace one qualified managed list under the original three locks."""
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _write_bound_managed_file_locked,
         _restore_bound_managed_file_locked)
@@ -1824,6 +1835,7 @@ def native_write_running_managed_file_fd9(
         config_fd=config_fd, config_digest=config_digest)
     store = SharedApplyOperation(owner=0)
     record = store.read()
+    name = _single_managed_name(semantic.decision, semantic.lifecycle_proposal)
     if (type(record) is not dict or record.get("phase") != "prepared" or "found" in record or
             record["detail"]["id"] != physical.generation or
             record["detail"]["base"] != physical.config_base_sha256 or
@@ -1833,10 +1845,10 @@ def native_write_running_managed_file_fd9(
             record["previous_manifest"]["root_sha256"] != physical.previous_root_sha256 or
             record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
             physical.epoch_sha256 is not None or physical.executable_identity is None or
-            semantic.lifecycle_proposal != "RELOAD" or semantic.decision.kind != "RELOAD_SAFE_CANDIDATE" or
-            semantic.decision.changed_inactive or len(semantic.decision.changed_active) != 1 or
+            name is None or source.requested_enabled is not True or
+            type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
             not physical.managed_preimages or len(physical.managed_preimages) != 1 or
-            physical.managed_preimages[0][0] != semantic.decision.changed_active[0]):
+            physical.managed_preimages[0][0] != name):
         raise OriginalSourceGateRefused("S10_MANAGED_SINGLE_ACTIVE_SCOPE_REQUIRED")
     prior_release = WORK / physical.previous_generation / "release"
     running_sha256 = _managed_running_digest(physical.running, physical.executable_identity)
@@ -1892,9 +1904,8 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
 
     if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or
             type(semantic.previous_physical) is not CompletePriorPreimage or
-            semantic.lifecycle_proposal != "RELOAD" or
-            semantic.decision.kind != "RELOAD_SAFE_CANDIDATE" or
-            len(semantic.decision.changed_active) != 1 or semantic.decision.changed_inactive or
+            _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None or
+            type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
             source.requested_enabled is not True or source.generation != semantic.generation or
             type(raw_pipe) is not bytes or len(raw_pipe) > MAX_PIPE):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PROPOSAL_REQUIRED")
@@ -2341,9 +2352,8 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes) -> 
             store.read() != bound):
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
     if (type(semantic.previous_physical) is CompletePriorPreimage and
-            semantic.lifecycle_proposal == "RELOAD" and
-            semantic.decision.kind == "RELOAD_SAFE_CANDIDATE" and
-            len(semantic.decision.changed_active) == 1 and not semantic.decision.changed_inactive and
+            _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is not None and
+            type(source.effective) is EffectiveSnapshot and source.effective.external_ref_count == 0 and
             source.requested_enabled is True and inputs["mode"] in (b"all", b"list") and
             bound["manifest"]["schema"] == 1 and bound.get("previous_manifest", {}).get("schema") == 1 and
             bound["detail"]["page"] == "strategies" and
@@ -2410,10 +2420,10 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
     if (decision.kind == "NO_CHANGE" and not config_changed and
             old_hash == new_hash):
         return "NO_CHANGE"
-    if (decision.kind == "RELOAD_SAFE_CANDIDATE" and config_changed and
-            len(decision.changed_active) == 1 and not decision.changed_inactive and
+    proposal = _running_lifecycle_proposal(True, decision)
+    if (_single_managed_name(decision, proposal) is not None and config_changed and
             old_hash != new_hash and projected_hash == new_hash):
-        return "RELOAD"
+        return proposal
     raise BoundListChoiceRefused("S13_LIST_APPLY_SCOPE_REQUIRED")
 
 
@@ -2486,12 +2496,12 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         decision = _ordinary_effective_decision(old, candidate)
         projected = None
         rows = ()
-        if (decision.kind == "RELOAD_SAFE_CANDIDATE" and
-                len(decision.changed_active) == 1 and not decision.changed_inactive):
+        name = _single_managed_name(decision, _running_lifecycle_proposal(True, decision))
+        if name is not None:
             rows = _managed_change_preimages(old[0], candidate[0], decision,
                 previous_release=old_work / "release", candidate_release=work / "release",
                 active=COMMON_ACTIVE, owner_uid=0)
-            if len(rows) != 1:
+            if len(rows) != 1 or rows[0][0] != name:
                 raise OriginalSourceGateRefused("S13_LIST_APPLY_CAS_REQUIRED")
             name, former, wanted, *_ = rows[0]
             projected = _release_hash(old_work / "release", 0,
@@ -2521,6 +2531,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
     route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
     require_lifecycle_lock()
     if (route != "managed-committed" or actual != source or semantic.decision != decision or
+            semantic.lifecycle_proposal != choice or
             result.get("phase") != "committed" or result.get("detail") != detail or
             result.get("previous") != prior or result.get("manifest", {}).get("schema") != 1 or
             store.read() != result or
@@ -2532,7 +2543,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
                 executable=Path(CHILD_EXEC), runner=subprocess.run) != executable or
             store.read() != result):
         raise OriginalSourceGateRefused("S13_LIST_APPLY_OUTCOME_UNCERTAIN")
-    return "RELOAD", operation
+    return choice, operation
 
 
 def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,

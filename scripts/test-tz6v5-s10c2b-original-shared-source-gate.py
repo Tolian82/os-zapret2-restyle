@@ -729,11 +729,20 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 config_changed=changed, old_hash="old", new_hash=final, projected_hash=projected)
         self.assertEqual(select(old, changed=False, final="old", projected=None), "NO_CHANGE")
         self.assertEqual(select(single), "RELOAD")
+        self.assertEqual(select(inactive), "SAVE_ONLY")
+        two_drafts = replace(old, unlinked=draft + (("hostlist-user.txt", "a" * 64),))
+        two_changed = replace(two_drafts, unlinked=((draft[0][0], "b" * 64),
+                                                   ("hostlist-user.txt", "c" * 64)))
         for after, kwargs in ((old, {}), (old, {"changed": False}),
                               (single, {"changed": False}), (single, {"projected": None}),
                               (single, {"projected": "foreign"}), (single, {"final": "old"}),
                               (single, {"enabled": False}), (single, {"old_enabled": False}),
-                              (multi, {}), (mixed, {}), (inactive, {}), (structural, {}),
+                              (multi, {}), (mixed, {}), (structural, {}),
+                              (inactive, {"changed": False}),
+                              (inactive, {"projected": "foreign"}),
+                              (inactive, {"enabled": False}),
+                              (replace(inactive, external_ref_count=1), {}),
+                              (two_changed, {"before": two_drafts}),
                               (external, {}),
                               (replace(old, external_ref_count=1), {
                                   "before": replace(old, external_ref_count=1),
@@ -760,14 +769,22 @@ class OriginalFd9SourceGate(unittest.TestCase):
         import neutral_schema3_previous_physical as physical
         from neutral_effective_diff import EffectiveSnapshot
         old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
-        old = EffectiveSnapshot("1"*64, "2"*64, (("ipset-custom.txt", "3"*64),), (), 0)
+        old = EffectiveSnapshot("1"*64, "2"*64, (("ipset-custom.txt", "3"*64),),
+                                (("hostlist-exclude.txt", "3"*64),), 0)
         changed = replace(old, linked=(("ipset-custom.txt", "4"*64),))
+        inactive = replace(old, unlinked=(("hostlist-exclude.txt", "4"*64),))
         prior = {"id": old_id, "page": "strategies", "candidate": base,
                  "base": base, "changed_fields": []}
         pin = {"schema": 1, "generation": old_id}
         before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
-        for case in ("nochange", "reload", "found-preview", "found-write", "projection", "uncertain", "pid-drift"):
+        for case in ("nochange", "reload", "found-preview", "found-write", "projection",
+                     "uncertain", "pid-drift", "save-only", "save-projection", "save-pid-drift",
+                     "save-uncertain", "save-wrong-receipt"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                saving = case.startswith("save-")
+                new = inactive if saving else changed
+                name = "hostlist-exclude.txt" if saving else "ipset-custom.txt"
+                proposal = "SAVE_ONLY" if saving else "RELOAD"
                 root = Path(folder)
                 work = root / operation
                 work.mkdir()
@@ -789,7 +806,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 source = gate.SourceGateReceipt("list", "e"*64, (),
                     generation=operation, requested_enabled=True,
                     original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
-                    effective=old if case == "nochange" else changed)
+                    effective=old if case == "nochange" else new)
                 detail = {"id": operation, "page": "strategies", "base": base,
                           "candidate": digest, "changed_fields": fields}
                 committed = {"schema": 1, "phase": "committed", "detail": detail,
@@ -822,32 +839,33 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     "sha256":{"release": "old" if path.name == old_id or case == "nochange" else "new",
                               "plan.json":hashlib.sha256(plan_raw).hexdigest()}}))
                 stack.enter_context(patch.object(gate, "_managed_change_preimages", return_value=(
-                    ("ipset-custom.txt","3"*64,"4"*64,(),(),()),)))
+                    (name,"3"*64,"4"*64,(),(),()),)))
                 stack.enter_context(patch.object(seal, "_release_hash", return_value=(
-                    "foreign" if case == "projection" else "new")))
+                    "foreign" if case in ("projection", "save-projection") else "new")))
                 proc = stack.enter_context(patch.object(physical, "_running_native", return_value=token))
                 stack.enter_context(patch.object(physical, "_running_executable_identity", return_value=("binary",)))
-                decision = gate._ordinary_effective_decision((old,True),(changed,True))
+                decision = gate._ordinary_effective_decision((old,True),(new,True))
                 def coordinate(*args):
                     self.assertEqual(state[0]["phase"], "prepared")
-                    if case == "uncertain":
+                    if case in ("uncertain", "save-uncertain"):
                         raise gate.OriginalSourceGateRefused("uncertain")
                     state[0] = committed
-                    if case == "pid-drift":
+                    if case in ("pid-drift", "save-pid-drift"):
                         proc.return_value = SimpleNamespace(pid=456,birth="replacement")
-                    return "managed-committed", committed, source, SimpleNamespace(decision=decision)
+                    return "managed-committed", committed, source, SimpleNamespace(
+                        decision=decision, lifecycle_proposal="RELOAD" if case == "save-wrong-receipt" else proposal)
                 run = stack.enter_context(patch.object(gate, "native_coordinate_original_prepared_fd9",
                                                        side_effect=coordinate))
                 if case == "nochange":
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      ("NO_CHANGE",old_id))
-                elif case in ("reload", "found-preview"):
+                elif case in ("reload", "found-preview", "save-only"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
-                                     ("RELOAD",operation))
+                                     (proposal,operation))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(operation,b"frame")
-                if case in ("projection","nochange","found-write"):
+                if case in ("projection","nochange","found-write","save-projection"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)
@@ -1260,6 +1278,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
 
 
     def test_s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback(self):
+        for inactive in (False, True):
+            with self.subTest(inactive=inactive):
+                self._s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback(inactive)
+
+    def _s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback(self, inactive):
         from contextlib import ExitStack
         from unittest.mock import Mock
         from neutral_effective_diff import EffectiveSnapshot
@@ -1270,14 +1293,18 @@ class OriginalFd9SourceGate(unittest.TestCase):
         base, candidate, seal, root, old_root = (c * 64 for c in "cdef1")
         old = EffectiveSnapshot("2" * 64, "3" * 64,
                                 (("hostlist-youtube.txt", "4" * 64),), (), 0)
-        new = replace(old, linked=(("hostlist-youtube.txt", "5" * 64),))
+        if inactive:
+            old = replace(old, linked=(), unlinked=old.linked)
+            new = replace(old, unlinked=(("hostlist-youtube.txt", "5" * 64),))
+        else:
+            new = replace(old, linked=(("hostlist-youtube.txt", "5" * 64),))
         source = gate.SourceGateReceipt("list", "6" * 64, (),
             generation=op, original_seal_sha256=seal, effective=new, requested_enabled=True)
         physical = CompletePriorPreimage(op, root, old_id, "7" * 64, "7" * 64,
             base, "tun0", 5432, "birth", 6543, "monitor-birth", "8" * 64)
         semantic = gate.OriginalSemanticReceipt(op, old_id, root, old_root,
             gate._ordinary_effective_decision((old, True), (new, True)), physical,
-            lifecycle_proposal="RELOAD")
+            lifecycle_proposal="SAVE_ONLY" if inactive else "RELOAD")
         bound = {"phase": "prepared", "detail": {"id": op, "base": base,
                  "candidate": candidate, "page": "strategies",
                  "changed_fields": ["hostlist.youtubedomains"]},
@@ -1343,6 +1370,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
             self.assertEqual(store.read(), bound)
 
     def test_s10_managed_handoff_joins_original_config_owner_and_refuses_drift(self):
+        for inactive in (False, True):
+            with self.subTest(inactive=inactive):
+                self._s10_managed_handoff_joins_original_config_owner_and_refuses_drift(inactive)
+
+    def _s10_managed_handoff_joins_original_config_owner_and_refuses_drift(self, inactive):
         from contextlib import ExitStack
         import io
         import subprocess
@@ -1356,14 +1388,18 @@ class OriginalFd9SourceGate(unittest.TestCase):
         base, candidate, seal, root, old_root = (c * 64 for c in "cdef1")
         old = EffectiveSnapshot("2" * 64, "3" * 64,
                                 (("hostlist-youtube.txt", "4" * 64),), (), 0)
-        new = replace(old, linked=(("hostlist-youtube.txt", "5" * 64),))
+        if inactive:
+            old = replace(old, linked=(), unlinked=old.linked)
+            new = replace(old, unlinked=(("hostlist-youtube.txt", "5" * 64),))
+        else:
+            new = replace(old, linked=(("hostlist-youtube.txt", "5" * 64),))
         source = gate.SourceGateReceipt("list", "6" * 64, (),
             generation=op, original_seal_sha256=seal, effective=new, requested_enabled=True)
         physical = CompletePriorPreimage(op, root, old_id, "7" * 64, "7" * 64,
             base, "tun0", 5432, "birth", 6543, "monitor-birth", "8" * 64)
         semantic = gate.OriginalSemanticReceipt(op, old_id, root, old_root,
             gate._ordinary_effective_decision((old, True), (new, True)), physical,
-            lifecycle_proposal="RELOAD")
+            lifecycle_proposal="SAVE_ONLY" if inactive else "RELOAD")
         record = {"phase": "prepared", "detail": {"id": op, "base": base,
                   "candidate": candidate, "page": "strategies",
                   "changed_fields": ["hostlist.youtubedomains"]},

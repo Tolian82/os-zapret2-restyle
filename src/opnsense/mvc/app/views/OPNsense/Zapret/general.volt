@@ -2090,8 +2090,8 @@
                                 type: BootstrapDialog.TYPE_INFO,
                                 title: isRussian ? 'Настройки сохранены' : 'Settings saved',
                                 message: isRussian
-                                    ? 'Настройки сохранены. Служба остаётся остановленной.'
-                                    : 'Settings saved. The service remains stopped.',
+                                    ? 'Настройки сохранены. Служба не перезапускалась.'
+                                    : 'Settings saved. The service was not restarted.',
                                 buttons: [{
                                     label: '{{ lang._("Close") }}',
                                     action: function(dialog) { dialog.close(); }
