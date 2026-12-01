@@ -140,6 +140,8 @@ jobs:
           python3.13 scripts/test-auto-detect-post-drop.py
           python3.13 scripts/test-auto-detect-owner.py
           python3.13 scripts/test-voice-firewall-transaction.py
+          python3.13 scripts/test-voice-ipfw-adapter.py
+          python3.13 scripts/test-voice-live-inspect.py
           python3.13 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests \
             OriginalQuiescentTests.test_first_inert_wan_uses_sealed_candidate_not_disabled_base \
             OriginalQuiescentTests.test_first_learning_wan_uses_sealed_candidate_before_config_save

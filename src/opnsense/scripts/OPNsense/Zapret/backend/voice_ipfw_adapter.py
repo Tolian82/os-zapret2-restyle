@@ -810,7 +810,23 @@ def main(argv: list[str]) -> int:
                 raise IPFWAdapterError("legacy preflight cannot adopt a native release")
             shared_firewall_action(adapter, "verify", previous, previous)
         else:
-            shared_firewall_action(adapter, argv[2], previous, desired)
+            try:
+                shared_firewall_action(adapter, argv[2], previous, desired)
+            except VoiceFirewallError:
+                # The original SAVE_ONLY preflight and native stopped
+                # observer already admit a proved absent IPFW kernel.
+                # Apply's final empty verification must use the SAME proof,
+                # not unconditionally fail on ENOPROTOOPT after installing
+                # a tree. Only read-only verify of an explicitly empty
+                # desired image qualifies; no write, nonempty or legacy
+                # path can acquire this fallback.
+                if (argv[2] != "verify" or wanted_path is not None or
+                        native_prior is None or prior_legacy):
+                    raise
+                from voice_live_inspect import _ipfw_kernel_confirmed_absent
+                if not _ipfw_kernel_confirmed_absent():
+                    raise
+                require_lifecycle_lock()
     except Exception as error:
         # The original reversible install must have verified rollback.
         # Foreign owners, preflight failures and partial restoration never

@@ -388,6 +388,41 @@ class IPFWAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(IPFWAdapterError, "command failed"):
             adapter.list_rules(19000, 19010)
 
+    def test_actual_cli_empty_verify_uses_only_exact_absent_kernel_proof(self):
+        import io
+        from contextlib import redirect_stderr
+        import voice_ipfw_adapter as module
+        from voice_firewall_transaction import VoiceFirewallError
+        manifest = {"rule_base":19000,"rule_max":19099,"rules":{19000:VOICE},"tables":{}}
+        previous = "/test/native-prev"
+        for action,wanted,verify_fails,absent,expected,proof_calls in (
+                ("verify","-",True,True,0,1),
+                ("verify","-",True,False,1,1),
+                ("verify","-",False,True,0,0),
+                ("verify","/test/native-next",True,True,1,0),
+                ("verify-staged","-",True,True,1,0),
+                ("verify-cleanup","-",True,True,1,0),
+                ("install","-",True,True,1,0),
+                ("rollback","-",True,True,1,0),
+                ("commit","-",True,True,1,0)):
+            with self.subTest(action=action,wanted=wanted,absent=absent,verify_fails=verify_fails), \
+                 patch.object(module,"require_lifecycle_lock") as lock, \
+                 patch.object(Path,"stat",return_value=SimpleNamespace(st_uid=0)), \
+                 patch.object(Path,"is_file",return_value=True), \
+                 patch.object(module,"shared_release_manifest",return_value=manifest), \
+                 patch.object(module,"FreeBSDIPFWAdapter") as adapter, \
+                 patch.object(module,"shared_firewall_action",
+                    side_effect=VoiceFirewallError("native query failed") if verify_fails else None) as verify, \
+                 patch("voice_live_inspect._ipfw_kernel_confirmed_absent",return_value=absent) as proof, \
+                 redirect_stderr(io.StringIO()):
+                self.assertEqual(expected,module.main(
+                    ["voice_ipfw_adapter.py","shared",action,previous,wanted]))
+                verify.assert_called_once()
+                self.assertEqual(proof.call_count,proof_calls)
+                self.assertEqual(lock.call_count,2 if expected==0 and proof_calls else 1)
+                self.assertEqual(adapter.call_args.kwargs["allow_mutations"],
+                                 action in ("install","rollback","commit"))
+
     def test_original_cli_requires_typed_add_and_completed_rollback(self):
         import io
         from contextlib import redirect_stdout, redirect_stderr
