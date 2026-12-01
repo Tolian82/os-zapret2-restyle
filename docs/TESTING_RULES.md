@@ -1,7 +1,7 @@
 # Testing, risk and verification rules
 
 **Status:** CANONICAL · MANDATORY LEVEL 1
-**Updated:** 2026-11-30
+**Updated:** 2026-12-01
 
 The normative home for test selection, risk classes, verification evidence, release/owner acceptance, preflight and scope-based CI qualification. Existing DEV and GH identifiers are retained. See [PROJECT_PRINCIPLES.md](PROJECT_PRINCIPLES.md) for product safety and upstream canon (DEV-069), [DEVELOPMENT_PLANNING.md](DEVELOPMENT_PLANNING.md) for functional blocks, [GITHUB_PUBLICATION.md](GITHUB_PUBLICATION.md) for GitHub operations (GH-066–GH-068, GH-070 queue and trigger governance), [DOCUMENTATION_RULES.md](DOCUMENTATION_RULES.md) for documentation and [CHAT_RULES.md](CHAT_RULES.md) for owner reporting. Specific subsystem and release criteria remain in their approved contracts.
 
@@ -45,6 +45,8 @@ DEV-062. **Test real user journeys before internal breadth, with an observable r
 
 The targeted gate and any extra S2/S3 checks follow the functional-block acceptance plan in DEV-007. Evaluate results at the production boundary; internal checks that do not change an acceptance decision are not independent blocking gates.
 
+Before provisioning a VM for a new or changed native scenario, exercise the fixture's normal entry point in S0/S1 wherever possible. Check setup order, dispatch to the actual production handler and the output the caller consumes. For example, a fixture that imports installed code must install the package before that import. When handler selection depends on the guest, check the portable prerequisites first and confirm which handler runs at its first invocation in the same native scenario.
+
 GH-016. **Validate the latest head with checks proportionate to the changed scope.** Pure documentation changes run the documentation, rule-reference, link, release-governance, and repository-integrity checks that can be affected, without mechanically running the full product matrix. Product or packaged-source changes run the scope-applicable product checks, not every historical regression by default. CI/workflow changes run their affected CI contracts, expanding to the general validation matrix only when its semantics actually change and require that evidence. Select the bounded check set before execution; stop adding unrelated tests after the gate passes. Never merge based on an unverified older head.
 
 GH-017. **Read exact failed-job evidence before changing source, tests, workflow, or branch state.** Apply `DEV-012`; a plausible explanation is not enough.
@@ -70,6 +72,8 @@ GH-069. **Четырёхуровневая экономная CI обязате�
 Apply R0–R3 in DEV-072 and the functional block in DEV-007. A heavy matrix is not a default consequence of a revision or private helper. Record the independent reason for each additional native workflow. A successful exact-head PR S3 is reusable after squash only if the verified merged tree, relevant inputs and tested deliverable identity are unchanged and applicable main verification passes; it is not a new PASS on different bytes. Retain full release/owner qualification and run affected native checks whenever merge changes those inputs. See GH-026 and GH-064.
 
 GH-071. **Native-test placement, infrastructure readiness, and strict time budgets are mandatory.** Run routine syntax, unit, contract, source, rule, and CI-policy validation as fast S0/S1 checks without provisioning a FreeBSD/OPNsense VM. An S2/S3 native test is justified only by the affected subsystem or an explicit release/acceptance criterion; do not couple a GUI localization or read-only browser smoke to historical RUNNING package upgrades, engine compilation, IPFW, or unrelated lifecycle matrices merely to obtain an installed page. Keep genuine installed OPNsense/FreeBSD and authenticated Chromium where the acceptance criterion requires them; an offline mock, source inspection, or skipped test is **not** native acceptance.
+
+On the first native failure, use the existing job log to report the last completed step, whether the intended product operation ran and the first unmet condition. Identify the compared file or state by role (for example, saved Config XML or generated `zapret.conf`). Report the expected and observed outcome using bounded reason codes or equality results for protected data. If a crash prevents an observation, mark it unknown. Mark the product scenario NOT TESTED if fixture setup failed before the product call. Use this evidence to select the shortest check that can distinguish the remaining causes or verify the fix.
 
 **Native execution environment:** Prefer a qualified, isolated, pre-provisioned KVM/FreeBSD/OPNsense test host (including an approved, maintained self-hosted runner) with a known guest image, installed hypervisor/dependencies, bounded access and reliable restore/cleanup. Treat it as test infrastructure, never silently use the owner's production appliance. A GitHub-hosted runner may be used only when a fast prerequisite gate verifies the **runner's own** QEMU/KVM/image/network/package-manager readiness before any long VM operation. A DNS check from the developer's PC is not evidence of runner connectivity. Cache reusable verified base images and dependency preparation where safe, with identity/invalidation checks; never cache secrets or a private owner Config.
 
@@ -106,8 +110,8 @@ Before making any new or repeated test blocking, record the concrete defect or d
 |---|---|
 | `DEV-011` | `CHAT-021` |
 | `DEV-042` | `CHAT-021` |
-| `DEV-061` | `DEV-063` |
-| `DEV-072` | `DEV-007`, `DEV-063` |
+| `DEV-061` | `DEV-017`, `DEV-063` |
+| `DEV-072` | `DEV-007`, `DEV-017`, `DEV-063` |
 | `GH-016` | `CHAT-010`, `DEV-033` |
 | `GH-017` | `CHAT-010` |
 | `GH-018` | `CHAT-010` |

@@ -1,7 +1,7 @@
 # Development planning and functional-block execution
 
 **Status:** CANONICAL · MANDATORY LEVEL 1
-**Updated:** 2026-11-30
+**Updated:** 2026-12-01
 
 The normative home for general specification preparation, development planning, functional-block execution and progress. Existing DEV identifiers are preserved. See [PROJECT_PRINCIPLES.md](PROJECT_PRINCIPLES.md) for product architecture and safety, [TESTING_RULES.md](TESTING_RULES.md) for verification, [GITHUB_PUBLICATION.md](GITHUB_PUBLICATION.md) for delivery, [DOCUMENTATION_RULES.md](DOCUMENTATION_RULES.md) for documentation and [CHAT_RULES.md](CHAT_RULES.md) for owner communication.
 
@@ -13,7 +13,9 @@ DEV-007. **Correctness and an observable result define each logical increment.**
 
 DEV-017. **One logical engineering scope remains one logical change.** Same-root-cause repairs, tests, and documentation belong together; unrelated improvements wait for their own scope. GitHub same-scope handling is enforced by `GH-011`.
 
-Implement linked edits together with quick local intermediate checks, then one targeted acceptance set, one logical source PR and applicable exact-head CI. Do not create a revision, PR, heavy CI cycle or handoff for every internal edit. Split only for a real independent outcome, mandatory dependency/compatibility gate, demonstrated safety/review necessity or concrete technical blocker; record why. At completion reconcile affected documents under DOC-036 and DOC-037. Fix same-block defects in the same block.
+Use the observable user operation as the unit for selecting CI. During implementation, run the shortest check that exercises the changed path. Run the planned acceptance set when the block is assembled. Keep the approved PR boundary and its exact-head checks, including when several blocks share a final PR. Run a full native scenario earlier when it answers a concrete question about safety or acceptance. DEV-061 and DEV-072 govern the evidence required for the affected path.
+
+Keep linked fixes in the same block. Split it only for an independent outcome, a mandatory dependency or compatibility gate, a demonstrated safety or review need, or a concrete technical blocker. Record the reason. At completion reconcile affected documents under DOC-036 and DOC-037.
 
 DEV-019. **Requirements or architecture changes require explicit rationale.** A change to approved user-visible behavior, safety semantics, ownership, or public contract is not smuggled in as an implementation cleanup.
 
@@ -25,7 +27,7 @@ Measure progress by accepted functional blocks and outstanding acceptance criter
 
 **Owner decision 2026-11-30 — product over testing.** The goal is a finished, reliable and convenient Zapret2 plugin, not the world's most elaborate plugin testing system (owner: «Наша цель — законченный, надёжный и удобный плагин Zapret2, а не создание самой совершенной в мире системы тестирования плагина Zapret2»). Deliver the largest coherent functional block allowed by the approved plan and safety boundaries. No new micro-stages, test-only checkpoints, intermediate handoff documents or CI cycles merely to show progress. Reuse existing architecture and evidence; fix linked implementation defects together. A completed block, not a private helper, is the reporting and acceptance unit. Reconcile documentation once at the functional boundary; intermediate records only for a material blocker or safety decision. Do not reduce the approved specification, change stage order or weaken critical safeguards.
 
-**Owner decision 2026-11-30 — planning in interaction cycles.** One cycle is the entire interval from a user message authorizing or continuing work until the assistant ends its response and needs another user message to resume. A cycle is NOT a commit, test run, CI job, technical stage, elapsed time or new chat; multiple operations can and should fit in one cycle when safe. Report remaining work in estimated cycles as well as functional blocks, and minimize avoidable user interventions. Prefer completing the largest coherent result during each cycle; do not end merely for a progress report when useful authorized work can still be done. Actual tool/runtime limits, required CI evidence and real blockers remain valid reasons to stop. Never promise background work or weaken acceptance. Estimates are approximate, count future cycles excluding the current planning response, and are revised when actual evidence changes scope; distinguish forecast from guarantee. Initial forecast at c800b0a8 (retention source and both existing reboot regressions SUCCESS): remaining Lab 2 optimistic / 4 realistic cycles, unified callers 3 / 5, decision engine and Reload 3 / 5; total to S14 8 / 14, risk scenario 18–22. S14 acceptance 4 / 7 additional; total through S14 12 / 21. These numbers are the assistant's planning estimate, not owner-approved acceptance limits.
+**Owner decision 2026-11-30 — planning in interaction cycles.** One cycle is the entire interval from a user message authorizing or continuing work until the assistant ends its response and needs another user message to resume. A cycle is NOT a commit, test run, CI job, technical stage, elapsed time or new chat; multiple operations can and should fit in one cycle when safe. Report remaining work in estimated cycles as well as functional blocks, and minimize avoidable user interventions. While the tools allow it, monitor required CI to a verdict, repair a linked failure and continue the approved block within the same interaction. If progress needs an owner decision, an unavailable resource or more execution time than the tools permit, report the specific blocker and the next action. Never promise background work or weaken acceptance. Estimates are approximate, count future cycles excluding the current planning response, and are revised when actual evidence changes scope; distinguish forecast from guarantee. Initial forecast at c800b0a8 (retention source and both existing reboot regressions SUCCESS): remaining Lab 2 optimistic / 4 realistic cycles, unified callers 3 / 5, decision engine and Reload 3 / 5; total to S14 8 / 14, risk scenario 18–22. S14 acceptance 4 / 7 additional; total through S14 12 / 21. These numbers are the assistant's planning estimate, not owner-approved acceptance limits.
 
 DEV-049. **Model initiative improves the approved plan, but does not silently extend it.** The model shall identify and propose demonstrably useful changes to decisions, requirements, design, or priorities, explaining evidence, expected benefit, cost, and risk. New, unapproved research directions are outside the mandatory current delivery scope; an initiative becomes a required workstream only after owner agreement. The model continues to execute already approved work without unnecessary reapproval.
 
@@ -39,7 +41,7 @@ Preserve stage order and GO boundaries; group linked edits within each stage. Re
 | Source rule | Target rules |
 |---|---|
 | `DEV-007` | `DEV-072`, `GH-010` |
-| `DEV-017` | `DOC-036`, `DOC-037`, `GH-011` |
+| `DEV-017` | `DEV-061`, `DEV-072`, `DOC-036`, `DOC-037`, `GH-011` |
 | `DEV-063` | `CHAT-014`, `DEV-061`, `DEV-072` |
 <!-- RULE-XREF-OUT-END -->
 
