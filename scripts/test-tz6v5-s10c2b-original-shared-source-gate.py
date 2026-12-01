@@ -839,16 +839,28 @@ class OriginalFd9SourceGate(unittest.TestCase):
         before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
         for case in ("nochange", "reload", "found-preview", "found-write", "projection",
                      "uncertain", "pid-drift", "save-only", "save-projection", "save-pid-drift",
-                     "save-uncertain", "save-wrong-receipt"):
+                     "save-uncertain", "save-wrong-receipt", "restart", "off",
+                     "restart-wan", "restart-producer", "restart-pid-same", "off-running",
+                     "restart-uncertain"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 saving = case.startswith("save-")
-                new = inactive if saving else changed
+                structural = case.startswith(("restart", "off"))
+                enabled = not case.startswith("off")
+                new = (replace(changed, structural_sha256="9"*64) if structural and enabled else
+                       inactive if saving else changed)
                 name = "hostlist-exclude.txt" if saving else "ipset-custom.txt"
-                proposal = "SAVE_ONLY" if saving else "RELOAD"
+                proposal = ("RESTART" if enabled else "STOP") if structural else ("SAVE_ONLY" if saving else "RELOAD")
                 root = Path(folder)
                 work = root / operation
                 work.mkdir()
-                fields = [] if case == "nochange" else ["hostlist.customips"]
+                if structural:
+                    for rel, wan in ((root/old_id/"release", "tun0"),
+                                     (work/"release", "tun1" if case == "restart-wan" else "tun0")):
+                        rel.mkdir(parents=True)
+                        (rel/"voice-plan.json").write_text(json.dumps({"capture":{"wan":wan}}))
+                    stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory",
+                        side_effect=ValueError("foreign producer") if case == "restart-producer" else None))
+                fields = [] if case == "nochange" else ["general.enabled"] if not enabled else ["hostlist.customips"]
                 digest = base if case == "nochange" else candidate
                 plan = {"page": "strategies", "result": "prepared", "dependencies": base,
                         "changed_fields": fields}
@@ -864,7 +876,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (work / "plan.json").write_bytes(plan_raw)
                 (work / "bundle-seal.json").write_bytes(seal_raw)
                 source = gate.SourceGateReceipt("list", "e"*64, (),
-                    generation=operation, requested_enabled=True,
+                    generation=operation, requested_enabled=enabled,
                     original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
                     effective=old if case == "nochange" else new)
                 detail = {"id": operation, "page": "strategies", "base": base,
@@ -874,7 +886,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                              "previous_manifest": pin}
                 state = [before]
                 engine = {"engine_version": "v1.0.7", "engine_sha256": "f"*64}
-                token = SimpleNamespace(pid=123, birth="old")
+                token = SimpleNamespace(pid=123, monitor_pid=124, birth="old")
                 stack.enter_context(patch.object(gate.sys, "platform", "freebsd15"))
                 stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
@@ -885,12 +897,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     state[0] = {"phase": "prepared", "detail": detail}
                 store.advance.side_effect = prepared
                 stack.enter_context(patch.object(journal, "native_bound_list_running_gate", return_value=before))
-                stack.enter_context(patch.object(journal, "native_bound_start_preflight", return_value="running"))
+                stack.enter_context(patch.object(journal, "native_bound_start_preflight",
+                    return_value="stopped" if case == "off" else "running"))
                 stack.enter_context(patch.object(seal, "WORK", root))
                 stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode": b"list"}))
                 stack.enter_context(patch.object(gate, "_read", side_effect=lambda path,*a,**kw:path.read_bytes()))
                 stack.enter_context(patch.object(config, "_native_preflight", return_value={
-                    "result":"prepared", "snapshot":digest, "enabled":"1", "changes":len(fields),
+                    "result":"prepared", "snapshot":digest, "enabled":"1" if enabled else "0", "changes":len(fields),
                     "base":base, "candidate":digest, "fields":fields}))
                 stack.enter_context(patch.object(gate, "_s10_native_bound_engine_readback", return_value=engine))
                 stack.enter_context(patch.object(gate, "native_original_bound_effective_fd9", return_value=source))
@@ -904,34 +917,36 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     "foreign" if case in ("projection", "save-projection") else "new")))
                 proc = stack.enter_context(patch.object(physical, "_running_native", return_value=token))
                 stack.enter_context(patch.object(physical, "_running_executable_identity", return_value=("binary",)))
-                decision = gate._ordinary_effective_decision((old,True),(new,True))
-                def coordinate(*args):
+                decision = gate._ordinary_effective_decision((old,True),(new,enabled))
+                def coordinate(*args, **kwargs):
                     self.assertEqual(state[0]["phase"], "prepared")
-                    if case in ("uncertain", "save-uncertain"):
+                    self.assertEqual(kwargs, {"running_choice":proposal} if structural else {})
+                    if case in ("uncertain", "save-uncertain", "restart-uncertain"):
                         raise gate.OriginalSourceGateRefused("uncertain")
                     state[0] = committed
-                    if case in ("pid-drift", "save-pid-drift"):
-                        proc.return_value = SimpleNamespace(pid=456,birth="replacement")
-                    return "managed-committed", committed, source, SimpleNamespace(
+                    if case in ("pid-drift", "save-pid-drift", "restart"):
+                        proc.return_value = SimpleNamespace(pid=456,monitor_pid=457,birth="replacement")
+                    return "running-committed" if structural else "managed-committed", committed, source, SimpleNamespace(
                         decision=decision, lifecycle_proposal="RELOAD" if case == "save-wrong-receipt" else proposal)
                 run = stack.enter_context(patch.object(gate, "native_coordinate_original_prepared_fd9",
                                                        side_effect=coordinate))
                 if case == "nochange":
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      ("NO_CHANGE",old_id))
-                elif case in ("reload", "found-preview", "save-only"):
+                elif case in ("reload", "found-preview", "save-only", "restart", "off"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      (proposal,operation))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(operation,b"frame")
-                if case in ("projection","nochange","found-write","save-projection"):
+                if case in ("projection","nochange","found-write","save-projection","restart-wan","restart-producer"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)
                 else:
                     store.advance.assert_called_once_with("prepared",detail)
-                    run.assert_called_once_with(operation,b"frame")
+                    run.assert_called_once_with(operation,b"frame",
+                        **({"running_choice":proposal} if structural else {}))
 
     def test_s13_managed_found_preview_uses_original_p1_cas(self):
         import auto_detect_destination_commit as destination
