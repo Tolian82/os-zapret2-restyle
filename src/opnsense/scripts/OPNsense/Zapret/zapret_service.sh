@@ -2215,6 +2215,19 @@ shared_apply_execute_service()
         printf '%s\n' preflight-rejected=runtime-preflight
         return 0
     fi
+    # §5.2: classify STOPPED + Enabled OFF before any durable/mutating
+    # phase. Only the combined GUI Apply can emit the typed SAVE_ONLY
+    # receipt; standalone execute, Found recovery and explicit Restart
+    # retain their existing contract.
+    _shared_apply_save_only=0
+    if [ "$#" -eq 2 ] &&
+       [ "$_shared_found_scope:$_shared_apply_mode:$_shared_apply_enabled:$_apply_engine" = ordinary:0:0:0 ] &&
+       [ "${_shared_run_id:-}" = "$_shared_apply_id" ] &&
+       [ "${_shared_run_page:-}" = "$_shared_apply_page" ] &&
+       [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ]; then
+        ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+        _shared_apply_save_only=1
+    fi
     # First bound Auto may not retire or signal a predecessor. The original
     # Python quiescent proof repeats the stricter complete cold inventory.
     if [ "$_shared_first_auto" = 1 ] &&
@@ -2322,6 +2335,14 @@ shared_apply_execute_service()
         printf 'applied-id=%s\n' "$_shared_apply_id"
         return 0
     fi
+    if [ "$_shared_apply_save_only" = 1 ]; then
+        # The existing transaction still owns every Config/tree/WAL step.
+        # Emit a typed receipt ONLY after its terminal commit; internal
+        # Config JSON is not part of this bounded public success frame.
+        shared_apply_activate_and_commit_service --save-only >/dev/null || return $?
+        printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' "$_shared_apply_id"
+        return 0
+    fi
     shared_apply_activate_and_commit_service
 }
 # Ordinary and five-list Apply share the same runtime, IPFW and epoch path.
@@ -2342,6 +2363,8 @@ shared_apply_record_current_service()
 
 shared_apply_activate_and_commit_service()
 {
+    [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --save-only ] &&
+        [ "$_shared_found_scope:$_shared_apply_mode:$_shared_apply_enabled" = ordinary:0:0 ]; } || return 64
     # Last no-mutation fence. If an immutable root appeared AFTER PREPARED
     # (or after a Found-file save), retain the original uncertain journal
     # rather than executing the old unbound launcher. Do not auto-clean it.
@@ -2351,7 +2374,7 @@ shared_apply_activate_and_commit_service()
     fi
     shared_apply_record_current_service activating "$_shared_apply_id" "$_shared_apply_page" \
         "$_shared_apply_base" "$_shared_apply_candidate" "$_shared_apply_fields" || return 69
-    if ! apply_runtime_activate "$_shared_apply_root/release" "$_shared_apply_mode" "$_shared_apply_id" "$_shared_apply_candidate"; then
+    if ! APPLY_EXPECT_SAVE_ONLY="${1:+1}" apply_runtime_activate "$_shared_apply_root/release" "$_shared_apply_mode" "$_shared_apply_id" "$_shared_apply_candidate"; then
         # activate() may have restored internally, or may have failed between
         # irreversible observations. Never claim a verified rollback merely
         # because a shell status is zero or APPLY_PHASE was reset.
@@ -2500,7 +2523,9 @@ shared_apply_activate_and_commit_service()
         atomic_verify_tree "$_shared_apply_root/release" "$ACTIVE_DIR" &&
         apply_runtime_probe "$_shared_apply_root/release" "$_shared_apply_mode" &&
         [ "$_shared_apply_final_engine" = "$_shared_apply_mode" ] &&
-        [ "$_shared_apply_final_monitor" = "$_shared_apply_mode" ]
+        [ "$_shared_apply_final_monitor" = "$_shared_apply_mode" ] &&
+        { [ "${1:-}" != --save-only ] ||
+          ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE"; }
     }; then
         # No rollback after IPFW COMMIT / native Config::save: retain the
         # durable transaction and force review instead of false success.

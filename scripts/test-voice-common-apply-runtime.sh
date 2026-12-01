@@ -248,6 +248,28 @@ FAIL_STAGE_CHECK=0
 apply_runtime_activate "$ROOT/off" 0 || fail "global OFF"
 [ "$PROCESS" = 0 ] && [ "$MONITOR" = 0 ] && [ "$FW" = empty ] || fail "OFF was not clean"
 apply_runtime_commit || fail "OFF commit"
+# SAVE_ONLY uses the same atomic tree and existing transaction but neither
+# success nor pre-Config rollback may call a process or IPFW actuator.
+old_launches="$LAUNCH_CALLS"
+STOP_SUPERVISOR_FAIL=1; STOP_LAUNCHER_FAIL=1; FW_PREPARE=0
+APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/two" 0 \
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa || fail "SAVE_ONLY activation"
+[ "$APPLY_SAVE_ONLY:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 1:0:0:0 ] &&
+    [ "$PROCESS:$MONITOR:$FW:$FW_STAGE:$FW_PREPARE" = 0:0:empty:0:0 ] ||
+    fail "SAVE_ONLY called physical actuator"
+apply_runtime_attest_activated || fail "SAVE_ONLY activated attestation"
+apply_runtime_restore || fail "SAVE_ONLY rollback called Stop"
+[ "$(cat "$ACTIVE_DIR/voice-plan.json")" = off ] || fail "SAVE_ONLY rollback tree drift"
+APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/two" 0 \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb || fail "SAVE_ONLY commit setup"
+apply_runtime_commit || fail "SAVE_ONLY commit"
+[ "$LAUNCH_CALLS" = "$old_launches" ] &&
+    [ "$PROCESS:$MONITOR:$FW:$FW_STAGE:$FW_PREPARE" = 0:0:empty:0:0 ] &&
+    [ "$APPLY_SAVE_ONLY:$APPLY_PHASE" = 0:idle ] || fail "SAVE_ONLY physical state drift"
+STOP_SUPERVISOR_FAIL=0; STOP_LAUNCHER_FAIL=0
+echo 'S13_SAVE_ONLY_ORIGINAL_RUNTIME=PASS'
 apply_runtime_activate "$ROOT/two" 1 || fail "OFF to ON"
 apply_runtime_commit || fail "OFF to ON commit"
 MONITOR=0

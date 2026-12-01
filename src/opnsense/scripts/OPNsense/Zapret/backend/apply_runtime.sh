@@ -13,6 +13,7 @@ apply_runtime_clear()
     APPLY_OLD_RUNNING=0
     APPLY_NEW_RUNNING=0
     APPLY_IPFW_INSTALLED=0
+    APPLY_SAVE_ONLY=0
 }
 
 # #1052 P2 original FD9's single launcher boundary. A producer is
@@ -378,6 +379,15 @@ apply_runtime_preflight()
     apply_runtime_probe "$1" "$2" || return $?
     # Includes a stopped predecessor with retained old-generation data.
     apply_runtime_observer_previous_preflight ${3:+"$3"} || return 69
+    # The decision was made before PREPARED. If the read-only original
+    # probe no longer proves STOPPED, do not convert SAVE_ONLY into STOP
+    # or any other physical action. No install or signal has happened.
+    APPLY_SAVE_ONLY=0
+    if [ "${APPLY_EXPECT_SAVE_ONLY:-0}" = 1 ]; then
+        [ "$_apply_engine:$2" = 0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+        APPLY_SAVE_ONLY=1
+    fi
     # The actual engine activation still repeats all observations after
     # the durable "activating" record (an external actor may change IPFW).
     # Only this second phase is permitted to initialize firewall modules.
@@ -402,8 +412,15 @@ apply_runtime_restore()
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then
         _apply_restore_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 70
     fi
-    orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
-        "$CHILD_PIDFILE" 5 || return 70
+    if [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
+        # SAVE_ONLY rollback may restore the old detached tree, never
+        # stop an unexpected process that appeared after our proof.
+        [ "$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 0:0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 70
+    else
+        orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+            "$CHILD_PIDFILE" 5 || return 70
+    fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_apply_restore_monitor_pid" ] &&
@@ -880,6 +897,10 @@ apply_runtime_attest_activated()
     [ -d "$APPLY_CANDIDATE" ] && [ ! -L "$APPLY_CANDIDATE" ] &&
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
     case "$APPLY_NEW_RUNNING" in 0|1) ;; *) return 70 ;; esac
+    if [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
+        [ "$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 0:0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 70
+    fi
 
     # The atomic installer verifies its copy BEFORE the rename. A later
     # alteration of the live tree must not slip into persisted native Config.

@@ -39,9 +39,13 @@ _DEVICE = re.compile(r"^0x[0-9a-fA-F]+$", re.ASCII)
 _FD = re.compile(r"^\d+$", re.ASCII)
 
 
-def _command(args: list[str], runner) -> str:
+def _command(args: list[str], runner, *, diagnostic=None) -> str:
     reply = runner(args, capture_output=True, text=True, timeout=5, check=False)
     if reply.returncode != 0 or reply.stderr or len(reply.stdout) > 131072 or not reply.stdout:
+        if diagnostic is not None:
+            diagnostic("fd_census_rc" if reply.returncode != 0 else
+                       "fd_census_stderr" if reply.stderr else
+                       "fd_census_size" if len(reply.stdout) > 131072 else "fd_census_empty")
         raise ValueError("native_command_untrusted")
     return reply.stdout
 
@@ -163,8 +167,9 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
         # Crucially NO -p filter: an older engine/child with a retained FD
         # is not the current P2c process, yet it can still append after ACK.
         observe("fd_census_pre")
+        diagnostic = {"diagnostic": observe} if _s13_ci_step is not None else {}
         evidence = _command(["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
-                            runner)
+                            runner, **diagnostic)
         observe("fd_census")
         state = _all_rows(evidence, before.st_dev, inode,
                           inspector_pid=os.getpid(), inspector_fd=fd)

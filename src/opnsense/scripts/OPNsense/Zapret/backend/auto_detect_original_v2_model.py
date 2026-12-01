@@ -4955,7 +4955,8 @@ def preview_original_checkpointed_learning_tree_locked(
             raise V2OriginalConfigRefused("learning_checkpoint_live_plan_required")
         prefix = chain.attest_learning_cycle_prefix(
             proof, workspace, slot, intent, attest=attest, inspect=inspect,
-            _s13_ci_step=s13_phase if s13_diag else None)
+            _s13_ci_step=s13_phase if s13_diag else None,
+            _s13_ci_fd_diag=s13_p1)
         s13_phase("prefix")
         if (prefix.get("source_intent_sha256") != plan["source_intent_sha256"] or
                 prefix.get("p2b_drained") is not True or

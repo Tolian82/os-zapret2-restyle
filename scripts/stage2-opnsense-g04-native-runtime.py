@@ -255,6 +255,48 @@ def authenticated_first_apply(traffic, domains):
             "unchanged_apply_preserves_live_owner": True}
 
 
+def authenticated_save_only(traffic, domains):
+    """Actual original stopped List Apply with Enabled OFF; never restart."""
+    spec = importlib.util.spec_from_file_location(
+        "g04_existing_authenticated_https_save", HERE / "stage2-opnsense-real-native-voice-http.py")
+    voice = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(voice)
+    web = voice.GuestHttps()
+    voice.login(web)
+    saved = web.api("GET", "/api/zapret/settings/get").get("zapret")
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def stopped_image():
+        live = call([str(SERVICE), "status"], timeout=30)
+        need(live.returncode == 1 and "not running" in live.stdout and
+             not PID.exists() and not PID.is_symlink() and
+             not monitor.exists() and not monitor.is_symlink() and not owned_rules(),
+             "G04_SAVE_ONLY_NOT_STOPPED")
+        return required(["/sbin/ipfw", "-q", "list"],
+                        "G04_SAVE_ONLY_IPFW_UNREADABLE").stdout
+    before_kernel = stopped_image()
+    before = json.loads(journal.read_bytes())
+    need(before.get("phase") == "committed" and model().findtext("general/enabled") == "1",
+         "G04_SAVE_ONLY_ORIGINAL_STOPPED_OWNER_MISSING")
+    form = [(key, "0" if key == "zapret[general][enabled]" else value)
+            for key, value in g04_http_form(saved)]
+    reply = web.api("POST", "/api/zapret/settings/apply", form)
+    after = json.loads(journal.read_bytes())
+    current = model()
+    need(reply.get("result") == "saved" and reply.get("status") == "ok" and
+         reply.get("apply_decision") == "SAVE_ONLY" and
+         after.get("phase") == "committed" and
+         after["detail"]["id"] != before["detail"]["id"] and
+         current.findtext("general/enabled") == "0" and
+         current.findtext("general/waninterface") == "lo0" and
+         current.findtext("strategy/trafficargs") == traffic and
+         current.findtext("hostlist/youtubedomains") == domains and
+         stopped_image() == before_kernel,
+         "G04_NATIVE_SAVE_ONLY_REFUSED_OR_PHYSICAL_STATE_CHANGED")
+    print("S13_NATIVE_UNBOUND_LIST_SAVE_ONLY=PASS", flush=True)
+    return True
+
+
 def self_test():
     sample = {"hostlist": {"telegramips": "", "youtubedomains": "youtube.com"},
               "strategy": {"trafficargs": "--filter-tcp=80,443"}}
@@ -387,6 +429,8 @@ def main():
         profile = check_compiled_argv()
         need(CONFIG.read_bytes() == saved_after_test_enable,
              "G04_NATIVE_START_DRYRUN_MODIFIED_SAVED_CONFIG")
+        required([CONFIGCTL, "zapret", "stop"], "G04_SAVE_ONLY_INITIAL_STOP_REFUSED")
+        http_evidence["stopped_save_only"] = authenticated_save_only(traffic, domains)
     except Exception as error:
         # Preserve the FIRST relevant refusal; the cleanup witness must not
         # conceal a valid pre-FD9 HTTP rejection behind ipfw-unloaded noise.

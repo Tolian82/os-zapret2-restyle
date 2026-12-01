@@ -104,8 +104,8 @@ final class SharedApplyEnvelope
     /** Accept only an exact typed native receipt; legacy receipts stay legacy. */
     public static function decisionFromReceipt(string $receipt): ?string
     {
-        if (preg_match('/^apply-decision=NO_CHANGE\napplied-id=[a-f0-9]{32}$/D', $receipt) === 1) {
-            return 'NO_CHANGE';
+        if (preg_match('/^apply-decision=(NO_CHANGE|SAVE_ONLY)\napplied-id=[a-f0-9]{32}$/D', $receipt, $match) === 1) {
+            return $match[1];
         }
         if (str_contains($receipt, 'apply-decision=')) {
             throw new \InvalidArgumentException('Malformed native Apply decision receipt');

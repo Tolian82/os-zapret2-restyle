@@ -2085,6 +2085,18 @@
                                     action: function(dialog) { dialog.close(); }
                                 }]
                             });
+                        } else if (fiveHostlistReady && data.apply_decision === 'SAVE_ONLY') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Настройки сохранены' : 'Settings saved',
+                                message: isRussian
+                                    ? 'Настройки сохранены. Служба остаётся остановленной.'
+                                    : 'Settings saved. The service remains stopped.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
                         } else if (data.normalized && Array.isArray(data.normalization)) {
                             BootstrapDialog.show({
                                 type: BootstrapDialog.TYPE_INFO,

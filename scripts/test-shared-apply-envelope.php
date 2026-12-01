@@ -34,6 +34,8 @@ foreach (['voice','strategies'] as $page) {
 $applyId = str_repeat('a',32);
 must(Envelope::decisionFromReceipt("apply-decision=NO_CHANGE\napplied-id=".$applyId) === 'NO_CHANGE',
      'Exact typed NO_CHANGE receipt refused');
+must(Envelope::decisionFromReceipt("apply-decision=SAVE_ONLY\napplied-id=".$applyId) === 'SAVE_ONLY',
+     'Exact typed SAVE_ONLY receipt refused');
 must(Envelope::decisionFromReceipt("applied-id=".$applyId) === null &&
      Envelope::decisionFromReceipt("wan-saved=".str_repeat('a',64)) === null,
      'Legacy receipt was silently reclassified');

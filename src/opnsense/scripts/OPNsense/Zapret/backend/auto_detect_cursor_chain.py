@@ -2069,7 +2069,7 @@ class CursorChain:
 
     def attest_learning_cycle_prefix(self, proof, workspace, slot, intent, *,
                                       attest, inspect=probe_pending_fd,
-                                      _s13_ci_step=None):
+                                      _s13_ci_step=None, _s13_ci_fd_diag=False):
         from auto_detect_original_v2_model import _native_rebind_stable_snapshot
         # Optional native CI-only read-only callback. Never changes the
         # original source, FD census, attester, cursor or ACK decision.
@@ -2113,11 +2113,25 @@ class CursorChain:
                 # census. Injected portable source inspectors see no change.
                 inspect_args = dict(owner=proof.owner,
                                     writer_gid=self.queue.writer_gid)
-                if _s13_ci_step is not None:
-                    inspect_args["_s13_ci_step"] = observe
-                if inspect(path, st.st_dev, st.st_ino,
-                           **inspect_args) is not FDState.DRAINED:
-                    raise CursorChainRefused("learning_cycle_sealed_native_busy")
+                fd_step = "unclassified"
+                def observe_fd(tag):
+                    nonlocal fd_step
+                    fd_step = tag
+                    observe(tag)
+                if _s13_ci_step is not None or _s13_ci_fd_diag:
+                    inspect_args["_s13_ci_step"] = observe_fd
+                fd_state = inspect(path, st.st_dev, st.st_ino, **inspect_args)
+                if fd_state is not FDState.DRAINED:
+                    if fd_state is FDState.BUSY or not (_s13_ci_fd_diag or _s13_ci_step is not None):
+                        raise CursorChainRefused("learning_cycle_sealed_native_busy")
+                    # Only fixed native source labels, no raw fstat/paths.
+                    # UNKNOWN remains a refusal, not evidence of an open FD.
+                    known = {"fd_open_pre", "fd_open", "fd_owner_pre", "fd_owner",
+                             "fd_census_pre", "fd_census", "fd_owner2_pre", "fd_owner2",
+                             "fd_inode", "fd_census_rc", "fd_census_stderr",
+                             "fd_census_empty", "fd_census_size"}
+                    reason = fd_step if fd_step in known else "unclassified"
+                    raise CursorChainRefused("learning_cycle_sealed_native_unknown_" + reason)
                 observe("prefix_scan_fd")
             if attest() != proof:
                 raise CursorChainRefused("learning_cycle_sealed_owner_raced")
