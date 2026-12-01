@@ -210,8 +210,11 @@ def report_curl_progress(stderr):
 
 
 def prepare_signed_curl(source, destination):
-    env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1",
-               ZAPRET2_CURL_CI_DIRECT="1")
+    env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1")
+    # Historical standalone native qualification retains its old route.
+    env["ZAPRET2_CURL_CI_DIRECT"] = ("1" if (
+        env.get("GITHUB_ACTIONS") == "true" and
+        env.get("ZAPRET2_NATIVE_BUILD_CI") == "1") else "0")
     try:
         p = subprocess.run(["sh", str(source), str(destination)], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
