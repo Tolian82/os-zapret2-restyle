@@ -1205,6 +1205,88 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         **record["running_predecessor"], "previous_id": op}})
                 self.assertEqual(store.read(), record)
 
+    def test_s13_running_cutover_joins_original_actuator_once(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import subprocess
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        op, old_id = "a" * 32, "b" * 32
+        base, candidate, root, old_root = (c * 64 for c in "cdef")
+        prior = {"id": old_id, "page": "strategies", "base": "1" * 64,
+                 "candidate": base, "changed_fields": ["strategy.trafficargs"]}
+        detail = {"id": op, "page": "strategies", "base": base,
+                  "candidate": candidate, "changed_fields": ["strategy.trafficargs"]}
+        def pin(d, r):
+            return {"schema": 1, "generation": d["id"], "root_sha256": r,
+                    "seal_sha256": "2" * 64, "candidate_sha256": d["candidate"]}
+        initial = {"schema": 1, "phase": "prepared", "detail": detail, "previous": prior,
+                   "manifest": pin(detail, root), "previous_manifest": pin(prior, old_root)}
+        old = LockedRunningPredecessor(op, old_id, old_root, base, "3" * 64,
+            PriorRunningToken(101, "old", 102, "monitor", "4" * 64), None,
+            executable_identity=(1, 2, 33261, 0, 0, 1, 100, 4, 5, "5" * 64))
+        record = {**initial, "phase": "activating",
+                  "running_predecessor": journal._running_predecessor_pin(initial, old)}
+        for case in ("restart", "off", "preimage-drift", "rollback", "uncertain", "receipt-drift"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                enabled = case != "off"
+                running = PriorRunningToken(201, "new", 202, "new-monitor", "6" * 64) if enabled else None
+                receipt = RunningBoundCutoverReceipt(op, root, base, "7" * 64,
+                    old.release_sha256, enabled, running,
+                    old.executable_identity if enabled else None, "native-managed-kernel-staged")
+                store = SharedApplyOperation(Path(folder) / "journal")
+                store._persist_record(record)
+                stack.enter_context(patch.object(journal, "SharedApplyOperation", return_value=store))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=json.dumps({"service":{"enabled":enabled}}).encode()))
+                def observe(record, *, config_fd, config_digest, stage):
+                    self.assertEqual(config_fd, 4)
+                    self.assertEqual(config_digest, base)
+                    if stage == "before":
+                        return replace(old, running=replace(old.running,pid=103)) if case == "preimage-drift" else old
+                    if stage == "restored":
+                        if case == "uncertain":
+                            raise physical.PreviousPhysicalRefused("uncertain")
+                        return old
+                    return receipt
+                attested = stack.enter_context(patch.object(physical,
+                    "attest_running_bound_cutover_locked", side_effect=observe))
+                def activate(command, **kw):
+                    self.assertEqual(command[-4:], ("shared-apply-running-bound-physical", op,
+                                                    candidate, "1" if enabled else "0"))
+                    self.assertEqual(kw["pass_fds"], (9,4))
+                    self.assertEqual(store.read(), record)
+                    if case == "receipt-drift":
+                        attested.side_effect = lambda *a, **k: replace(receipt, release_sha256="8" * 64)
+                        return subprocess.CompletedProcess(command, 0, b"wrong\n")
+                    return subprocess.CompletedProcess(command,
+                        70 if case in ("rollback", "uncertain") else 0,
+                        b"" if case in ("rollback", "uncertain") else b"running-bound-physical=activated\n")
+                joined = stack.enter_context(patch(
+                    "neutral_schema3_quiescent_preimage._run_bound_restore_joined", side_effect=activate))
+                def run():
+                    return gate.native_install_running_bound_locked(record, preimage=old,
+                        config_fd=4, config_digest=base)
+                if case in ("restart","off"):
+                    result, actual = run()
+                    self.assertEqual(actual, receipt)
+                    self.assertEqual(result["phase"], "activated")
+                    self.assertIn("activated_sha256", result["running_predecessor"])
+                    self.assertEqual(store.read(), result)
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("config-saved", result, lambda: True)
+                else:
+                    with self.assertRaises(OriginalSourceGateRefused) as refused:
+                        run()
+                    if case == "rollback":
+                        self.assertEqual(str(refused.exception),"S13_RUNNING_INSTALL_OLD_RUNTIME_ATTESTED")
+                    self.assertEqual(store.read(), record)
+                self.assertEqual(joined.call_count, 0 if case == "preimage-drift" else 1)
+
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy
         from unittest.mock import patch

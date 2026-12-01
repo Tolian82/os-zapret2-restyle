@@ -2166,6 +2166,17 @@ def main(argv: list[str] | None = None) -> int:
             _managed_refusal_trace(error)
             print("ERROR: original first running base guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] == "guard-running-bound-shell":
+        if len(argv) != 4:
+            return 64
+        try:
+            from neutral_schema3_previous_physical import native_guard_running_bound_shell_locked
+            native_guard_running_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4)
+            print("running-bound-shell=qualified")
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original RUNNING bound shell guard refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "guard-first-enabled-shell":
         if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
             return 64

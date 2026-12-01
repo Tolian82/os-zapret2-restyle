@@ -4940,6 +4940,32 @@ service_dispatch()
             [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
             printf '%s\n' saved-start-physical=activated
             ;;
+        shared-apply-running-bound-physical)
+            # Original inherited FD9 and Config FD4 only.
+            [ "$#" -eq 4 ] || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            case "$4" in 0|1) ;; *) return 64 ;; esac
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _running_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-running-bound-shell "$2" "$3" "$4") || return 69
+            [ "$_running_bound_guard" = running-bound-shell=qualified ] || return 69
+            _running_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            # One existing physical transaction. Never a Stop+Boot fallback.
+            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || return 70
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_OLD_RUNNING" = 1 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
+            [ "$APPLY_IPFW_INSTALLED" = 1 ] &&
+            [ "$APPLY_BACKUP" = "$_running_bound_backup" ] &&
+            [ "$APPLY_OLD" = "$_running_bound_backup" ] || return 70
+            case "$4:$APPLY_NEW" in
+                "1:$ACTIVE_DIR"|0:-) ;;
+                *) return 70 ;;
+            esac
+            printf '%s\n' running-bound-physical=activated
+            ;;
         shared-apply-first-enabled-physical)
             # This private action is not part of the normal service lock
             # router; it REQUIRES original inherited FD9 and Config FD4.

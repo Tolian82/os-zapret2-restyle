@@ -434,11 +434,16 @@ def _validate_running_predecessor(record: dict) -> None:
     value = record["running_predecessor"]
     prior = record.get("previous")
     old_pin = record.get("previous_manifest")
-    if (type(value) is not dict or set(value) != {
-            "schema", "state", "previous_id", "root_sha256", "release_sha256",
-            "config_sha256", "proof_sha256"} or
+    fields = {"schema", "state", "previous_id", "root_sha256", "release_sha256",
+              "config_sha256", "proof_sha256"}
+    if record["phase"] == "activated":
+        fields.add("activated_sha256")
+    if (type(value) is not dict or set(value) != fields or
             type(value["schema"]) is not int or value["schema"] != 1 or
-            value["state"] != "running" or record["phase"] != "activating" or
+            value["state"] != "running" or record["phase"] not in ("activating", "activated") or
+            ("activated_sha256" in value and
+             (type(value["activated_sha256"]) is not str or
+              not DIGEST.fullmatch(value["activated_sha256"]))) or
             {"found", "managed", "failure", "first_running_sha256",
              "first_pretraffic_sha256", "first_retry_archive", "stop_force",
              "stop_cleanup"} & record.keys() or
@@ -1229,6 +1234,34 @@ class SharedApplyOperation:
         # Failure after fsync is uncertain, not a verified old phase.
         if self.read() != result:
             raise SharedOperationError("bound ordinary durable readback refused")
+        return result
+
+    def _record_running_bound_activated(self, record: dict, *, config_fd: int,
+                                        config_digest: str, receipt) -> dict:
+        """Same WAL: reversible staged RUNNING cutover, not Config authority."""
+        from dataclasses import asdict
+        from neutral_schema3_previous_physical import (
+            RunningBoundCutoverReceipt, attest_running_bound_cutover_locked)
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (type(record) is not dict or record.get("phase") != "activating" or
+                "running_predecessor" not in record or self.read() != record or
+                type(receipt) is not RunningBoundCutoverReceipt or
+                config_digest != record["detail"]["base"] or
+                attest_running_bound_cutover_locked(record, config_fd=config_fd,
+                    config_digest=config_digest, stage="staged") != receipt or
+                self.read() != record):
+            raise SharedOperationError("bound RUNNING activated proof refused")
+        digest = hashlib.sha256(json.dumps(asdict(receipt), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+        result = {**record, "phase": "activated", "running_predecessor": {
+            **record["running_predecessor"], "activated_sha256": digest}}
+        self._persist_record(result)
+        if self.read() != result:
+            raise SharedOperationError("bound RUNNING activated readback refused")
         return result
 
     def _record_native_bound_activated(self, record: dict, *, preimage,

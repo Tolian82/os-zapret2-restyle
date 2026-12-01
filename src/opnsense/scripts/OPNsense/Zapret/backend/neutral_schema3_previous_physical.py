@@ -454,6 +454,172 @@ def attest_bound_running_predecessor_under_fd9(
 
 
 @dataclass(frozen=True)
+class RunningBoundCutoverReceipt:
+    generation: str
+    root_sha256: str
+    config_base_sha256: str
+    release_sha256: str
+    backup_sha256: str
+    enabled: bool
+    running: PriorRunningToken | None
+    executable_identity: tuple | None
+    kernel_state: str
+
+
+def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
+                                        config_digest: str, stage: str):
+    """Original old/staged/restored physical image, never a new writer."""
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_minute import inspect_inert_release
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_schema3_quiescent_preimage import (
+        _safe_empty_directory, _zero_processes, _present,
+        _reject_cold_recovery_residue, PRODUCER_ROOT, DAEMON_PID)
+    from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
+    from shared_apply_operation import _validate_running_predecessor, _running_predecessor_pin
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import verify_prior_state, verify_staged_state
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
+            type(record) is not dict or record.get("phase") != "activating" or
+            "running_predecessor" not in record or stage not in ("before", "staged", "restored")):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    _validate_running_predecessor(record)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    detail, prior = record["detail"], record["previous"]
+    pin, old_pin = record["manifest"], record["previous_manifest"]
+    if store.read() != record or config_digest != detail["base"]:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_REQUIRED")
+    old_work, work = WORK / prior["id"], WORK / detail["id"]
+    old_release, release = old_work / "release", work / "release"
+    name = COMMON_ACTIVE.name
+    backup = COMMON_ACTIVE.with_name("runtime-v2-backups") / (name + "-" + detail["id"])
+    parked = COMMON_ACTIVE.parent / ("." + name + ".old." + detail["id"])
+    pending = COMMON_ACTIVE.parent / ("." + name + ".stage." + detail["id"])
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_CHANGED")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        old_root = json.loads(_verify_original_pinned_root(
+            detail=prior, binding=old_pin, parent=WORK, owner_uid=0))
+        root = json.loads(_verify_original_pinned_root(
+            detail=detail, binding=pin, parent=WORK, owner_uid=0))
+        enabled = root["service"]["enabled"]
+        if (type(enabled) is not bool or old_root["service"]["enabled"] is not True or
+                old_root["service"]["target_mode"] not in ("all", "list") or
+                root["service"]["target_mode"] not in ("all", "list") or
+                inspect_inert_release(old_release, owner_uid=0) != "inactive" or
+                inspect_inert_release(release, owner_uid=0) != "inactive"):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_INERT_REQUIRED")
+        # No learning or idle producer ownership is granted here.
+        _safe_empty_directory(PRODUCER_ROOT, 0)
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            _attest_managed_unchanged_found_locked(work, verify_seal(work, owner=0), 0)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if _present(parked) or _present(pending):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_ATOMIC_RESIDUE")
+        engine = _s10_native_bound_engine_readback()
+        old_manifest = shared_release_manifest(old_release)
+        new_manifest = shared_release_manifest(release) if enabled else {
+            "rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+        if any((m["rule_base"], m["rule_max"]) != (19000, 19099)
+               for m in (old_manifest, new_manifest)):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
+        reader = FreeBSDIPFWAdapter(19000, 19099)
+        if stage == "staged":
+            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            old_tree = _full_prior_tree(old_work, backup, 0)
+            if old_tree != record["running_predecessor"]["release_sha256"]:
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_CHANGED")
+            verify_staged_state(reader, old_manifest, new_manifest)
+            running = executable = None
+            if enabled:
+                running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                          monitor_pidfile=MONITOR_PID)
+                executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                    executable=Path(CHILD_EXEC), runner=subprocess.run)
+            else:
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"],
+                config_digest, tree, old_tree, enabled, running, executable,
+                "native-managed-kernel-staged")
+        else:
+            if _present(backup):
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_RESIDUE")
+            tree = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+            running = _running_native(old_release, owner_uid=0, child_pidfile=CHILD_PID,
+                                      monitor_pidfile=MONITOR_PID)
+            executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                executable=Path(CHILD_EXEC), runner=subprocess.run)
+            verify_prior_state(reader, old_manifest, old_manifest)
+            result = LockedRunningPredecessor(detail["id"], prior["id"],
+                old_pin["root_sha256"], config_digest, tree, running, None,
+                executable_identity=executable)
+            if (tree != record["running_predecessor"]["release_sha256"] or
+                    (stage == "before" and
+                     _running_predecessor_pin(record, result) != record["running_predecessor"])):
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_PREIMAGE_CHANGED")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record or _s10_native_bound_engine_readback() != engine:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
+        return result
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
+    return first
+
+
+def native_guard_running_bound_shell_locked(operation: str, candidate: str,
+                                            mode: str, *, config_fd: int = 4) -> None:
+    """Reattest the exact durable RUNNING checkpoint before original Stop."""
+    from shared_apply_operation import OP_ID, DIGEST
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate) or mode not in ("0", "1")):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            "running_predecessor" not in record or
+            record["detail"]["id"] != operation or record["detail"]["candidate"] != candidate):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_OWNER")
+    root = json.loads(_verify_original_pinned_root(detail=record["detail"],
+        binding=record["manifest"], parent=WORK, owner_uid=0))
+    if root["service"]["enabled"] is not (mode == "1"):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_MODE")
+    if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IPFW_POLICY")
+    if mode == "1":
+        # Changed physical WAN is outside this private route until the
+        # candidate WAN resolver is joined to the original Config lock.
+        capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
+                                          1048576, 0))["capture"]
+        if _native_wan_locked(config_fd) != capture["wan"]:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_WAN_CHANGED")
+    attest_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=record["detail"]["base"], stage="before")
+    if store.read() != record:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_OWNER")
+
+
+@dataclass(frozen=True)
 class FinalBoundRuntimeReceipt:
     generation: str
     root_sha256: str

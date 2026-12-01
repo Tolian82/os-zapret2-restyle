@@ -1840,6 +1840,63 @@ def native_begin_running_bound_promotion_fd9(
     return record, first
 
 
+def native_install_running_bound_locked(record: dict, *, preimage, config_fd: int,
+                                        config_digest: str) -> tuple:
+    """Private joined original actuator; no public Config/commit route yet."""
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, attest_running_bound_cutover_locked,
+        RunningBoundCutoverReceipt)
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_seal import WORK
+    from neutral_root_stage import _verify_original_pinned_root
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            "running_predecessor" not in record or store.read() != record or
+            type(preimage) is not LockedRunningPredecessor or
+            attest_running_bound_cutover_locked(record, config_fd=config_fd,
+                config_digest=config_digest, stage="before") != preimage):
+        raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_PREIMAGE_REQUIRED")
+    detail = record["detail"]
+    root = json.loads(_verify_original_pinned_root(detail=detail,
+        binding=record["manifest"], parent=WORK, owner_uid=0))
+    enabled = root["service"]["enabled"]
+    if type(enabled) is not bool or store.read() != record:
+        raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_MODE_REQUIRED")
+    command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+               "shared-apply-running-bound-physical", detail["id"],
+               detail["candidate"], "1" if enabled else "0")
+    reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+                                      budget=120, capture_output=True)
+    if reply.returncode != 0 or reply.stdout != b"running-bound-physical=activated\n":
+        try:
+            restored = attest_running_bound_cutover_locked(record, config_fd=config_fd,
+                config_digest=config_digest, stage="restored")
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN") from None
+        if type(restored) is not LockedRunningPredecessor or store.read() != record:
+            raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
+        # Verified old runtime, NOT a terminal restored-owner WAL receipt.
+        raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OLD_RUNTIME_ATTESTED")
+    receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=config_digest, stage="staged")
+    if (type(receipt) is not RunningBoundCutoverReceipt or receipt.enabled is not enabled or
+            store.read() != record):
+        raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
+    result = store._record_running_bound_activated(record, config_fd=config_fd,
+        config_digest=config_digest, receipt=receipt)
+    if (store.read() != result or result["phase"] != "activated" or
+            {k: v for k, v in result.items() if k != "running_predecessor"} !=
+                {**record, "phase": "activated"}):
+        raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_READBACK_REQUIRED")
+    return result, receipt
+
+
 def _managed_running_digest(running, executable: tuple) -> str:
     from dataclasses import astuple
 
