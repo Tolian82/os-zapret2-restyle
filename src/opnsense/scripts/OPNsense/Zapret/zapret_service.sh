@@ -2929,6 +2929,7 @@ shared_apply_run_service()
     fi
     _shared_run_retry=
     _shared_run_bound_no_change=
+    _shared_run_bound_list=
     if [ "$_shared_run_page" = strategies ] && shared_apply_has_record_service &&
        [ "$(shared_apply_inspect_service)" = restored ]; then
         _shared_retry_old=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" first-retry-context) || return 69
@@ -2951,8 +2952,11 @@ shared_apply_run_service()
         elif preflight_shared_apply_journal common-bound-stopped-stage >/dev/null 2>&1; then
             :
         elif [ "$_shared_run_page" = strategies ] &&
-             preflight_shared_apply_journal common-bound-no-change-stage >/dev/null; then
+             preflight_shared_apply_journal common-bound-no-change-stage >/dev/null 2>&1; then
             _shared_run_bound_no_change=bound-no-change
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-list-running-stage >/dev/null; then
+            _shared_run_bound_list=bound-list
         else
             return 69
         fi
@@ -2960,7 +2964,7 @@ shared_apply_run_service()
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} >/dev/null || return $?
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -2975,6 +2979,13 @@ shared_apply_run_service()
     _shared_run_id="${_shared_run_receipt#prepared-id=}"
     case "$_shared_run_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_run_id}" -eq 32 ] || return 69
+    if [ "$_shared_run_bound_list" = bound-list ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        # The same sealed original input frame selects and invokes S10.
+        # No physical executor fallback on any refused or uncertain outcome.
+        shared_apply_original_source_gate "$_shared_run_id" --bound-list-apply || return $?
+        return 0
+    fi
     if [ "$_shared_run_bound_no_change" = bound-no-change ]; then
         # The detached build has no physical authority; do not fall back
         # to an executor on a failed or changed bound candidate.
@@ -3333,7 +3344,7 @@ shared_apply_build_service()
 {
     _shared_build_receipt=
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
@@ -3343,6 +3354,9 @@ shared_apply_build_service()
         _shared_stage_action=stage-first-retry
     elif [ "${2:-}" = bound-no-change ]; then
         preflight_shared_apply_journal common-bound-no-change-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-list ]; then
+        preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
         _shared_stage_action=stage
     else
         preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
@@ -3405,10 +3419,32 @@ shared_apply_original_source_gate()
             "${SIP_IPS:-}" "${CUSTOM_IPS:-}" \
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
-        } | "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
+        } | if [ "${2:-}" = --bound-list-apply ]; then
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
+        else
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
+        fi
     )
     _shared_original_gate_rc=$?
-    [ "$_shared_original_gate_rc" -eq 0 ] && return 0
+    if [ "$_shared_original_gate_rc" -eq 0 ]; then
+        if [ "${2:-}" = --bound-list-apply ]; then
+            if [ "$_shared_original_gate_output" = preflight-rejected=runtime-preflight ]; then
+                printf '%s\n' "$_shared_original_gate_output"
+                return 0
+            fi
+            _shared_list_receipt_id="${_shared_original_gate_output##*applied-id=}"
+            case "$_shared_list_receipt_id" in ""|*[!a-f0-9]*) return 70 ;; esac
+            [ "${#_shared_list_receipt_id}" -eq 32 ] || return 70
+            if [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$1")" ] ||
+               { [ "$_shared_list_receipt_id" != "$1" ] &&
+                 [ "$_shared_original_gate_output" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' "$_shared_list_receipt_id")" ]; }; then
+                printf '%s\n' "$_shared_original_gate_output"
+            else
+                return 70
+            fi
+        fi
+        return 0
+    fi
     case "$_shared_original_gate_output" in
         ORIGINAL_SOURCE_GATE_REFUSAL=*)
             _shared_original_gate_reason=${_shared_original_gate_output#ORIGINAL_SOURCE_GATE_REFUSAL=}
@@ -3428,7 +3464,7 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ]; }; } || return 64
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -3442,6 +3478,8 @@ shared_apply_prepare_service()
         preflight_shared_apply_journal common-first-retry-prepare "$1" || return 69
     elif [ "${2:-}" = bound-no-change ]; then
         preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-list ]; then
+        preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
     elif preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         :
     elif preflight_shared_apply_journal common-bound-prepare "$1" >/dev/null 2>&1; then

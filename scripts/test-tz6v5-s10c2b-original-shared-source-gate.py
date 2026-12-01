@@ -711,6 +711,142 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(gate._ordinary_effective_decision(None, (single, True)).kind,
                          "RESTART_REQUIRED")
 
+    def test_s13_public_list_choice_before_prepared(self):
+        from neutral_effective_diff import EffectiveSnapshot
+        links = (("hostlist-youtube.txt", "1" * 64), ("ipset-custom.txt", "2" * 64))
+        draft = (("hostlist-exclude.txt", "3" * 64),)
+        old = EffectiveSnapshot("4" * 64, "5" * 64, links, draft, 0)
+        single = replace(old, linked=(links[0], (links[1][0], "6" * 64)))
+        multi = replace(single, linked=((links[0][0], "7" * 64), single.linked[1]))
+        mixed = replace(single, unlinked=((draft[0][0], "8" * 64),))
+        inactive = replace(old, unlinked=mixed.unlinked)
+        structural = replace(single, structural_sha256="9" * 64)
+        external = replace(single, external_ref_count=1)
+        def select(after, *, changed=True, before=old, enabled=True, old_enabled=True,
+                   final="new", projected="new"):
+            return gate._bound_list_apply_choice((before, old_enabled), (after, enabled),
+                config_changed=changed, old_hash="old", new_hash=final, projected_hash=projected)
+        self.assertEqual(select(old, changed=False, final="old", projected=None), "NO_CHANGE")
+        self.assertEqual(select(single), "RELOAD")
+        for after, kwargs in ((old, {}), (old, {"changed": False}),
+                              (single, {"changed": False}), (single, {"projected": None}),
+                              (single, {"projected": "foreign"}), (single, {"final": "old"}),
+                              (single, {"enabled": False}), (single, {"old_enabled": False}),
+                              (multi, {}), (mixed, {}), (inactive, {}), (structural, {}),
+                              (external, {}),
+                              (replace(old, external_ref_count=1), {
+                                  "before": replace(old, external_ref_count=1),
+                                  "changed": False, "final": "old", "projected": None})):
+            with self.subTest(after=after, kwargs=kwargs):
+                with self.assertRaises(gate.BoundListChoiceRefused):
+                    select(after, **kwargs)
+        with patch.object(gate, "native_bound_list_gui_apply_fd9",
+                          side_effect=gate.BoundListChoiceRefused("scope")):
+            from io import BytesIO, StringIO
+            from types import SimpleNamespace
+            with patch.object(gate.sys, "stdin", SimpleNamespace(buffer=BytesIO(b"frame"))), \
+                 patch.object(gate.sys, "stdout", StringIO()) as out:
+                self.assertEqual(gate.main(["a"*32, "--bound-list-apply"]), 0)
+                self.assertEqual(out.getvalue(), "preflight-rejected=runtime-preflight\n")
+
+    def test_s13_public_list_dispatch_uses_only_original_managed_writer(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal
+        import neutral_schema3_saved_wan_preimage as config
+        import neutral_schema3_previous_physical as physical
+        from neutral_effective_diff import EffectiveSnapshot
+        old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
+        old = EffectiveSnapshot("1"*64, "2"*64, (("ipset-custom.txt", "3"*64),), (), 0)
+        changed = replace(old, linked=(("ipset-custom.txt", "4"*64),))
+        prior = {"id": old_id, "page": "strategies", "candidate": base,
+                 "base": base, "changed_fields": []}
+        pin = {"schema": 1, "generation": old_id}
+        before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
+        for case in ("nochange", "reload", "projection", "uncertain", "pid-drift"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                root = Path(folder)
+                work = root / operation
+                work.mkdir()
+                fields = [] if case == "nochange" else ["hostlist.customips"]
+                digest = base if case == "nochange" else candidate
+                plan = {"page": "strategies", "result": "prepared", "dependencies": base,
+                        "changed_fields": fields}
+                plan_raw = json.dumps(plan).encode()
+                seal_raw = b"original seal"
+                (work / "plan.json").write_bytes(plan_raw)
+                (work / "bundle-seal.json").write_bytes(seal_raw)
+                source = gate.SourceGateReceipt("list", "e"*64, (),
+                    generation=operation, requested_enabled=True,
+                    original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
+                    effective=old if case == "nochange" else changed)
+                detail = {"id": operation, "page": "strategies", "base": base,
+                          "candidate": digest, "changed_fields": fields}
+                committed = {"schema": 1, "phase": "committed", "detail": detail,
+                             "previous": prior, "manifest": {"schema": 1},
+                             "previous_manifest": pin}
+                state = [before]
+                engine = {"engine_version": "v1.0.7", "engine_sha256": "f"*64}
+                token = SimpleNamespace(pid=123, birth="old")
+                stack.enter_context(patch.object(gate.sys, "platform", "freebsd15"))
+                stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                store = stack.enter_context(patch.object(journal, "SharedApplyOperation")).return_value
+                store.read.side_effect = lambda: state[0]
+                def prepared(phase, detail):
+                    self.assertEqual(phase, "prepared")
+                    state[0] = {"phase": "prepared", "detail": detail}
+                store.advance.side_effect = prepared
+                stack.enter_context(patch.object(journal, "native_bound_list_running_gate", return_value=before))
+                stack.enter_context(patch.object(journal, "native_bound_start_preflight", return_value="running"))
+                stack.enter_context(patch.object(seal, "WORK", root))
+                stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode": b"list"}))
+                stack.enter_context(patch.object(gate, "_read", side_effect=lambda path,*a,**kw:path.read_bytes()))
+                stack.enter_context(patch.object(config, "_native_preflight", return_value={
+                    "result":"prepared", "snapshot":digest, "enabled":"1", "changes":len(fields),
+                    "base":base, "candidate":digest, "fields":fields}))
+                stack.enter_context(patch.object(gate, "_s10_native_bound_engine_readback", return_value=engine))
+                stack.enter_context(patch.object(gate, "native_original_bound_effective_fd9", return_value=source))
+                stack.enter_context(patch.object(gate, "_read_pinned_effective", return_value=(old,True)))
+                stack.enter_context(patch.object(gate, "verify_seal", side_effect=lambda path,owner: {
+                    "sha256":{"release": "old" if path.name == old_id or case == "nochange" else "new",
+                              "plan.json":hashlib.sha256(plan_raw).hexdigest()}}))
+                stack.enter_context(patch.object(gate, "_managed_change_preimages", return_value=(
+                    ("ipset-custom.txt","3"*64,"4"*64,(),(),()),)))
+                stack.enter_context(patch.object(seal, "_release_hash", return_value=(
+                    "foreign" if case == "projection" else "new")))
+                proc = stack.enter_context(patch.object(physical, "_running_native", return_value=token))
+                stack.enter_context(patch.object(physical, "_running_executable_identity", return_value=("binary",)))
+                decision = gate._ordinary_effective_decision((old,True),(changed,True))
+                def coordinate(*args):
+                    self.assertEqual(state[0]["phase"], "prepared")
+                    if case == "uncertain":
+                        raise gate.OriginalSourceGateRefused("uncertain")
+                    state[0] = committed
+                    if case == "pid-drift":
+                        proc.return_value = SimpleNamespace(pid=456,birth="replacement")
+                    return "managed-committed", committed, source, SimpleNamespace(decision=decision)
+                run = stack.enter_context(patch.object(gate, "native_coordinate_original_prepared_fd9",
+                                                       side_effect=coordinate))
+                if case == "nochange":
+                    self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
+                                     ("NO_CHANGE",old_id))
+                elif case == "reload":
+                    self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
+                                     ("RELOAD",operation))
+                else:
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_bound_list_gui_apply_fd9(operation,b"frame")
+                if case in ("projection","nochange"):
+                    store.advance.assert_not_called()
+                    run.assert_not_called()
+                    self.assertEqual(state[0],before)
+                else:
+                    store.advance.assert_called_once_with("prepared",detail)
+                    run.assert_called_once_with(operation,b"frame")
+
     def test_s10_managed_change_preimages_pin_exact_old_and_new_bytes(self):
         import hashlib
         import tempfile

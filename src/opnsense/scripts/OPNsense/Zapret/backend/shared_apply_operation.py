@@ -3211,6 +3211,43 @@ def _saved_start_plan_scope(plan: object, saved_digest: str) -> None:
         raise SharedOperationError("saved Start requires unchanged enabled Auto")
 
 
+def native_bound_list_running_gate(operation: str | None = None) -> dict:
+    """Original committed inert schema1 RUNNING owner; detached build only."""
+    from shared_apply_seal import WORK
+    from neutral_root_stage import _verify_original_pinned_root
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            (operation is not None and
+             (type(operation) is not str or not OP_ID.fullmatch(operation)))):
+        raise SharedOperationError("bound List Apply requires original FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    prior, pin = committed_owner(record), committed_manifest(record)
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            {"found", "failure", "stop_force", "stop_cleanup"} & record.keys() or
+            type(prior) is not dict or type(pin) is not dict or
+            pin.get("schema") != 1 or prior["page"] != "strategies" or
+            (operation is not None and operation in
+             (prior["id"], (record.get("previous") or {}).get("id")))):
+        raise SharedOperationError("bound List Apply requires ordinary committed schema1")
+    root = json.loads(_verify_original_pinned_root(
+        detail=prior, binding=pin, parent=WORK, owner_uid=0))
+    if (root["service"]["target_mode"] not in ("all", "list") or
+            root["service"]["enabled"] is not True or
+            native_bound_start_preflight(prior["id"], "strategies") != "running" or
+            store.read() != record):
+        raise SharedOperationError("bound List Apply requires verified RUNNING")
+    if operation is not None:
+        native_bound_prepare_gate(operation)
+        plan = json.loads((WORK / operation / "plan.json").read_bytes())
+        if "found_intent" in plan or "found_batch" in plan:
+            raise SharedOperationError("bound List Apply does not own Found")
+        if store.read() != record:
+            raise SharedOperationError("bound List Apply owner changed")
+    return record
+
+
 def native_bound_no_change_gate(operation: str | None = None, *, sealed: bool = False) -> str:
     """Original FD9 detached unchanged Auto Apply; never physical authority."""
     from auto_detect_origin_map import verify_learning_start_successor
@@ -3716,6 +3753,10 @@ def native_lifecycle_gate(action: str | None = None, *,
 def main(argv: list[str]) -> int:
     inspection = len(argv) == 2 and argv[1] == "inspect"
     found_pending = len(argv) == 2 and argv[1] == "found-pending"
+    bound_list_stage = argv[1:] == ["native-gate", "common-bound-list-running-stage"]
+    bound_list_build = (len(argv) == 4 and
+                        argv[1:3] == ["native-gate", "common-bound-list-running-build"] and
+                        bool(OP_ID.fullmatch(argv[3])))
     bound_no_change_stage = argv[1:] == ["native-gate", "common-bound-no-change-stage"]
     bound_no_change_work = (len(argv) == 4 and argv[1] == "native-gate" and
                             argv[2] in ("common-bound-no-change-build",
@@ -3816,7 +3857,7 @@ def main(argv: list[str]) -> int:
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
-            bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -3882,6 +3923,8 @@ def main(argv: list[str]) -> int:
             force = argv[2] == "common-bound-force-start"
             print(("bound-force-start=" if force else "bound-start=") +
                   native_bound_start_preflight(argv[3], argv[4], force=force))
+        elif bound_list_stage or bound_list_build:
+            native_bound_list_running_gate(None if bound_list_stage else argv[3])
         elif bound_no_change_stage or bound_no_change_work:
             old_id = native_bound_no_change_gate(None if bound_no_change_stage else argv[3],
                 sealed=bound_no_change_work and argv[2] == "common-bound-no-change-sealed")

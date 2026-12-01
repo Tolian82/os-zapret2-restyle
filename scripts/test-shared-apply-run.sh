@@ -24,6 +24,10 @@ preflight_shared_apply_journal() {
             *) return 69 ;;
         esac
     fi
+    if [ "${BOUND_LIST:-0}" = 1 ]; then
+        [ "$1" = common-bound-list-running-stage ]
+        return $?
+    fi
     [ "$GUARD_OK" = 1 ]
 }
 shared_apply_build_service() {
@@ -44,6 +48,12 @@ shared_apply_build_service() {
     _shared_prepare_receipt="prepared-id=$ID"
     echo 'native template and runtime generated'
     echo "$_shared_build_receipt"
+}
+shared_apply_original_source_gate() {
+    echo "source:$1:$2" >> "$LOG"
+    [ "$2" = --bound-list-apply ] || fail "wrong bound List source gate"
+    [ "${LIST_REFUSED:-0}" = 0 ] || return 70
+    printf 'apply-decision=RELOAD\napplied-id=%s\n' "$1"
 }
 shared_apply_execute_service() {
     echo "execute:$1:$2" >> "$LOG"
@@ -92,6 +102,18 @@ check 69 strategies c2FmZQ
 check 69 voice c2FmZQ
 ! grep -q '^build:' "$LOG" || fail "bound Strategies admission leaked to Voice"
 BOUND_NC=0; SEALED_OK=1
+BOUND_LIST=1
+check 0 strategies c2FmZQ
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-no-change-stage guard:common-bound-list-running-stage build:c2FmZQ:bound-list source:$ID:--bound-list-apply " ] ||
+    fail "bound List reload must dispatch only original managed source"
+[ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$ID")" ] ||
+    fail "bound List typed receipt missing"
+LIST_REFUSED=1
+check 70 strategies c2FmZQ
+! grep -q '^execute:' "$LOG" || fail "bound List refusal fell through to restart"
+check 69 voice c2FmZQ
+! grep -q '^build:' "$LOG" || fail "bound List Strategies admission leaked to Voice"
+BOUND_LIST=0; LIST_REFUSED=0
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ
 [ "$(cat "$TMP/response")" = 'preflight-rejected=candidate' ] ||

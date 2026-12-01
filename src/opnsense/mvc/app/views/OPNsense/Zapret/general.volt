@@ -2097,6 +2097,18 @@
                                     action: function(dialog) { dialog.close(); }
                                 }]
                             });
+                        } else if (fiveHostlistReady && data.apply_decision === 'RELOAD') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Список обновлён' : 'List updated',
+                                message: isRussian
+                                    ? 'Список сохранён без перезапуска службы. Движок перечитает его при обработке трафика.'
+                                    : 'The list was saved without restarting the service. The engine will reread it when processing traffic.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
                         } else if (data.normalized && Array.isArray(data.normalization)) {
                             BootstrapDialog.show({
                                 type: BootstrapDialog.TYPE_INFO,
