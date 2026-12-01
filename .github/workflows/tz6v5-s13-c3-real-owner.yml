@@ -71,7 +71,7 @@ jobs:
           if command -v php >/dev/null 2>&1; then
             php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
           fi
-          python3.13 scripts/test-auto-detect-fd.py -v
+          python3.13 scripts/test-auto-detect-fd.py --self-test
           python3.13 scripts/test-s13-c3-typed-diagnostic-source.py
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
           python3.13 scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py --self-test
