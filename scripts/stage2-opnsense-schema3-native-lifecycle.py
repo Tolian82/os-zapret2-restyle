@@ -1216,6 +1216,153 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
     for name, field, _, value, choice in MANAGED_LIST_CASES:
         previous = verify_single_managed_change(previous, name, field, value, choice)
 
+    # Real changed RUNNING Restart early exit, before Config save.
+    # A distinct filter identifies the candidate child, never the old
+    # or rollback child. Original FD9/PHP own all recovery and Config.
+    native_root()
+    prior = previous
+    base_image = running_image()
+    old_id = prior["detail"]["id"]
+    prior_seal = verify_seal(WORK / old_id, owner=0)
+    require("--filter-tcp=443" in base_image["birth"].split() and
+            "--filter-tcp=80" not in base_image["birth"].split(),
+            "S13_RUNNING_LIST_ROLLBACK_OLD_ARGV_NOT_QUALIFIED")
+    candidate_strategy = MANAGED_SEED_STRATEGY.replace("--filter-tcp=443", "--filter-tcp=80", 1)
+    retry_fields = {"strategy":{"trafficargs":candidate_strategy}}
+    running_stop = threading.Event()
+    running_injected = []
+    running_errors = []
+
+    def watch_running_candidate():
+        deadline = time.monotonic() + 180
+        while not running_stop.is_set() and time.monotonic() < deadline:
+            try:
+                record = json.loads(JOURNAL.read_bytes())
+                detail = record.get("detail", {})
+                ident = detail.get("id", "")
+                pin = record.get("running_predecessor", {})
+                if (record.get("phase") != "activating" or
+                        record.get("previous") != prior["detail"] or
+                        record.get("previous_manifest") != prior["manifest"] or
+                        record.get("manifest", {}).get("schema") != 1 or
+                        record.get("manifest", {}).get("generation") != ident or
+                        record.get("manifest", {}).get("candidate_sha256") != detail.get("candidate") or
+                        detail.get("base") != prior["detail"]["candidate"] or
+                        detail.get("candidate") == detail.get("base") or
+                        detail.get("changed_fields") != ["strategy.trafficargs"] or
+                        pin.get("schema") != 1 or pin.get("state") != "running" or
+                        pin.get("previous_id") != old_id or
+                        pin.get("root_sha256") != prior["manifest"]["root_sha256"] or
+                        pin.get("release_sha256") != base_image["release"] or
+                        pin.get("config_sha256") != detail.get("base") or
+                        not re.fullmatch(r"[a-f0-9]{32}", ident) or ident == old_id or
+                        not PID.is_file() or PID.is_symlink()):
+                    running_stop.wait(0.025)
+                    continue
+                raw = PID.read_text().strip()
+                if (not raw.isascii() or not raw.isdecimal() or int(raw) <= 1 or
+                        int(raw) in (base_image["pid"], base_image["monitor"])):
+                    running_stop.wait(0.025)
+                    continue
+                new_pid = int(raw)
+
+                def candidate_identity():
+                    probe = command("/bin/ps", "-ww", "-p", str(new_pid),
+                                    "-o", "lstart=", "-o", "command=", timeout=5)
+                    lines = probe.stdout.splitlines()
+                    if (probe.returncode or len(lines) != 1 or
+                            str(ENGINE) + " " not in lines[0] or
+                            "--filter-tcp=80" not in lines[0].split() or
+                            "--filter-tcp=443" in lines[0].split()):
+                        return None
+                    return lines[0]
+
+                first = candidate_identity()
+                census = command("/bin/ps", "-axww", "-o", "pid=", "-o", "command=", timeout=5)
+                children = [row.strip().split(None, 1) for row in census.stdout.splitlines()
+                            if row.strip()]
+                owned = [row[0] for row in children if len(row) == 2 and
+                         (row[1] == str(ENGINE) or row[1].startswith(str(ENGINE) + " "))]
+                if (first is not None and census.returncode == 0 and owned == [raw] and
+                        candidate_identity() == first and PID.read_text().strip() == raw and
+                        json.loads(JOURNAL.read_bytes()) == record and
+                        CONFIG.read_bytes() == base_image["config"][0] and
+                        not running_stop.is_set()):
+                    os.kill(new_pid, signal.SIGKILL)
+                    running_injected.append((new_pid, record))
+                    return
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+                running_errors.append(type(exc).__name__)
+                return
+            running_stop.wait(0.025)
+        if not running_stop.is_set():
+            running_errors.append("deadline")
+
+    worker = threading.Thread(target=watch_running_candidate,
+                              name="s13-running-list-early-exit", daemon=True)
+    worker.start()
+    try:
+        failed_running = public_apply(retry_fields)
+    finally:
+        running_stop.set()
+        worker.join(timeout=10)
+    pending_running = json.loads(JOURNAL.read_bytes())
+    print("S13_NATIVE_RUNNING_LIST_EARLY_EXIT_EVIDENCE=" + json.dumps({
+        "rc":failed_running.returncode, "injected":len(running_injected),
+        "watcher_errors":running_errors, "watcher_joined":not worker.is_alive(),
+        "phase":pending_running.get("phase") if pending_running.get("phase") in
+            ("activating","activated","restored","committed") else "other",
+        "config_unchanged":CONFIG.read_bytes() == base_image["config"][0],
+        "false_success":any(line.startswith(("apply-decision=", "applied-id="))
+                            for line in failed_running.stdout.splitlines())
+    },sort_keys=True),flush=True)
+    require(not worker.is_alive() and not running_errors and len(running_injected) == 1 and
+            failed_running.returncode != 0 and
+            not any(line.startswith(("apply-decision=", "applied-id="))
+                    for line in failed_running.stdout.splitlines()) and
+            CONFIG.read_bytes() == base_image["config"][0],
+            "S13_RUNNING_LIST_EARLY_EXIT_NOT_INJECTED_OR_FALSE_SUCCESS")
+    failed_pid, failed_record = running_injected[0]
+    failed_id = failed_record["detail"]["id"]
+    expected_restored = {k:v for k,v in failed_record.items() if k != "running_predecessor"}
+    expected_restored["phase"] = "restored"
+    require(pending_running in (failed_record, expected_restored),
+            "S13_RUNNING_LIST_EARLY_EXIT_UNEXPECTED_WAL")
+    failed_seal = verify_seal(WORK / failed_id, owner=0)
+    require(failed_seal["sha256"]["release"] != base_image["release"],
+            "S13_RUNNING_LIST_EARLY_EXIT_NOT_DISTINCT_RELEASE")
+    # Explicit public Start reconciles the SAME pending WAL, not a second
+    # Apply. It must restore old Config/owner or prove the already restored
+    # warm owner; it must not activate the failed candidate.
+    service_action("start")
+    restored_running = json.loads(JOURNAL.read_bytes())
+    after_rollback = running_image()
+    require(restored_running == expected_restored and
+            after_rollback["config"][0] == base_image["config"][0] and
+            after_rollback["release"] == base_image["release"] and
+            after_rollback["rules"] == base_image["rules"] and
+            after_rollback["pid"] != failed_pid and
+            "--filter-tcp=443" in after_rollback["birth"].split() and
+            "--filter-tcp=80" not in after_rollback["birth"].split() and
+            verify_seal(WORK / old_id, owner=0) == prior_seal and
+            verify_seal(WORK / failed_id, owner=0) == failed_seal and
+            not any(p.exists() or p.is_symlink() for p in (
+                ACTIVE.parent / ("." + ACTIVE.name + ".stage." + failed_id),
+                ACTIVE.parent / ("." + ACTIVE.name + ".old." + failed_id))),
+            "S13_RUNNING_LIST_EARLY_EXIT_OLD_OWNER_NOT_RESTORED")
+    print("S13_NATIVE_RUNNING_LIST_EARLY_EXIT_RESTORED=PASS",flush=True)
+    # Retry only as a distinct explicit user request, linked to old owner.
+    before = running_image()
+    reply = public_apply(retry_fields)
+    previous, pid = verify_running_successor(prior, before, reply, "RESTART", "list")
+    require(previous["detail"]["id"] not in (old_id, failed_id) and
+            pid != failed_pid and "--filter-tcp=80" in running_image()["birth"].split() and
+            verify_seal(WORK / failed_id, owner=0) == failed_seal,
+            "S13_RUNNING_LIST_RETRY_REUSED_ABORTED_OWNER")
+    results.append({"case":"RUNNING_RESTORED_RETRY","generation":previous["detail"]["id"],
+                    "pid":pid,"decision":"RESTART"})
+    print("S13_NATIVE_RUNNING_LIST_RESTORED_RETRY=PASS",flush=True)
+
     before = running_image()
     reply = public_apply({"general":{"enabled":"0"}})
     previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
@@ -1227,7 +1374,9 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             "old_generation":old_id,"aborted_pid":fresh,
             "running_no_change":True,"running_explicit_restart":True,
             "running_structural_restart":True,"running_disable":True,
-            "running_managed_reload":True,"running_managed_save_only":True}
+            "running_managed_reload":True,"running_managed_save_only":True,
+            "running_early_exit_restored":True,"running_restored_retry":True,
+            "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid}
 
 
 
