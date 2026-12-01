@@ -2024,6 +2024,29 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
 
 
 
+def _stopped_trace_refusal(error: BaseException) -> None:
+    # Preserve only fixed file IDs and line numbers. No exception messages,
+    # Config, process argv or paths leave the original locked child.
+    files = {"neutral_schema3_quiescent_preimage.py":"QL",
+             "shared_apply_operation.py":"WL",
+             "neutral_root_stage.py":"RL",
+             "neutral_schema3_saved_wan_preimage.py":"NL",
+             "auto_detect_effective_known.py":"EL",
+             "voice_firewall_transaction.py":"FL",
+             "neutral_schema3_previous_physical.py":"PL",
+             "auto_detect_destination_commit.py":"DL",
+             "shared_apply_seal.py":"BL"}
+    trace = error.__traceback__
+    last = None
+    while trace is not None:
+        code = files.get(Path(trace.tb_frame.f_code.co_filename).name)
+        if code is not None and 0 < trace.tb_lineno <= 99999:
+            last = (code, trace.tb_lineno)
+        trace = trace.tb_next
+    print(("S13_STOPPED_TRACE=%sL%d" % last if last else "S13_STOPPED_TRACE=EL00"),
+          file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "execute-saved-start-locked":
@@ -2232,8 +2255,8 @@ def main(argv: list[str] | None = None) -> int:
                     recovery=argv[0] == "recover-stopped-bound-config-locked")
             print(json.dumps({"result":record["phase"], "id":record["detail"]["id"]}, separators=(",", ":")))
             return 0
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
-            print("ERROR: original STOPPED bound Config outcome refused", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+            _stopped_trace_refusal(error)
             return 69
     if argv and argv[0] == "guard-stopped-bound-shell":
         if len(argv) != 4:
@@ -2243,8 +2266,8 @@ def main(argv: list[str] | None = None) -> int:
             native_guard_stopped_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4)
             print("stopped-bound-shell=qualified")
             return 0
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
-            print("ERROR: original STOPPED bound shell guard refused", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+            _stopped_trace_refusal(error)
             return 69
     if argv and argv[0] == "guard-first-enabled-shell":
         if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):

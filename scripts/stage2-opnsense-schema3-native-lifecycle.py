@@ -701,6 +701,26 @@ def stopped_list_matrix(head: str, baseline: str, runtime) -> dict:
         reply = subprocess.run([str(SERVICE), "shared-apply-run", "strategies",
                                 envelope(fields, baseline)],
             env=owner_service_environment(), capture_output=True, text=True, timeout=420, check=False)
+        if reply.returncode != 0:
+            try:
+                after = json.loads(JOURNAL.read_bytes()) if JOURNAL.stat().st_size <= 8192 else {}
+                phase = after.get("phase")
+                if phase not in ("prepared","activating","activated","config-saved","committed","restored"):
+                    phase = "unknown"
+                former = None if previous is None else previous["detail"]["id"]
+                selected = (after.get("previous", {}).get("id") if phase == "restored"
+                            else after.get("detail", {}).get("id"))
+                saved = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+                actual = saved.findtext("general/enabled") if saved is not None else None
+                if actual not in ("0","1"):
+                    actual = "unknown"
+                print("S13_NATIVE_STOPPED_LIST_REFUSAL_STATE=" + json.dumps({
+                    "phase":phase,"old_owner_selected":former is not None and selected==former,
+                    "bound_candidate":after.get("manifest", {}).get("schema")==1,
+                    "stopped_checkpoint":"stopped_predecessor" in after,
+                    "enabled":actual,"child_pidfile":PID.is_file()},sort_keys=True),flush=True)
+            except (OSError,ValueError,TypeError,KeyError,AttributeError,ET.ParseError):
+                print("S13_NATIVE_STOPPED_LIST_REFUSAL_STATE=unavailable",flush=True)
         ident = committed_id() if reply.returncode == 0 else None
         choice = "START" if enabled else "SAVE_ONLY"
         require(reply.returncode == 0 and

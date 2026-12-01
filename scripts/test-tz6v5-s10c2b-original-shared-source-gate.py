@@ -923,6 +923,25 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         store.advance.assert_not_called()
                         store._persist_record.assert_not_called()
 
+    def test_s13_stopped_refusal_diagnostics_only_bounded_codes(self):
+        for error, expected in (
+                (gate.OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_CHANGED"),
+                 "S13_STOPPED_APPLY_PREIMAGE_CHANGED"),
+                (gate.OriginalSourceGateRefused("private /conf/config.xml value"),
+                 "S13_STOPPED_APPLY_REFUSED"),
+                (ValueError("S13_STOPPED_APPLY_PREIMAGE_CHANGED"),"S13_STOPPED_APPLY_REFUSED")):
+            self.assertEqual(gate._stopped_refusal_code(error), expected)
+        for raw, expected in (
+                (b"S13_STOPPED_TRACE=PH00\nS13_STOPPED_TRACE=SH14\n",
+                 "S13_STOPPED_ACTIVATING_SH14"),
+                (b"S13_STOPPED_TRACE=QLL1234\nprivate path\n",
+                 "S13_STOPPED_ACTIVATING_QLL1234"),
+                (b"S13_STOPPED_TRACE=PH00 extra\n",
+                 "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING"),
+                (b"S13_STOPPED_TRACE=PH00", "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING"),
+                (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
+
     def test_s13_stopped_unchanged_choice_retains_original_owner(self):
         from unittest.mock import Mock
         from contextlib import ExitStack

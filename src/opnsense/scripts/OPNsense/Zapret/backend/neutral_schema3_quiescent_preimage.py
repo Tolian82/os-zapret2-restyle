@@ -2104,6 +2104,12 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
     reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
                                       budget=120, capture_output=True)
     if reply.returncode != 0 or reply.stdout != b"stopped-bound-physical=activated\n":
+        import re
+        # The joined shell may emit only bounded checkpoint codes.
+        if type(reply.stderr) is bytes and len(reply.stderr) <= 8192:
+            for line in reply.stderr.split(b"\n")[:-1][:64]:
+                if re.fullmatch(rb"S13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})", line):
+                    print(line.decode("ascii"), file=sys.stderr)
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OUTCOME_UNCERTAIN")
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
         config_fd=config_fd, config_digest=config_digest)

@@ -169,6 +169,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
             OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
             OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
+            OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
             OriginalFd9SourceGate.test_s13_first_inert_public_handoff_only_original_bound_coordinator \
             OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
             OriginalFd9SourceGate.test_s13_managed_found_preview_uses_original_p1_cas \

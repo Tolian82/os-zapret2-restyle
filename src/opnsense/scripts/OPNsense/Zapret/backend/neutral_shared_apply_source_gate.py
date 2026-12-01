@@ -2824,6 +2824,47 @@ def native_run_first_disabled_apply_fd9(operation: str, raw_pipe: bytes, *,
     return committed
 
 
+def _stopped_refusal_code(error: BaseException) -> str:
+    """Only finite source/physical classifications, never user data or paths."""
+    from neutral_schema3_quiescent_preimage import QuiescentPreimageRefused
+    from neutral_schema3_saved_wan_preimage import SavedWanPreimageRefused
+    from neutral_schema3_previous_preimage import OriginalPredecessorRefused
+    from neutral_root_stage import RootStageRefused
+    if isinstance(error, (OriginalSourceGateRefused, QuiescentPreimageRefused,
+                          SavedWanPreimageRefused, OriginalPredecessorRefused, RootStageRefused)):
+        code = str(error)
+        if re.fullmatch(r"(?:S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
+            return code
+    # Fixed file IDs and line numbers locate an internal failure without
+    # relaying an exception string, local data, paths or stack contents.
+    files = {"neutral_shared_apply_source_gate.py":"GATE",
+             "shared_apply_operation.py":"WAL",
+             "neutral_root_stage.py":"ROOT",
+             "neutral_schema3_quiescent_preimage.py":"PHYS",
+             "neutral_schema3_previous_preimage.py":"PRIOR",
+             "neutral_schema3_saved_wan_preimage.py":"WAN"}
+    last = None
+    trace = error.__traceback__
+    while trace is not None:
+        name = Path(trace.tb_frame.f_code.co_filename).name
+        if name in files and 0 < trace.tb_lineno <= 99999:
+            last = (files[name], trace.tb_lineno)
+        trace = trace.tb_next
+    return ("S13_STOPPED_REFUSED_%s_L%d" % last if last else "S13_STOPPED_APPLY_REFUSED")
+
+
+def _stopped_php_refusal_code(raw: bytes, record) -> str:
+    """Only the deepest bounded checkpoint from the joined original writer."""
+    phase = record.get("phase") if type(record) is dict else None
+    label = phase.upper().replace("-", "_") if phase in (
+        "activating", "activated", "config-saved", "committed") else "UNKNOWN"
+    if type(raw) is bytes and len(raw) <= 8192:
+        for line in reversed(raw.split(b"\n")[:-1][:64]):
+            if re.fullmatch(rb"S13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})", line):
+                return "S13_STOPPED_" + label + "_" + line.split(b"=", 1)[1].decode("ascii")
+    return "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_" + label
+
+
 def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
                                         source: SourceGateReceipt,
                                         semantic: OriginalSemanticReceipt) -> dict:
@@ -2880,7 +2921,7 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
             _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
             store.read() != expected):
-        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN")
+        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, store.read()))
     return expected
 
 
@@ -3465,8 +3506,8 @@ def main(argv: list[str] | None = None) -> int:
         except BoundListChoiceRefused:
             print("preflight-rejected=runtime-preflight")
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
-            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_STOPPED_APPLY_REFUSED", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as error:
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=" + _stopped_refusal_code(error), file=sys.stderr)
             return 70
     if "--bound-list-apply" in args or "--bound-list-restart" in args:
         if len(args) != 2 or args[-1] not in ("--bound-list-apply", "--bound-list-restart"):
