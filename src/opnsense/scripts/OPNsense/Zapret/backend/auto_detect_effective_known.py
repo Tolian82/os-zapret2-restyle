@@ -2047,6 +2047,27 @@ def _stopped_trace_refusal(error: BaseException) -> None:
           file=sys.stderr)
 
 
+def _running_trace_refusal(error: BaseException) -> None:
+    """Fixed module/line diagnostic, never exception contents."""
+    files = {"neutral_shared_apply_source_gate.py":"GL",
+             "neutral_schema3_previous_physical.py":"PL",
+             "shared_apply_operation.py":"WL",
+             "neutral_schema3_saved_wan_preimage.py":"NL",
+             "neutral_root_stage.py":"RL",
+             "voice_firewall_transaction.py":"FL",
+             "auto_detect_effective_known.py":"EL",
+             "shared_apply_seal.py":"BL"}
+    trace = error.__traceback__
+    last = None
+    while trace is not None:
+        code = files.get(Path(trace.tb_frame.f_code.co_filename).name)
+        if code is not None and 0 < trace.tb_lineno <= 99999:
+            last = (code, trace.tb_lineno)
+        trace = trace.tb_next
+    if last:
+        print("S13_RUNNING_TRACE=%sL%d" % last, file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "execute-saved-start-locked":
@@ -2153,7 +2174,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"result": record["phase"], "id": record["detail"]["id"]},
                              separators=(",", ":")))
             return 0
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+            _running_trace_refusal(error)
             print("ERROR: original RUNNING bound Config handoff refused", file=sys.stderr)
             return 69
     if argv and argv[0] == "write-managed-handoff-locked":
@@ -2233,7 +2255,8 @@ def main(argv: list[str] | None = None) -> int:
             native_guard_running_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4)
             print("running-bound-shell=qualified")
             return 0
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
+            _running_trace_refusal(error)
             print("ERROR: original RUNNING bound shell guard refused", file=sys.stderr)
             return 69
     if argv and argv[0] in ("write-stopped-bound-handoff-locked", "confirm-stopped-bound-config-locked",

@@ -712,6 +712,17 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(gate._ordinary_effective_decision(None, (single, True)).kind,
                          "RESTART_REQUIRED")
 
+    def test_running_trace_only_complete_fixed_codes(self):
+        raw = (b"S13_RUNNING_TRACE=SH14\n"
+               b"S13_RUNNING_TRACE=PLL1234\n"
+               b"S13_RUNNING_TRACE=private.example\n"
+               b"S13_RUNNING_TRACE=SH02 extra\n"
+               b"S13_RUNNING_TRACE=SH20")
+        self.assertEqual(gate._running_trace_codes(raw), ["SH14", "PLL1234"])
+        self.assertEqual(gate._running_trace_codes(b"x" * 8193), [])
+        self.assertEqual(gate._running_trace_codes(b"S13_RUNNING_TRACE=PH01"), [])
+        self.assertEqual(gate._running_trace_codes(b"S13_RUNNING_TRACE=SH99\n"), [])
+
     def test_s13_public_list_choice_before_prepared(self):
         from neutral_effective_diff import EffectiveSnapshot
         links = (("hostlist-youtube.txt", "1" * 64), ("ipset-custom.txt", "2" * 64))

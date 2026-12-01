@@ -1870,6 +1870,18 @@ def native_begin_running_bound_promotion_fd9(
     return record, first
 
 
+_RUNNING_TRACE = re.compile(rb"S13_RUNNING_TRACE=(?:PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})")
+
+
+def _running_trace_codes(raw: bytes) -> list[str]:
+    """Only finite checkpoint/source locations, no arbitrary child data."""
+    if type(raw) is not bytes or len(raw) > 8192:
+        return []
+    return [line.split(b"=", 1)[1].decode("ascii")
+            for line in raw.split(b"\n")[:-1][:64]
+            if _RUNNING_TRACE.fullmatch(line)]
+
+
 def native_install_running_bound_locked(record: dict, *, preimage, config_fd: int,
                                         config_digest: str) -> tuple:
     """Private joined original actuator; no public Config/commit route yet."""
@@ -1886,6 +1898,7 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
+    print("S13_RUNNING_TRACE=PY01", file=sys.stderr)
     if (type(record) is not dict or record.get("phase") != "activating" or
             "running_predecessor" not in record or store.read() != record or
             type(preimage) is not LockedRunningPredecessor or
@@ -1904,6 +1917,8 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
     reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
                                       budget=120, capture_output=True)
     if reply.returncode != 0 or reply.stdout != b"running-bound-physical=activated\n":
+        for code in _running_trace_codes(reply.stderr):
+            print("S13_RUNNING_TRACE=" + code, file=sys.stderr)
         try:
             restored = attest_running_bound_cutover_locked(record, config_fd=config_fd,
                 config_digest=config_digest, stage="restored")
@@ -1913,6 +1928,7 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
             raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
         # Verified old runtime, NOT a terminal restored-owner WAL receipt.
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OLD_RUNTIME_ATTESTED")
+    print("S13_RUNNING_TRACE=PY02", file=sys.stderr)
     receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
         config_digest=config_digest, stage="staged")
     if (type(receipt) is not RunningBoundCutoverReceipt or receipt.enabled is not enabled or
@@ -1921,6 +1937,7 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
                           receipt.running.monitor_pid == preimage.running.monitor_pid)) or
             store.read() != record):
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
+    print("S13_RUNNING_TRACE=PY03", file=sys.stderr)
     result = store._record_running_bound_activated(record, config_fd=config_fd,
         config_digest=config_digest, receipt=receipt)
     expected = {**record, "phase": "activated", "running_predecessor": {
@@ -2520,7 +2537,12 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 16384 or
             _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
             store.read() != expected):
-        raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_OUTCOME_UNCERTAIN")
+        codes = _running_trace_codes(reply.stderr)
+        # Prefer the last physical checkpoint (including exact guard
+        # source location) over the outer wrapper's generic exception.
+        physical = [code for code in codes if code.startswith(("SH", "PL", "NL", "RL", "FL", "BL"))]
+        code = physical[-1] if physical else (codes[-1] if codes else "UNKNOWN")
+        raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_" + code)
     return expected
 
 
@@ -3532,8 +3554,11 @@ def main(argv: list[str] | None = None) -> int:
         except BoundListChoiceRefused:
             print("preflight-rejected=runtime-preflight")
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
-            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_LIST_APPLY_REFUSED_OR_UNCERTAIN", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as error:
+            code = str(error) if type(error) is OriginalSourceGateRefused else ""
+            if not re.fullmatch(r"S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})", code):
+                code = "S13_LIST_APPLY_REFUSED_OR_UNCERTAIN"
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=" + code, file=sys.stderr)
             return 70
     if "--saved-start-bind" in args:
         if len(args) != 2 or args[-1] != "--saved-start-bind":

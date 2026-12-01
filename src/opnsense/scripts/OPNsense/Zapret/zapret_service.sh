@@ -3750,6 +3750,9 @@ shared_apply_original_source_gate()
                 _shared_original_gate_reason=UNCLASSIFIED_PARITY_REFUSAL
             ;;
     esac
+    if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ]; then
+        printf '%s\n' "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
+    fi
     if [ "${2:-}" = --bound-list-stopped-apply ]; then
         # Only the already-filtered finite refusal token reaches stderr.
         # This is not a second journal and cannot authorize recovery.
@@ -5269,12 +5272,21 @@ service_dispatch()
             [ "${#3}" -eq 64 ] || return 64
             case "$4" in 0|1) ;; *) return 64 ;; esac
             [ -x "$PYTHON_RUNTIME" ] || return 69
+            printf '%s\n' S13_RUNNING_TRACE=SH01 >&2
             _running_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
                 guard-running-bound-shell "$2" "$3" "$4") || return 69
             [ "$_running_bound_guard" = running-bound-shell=qualified ] || return 69
+            printf '%s\n' S13_RUNNING_TRACE=SH02 >&2
             _running_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             # One existing physical transaction. Never a Stop+Boot fallback.
-            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || return 70
+            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || {
+                case "$APPLY_ACTIVATION_STEP" in
+                    D14|D15|D16|D17|D18|D19|D20)
+                        printf '%s\n' "S13_RUNNING_TRACE=SH${APPLY_ACTIVATION_STEP#D}" >&2 ;;
+                esac
+                return 70
+            }
+            printf '%s\n' S13_RUNNING_TRACE=SH03 >&2
             [ "$APPLY_PHASE" = activated ] &&
             [ "$APPLY_OLD_RUNNING" = 1 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
             [ "$APPLY_IPFW_INSTALLED" = 1 ] &&

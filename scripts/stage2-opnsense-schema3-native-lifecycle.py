@@ -1004,6 +1004,9 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
         exact = reply.returncode == 0 and lines == [
             "apply-decision=" + choice, "applied-id=" + ident]
         if not exact:
+            # Read-only classification of atomic paths and process PID
+            # files, including equality to the previously verified PID.
+            # Do not signal a process, replay Apply or infer a terminal owner.
             # Distinguish an intentional preflight refusal (rc0) from
             # a different typed success or malformed receipt. Never print
             # arbitrary stderr, argv, domain data or Config.
@@ -1017,10 +1020,20 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             print("S13_NATIVE_RUNNING_LIST_RECEIPT_DIAGNOSTIC=" + json.dumps({
                 "expected":choice, "rc":reply.returncode, "line_count":len(lines),
                 "typed":sorted(set(lines) & fixed),
+                "refusal":sorted({line.split("=", 1)[1] for line in reply.stderr.splitlines()
+                    if re.fullmatch(r"S13_RUNNING_APPLY_REFUSAL=(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_APPLY_REFUSED_OR_UNCERTAIN|UNCLASSIFIED_PARITY_REFUSAL)", line)}),
                 "expected_owner":("applied-id=" + ident) in lines,
                 "phase":phase if phase in ("prepared","activating","activated",
                     "config-saved","committed","restored") else "unknown",
-                "old_owner":record.get("detail", {}).get("id") == previous["detail"]["id"]
+                "old_owner":record.get("detail", {}).get("id") == previous["detail"]["id"],
+                "pending_paths": {
+                    "backup": (ACTIVE.with_name("runtime-v2-backups") /
+                               (ACTIVE.name + "-" + record["detail"]["id"])).exists(),
+                    "stage": (ACTIVE.parent / ("." + ACTIVE.name + ".stage." + record["detail"]["id"])).exists(),
+                    "park": (ACTIVE.parent / ("." + ACTIVE.name + ".old." + record["detail"]["id"])).exists()
+                } if re.fullmatch(r"[a-f0-9]{32}", record.get("detail", {}).get("id", "")) else {},
+                "pidfile_present":PID.is_file(),
+                "monitor_present":monitor.is_file()
             }, sort_keys=True), flush=True)
         require(exact, "S13_RUNNING_LIST_" + choice + "_REFUSED:rc=" +
                 str(reply.returncode))

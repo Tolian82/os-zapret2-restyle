@@ -432,7 +432,8 @@ final class SharedApplyConfigWorker
         foreach (array_slice($lines, 0, 64) as $line) {
             if (preg_match('/\AS10_FIRST_TRACE=D(?:0[3-9]|[12][0-9]|30)\z/D', $line) ||
                 preg_match('/\AS10_MANAGED_TRACE=M(?:0[1-9]|1[0-4]):[1-9][0-9]{0,4}\z/D', $line) ||
-                preg_match('/\AS13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})\z/D', $line)) {
+                preg_match('/\AS13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})\z/D', $line) ||
+                preg_match('/\AS13_RUNNING_TRACE=(?:PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})\z/D', $line)) {
                 $safe .= $line . "\n";
             }
         }
@@ -513,7 +514,10 @@ final class SharedApplyConfigWorker
         $stoppedTrace = ['write-stopped-bound-handoff-locked'=>'PH01',
             'confirm-stopped-bound-config-locked'=>'PH02', 'recover-stopped-bound-config-locked'=>'PH03'][$mode] ?? null;
         if ($stoppedTrace !== null) { @fwrite(STDERR, "S13_STOPPED_TRACE=$stoppedTrace\n"); }
-        $firstTrace = in_array($mode, ['write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true) || $managedStep !== null || $stoppedTrace !== null;
+        $runningTrace = ['write-running-bound-handoff-locked'=>'PH01',
+            'confirm-running-bound-config-locked'=>'PH02', 'recover-running-bound-config-locked'=>'PH03'][$mode] ?? null;
+        if ($runningTrace !== null) { @fwrite(STDERR, "S13_RUNNING_TRACE=$runningTrace\n"); }
+        $firstTrace = in_array($mode, ['write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true) || $managedStep !== null || $stoppedTrace !== null || $runningTrace !== null;
         if ($managedStep !== null) { @fwrite(STDERR, "S10_MANAGED_STEP=$managedStep\n"); }
         if ($firstTrace) { @fwrite(STDERR, "S10_FIRST_TRACE=D01\n"); }
         $boundBegin = $mode === 'begin-bound-found-save-locked';
