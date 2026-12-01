@@ -23,6 +23,8 @@ shared_apply_saved_start_stage_service() {
 }
 shared_apply_prepare_service() {
     echo build >> "$TRACE"; [ "$1" = "$NEW" ] || return 99
+    if [ "$BOUND" = 1 ]; then [ "$2" = bound-list ] || return 99;
+    else [ "$#" = 1 ] || return 99; fi
     [ "$FAULT" != build ] || return 69
     _shared_prepare_receipt="prepared-id=$NEW"
     [ "$FAULT" != build-receipt ] || _shared_prepare_receipt=preflight-rejected=seal
@@ -53,6 +55,7 @@ shared_apply_status_observe_service() {
     else [ "$FAULT" = before-state ] && echo stopped || echo ready; fi
 }
 shared_apply_execute_service() {
+    [ "$BOUND" = 0 ] || { echo forbidden-legacy >> "$TRACE"; return 99; }
     echo execute >> "$TRACE"; [ "$1:$2" = "$NEW:strategies" ] || return 99
     : > "$ROOT/executed"
     [ "$FAULT" != execute ] || return 70
@@ -60,21 +63,35 @@ shared_apply_execute_service() {
     [ "$FAULT" != receipt ] || { printf 'bad-receipt\napplied-id=%s\n' "$NEW"; return 0; }
     printf '{"result":"unchanged","saved":false,"change_count":0,"snapshot":"%s"}\napplied-id=%s\n' "$DIGEST" "$NEW"
 }
+shared_apply_original_source_gate() {
+    [ "$BOUND:$1:$2" = "1:$NEW:--bound-list-restart" ] || { echo forbidden-bound >> "$TRACE"; return 99; }
+    echo execute >> "$TRACE"
+    : > "$ROOT/executed"
+    [ "$FAULT" != execute ] || return 70
+    [ "$FAULT" != reject ] || { echo preflight-rejected=runtime-preflight; return 0; }
+    [ "$FAULT" != receipt ] || { printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$NEW"; return 0; }
+    printf 'apply-decision=RESTART\napplied-id=%s\n' "$NEW"
+}
 shared_apply_stop_service() { echo forbidden-stop >> "$TRACE"; return 99; }
 shared_apply_boot_service() { echo forbidden-boot >> "$TRACE"; return 99; }
-shared_apply_restart_unchanged_service "committed $OLD voice" "$ROOT/old/release" "$DIGEST"
+if [ "$BOUND" = 1 ]; then
+    shared_apply_restart_unchanged_service "committed $OLD voice" "$ROOT/old/release" "$DIGEST" bound-list
+else
+    shared_apply_restart_unchanged_service "committed $OLD voice" "$ROOT/old/release" "$DIGEST"
+fi
 '''
     pre = ["stage", "wrong-id", "same-id", "build", "build-receipt", "seal",
            "work", "tree", "config", "disabled", "changes", "base", "digest",
            "snapshot", "fields", "result", "owner-before", "before-state", "active"]
     post = ["execute", "reject", "receipt", "owner-after", "after-state"]
-    for fault in ["ok"] + pre + post:
+    for bound in ("0", "1"):
+      for fault in ["ok"] + pre + post:
         with tempfile.TemporaryDirectory(prefix="s13-restart-inert-") as directory:
             trace = Path(directory) / "trace"
             trace.touch()
             env = dict(os.environ, ROOT=directory, TRACE=str(trace),
                        ACTIVE_DIR=directory + "/active", OLD="a"*32, NEW="b"*32,
-                       DIGEST="c"*64, OTHER="d"*64, FAULT=fault)
+                       DIGEST="c"*64, OTHER="d"*64, FAULT=fault, BOUND=bound)
             p = subprocess.run(["/bin/sh"], input=helper + receipt + harness,
                                text=True, capture_output=True, env=env, timeout=8)
             calls = trace.read_text().splitlines()

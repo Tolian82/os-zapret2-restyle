@@ -2241,7 +2241,7 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
         raise SharedOperationError("restored unchanged Restart release changed")
     _reject_cold_recovery_residue(COMMON_ACTIVE)
     name = COMMON_ACTIVE.name
-    allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"} 
+    allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"}
     if any(item.name.startswith((f".{name}.stage.", f".{name}.old.")) and
            item.name not in allowed for item in COMMON_ACTIVE.parent.iterdir()):
         raise SharedOperationError("restored inert foreign atomic residue")

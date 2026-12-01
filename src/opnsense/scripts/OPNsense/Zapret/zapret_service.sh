@@ -3320,7 +3320,7 @@ shared_apply_start_force_bound_service()
 # than making a cold Boot whose rollback can only restore STOPPED.
 shared_apply_restart_unchanged_service()
 {
-    [ "$#" -eq 3 ] || return 64
+    case "$#:${4:-}" in 3:|4:bound-list) ;; *) return 64 ;; esac
     _restart_unchanged_owner="$1"
     _restart_unchanged_release="$2"
     _restart_unchanged_digest="$3"
@@ -3336,7 +3336,7 @@ shared_apply_restart_unchanged_service()
     case "$_restart_unchanged_owner" in "committed $_restart_unchanged_id "*) return 69 ;; esac
     # Keep the original generator scalars in this FD9 shell. The new
     # operation uses the existing Apply journal and its RUNNING preimage.
-    shared_apply_prepare_service "$_restart_unchanged_id" >/dev/null || return 69
+    shared_apply_prepare_service "$_restart_unchanged_id" ${4:+"$4"} >/dev/null || return 69
     [ "${_shared_prepare_receipt:-}" = "prepared-id=$_restart_unchanged_id" ] || return 69
     shared_apply_bundle_service verify "$_restart_unchanged_id" || return 69
     _restart_unchanged_work=$(shared_apply_workspace "$_restart_unchanged_id") || return 69
@@ -3353,8 +3353,13 @@ shared_apply_restart_unchanged_service()
     # No preliminary Stop: the original transactional Apply records the
     # previous RUNNING state and owns Stop, activation and rollback. Never
     # try a second executor on a failed or uncertain Apply receipt.
-    _restart_unchanged_result=$(shared_apply_execute_service "$_restart_unchanged_id" strategies) || return 70
-    shared_apply_boot_receipt_verified_service "$_restart_unchanged_result" "$_restart_unchanged_id" || return 70
+    if [ "${4:-}" = bound-list ]; then
+        _restart_unchanged_result=$(shared_apply_original_source_gate "$_restart_unchanged_id" --bound-list-restart) || return 70
+        [ "$_restart_unchanged_result" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$_restart_unchanged_id")" ] || return 70
+    else
+        _restart_unchanged_result=$(shared_apply_execute_service "$_restart_unchanged_id" strategies) || return 70
+        shared_apply_boot_receipt_verified_service "$_restart_unchanged_result" "$_restart_unchanged_id" || return 70
+    fi
     [ "$(shared_apply_inspect_service)" = "committed $_restart_unchanged_id strategies" ] || return 70
     [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf '%s\n' "$_restart_unchanged_result"
@@ -3428,9 +3433,25 @@ shared_apply_restart_bound_service()
         "$_s12_restart_old" strategies) || return 69
     [ "$_s12_restart_pre" = bound-start=running ] || return 69
     [ "$(shared_apply_status_observe_service)" = ready ] || return 69
-    # The linked Restart executor requires positive schema2 Auto evidence.
-    # Never infer Auto from a failed inert probe, then stop a schema1 owner
-    # which the saved learning Start cannot restore.
+    # The normal inert Restart uses the same original transactional
+    # executor as structural Apply, but proves the exact saved release
+    # unchanged. Do NOT stop it first or save Config a second time.
+    if [ "$#" -eq 1 ] &&
+       _s13_restart_inert=$(preflight_shared_apply_journal common-bound-inert-stop "$_s12_restart_old" strategies 2>/dev/null); then
+        [ "$_s13_restart_inert" = bound-inert-stop=running ] || return 69
+        preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+        _s13_restart_saved=$(shared_apply_native_config saved "$_s12_restart_old" strategies) || return 69
+        _s13_restart_digest=$(printf '%s\n' "$_s13_restart_saved" | shared_apply_json_field '
+            select(keys==["enabled","result","snapshot"] and .result=="committed" and .enabled=="1") |
+            .snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+        wan_first_service require || return $?
+        shared_apply_bundle_service verify "$_s12_restart_old" || return 69
+        _s13_restart_work=$(shared_apply_workspace "$_s12_restart_old") || return 69
+        shared_apply_restart_unchanged_service "$1" "$_s13_restart_work/release" "$_s13_restart_digest" bound-list
+        return $?
+    fi
+    # The linked Auto Restart requires its own positive schema2 evidence.
+    # No force-inert or automatic fallback on an attempted transaction.
     preflight_shared_apply_journal common-bound-auto-stop "$_s12_restart_old" >/dev/null || return 69
     # Force is an explicit operator choice, never an automatic retry.
     # The same Stop actuator still owns graceful TERM, escalation and cleanup.
@@ -3520,7 +3541,7 @@ shared_apply_original_source_gate()
             "${SIP_IPS:-}" "${CUSTOM_IPS:-}" \
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
-        } | if [ "${2:-}" = --bound-list-apply ]; then
+        } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ]; then
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
         else
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
@@ -3528,7 +3549,10 @@ shared_apply_original_source_gate()
     )
     _shared_original_gate_rc=$?
     if [ "$_shared_original_gate_rc" -eq 0 ]; then
-        if [ "${2:-}" = --bound-list-apply ]; then
+        if [ "${2:-}" = --bound-list-restart ]; then
+            [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] || return 70
+            printf '%s\n' "$_shared_original_gate_output"
+        elif [ "${2:-}" = --bound-list-apply ]; then
             if [ "$_shared_original_gate_output" = preflight-rejected=runtime-preflight ]; then
                 printf '%s\n' "$_shared_original_gate_output"
                 return 0

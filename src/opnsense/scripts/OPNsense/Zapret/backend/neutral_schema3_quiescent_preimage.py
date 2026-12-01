@@ -782,7 +782,7 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             if running_cold:
                 equal = detail["base"] == detail["candidate"]
                 if ((equal and (detail["changed_fields"] != [] or
-                                restored != (restored and record["phase"] == "activating"))) or
+                                (restored and record["phase"] != "activating"))) or
                         (not equal and config_digest == detail["base"] and record["phase"] == "config-saved") or
                         (not equal and config_digest == detail["candidate"] and
                          (restored or record["phase"] not in ("activated", "config-saved"))) or

@@ -1916,6 +1916,9 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
     receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
         config_digest=config_digest, stage="staged")
     if (type(receipt) is not RunningBoundCutoverReceipt or receipt.enabled is not enabled or
+            (enabled and (receipt.running is None or
+                          receipt.running.pid == preimage.running.pid or
+                          receipt.running.monitor_pid == preimage.running.monitor_pid)) or
             store.read() != record):
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
     result = store._record_running_bound_activated(record, config_fd=config_fd,
