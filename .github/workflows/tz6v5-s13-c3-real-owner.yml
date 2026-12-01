@@ -4,6 +4,9 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - scripts/build-curl-impersonate.sh
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py
       - scripts/test-s13-c3-typed-diagnostic-source.py
@@ -43,6 +46,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sh -n scripts/build-curl-impersonate.sh
+          python3.13 scripts/test-native-curl-ci-route.py
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           test "$(git ls-files -s -- src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh | awk '{print $1}')" = 100755
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh

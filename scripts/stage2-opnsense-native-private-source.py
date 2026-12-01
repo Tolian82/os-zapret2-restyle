@@ -191,7 +191,7 @@ def smoke_private_launchers(folder):
             "real_quic_handshake_verified": False}
 
 
-CURL_PROGRESS = ("catalog-update", "catalog-query", "discovery-fetch",
+CURL_PROGRESS = ("route-direct", "route-srv", "catalog-update", "catalog-query", "discovery-fetch",
                  "package-fetch", "package-extract", "binary-probe",
                  "bundle-copy", "complete")
 
@@ -210,7 +210,8 @@ def report_curl_progress(stderr):
 
 
 def prepare_signed_curl(source, destination):
-    env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1")
+    env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1",
+               ZAPRET2_CURL_CI_DIRECT="1")
     try:
         p = subprocess.run(["sh", str(source), str(destination)], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,

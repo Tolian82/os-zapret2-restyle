@@ -28,6 +28,32 @@ TMP=$(mktemp -d /tmp/restyle-curl-impersonate.XXXXXX)
 trap 'rm -rf "${TMP}"' EXIT HUP INT TERM
 mkdir -p "${TMP}/repos" "${TMP}/packages" "${TMP}/root"
 
+# CI-only transport selection. Both configurations require the very same
+# official FreeBSD fingerprints, ABI and latest branch. No fallback on
+# signature failure and no change to default production SRV transport.
+if [ "${ZAPRET2_CURL_CI_DIRECT:-0}" = 1 ]; then
+    [ "${GITHUB_ACTIONS:-}" = true ] &&
+        [ "${ZAPRET2_NATIVE_BUILD_CI:-}" = 1 ] || {
+        echo 'ERROR: direct curl catalog route is disposable CI only' >&2
+        exit 1
+    }
+    # Keep package database and cache isolated from the guest system.
+    mkdir -p "${TMP}/db" "${TMP}/cache"
+    export PKG_DBDIR="${TMP}/db" PKG_CACHEDIR="${TMP}/cache"
+    export FETCH_TIMEOUT=30 FETCH_RETRY=2
+    export REPO_AUTOUPDATE=no
+    ci_progress route-direct
+cat > "${TMP}/repos/FreeBSD.conf" <<'CONFIG'
+FreeBSD: {
+  url: "https://pkg.FreeBSD.org/${ABI}/latest",
+  mirror_type: "none",
+  signature_type: "fingerprints",
+  fingerprints: "/usr/share/keys/pkg",
+  enabled: yes
+}
+CONFIG
+else
+    ci_progress route-srv
 cat > "${TMP}/repos/FreeBSD.conf" <<'CONFIG'
 FreeBSD: {
   url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest",
@@ -37,6 +63,7 @@ FreeBSD: {
   enabled: yes
 }
 CONFIG
+fi
 
 # FreeBSD latest package metadata may target a newer 15.x userland.
 # Permit OSVERSION drift only for signed catalog access and package fetch;

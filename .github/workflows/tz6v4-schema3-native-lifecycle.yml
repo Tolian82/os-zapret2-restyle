@@ -3,6 +3,9 @@ name: TZ6v4 schema3 real disposable OPNsense native lifecycle canary
 on:
   pull_request:
     paths:
+      - scripts/build-curl-impersonate.sh
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -57,6 +60,9 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - scripts/build-curl-impersonate.sh
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -125,6 +131,8 @@ jobs:
           python-version: '3.13'
       - run: |
           set -eu
+          sh -n scripts/build-curl-impersonate.sh
+          python3.13 scripts/test-native-curl-ci-route.py
           # Parse the complete Stop/Start fixture before expensive source probes.
           sh -n scripts/test-shared-apply-stop.sh
           # Match the native packaging boundary before provisioning FreeBSD.
