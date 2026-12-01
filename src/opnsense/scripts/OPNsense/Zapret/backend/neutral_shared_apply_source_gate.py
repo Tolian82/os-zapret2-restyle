@@ -3094,8 +3094,17 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
             old_hash == new_hash):
         return "NO_CHANGE"
     proposal = _running_lifecycle_proposal(True, decision)
-    if proposal == "RESTART" and config_changed and old_hash != new_hash:
-        return "RESTART"
+    if proposal == "RESTART" and config_changed:
+        # Target Mode and authored selector policy belong to S08d's
+        # structural identity even when explicit profiles emit identical
+        # runtime files. A real changed Config + independently changed
+        # structural fingerprint still requires a transactional Restart.
+        # Equal release hashes with alleged managed byte changes remain
+        # inconsistent and must never acquire a physical permit here.
+        structural_only = (old[0].structural_sha256 != candidate[0].structural_sha256 and
+                           not decision.changed_active and not decision.changed_inactive)
+        if old_hash != new_hash or structural_only:
+            return "RESTART"
     if (_single_managed_name(decision, proposal) is not None and config_changed and
             old_hash != new_hash and projected_hash == new_hash):
         return proposal

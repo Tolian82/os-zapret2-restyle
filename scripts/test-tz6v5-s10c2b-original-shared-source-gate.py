@@ -733,6 +733,17 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(select(multi), "RESTART")
         self.assertEqual(select(mixed), "RESTART")
         self.assertEqual(select(structural), "RESTART")
+        # A Target Mode change with explicit selectors may preserve all
+        # release bytes but not the independently attested structural
+        # snapshot. Only an actual Config change permits this route.
+        same_release_structural = replace(old, structural_sha256="9" * 64)
+        self.assertEqual(select(same_release_structural, final="old", projected=None),
+                         "RESTART")
+        with self.assertRaises(gate.BoundListChoiceRefused):
+            select(same_release_structural, changed=False, final="old", projected=None)
+        with self.assertRaises(gate.BoundListChoiceRefused):
+            select(replace(same_release_structural, external_ref_count=1),
+                   final="old", projected=None)
         self.assertEqual(select(single, enabled=False), "STOP")
         self.assertEqual(select(inactive, enabled=False), "STOP")
         self.assertEqual(select(old, enabled=False, final="old"), "STOP")

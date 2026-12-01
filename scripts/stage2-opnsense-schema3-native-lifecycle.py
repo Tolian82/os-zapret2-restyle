@@ -1000,9 +1000,30 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
                               capture_output=True, text=True, timeout=420, check=False)
 
     def exact_apply_receipt(reply, choice, ident):
-        require(reply.returncode == 0 and reply.stdout.splitlines() ==
-                ["apply-decision=" + choice, "applied-id=" + ident],
-                "S13_RUNNING_LIST_" + choice + "_REFUSED:rc=" + str(reply.returncode))
+        lines = reply.stdout.splitlines()
+        exact = reply.returncode == 0 and lines == [
+            "apply-decision=" + choice, "applied-id=" + ident]
+        if not exact:
+            # Distinguish an intentional preflight refusal (rc0) from
+            # a different typed success or malformed receipt. Never print
+            # arbitrary stderr, argv, domain data or Config.
+            fixed = {"preflight-rejected=" + stage for stage in (
+                "render", "runtime-build", "seal", "runtime-preflight",
+                "validate", "model", "stage")}
+            fixed.update("apply-decision=" + decision for decision in (
+                "NO_CHANGE", "SAVE_ONLY", "RELOAD", "RESTART", "START", "STOP"))
+            record = json.loads(JOURNAL.read_bytes())
+            phase = record.get("phase")
+            print("S13_NATIVE_RUNNING_LIST_RECEIPT_DIAGNOSTIC=" + json.dumps({
+                "expected":choice, "rc":reply.returncode, "line_count":len(lines),
+                "typed":sorted(set(lines) & fixed),
+                "expected_owner":("applied-id=" + ident) in lines,
+                "phase":phase if phase in ("prepared","activating","activated",
+                    "config-saved","committed","restored") else "unknown",
+                "old_owner":record.get("detail", {}).get("id") == previous["detail"]["id"]
+            }, sort_keys=True), flush=True)
+        require(exact, "S13_RUNNING_LIST_" + choice + "_REFUSED:rc=" +
+                str(reply.returncode))
 
     def verify_running_successor(prior, before, reply, choice, mode, *, unchanged=False):
         ident = committed_id() if reply.returncode == 0 else ""
@@ -1067,7 +1088,26 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
     print("S13_NATIVE_RUNNING_LIST_EXPLICIT_RESTART=PASS", flush=True)
 
     before = running_image()
+    work_before = {p.name for p in WORK.iterdir()}
     reply = public_apply({"hostlist":{"mode":"list"}})
+    # Native evidence of the originally generated detached candidate,
+    # including byte-identical physical release versus changed Config.
+    # This observation is read-only and does not authorize an Apply.
+    new_work = [p for p in WORK.iterdir() if p.name not in work_before]
+    if len(new_work) == 1 and re.fullmatch(r"[a-f0-9]{32}", new_work[0].name):
+        work = new_work[0]
+        try:
+            proof = verify_seal(work, owner=0)
+            plan = json.loads((work / "plan.json").read_bytes())
+            print("S13_NATIVE_RUNNING_LIST_MODE_DELTA=" + json.dumps({
+                "same_release":proof["sha256"]["release"] == before["release"],
+                "mode_only":plan.get("changed_fields") == ["hostlist.mode"],
+                "old_owner":json.loads(JOURNAL.read_bytes()).get("detail", {}).get("id") ==
+                    previous["detail"]["id"],
+                "same_saved_config":CONFIG.read_bytes() == before["config"][0]
+            }, sort_keys=True), flush=True)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            print("S13_NATIVE_RUNNING_LIST_MODE_DELTA=unavailable", flush=True)
     previous, pid = verify_running_successor(previous, before, reply, "RESTART", "list")
     results.append({"case":"RUNNING_STRUCTURAL_RESTART","generation":previous["detail"]["id"],
                     "pid":pid,"decision":"RESTART"})
