@@ -889,12 +889,19 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     enabled = source.requested_enabled
     generation = detail["id"]
     identity = _qualified_config(config_receipt, detail, enabled)
-    # A Found plan without its original Found WAL must not be treated as
-    # ordinary merely because the outer PREPARED record has no found key.
+    # A changed Found source still requires the original Found WAL. Only
+    # the verified schema1 managed path may retain a no-write P1 preview.
     plan = json.loads(_read(parent / generation / "plan.json",
                             store.owner, MAX_FILE))
-    if type(plan) is not dict or "found_intent" in plan or "found_batch" in plan:
+    if type(plan) is not dict:
         raise OriginalSourceGateRefused("S10_FOUND_PREPARED_NOT_ORDINARY")
+    if "found_intent" in plan or "found_batch" in plan:
+        from auto_detect_destination_commit import _managed_unchanged_found_rows
+        if (before.get("previous_manifest", {}).get("schema") != 1 or
+                source.mode not in ("all", "list") or not enabled or
+                not detail["changed_fields"] or detail["base"] == detail["candidate"]):
+            raise OriginalSourceGateRefused("S10_FOUND_PREPARED_NOT_ORDINARY")
+        _managed_unchanged_found_rows(plan)
     schema3 = (source.mode == "auto" and
                source.final_args_sha256 != source.original_args_sha256)
     if schema3 != (source.mode == "auto" and enabled):
@@ -2421,6 +2428,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         SharedApplyOperation, native_bound_list_running_gate, native_bound_start_preflight,
     )
     from shared_apply_seal import WORK, _release_hash
+    from auto_detect_destination_commit import DestinationRefused, _managed_unchanged_found_rows
     from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
     from neutral_schema3_previous_physical import (
         _running_native, _running_executable_identity, COMMON_ACTIVE,
@@ -2448,9 +2456,14 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes) -> tuple[st
         plan_data = json.loads(plan_raw)
         if (type(plan_data) is not dict or plan_data.get("page") != "strategies" or
                 plan_data.get("result") != "prepared" or
-                plan_data.get("dependencies") != prior["candidate"] or
-                "found_intent" in plan_data or "found_batch" in plan_data):
+                plan_data.get("dependencies") != prior["candidate"]):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PLAN_REQUIRED")
+        try:
+            _managed_unchanged_found_rows(plan_data)
+        except DestinationRefused as exc:
+            # This is still detached/pre-PREPARED. The real source-change
+            # path is not a managed-list-only operation.
+            raise BoundListChoiceRefused("S13_LIST_APPLY_FOUND_WRITE_REQUIRED") from exc
         config = _native_preflight(operation, "strategies")
         detail = {"id": operation, "page": "strategies", "base": prior["candidate"],
                   "candidate": config["candidate"], "changed_fields": plan_data["changed_fields"]}

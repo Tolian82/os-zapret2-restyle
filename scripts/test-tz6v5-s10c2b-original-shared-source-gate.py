@@ -8,6 +8,7 @@ second runtime builder, mutable manifest, engine action or platform bypass.
 from __future__ import annotations
 
 import importlib.util
+import json
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -765,7 +766,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                  "base": base, "changed_fields": []}
         pin = {"schema": 1, "generation": old_id}
         before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
-        for case in ("nochange", "reload", "projection", "uncertain", "pid-drift"):
+        for case in ("nochange", "reload", "found-preview", "found-write", "projection", "uncertain", "pid-drift"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 root = Path(folder)
                 work = root / operation
@@ -774,6 +775,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 digest = base if case == "nochange" else candidate
                 plan = {"page": "strategies", "result": "prepared", "dependencies": base,
                         "changed_fields": fields}
+                if case in ("found-preview", "found-write"):
+                    plan["found_intent"] = {"config_revision":base,"commit_authorized":False}
+                    plan["found_batch"] = {}
+                    verified = {n:(b"", b"x" if case == "found-write" and n == "user" else b"",
+                                   (), "present") for n in ("youtube","user","auto")}
+                    stack.enter_context(patch("auto_detect_destination_commit._qualified_shared_found_batch",
+                                              return_value=verified))
                 plan_raw = json.dumps(plan).encode()
                 seal_raw = b"original seal"
                 (work / "plan.json").write_bytes(plan_raw)
@@ -833,19 +841,114 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 if case == "nochange":
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      ("NO_CHANGE",old_id))
-                elif case == "reload":
+                elif case in ("reload", "found-preview"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame"),
                                      ("RELOAD",operation))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(operation,b"frame")
-                if case in ("projection","nochange"):
+                if case in ("projection","nochange","found-write"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)
                 else:
                     store.advance.assert_called_once_with("prepared",detail)
                     run.assert_called_once_with(operation,b"frame")
+
+    def test_s13_managed_found_preview_uses_original_p1_cas(self):
+        import auto_detect_destination_commit as destination
+        import auto_detect_owned_sources as owned
+        import auto_detect_gui_hostlist as gui
+        from domain_policy import PublicSuffixList
+        from tempfile import TemporaryDirectory
+        psl_raw = (b"// ===BEGIN ICANN DOMAINS===\ncom\nnet\n"
+                   b"// ===END ICANN DOMAINS===\n"
+                   b"// ===BEGIN PRIVATE DOMAINS===\nexample.com\n"
+                   b"// ===END PRIVATE DOMAINS===\n")
+        psl = PublicSuffixList(psl_raw, hashlib.sha256(psl_raw).hexdigest())
+        with TemporaryDirectory() as folder, patch.object(PublicSuffixList, "load", return_value=psl):
+            root = Path(folder)
+            uid = os.geteuid()
+            source = root / "owned"
+            source.mkdir(mode=0o700)
+            auto = root / "auto.txt"
+            work = root / "work"
+            work.mkdir(mode=0o700)
+            base = "c"*64
+            manifest = {"schema": 1, "kind": "native-auto-owned-known-hostlists",
+                        "known": ["youtube", "user"], "initial_config_sha256": base}
+            (source / "manifest.json").write_text(json.dumps(manifest))
+            rows = {}
+            for name in ("youtube", "user", "auto"):
+                path = source / (name + ".txt") if name != "auto" else auto
+                if name == "auto":
+                    rows[name] = dict(before="", after="", before_status="missing",
+                        before_revision=hashlib.sha256(b"missing\0").hexdigest(),
+                        before_device=0, before_inode=0, before_ctime_ns=0,
+                        before_mtime_ns=0, before_size=0)
+                    continue
+                path.write_bytes(b"")
+                path.chmod(0o600)
+                st = path.stat()
+                rows[name] = dict(before="", after="", before_status="present",
+                    before_revision=hashlib.sha256(b"present\0").hexdigest(),
+                    before_device=st.st_dev, before_inode=st.st_ino,
+                    before_ctime_ns=st.st_ctime_ns, before_mtime_ns=st.st_mtime_ns,
+                    before_size=st.st_size)
+            (source / "manifest.json").chmod(0o600)
+            plan = {"page":"strategies", "result":"prepared", "dependencies":base,
+                    "found_intent":{"config_revision":base,"commit_authorized":False},
+                    "found_batch":rows}
+            def write_plan():
+                raw = json.dumps(plan).encode()
+                (work / "plan.json").write_bytes(raw)
+                return {"sha256":{"plan.json":hashlib.sha256(raw).hexdigest()}}
+            def attest(seal):
+                with patch.object(owned,"OWNED_ROOT",source), patch.object(gui,"AUTO_HOSTLIST",auto):
+                    destination._attest_managed_unchanged_found_locked(work,seal,uid)
+            original = write_plan()
+            image = destination._managed_unchanged_found_rows(plan)
+            self.assertEqual(list(image), ["youtube","user","auto"])
+            attest(original)
+            # A changed source must be refused even if the candidate is re-sealed.
+            for name in rows:
+                rows[name]["after"] = "example.net\n"
+                with self.assertRaises((ValueError,RuntimeError)):
+                    attest(write_plan())
+                rows[name]["after"] = ""
+            # Reject incomplete and unauthorized Found metadata.
+            intent = plan.pop("found_intent")
+            with self.assertRaises(destination.DestinationRefused):
+                attest(write_plan())
+            plan["found_intent"] = intent
+            intent["commit_authorized"] = True
+            with self.assertRaises(destination.DestinationRefused):
+                attest(write_plan())
+            intent["commit_authorized"] = False
+            original = write_plan()
+            # Original physical CAS, not merely identical bytes: same-byte
+            # replacement and appearance of a previously missing source fail.
+            path = source / "youtube.txt"
+            replacement = source / "replacement"
+            replacement.write_bytes(b"")
+            replacement.chmod(0o600)
+            replacement.replace(path)
+            with self.assertRaises((ValueError,RuntimeError)):
+                attest(original)
+            st = path.stat()
+            rows["youtube"].update(before_device=st.st_dev,before_inode=st.st_ino,
+                                   before_ctime_ns=st.st_ctime_ns,before_mtime_ns=st.st_mtime_ns)
+            original = write_plan()
+            attest(original)
+            auto.write_bytes(b"")
+            auto.chmod(0o600)
+            with self.assertRaises((ValueError,RuntimeError)):
+                attest(original)
+            auto.unlink()
+            attest(original)
+            # A different plan's seal is never accepted.
+            with self.assertRaises(destination.DestinationRefused):
+                attest({"sha256":{"plan.json":"0"*64}})
 
     def test_s10_managed_change_preimages_pin_exact_old_and_new_bytes(self):
         import hashlib

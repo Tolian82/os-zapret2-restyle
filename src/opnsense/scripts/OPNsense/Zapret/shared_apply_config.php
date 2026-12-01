@@ -937,6 +937,36 @@ final class SharedApplyConfigWorker
         ];
     }
 
+    /**
+     * Read-only Config image for original managed recovery. A validation-only
+     * P1 preview is not a Found write. The original sealed plan is retained
+     * and hashed by the caller; the FD4/P2 child revalidates the full batch
+     * and physical preimages in _managed_write_images before any recovery.
+     */
+    public static function classifyManagedConfigImage(array $plan, array $current): array
+    {
+        if (array_key_exists('found_intent', $plan) || array_key_exists('found_batch', $plan)) {
+            $intent = $plan['found_intent'] ?? null;
+            $batch = $plan['found_batch'] ?? null;
+            if (($plan['page'] ?? null) !== 'strategies' ||
+                !is_array($intent) || ($intent['commit_authorized'] ?? null) !== false ||
+                ($intent['config_revision'] ?? null) !== ($plan['dependencies'] ?? null) ||
+                !is_array($batch) || array_keys($batch) !== ['youtube', 'user', 'auto']) {
+                throw new \RuntimeException('Unqualified managed Found preview');
+            }
+            foreach ($batch as $row) {
+                if (!is_array($row) || !is_string($row['before'] ?? null) ||
+                    !is_string($row['after'] ?? null) || $row['before'] !== $row['after']) {
+                    throw new \RuntimeException('Managed recovery requires unchanged Found sources');
+                }
+            }
+            // Only this local copy is used for read-only model classification.
+            // Neither the sealed plan nor the actual native model is modified.
+            unset($plan['found_intent'], $plan['found_batch']);
+        }
+        return self::classifyOrdinaryConfigImage($plan, $current);
+    }
+
     public static function saved(array $plan, array $current): array
     {
         $expected = VoiceSettingsSnapshot::digest($plan['candidate']);
@@ -1330,17 +1360,23 @@ final class SharedApplyConfigWorker
                 // necessary. Keep Config locked during the SAME WAL fsync.
                 $recoverManaged = $action === 'managed-save-recover';
                 $recoverFirst = $action === 'ordinary-first-recover';
+                // Managed-writing recovery uses the existing ordinary restore
+                // child; that child independently checks the original WAL
+                // phase and P2 preimages. First/Voice remain strict ordinary.
+                $classify = !$recoverFirst && $argv[3] === 'strategies'
+                    ? static fn(array $p, array $m): array => self::classifyManagedConfigImage($p, $m)
+                    : static fn(array $p, array $m): array => self::classifyOrdinaryConfigImage($p, $m);
                 $config->lock();
                 try {
                     self::requireReadableConfig();
-                    $image = self::classifyOrdinaryConfigImage($plan, $factory()->getNodes());
+                    $image = $classify($plan, $factory()->getNodes());
                     $admitted = ($recoverManaged || $recoverFirst) ? ['base-image', 'candidate-image']
                         : ['base-image', 'base-equals-candidate'];
                     $recoverySha = null;
                     if (!in_array($image['image'], $admitted, true) ||
                         self::readPlan($argv[2], self::ROOT, 0, $recoverySha) !== $plan ||
                         (($recoverManaged || $recoverFirst) && $recoverySha !== $planSha) ||
-                        self::classifyOrdinaryConfigImage($plan, $factory()->getNodes()) !== $image) {
+                        $classify($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original ordinary restore Config changed');
                     }
                     $witness = $image['snapshot'];
@@ -1365,7 +1401,7 @@ final class SharedApplyConfigWorker
                             : ($recoverManaged ? 'recover-managed-config-locked'
                                 : 'finish-ordinary-restore-locked'), $witness, null, null, $queueStream);
                     if ($reply !== ['result'=>$expected, 'id'=>$argv[2]] ||
-                        self::classifyOrdinaryConfigImage($plan, $factory()->getNodes()) !== $image) {
+                        $classify($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original ordinary restore receipt changed');
                     }
                     self::requireReadableConfig();

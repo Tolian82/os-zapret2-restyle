@@ -1655,6 +1655,45 @@ def _found_temp(path: Path, pin: dict, uid: int, *, links: int = 1) -> Path | No
     return temp
 
 
+def _managed_unchanged_found_rows(plan: dict) -> dict | None:
+    """Original P1 preview is validation-only iff ALL source bytes are unchanged.
+
+    Keep both original plan members in the sealed candidate. No Found source
+    is written, moved or acknowledged by the ordinary managed transaction.
+    """
+    if type(plan) is not dict:
+        raise DestinationRefused("managed_found_plan_invalid")
+    if "found_intent" not in plan and "found_batch" not in plan:
+        return None
+    intent = plan.get("found_intent")
+    if (plan.get("page") != "strategies" or plan.get("result") != "prepared" or
+            type(intent) is not dict or intent.get("commit_authorized") is not False or
+            not isinstance(plan.get("dependencies"), str) or
+            not SHA256.fullmatch(plan["dependencies"]) or
+            intent.get("config_revision") != plan["dependencies"]):
+        raise DestinationRefused("managed_found_plan_invalid")
+    verified = _qualified_shared_found_batch(plan.get("found_batch"))
+    if any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("managed_found_source_change_requires_original_wal")
+    return verified
+
+
+def _attest_managed_unchanged_found_locked(work: Path, seal: dict, uid: int) -> None:
+    """Original P2 lock already held by write, confirmation or recovery."""
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST
+    from auto_detect_owned_sources import OWNED_ROOT
+
+    raw, _ = _target(work / "plan.json", uid)
+    if _sha(raw) != seal["sha256"]["plan.json"]:
+        raise DestinationRefused("managed_found_sealed_plan_changed")
+    verified = _managed_unchanged_found_rows(json.loads(raw))
+    if verified is not None:
+        _verify_planned_preimages_locked(verified,
+            {"youtube": OWNED_ROOT / "youtube.txt", "user": OWNED_ROOT / "user.txt",
+             "auto": AUTO_HOSTLIST}, owned_root=OWNED_ROOT, owner_uid=uid)
+
+
 def _managed_write_images(store, record: dict, name: str, parent: Path) -> tuple:
     """Read both sealed originals and prove a one-file complete release delta."""
     from neutral_effective_diff import _REF_FILE
@@ -1671,7 +1710,9 @@ def _managed_write_images(store, record: dict, name: str, parent: Path) -> tuple
     old_bytes, old_stat = _target(old / "release" / relative, uid)
     new_bytes, new_stat = _target(new / "release" / relative, uid)
     old_hash = verify_seal(old, owner=uid)["sha256"]["release"]
-    new_hash = verify_seal(new, owner=uid)["sha256"]["release"]
+    new_seal = verify_seal(new, owner=uid)
+    new_hash = new_seal["sha256"]["release"]
+    _attest_managed_unchanged_found_locked(new, new_seal, uid)
     if (old_bytes == new_bytes or os.path.samestat(old_stat, new_stat) or
             _release_hash(old / "release", uid, replacement=(
                 relative, _sha(old_bytes), _sha(new_bytes))) != new_hash):

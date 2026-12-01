@@ -3240,9 +3240,9 @@ def native_bound_list_running_gate(operation: str | None = None) -> dict:
         raise SharedOperationError("bound List Apply requires verified RUNNING")
     if operation is not None:
         native_bound_prepare_gate(operation)
-        plan = json.loads((WORK / operation / "plan.json").read_bytes())
-        if "found_intent" in plan or "found_batch" in plan:
-            raise SharedOperationError("bound List Apply does not own Found")
+        # Original detached prepare already validates any P1 plan. The
+        # final semantic gate may accept only all-three-source unchanged
+        # previews, never a physical Found write on this running route.
         if store.read() != record:
             raise SharedOperationError("bound List Apply owner changed")
     return record

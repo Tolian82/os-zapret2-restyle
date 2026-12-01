@@ -163,6 +163,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
             OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
             OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
+            OriginalFd9SourceGate.test_s13_managed_found_preview_uses_original_p1_cas \
             OriginalFd9SourceGate.test_s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback \
             OriginalFd9SourceGate.test_s10_managed_handoff_joins_original_config_owner_and_refuses_drift
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php

@@ -230,6 +230,30 @@ denies(fn()=>Worker::classifyOrdinaryConfigImage(
     array_merge($plan, ['dependencies'=>'invalid']), $state
 ));
 
+// Managed recovery may classify an unchanged P1 preview, but ordinary
+// recovery and any changed/partial P1 preview must still refuse it.
+$preview = $plan;
+$preview['page'] = 'strategies';
+$preview['found_intent'] = ['commit_authorized'=>false, 'config_revision'=>$plan['dependencies']];
+$preview['found_batch'] = [
+    'youtube'=>['before'=>'example.com' . "\n", 'after'=>'example.com' . "\n"],
+    'user'=>['before'=>'', 'after'=>''], 'auto'=>['before'=>'', 'after'=>''],
+];
+must(Worker::classifyManagedConfigImage($preview, $state)['image'] === 'base-image',
+     'managed unchanged Found base observation refused');
+must(Worker::classifyManagedConfigImage($preview, $savedCandidate)['image'] === 'candidate-image',
+     'managed unchanged Found candidate observation refused');
+denies(fn()=>Worker::classifyOrdinaryConfigImage($preview, $state));
+$changedPreview = $preview;
+$changedPreview['found_batch']['user']['after'] = "example.net\n";
+denies(fn()=>Worker::classifyManagedConfigImage($changedPreview, $state));
+$partialPreview = $preview;
+unset($partialPreview['found_intent']);
+denies(fn()=>Worker::classifyManagedConfigImage($partialPreview, $state));
+$foreignPreview = $preview;
+$foreignPreview['found_intent']['config_revision'] = str_repeat('0',64);
+denies(fn()=>Worker::classifyManagedConfigImage($foreignPreview, $state));
+
 // Current-format candidate and live Config require the same sealed digest.
 $previousShape = $plan;
 unset($previousShape['candidate']['hostlist']['excludeipset']);
