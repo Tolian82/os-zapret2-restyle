@@ -45,7 +45,9 @@ must(Envelope::decisionFromReceipt("apply-decision=RESTART\napplied-id=".$applyI
      'Exact typed RESTART receipt refused');
 must(Envelope::decisionFromReceipt("apply-decision=STOP\napplied-id=".$applyId) === 'STOP',
      'Exact typed STOP receipt refused');
-foreach (["apply-decision=START\napplied-id=".$applyId,
+must(Envelope::decisionFromReceipt("apply-decision=START\napplied-id=".$applyId) === 'START',
+     'Exact typed START receipt refused');
+foreach (["apply-decision=START\napplied-id=bad",
           "apply-decision=NO_CHANGE", "apply-decision=NO_CHANGE\napplied-id=bad",
           "unexpected\napply-decision=NO_CHANGE\napplied-id=".$applyId,
           "apply-decision=NO_CHANGE\napply-decision=NO_CHANGE\napplied-id=".$applyId] as $badReceipt) {

@@ -1818,6 +1818,27 @@ shared_apply_boot_service()
     [ "${#_shared_boot_id}" -eq 32 ] || return 69
     case "$_shared_boot_page" in voice|strategies) ;; *) return 69 ;; esac
     _shared_boot_inert=0
+    _shared_boot_common_admitted=0
+    if [ "${2:-}" = reconfigure ]; then
+        if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+            _shared_boot_common_admitted=1
+        else
+            [ "$_shared_boot_page" = strategies ] || return 69
+            _shared_boot_saved_state=$(preflight_shared_apply_journal common-bound-inert-saved-state \
+                "$_shared_boot_id" "$_shared_boot_page") || return 69
+            case "$_shared_boot_saved_state" in
+                bound-inert-saved=off-stopped)
+                    # Saved OFF plus exact STOPPED: no WAN, no Config save,
+                    # no launcher or IPFW mutation. Explicit Start remains refused.
+                    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+                    printf 'native-common-boot=%s\n' "$_shared_boot_id"
+                    return 0 ;;
+                bound-inert-saved=on-running|bound-inert-saved=on-stopped)
+                    set -- "$1" start ;;
+                *) return 69 ;;
+            esac
+        fi
+    fi
     if [ "${2:-}" = start ]; then
         if ! preflight_shared_apply_journal common-apply 2>/dev/null; then
             _shared_boot_preflight=$(preflight_shared_apply_journal common-bound-start \
@@ -1850,7 +1871,8 @@ shared_apply_boot_service()
             esac
         fi
     else
-        preflight_shared_apply_journal common-apply || return 69
+        [ "$_shared_boot_common_admitted" = 1 ] ||
+            preflight_shared_apply_journal common-apply || return 69
     fi
     shared_apply_bundle_service verify "$_shared_boot_id" || return 69
     _shared_boot_saved=$(shared_apply_native_config saved "$_shared_boot_id" "$_shared_boot_page") || return 69
@@ -3063,6 +3085,7 @@ shared_apply_run_service()
     _shared_run_retry=
     _shared_run_bound_no_change=
     _shared_run_bound_list=
+    _shared_run_bound_stopped=
     if [ "$_shared_run_page" = strategies ] && shared_apply_has_record_service &&
        [ "$(shared_apply_inspect_service)" = restored ]; then
         _shared_retry_old=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" first-retry-context) || return 69
@@ -3082,6 +3105,9 @@ shared_apply_run_service()
     else
         if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
             :
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
+            _shared_run_bound_stopped=bound-list-stopped
         elif preflight_shared_apply_journal common-bound-stopped-stage >/dev/null 2>&1; then
             :
         elif [ "$_shared_run_page" = strategies ] &&
@@ -3097,7 +3123,7 @@ shared_apply_run_service()
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} ${_shared_run_bound_stopped:+bound-list-stopped} >/dev/null || return $?
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -3112,6 +3138,26 @@ shared_apply_run_service()
     _shared_run_id="${_shared_run_receipt#prepared-id=}"
     case "$_shared_run_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_run_id}" -eq 32 ] || return 69
+    if [ "$_shared_run_bound_stopped" = bound-list-stopped ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        _shared_stopped_work=$(shared_apply_workspace "$_shared_run_id") || return 69
+        # A genuine P1 edit keeps its established disabled Found executor;
+        # unchanged previews never create a Found write merely to Apply.
+        _shared_stopped_found=$(shared_apply_json_field '
+            if has("found_intent") and has("found_batch") then
+                if any(.found_batch[]; .before != .after) then "write" else "unchanged" end
+            elif has("found_intent") or has("found_batch") then "invalid"
+            else "unchanged" end' < "$_shared_stopped_work/plan.json") || return 69
+        case "$_shared_stopped_found" in
+            write)
+                shared_apply_execute_bound_stopped_found_service "$_shared_run_id"
+                return $? ;;
+            unchanged) ;;
+            *) return 69 ;;
+        esac
+        shared_apply_original_source_gate "$_shared_run_id" --bound-list-stopped-apply
+        return $?
+    fi
     if [ "$_shared_run_bound_list" = bound-list ]; then
         [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
         # The same sealed original input frame selects and invokes S10.
@@ -3502,7 +3548,7 @@ shared_apply_build_service()
 {
     _shared_build_receipt=
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
@@ -3515,6 +3561,9 @@ shared_apply_build_service()
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-list ]; then
         preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-list-stopped ]; then
+        preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
         _shared_stage_action=stage
     else
         preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
@@ -3561,6 +3610,36 @@ shared_apply_finalize_release_modes()
 # digest comes exclusively from the original native PHP preflight.
 # Nothing is retained in a second input directory or passed in process argv.
 # This does not act on Config, P1, runtime, IPFW or any engine process.
+shared_apply_finish_stopped_choice_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    [ "$2" != preflight-rejected=runtime-preflight ] || {
+        printf '%s\n' "$2"
+        return 0
+    }
+    _stopped_choice_owner=$(shared_apply_inspect_service) || return 69
+    case "$_stopped_choice_owner" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _stopped_choice_id=$(printf '%s\n' "$_stopped_choice_owner" | cut -d ' ' -f 2)
+    case "$_stopped_choice_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_stopped_choice_id}" -eq 32 ] &&
+        [ "$_stopped_choice_owner" = "committed $_stopped_choice_id strategies" ] &&
+        [ "$_stopped_choice_id" != "$1" ] || return 69
+    if [ "$2" = "start-required=$_stopped_choice_id" ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$_stopped_choice_id" strategies)" = bound-inert-saved=on-stopped ] || return 69
+        _stopped_choice_boot=$(shared_apply_boot_service "$_stopped_choice_owner" start) || return 70
+        [ "$_stopped_choice_boot" = "native-common-boot=$_stopped_choice_id" ] || return 70
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] &&
+        [ "$(preflight_shared_apply_journal common-bound-start "$_stopped_choice_id" strategies)" = bound-start=running ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$_stopped_choice_id"
+    elif [ "$2" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$_stopped_choice_id")" ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$_stopped_choice_id" strategies)" = bound-inert-saved=off-stopped ] || return 69
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] || return 69
+        printf '%s\n' "$2"
+    else
+        return 70
+    fi
+}
+
 shared_apply_original_source_gate()
 {
     [ "$#" -ge 1 ] && [ "$#" -le 3 ] &&
@@ -3577,7 +3656,8 @@ shared_apply_original_source_gate()
             "${SIP_IPS:-}" "${CUSTOM_IPS:-}" \
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
-        } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ]; then
+        } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
+               [ "${2:-}" = --bound-list-stopped-apply ]; then
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
         else
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
@@ -3585,7 +3665,10 @@ shared_apply_original_source_gate()
     )
     _shared_original_gate_rc=$?
     if [ "$_shared_original_gate_rc" -eq 0 ]; then
-        if [ "${2:-}" = --bound-list-restart ]; then
+        if [ "${2:-}" = --bound-list-stopped-apply ]; then
+            shared_apply_finish_stopped_choice_service "$1" "$_shared_original_gate_output"
+            return $?
+        elif [ "${2:-}" = --bound-list-restart ]; then
             [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] || return 70
             printf '%s\n' "$_shared_original_gate_output"
         elif [ "${2:-}" = --bound-list-apply ]; then
@@ -3628,7 +3711,7 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ]; }; } || return 64
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -3644,6 +3727,8 @@ shared_apply_prepare_service()
         preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-list ]; then
         preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-list-stopped ]; then
+        preflight_shared_apply_journal common-bound-list-stopped-build "$1" >/dev/null || return 69
     elif preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         :
     elif preflight_shared_apply_journal common-bound-prepare "$1" >/dev/null 2>&1; then
