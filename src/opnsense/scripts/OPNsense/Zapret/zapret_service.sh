@@ -1434,9 +1434,18 @@ shared_apply_stop_service()
     # process/IPFW/epoch checks below remain mandatory and in the same FD9.
     _shared_stop_bound=0
     _shared_stop_inert=0
+    _shared_stop_inert_callback=0
     _shared_stop_resume=0
     if [ "$_shared_stop_force" = 1 ] ||
        ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        if [ "$#" -eq 3 ]; then
+            # Only the original monitor callback may select this scope.
+            # No fallback to Auto, ordinary Stop or force on a refusal.
+            [ "$(preflight_shared_apply_journal common-bound-inert-exit \
+                "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=qualified ] || return 69
+            _shared_stop_inert=1
+            _shared_stop_inert_callback=1
+        else
         [ "$#" -eq 1 ] || return 69
         if [ "$_shared_stop_force" = 0 ] &&
            _shared_stop_inert_pre=$(preflight_shared_apply_journal common-bound-inert-stop \
@@ -1487,6 +1496,7 @@ shared_apply_stop_service()
             return 69
         fi
         [ "$_shared_stop_inert" = 1 ] || _shared_stop_bound=1
+        fi
     fi
     shared_apply_require_tools || return 69
     shared_apply_bundle_service verify "$_shared_stop_id" || return 69
@@ -1594,7 +1604,11 @@ shared_apply_stop_service()
     [ "$_shared_stop_current" = "$1" ] || return 69
     # The inert owner uses the same physical Stop pair, not the Auto
     # continuation/retirement path. Re-prove it without reading saved Config.
-    if [ "$_shared_stop_inert" = 1 ]; then
+    if [ "$_shared_stop_inert_callback" = 1 ]; then
+        [ "$_shared_stop_observer:$_shared_stop_engine:$_shared_stop_monitor" = 0:0:1 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-inert-exit \
+            "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=qualified ] || return 69
+    elif [ "$_shared_stop_inert" = 1 ]; then
         [ "$_shared_stop_observer:$_shared_stop_engine:$_shared_stop_monitor" = 0:1:1 ] || return 69
         [ "$(preflight_shared_apply_journal common-bound-inert-stop \
             "$_shared_stop_id" "$_shared_stop_page")" = bound-inert-stop=running ] || return 69
@@ -1638,6 +1652,16 @@ shared_apply_stop_service()
             fi
             return 70
         fi
+    elif [ "$_shared_stop_inert_callback" = 1 ]; then
+        # The child was proved absent; never send TERM from this callback.
+        # Only its still-exact stale PID file may be removed.
+        if kill -0 "$_shared_stop_failed_pid" 2>/dev/null; then return 70; fi
+        [ ! -L "$CHILD_PIDFILE" ] || return 70
+        if [ -e "$CHILD_PIDFILE" ]; then
+            [ -f "$CHILD_PIDFILE" ] &&
+            [ "$(common_pidfile_read "$CHILD_PIDFILE")" = "$_shared_stop_failed_pid" ] || return 70
+            rm -f "$CHILD_PIDFILE" || return 70
+        fi
     else
         launcher_stop "$CHILD_PIDFILE" 5 || return 70
     fi
@@ -1659,6 +1683,10 @@ shared_apply_stop_service()
         _shared_stop_finalization=$(preflight_shared_apply_journal \
             common-bound-auto-stop-finalization "$_shared_stop_id") || return 70
         [ "$_shared_stop_finalization" = native-common-stop-finalization=qualified ] || return 70
+    fi
+    if [ "$_shared_stop_inert_callback" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-exited \
+            "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=exited ] || return 70
     fi
     # Common IPFW transaction installs an empty rule set, then commits
     # removal only for objects attested to this precise common release.
@@ -1796,6 +1824,14 @@ shared_apply_boot_service()
                 "$_shared_boot_id" "$_shared_boot_page") || return 69
             case "$_shared_boot_preflight" in
                 bound-start=running)
+                    # A lost terminal receipt can leave a late diagnostic
+                    # after a genuine successful inert Start. Clear it only
+                    # through the original exact running-owner verifier.
+                    if [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+                            "$_shared_boot_id" "$_shared_boot_page" 2>/dev/null)" = bound-inert-stop=running ]; then
+                        "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
+                            runtime-exit-clear "$_shared_boot_id" >/dev/null || return 70
+                    fi
                     printf 'native-common-boot=%s\n' "$_shared_boot_id"
                     return 0 ;;
                 bound-start=stopped)
