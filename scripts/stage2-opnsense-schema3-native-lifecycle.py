@@ -115,8 +115,16 @@ def self_test() -> None:
             "CANARY_STOPPED_LIST_NORMAL_INTERVAL_WRONG")
     require(stopped_list_rule_scope(rows[-1:]) == ([], rows[-1:]),
             "CANARY_STOPPED_LIST_DEFAULT_ONLY_WRONG")
+    counter = "65535 count ip from any to any not // orphaned dynamic states counter"
+    tail = [counter, rows[-1]]
+    require(stopped_list_rule_scope(rows[:-1] + tail) == (owned, rows[:1] + rows[5:-1] + tail)
+            and stopped_list_default_tail(tail)
+            and stopped_list_default_tail([counter, "65535 allow ip from any to any"])
+            and not stopped_list_default_tail(rows[:1] + tail),
+            "CANARY_STOPPED_LIST_FREEBSD15_DEFAULT_TAIL_WRONG")
     for invalid in ([], ["unreadable"], ["19000"], ["65536 allow ip from any to any"],
-                    rows[:-1], rows + rows[-1:]):
+                    rows[:-1], rows + rows[-1:], [counter], tail[::-1],
+                    [counter, counter, rows[-1]], ["65535 count ip from any to any", rows[-1]]):
         try:
             stopped_list_rule_scope(invalid)
         except Refused:
@@ -683,6 +691,20 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     }
 
 
+def stopped_list_default_tail(rows: list[str]) -> bool:
+    """FreeBSD 15 may expose a kernel orphaned-dynamic-state counter at 65535.
+
+    Only the exact documented counter followed by one unconditional terminal
+    allow/deny is accepted, not arbitrary duplicate rules with number 65535.
+    Both rows remain in the immutable foreign-rule comparison.
+    """
+    default = {"65535 allow ip from any to any", "65535 deny ip from any to any"}
+    counter = "65535 count ip from any to any not // orphaned dynamic states counter"
+    normalized = [" ".join(row.split()) for row in rows]
+    return (len(normalized) == 1 and normalized[0] in default or
+            len(normalized) == 2 and normalized[0] == counter and normalized[1] in default)
+
+
 def stopped_list_rule_scope(rows: list[str]) -> tuple[list[str], list[str]]:
     """Partition one read-only census using the full Normal allocation.
 
@@ -697,8 +719,10 @@ def stopped_list_rule_scope(rows: list[str]) -> tuple[list[str], list[str]]:
         number = int(match.group(1))
         require(0 <= number <= 65535, "S13_STOPPED_LIST_KERNEL_BAD_NUMBER")
         (owned if 19000 <= number <= 19099 else foreign).append(row)
-    require(sum(int(row.split()[0]) == 65535 for row in foreign) == 1,
-            "S13_STOPPED_LIST_KERNEL_DEFAULT_RULE_MISSING_OR_DUPLICATED")
+    defaults = [row for row in foreign if int(row.split()[0]) == 65535]
+    require(stopped_list_default_tail(defaults),
+            "S13_STOPPED_LIST_KERNEL_DEFAULT_RULE_INVALID:count=" + str(len(defaults)) +
+            ":numbers=" + ",".join(row.split()[0] for row in foreign[:32]))
     return owned, foreign
 
 
@@ -736,9 +760,10 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
             return
         owned, current = census
         if foreign is None:
-            # First legitimate IPFW load has exactly the inherent default
-            # foreign rule. Log only rule numbers on refusal, not raw rules.
-            require(len(current) == 1 and int(current[0].split()[0]) == 65535,
+            # First legitimate IPFW load has only the inherent default tail,
+            # including the FreeBSD 15 kernel counter if present. No other
+            # foreign rule may appear. Log numbers, not raw rules.
+            require(stopped_list_default_tail(current),
                     "S13_STOPPED_LIST_UNEXPECTED_FIRST_FOREIGN_RULE:numbers=" +
                     ",".join(row.split()[0] for row in current[:32]))
             foreign = current
@@ -965,9 +990,26 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                  "hostlist": {"mode": "auto"}}, saved)],
             env=owner_service_environment(), capture_output=True, text=True,
             timeout=420, check=False)
-        require(nc.returncode == 0 and nc.stdout.splitlines() == [
-                "apply-decision=NO_CHANGE", "applied-id=" + ident] and
-                unchanged_image() == nc_before,
+        nc_receipt_ok = nc.stdout.splitlines() == [
+            "apply-decision=NO_CHANGE", "applied-id=" + ident]
+        nc_after = unchanged_image()
+        nc_equal = nc_after == nc_before
+        if nc.returncode != 0 or not nc_receipt_ok or not nc_equal:
+            # Preserve every existing exact equality; expose only predicates.
+            # Do not log Config contents, WAL, process argv or raw IPFW rows.
+            names = ("config", "wal", "pidfile", "monitor")
+            fields = ("bytes", "device", "inode", "size", "mtime", "ctime")
+            print("S13_NATIVE_BOUND_AUTO_NO_CHANGE_DIAGNOSTIC=" + json.dumps({
+                "rc": nc.returncode, "receipt_exact": nc_receipt_ok,
+                "stdout_line_count": len(nc.stdout.splitlines()),
+                "files": {name: {field: before == after for field, before, after in
+                                 zip(fields, nc_before[0][i], nc_after[0][i])}
+                          for i, name in enumerate(names)},
+                "process_exact": nc_before[1] == nc_after[1],
+                "kernel_exact": nc_before[2] == nc_after[2],
+                "epoch_exact": nc_before[3] == nc_after[3],
+            }, sort_keys=True), flush=True)
+        require(nc.returncode == 0 and nc_receipt_ok and nc_equal,
                 "S13_NATIVE_BOUND_AUTO_NO_CHANGE_REFUSED_OR_MUTATED:rc=" +
                 str(nc.returncode))
         print("S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS", flush=True)
