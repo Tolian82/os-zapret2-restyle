@@ -49,6 +49,62 @@
           "S13_C3_NATIVE_REAL_STOPPED_SECOND_STOP_NOOP=PASS"
         ]
       }
+    },
+    "s13-all-list-matrix": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-stopped-list"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas",
+        "github"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_S13_NATIVE_STOPPED_AND_RUNNING_LIST_MATRIX",
+        "source_field": "source_sha",
+        "fields": {
+          "early_exit_restored": true,
+          "running_no_change": true,
+          "running_explicit_restart": true,
+          "running_structural_restart": true,
+          "running_disable": true,
+          "running_managed_reload": true,
+          "running_managed_save_only": true
+        },
+        "hex_fields": {
+          "aborted_generation": 32,
+          "old_generation": 32
+        },
+        "markers": [
+          "S13_NATIVE_RUNNING_LIST_NO_CHANGE=PASS",
+          "S13_NATIVE_RUNNING_LIST_EXPLICIT_RESTART=PASS",
+          "S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS",
+          "S13_NATIVE_RUNNING_LIST_RELOAD=PASS",
+          "S13_NATIVE_RUNNING_LIST_SAVE_ONLY=PASS",
+          "S13_NATIVE_RUNNING_LIST_DISABLE=PASS"
+        ]
+      }
     }
   }
 }
