@@ -125,6 +125,8 @@ jobs:
           python-version: '3.13'
       - run: |
           set -eu
+          # Parse the complete Stop/Start fixture before expensive source probes.
+          sh -n scripts/test-shared-apply-stop.sh
           # Match the native packaging boundary before provisioning FreeBSD.
           for executable in src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh; do
             test "$(git ls-files --stage -- "$executable" | cut -d' ' -f1)" = 100755 || {
