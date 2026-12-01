@@ -327,6 +327,12 @@ class FDPortable(unittest.TestCase):
                 self.assertNotIn("private.example", repr(stages))
                 self.assertNotIn("/private/path", repr(stages))
                 self.assertNotIn("123", repr(stages))
+        codes = []
+        self.assertEqual(self.stopped_probe(FakeRunner(stderr=gone),
+            mock.Mock(return_value=proof), learning=True, retiring=True,
+            refusal=codes.append), mod.FDState.UNKNOWN)
+        self.assertIn("fd-census-stderr", codes)
+        self.assertNotIn("fd-census-stderr-process-gone", codes)
 
     def test_platform_and_bad_owner_refuse(self):
         r = FakeRunner()

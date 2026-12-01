@@ -64,6 +64,13 @@ def main() -> None:
                 assert not bridge._s13_ci_diag_enabled()
                 assert bridge._s13_ci_child_failure(
                     bridge.V2OriginalConfigRefused("pins_fourth_ctime")) is None
+            for category in ("process_gone", "file_gone", "permission", "memory",
+                             "file_type", "process_table", "mixed"):
+                reason = "learning_cycle_sealed_native_unknown_fd_census_stderr_" + category
+                tagged = bridge._s13_ci_child_failure(bridge.V2OriginalConfigRefused(reason))
+                assert tagged is not None and tagged.endswith(":" + reason + "\n")
+                assert bridge._S13_CHILD_MARKER.fullmatch(
+                    tagged.replace("S13C3PY:", "S13C3PHPFAIL:").encode("ascii"))
             marker = bridge._s13_ci_child_failure(
                 bridge.V2OriginalConfigRefused("learning_cycle_test_guard"))
             assert marker is not None and marker.startswith("S13C3PY:v2:")

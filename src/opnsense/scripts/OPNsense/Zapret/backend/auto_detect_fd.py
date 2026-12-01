@@ -212,7 +212,10 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
         def census_diagnostic(tag):
             observe(tag)
             if refusal is not None:
-                refusal(tag.replace("_", "-"))
+                # Keep the existing ordinary refusal vocabulary stable;
+                # fine-grained warning categories belong to CI tracing only.
+                refusal("fd-census-stderr" if tag.startswith("fd_census_stderr_")
+                        else tag.replace("_", "-"))
         diagnostic = {"diagnostic": census_diagnostic} if (
             _s13_ci_step is not None or refusal is not None) else {}
         evidence = _command(["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
