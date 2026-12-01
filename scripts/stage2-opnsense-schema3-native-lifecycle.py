@@ -849,7 +849,121 @@ def stopped_list_matrix(head: str, baseline: str) -> dict:
     apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
     apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
     apply("ON_OFF", {"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, False, "list")
-    return {"status":"PASS_S13_NATIVE_STOPPED_LIST_MATRIX","source_sha":head,"cases":results}
+    # Separate physical failure after the full ordinary matrix. No mock
+    # engine, source overlay, Config edit or synthetic WAL. Only the NEW
+    # real child of a linked ACTIVATING transaction in the disposable guest.
+    native_root()
+    prior = previous
+    old_id = prior["detail"]["id"]
+    old_config = CONFIG.read_bytes()
+    old_seal = verify_seal(WORK / old_id, owner=0)
+    old_release = old_seal["sha256"]["release"]
+    require(check_process(False) is None and _release_hash(ACTIVE, 0) == old_release,
+            "S13_STOPPED_LIST_ROLLBACK_BASE_NOT_STOPPED")
+    kernel(False)
+    stop_watcher = threading.Event()
+    injected = []
+    errors = []
+
+    def watch_new_child():
+        deadline = time.monotonic() + 180
+        while not stop_watcher.is_set() and time.monotonic() < deadline:
+            try:
+                record = json.loads(JOURNAL.read_bytes())
+                ident = record.get("detail", {}).get("id", "")
+                if (record.get("phase") != "activating" or
+                        record.get("previous") != prior["detail"] or
+                        record.get("previous_manifest") != prior["manifest"] or
+                        record.get("manifest", {}).get("schema") != 1 or
+                        record.get("manifest", {}).get("generation") != ident or
+                        record.get("stopped_predecessor") != {"enabled": True} or
+                        not re.fullmatch(r"[a-f0-9]{32}", ident) or ident == old_id or
+                        not PID.is_file() or PID.is_symlink()):
+                    stop_watcher.wait(0.025)
+                    continue
+                raw = PID.read_text().strip()
+                if not raw.isascii() or not raw.isdecimal() or int(raw) <= 1:
+                    stop_watcher.wait(0.025)
+                    continue
+                fresh = int(raw)
+                def identity():
+                    probe = command("/bin/ps", "-ww", "-p", str(fresh),
+                                    "-o", "lstart=", "-o", "command=", timeout=5)
+                    lines = probe.stdout.splitlines()
+                    if probe.returncode != 0 or len(lines) != 1:
+                        return None
+                    if str(ENGINE) + " " not in lines[0]:
+                        return None
+                    return lines[0]
+                first = identity()
+                census = command("/bin/ps", "-axww", "-o", "pid=", "-o", "command=", timeout=5)
+                children = [row.strip().split(None, 1) for row in census.stdout.splitlines()
+                            if row.strip()]
+                owned_children = [row[0] for row in children if len(row) == 2 and
+                                  (row[1] == str(ENGINE) or row[1].startswith(str(ENGINE) + " "))]
+                if (first is not None and census.returncode == 0 and
+                        owned_children == [raw] and identity() == first and
+                        PID.read_text().strip() == raw and
+                        json.loads(JOURNAL.read_bytes()) == record and
+                        CONFIG.read_bytes() == old_config and not stop_watcher.is_set()):
+                    os.kill(fresh, signal.SIGKILL)
+                    injected.append((fresh, record))
+                    return
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+                errors.append(type(exc).__name__)
+                return
+            stop_watcher.wait(0.025)
+        if not stop_watcher.is_set():
+            errors.append("deadline")
+
+    watcher = threading.Thread(target=watch_new_child, name="s13-stopped-list-early-exit",
+                               daemon=True)
+    watcher.start()
+    try:
+        failed = subprocess.run([str(SERVICE), "shared-apply-run", "strategies",
+                                 envelope({"general":{"enabled":"1"},
+                                           "hostlist":{"mode":"all"}}, baseline)],
+            env=owner_service_environment(), capture_output=True, text=True, timeout=420, check=False)
+    finally:
+        stop_watcher.set()
+        watcher.join(timeout=10)
+    restored = json.loads(JOURNAL.read_bytes())
+    print("S13_NATIVE_STOPPED_LIST_EARLY_EXIT_EVIDENCE=" + json.dumps({
+        "rc":failed.returncode, "injected":len(injected), "watcher_errors":errors,
+        "watcher_joined":not watcher.is_alive(),
+        "restored":restored.get("phase") == "restored",
+        "old_pin":restored.get("previous_manifest") == prior["manifest"],
+        "config_unchanged":CONFIG.read_bytes() == old_config,
+        "false_success":any(line.startswith(("apply-decision=", "applied-id="))
+                            for line in failed.stdout.splitlines())}, sort_keys=True), flush=True)
+    require(not watcher.is_alive() and not errors and len(injected) == 1 and
+            failed.returncode != 0 and
+            not any(line.startswith(("apply-decision=", "applied-id="))
+                    for line in failed.stdout.splitlines()),
+            "S13_STOPPED_LIST_EARLY_EXIT_NOT_INJECTED_OR_FALSE_SUCCESS")
+    fresh, pending = injected[0]
+    aborted = pending["detail"]["id"]
+    expected = {key:value for key,value in pending.items() if key != "stopped_predecessor"}
+    expected["phase"] = "restored"
+    require(restored == expected and CONFIG.read_bytes() == old_config and
+            verify_seal(WORK / old_id, owner=0) == old_seal and
+            verify_seal(WORK / aborted, owner=0)["sha256"]["release"] and
+            _release_hash(ACTIVE, 0) == old_release and
+            check_process(False) is None and
+            not any(path.exists() or path.is_symlink() for path in (
+                ACTIVE.parent / ("." + ACTIVE.name + ".stage." + aborted),
+                ACTIVE.parent / ("." + ACTIVE.name + ".old." + aborted))),
+            "S13_STOPPED_LIST_EARLY_EXIT_OLD_OWNER_NOT_RESTORED")
+    kernel(False)
+    print("S13_NATIVE_STOPPED_LIST_EARLY_EXIT_RESTORED=PASS", flush=True)
+    apply("RESTORED_RETRY", {"general":{"enabled":"1"},"hostlist":{"mode":"all"}}, True, "all")
+    require(previous["detail"]["id"] not in (old_id, aborted) and results[-1]["pid"] != fresh,
+            "S13_STOPPED_LIST_RETRY_REUSED_ABORTED_OWNER")
+    print("S13_NATIVE_STOPPED_LIST_RESTORED_RETRY=PASS", flush=True)
+    return {"status":"PASS_S13_NATIVE_STOPPED_LIST_MATRIX","source_sha":head,"cases":results,
+            "early_exit_restored":True,"aborted_generation":aborted,
+            "old_generation":old_id,"aborted_pid":fresh}
+
 
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
