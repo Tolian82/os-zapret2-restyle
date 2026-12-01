@@ -104,6 +104,25 @@ def self_test() -> None:
     # even on a different branch and breaks this native failure watcher.
     require("time" not in execute.__code__.co_cellvars,
             "CANARY_NATIVE_EARLY_EXIT_CLOCK_SCOPE_SHADOWED")
+    # Current Normal range differs from legacy G04's 19000..19010.
+    rows = ["18999 allow ip from any to any", "19000 divert 989 ip from any to any",
+            "19010 divert 989 ip from any to any", "19011 divert 989 ip from any to any",
+            "19099 divert 989 ip from any to any", "19100 allow ip from any to any",
+            "19131 allow ip from any to any", "19140 allow ip from any to any",
+            "19200 allow ip from any to any", "65535 deny ip from any to any"]
+    owned, foreign = stopped_list_rule_scope(rows)
+    require(owned == rows[1:5] and foreign == rows[:1] + rows[5:],
+            "CANARY_STOPPED_LIST_NORMAL_INTERVAL_WRONG")
+    require(stopped_list_rule_scope(rows[-1:]) == ([], rows[-1:]),
+            "CANARY_STOPPED_LIST_DEFAULT_ONLY_WRONG")
+    for invalid in ([], ["unreadable"], ["19000"], ["65536 allow ip from any to any"],
+                    rows[:-1], rows + rows[-1:]):
+        try:
+            stopped_list_rule_scope(invalid)
+        except Refused:
+            pass
+        else:
+            raise Refused("CANARY_STOPPED_LIST_INVALID_CENSUS_ACCEPTED")
     print("TZ6V4_SCHEMA3_NATIVE_SOURCE=PASS")
 
 
@@ -664,7 +683,33 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     }
 
 
-def stopped_list_matrix(head: str, baseline: str, runtime) -> dict:
+def stopped_list_rule_scope(rows: list[str]) -> tuple[list[str], list[str]]:
+    """Partition one read-only census using the full Normal allocation.
+
+    The legacy G04 19000..19010 regex is fixture-specific, not the current
+    Normal ownership interval. Strategy Lab and all other rows stay foreign.
+    """
+    owned, foreign = [], []
+    require(bool(rows), "S13_STOPPED_LIST_KERNEL_EMPTY_CENSUS")
+    for row in rows:
+        match = re.fullmatch(r"([0-9]{1,5})\s+\S.*", row)
+        require(match is not None, "S13_STOPPED_LIST_KERNEL_BAD_ROW")
+        number = int(match.group(1))
+        require(0 <= number <= 65535, "S13_STOPPED_LIST_KERNEL_BAD_NUMBER")
+        (owned if 19000 <= number <= 19099 else foreign).append(row)
+    require(sum(int(row.split()[0]) == 65535 for row in foreign) == 1,
+            "S13_STOPPED_LIST_KERNEL_DEFAULT_RULE_MISSING_OR_DUPLICATED")
+    return owned, foreign
+
+
+def stopped_list_kernel_census():
+    reply = command("/sbin/ipfw", "-q", "list", timeout=20)
+    if reply.returncode != 0:
+        return None
+    return stopped_list_rule_scope(reply.stdout.splitlines())
+
+
+def stopped_list_matrix(head: str, baseline: str) -> dict:
     """Genuine clean installed original schema1 first OFF + four STOPPED deltas.
 
     No Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -674,26 +719,32 @@ def stopped_list_matrix(head: str, baseline: str, runtime) -> dict:
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
-    foreign = runtime.foreign_rules()
-    require(foreign is not None or _ipfw_kernel_confirmed_absent(),
+    initial = stopped_list_kernel_census()
+    require(initial is not None or _ipfw_kernel_confirmed_absent(),
             "S13_STOPPED_LIST_FOREIGN_RULES_UNREADABLE")
+    require(initial is None or not initial[0],
+            "S13_STOPPED_LIST_UNEXPECTED_INITIAL_OWNED_RULE")
+    foreign = None if initial is None else initial[1]
     previous = None
     results = []
     def kernel(enabled):
         nonlocal foreign
-        current = runtime.foreign_rules()
-        if current is None:
+        census = stopped_list_kernel_census()
+        if census is None:
             require(not enabled and foreign is None and _ipfw_kernel_confirmed_absent(),
                     "S13_STOPPED_LIST_KERNEL_UNREADABLE")
             return
+        owned, current = census
         if foreign is None:
-            # First legitimate IPFW load has only the inherent default
-            # foreign rule; do not treat absent kernel as read failure.
-            require(all(re.match(r"^65535\\s", row) for row in current),
-                    "S13_STOPPED_LIST_UNEXPECTED_FIRST_FOREIGN_RULE")
+            # First legitimate IPFW load has exactly the inherent default
+            # foreign rule. Log only rule numbers on refusal, not raw rules.
+            require(len(current) == 1 and int(current[0].split()[0]) == 65535,
+                    "S13_STOPPED_LIST_UNEXPECTED_FIRST_FOREIGN_RULE:numbers=" +
+                    ",".join(row.split()[0] for row in current[:32]))
             foreign = current
-        require(current == foreign and bool(runtime.owned_rules()) == enabled,
-                "S13_STOPPED_LIST_KERNEL_CHANGED")
+        require(current == foreign and bool(owned) == enabled,
+                "S13_STOPPED_LIST_KERNEL_CHANGED:owned=" + str(len(owned)) +
+                ":foreign_equal=" + str(current == foreign))
     def apply(label, fields, enabled, mode):
         nonlocal previous
         require(not PID.exists(), "S13_STOPPED_LIST_PREDECESSOR_NOT_STOPPED")
@@ -830,7 +881,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
     if stopped_list:
-        return stopped_list_matrix(head, saved, g04_runtime)
+        return stopped_list_matrix(head, saved)
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
     if start_physical:
