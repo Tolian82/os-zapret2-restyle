@@ -2246,6 +2246,144 @@ def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: s
     return result
 
 
+def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: int):
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from shared_apply_operation import SharedApplyOperation, DIGEST, _config_observation_witness
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(witness) is not str or not DIGEST.fullmatch(witness) or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9):
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_NATIVE_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") not in
+            ("activating", "activated", "config-saved") or
+            "running_predecessor" not in record or
+            record["detail"]["id"] != operation or record["detail"]["page"] != "strategies"):
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER")
+    detail = record["detail"]
+    base, candidate = detail["base"], detail["candidate"]
+    if base == candidate:
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_AMBIGUOUS_CONFIG")
+    plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    images = [image for image in (base, candidate)
+              if _config_observation_witness(detail, plan, image) == witness]
+    if len(images) != 1 or store.read() != record:
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_CONFIG_IMAGE")
+    return store, record, images[0]
+
+
+def _running_bound_rollback_staged_locked(record: dict, *, config_fd: int):
+    """Only a durably attested staged candidate may be physically rolled back."""
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, attest_running_bound_cutover_locked)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_seal import WORK
+
+    if record.get("phase") != "activated":
+        raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_STAGED_OWNER")
+    detail = record["detail"]
+    receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=detail["base"], stage="staged")
+    if (type(receipt) is not RunningBoundCutoverReceipt or
+            _managed_handoff_digest(receipt) != record["running_predecessor"]["activated_sha256"]):
+        raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_STAGED_CHANGED")
+    capture = json.loads(_read(WORK / record["previous"]["id"] / "release" /
+                                "voice-plan.json", 0, MAX_FILE))["capture"]
+    if _native_wan_locked(config_fd) != capture["wan"]:
+        raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_WAN_CHANGED")
+    return receipt
+
+
+def native_guard_running_bound_restore_shell_locked(operation: str, witness: str, *,
+                                                     config_fd: int = 4) -> str:
+    """Repeat exact Config and staged process/kernel proof at original actuator."""
+    store, record, image = _running_bound_recovery_scope(operation, witness, config_fd=config_fd)
+    if image != record["detail"]["base"]:
+        raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_BASE_REQUIRED")
+    receipt = _running_bound_rollback_staged_locked(record, config_fd=config_fd)
+    if store.read() != record:
+        raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_OWNER_CHANGED")
+    return "1" if receipt.enabled else "0"
+
+
+def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
+                                                config_fd: int) -> dict:
+    """Warm recovery with exact original Config: never replay its save.
+
+    Old tree already RUNNING: attest and close, no signal.
+    Exact ACTIVATED candidate + base Config: join original physical restore
+    once, then prove previous runtime RUNNING. Candidate Config: only the
+    existing saved checkpoint/cleanup route. All other states stay pending,
+    including cold reboot and incomplete physical rename/stop gaps.
+    """
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, attest_running_bound_cutover_locked)
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    store, record, image = _running_bound_recovery_scope(operation, witness, config_fd=config_fd)
+    detail = record["detail"]
+    if image == detail["candidate"]:
+        if record["phase"] not in ("activated", "config-saved"):
+            raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_UNPROVEN_SAVE")
+        return native_checkpoint_running_bound_config_fd9(operation, witness,
+            config_fd=config_fd, saved=True)
+    if record["phase"] not in ("activating", "activated"):
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_SAVED_WAL_BASE")
+
+    def restored():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER_CHANGED")
+        proof = attest_running_bound_cutover_locked(record, config_fd=config_fd,
+            config_digest=image, stage="restored")
+        if (type(proof) is not LockedRunningPredecessor or
+                proof.generation != operation or
+                proof.previous_generation != record["previous"]["id"] or
+                proof.previous_root_sha256 != record["previous_manifest"]["root_sha256"] or
+                proof.release_sha256 != record["running_predecessor"]["release_sha256"] or
+                proof.config_base_sha256 != image or store.read() != record):
+            raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_PREDECESSOR_REQUIRED")
+        return proof
+
+    try:
+        first = restored()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # A failed old-image observation does not authorize mutation. The
+        # independent staged proof must exactly match the durable receipt.
+        staged = _running_bound_rollback_staged_locked(record, config_fd=config_fd)
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER_CHANGED")
+        command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                   "shared-apply-running-bound-restore-physical", operation, witness)
+        reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+                                          budget=120, capture_output=True)
+        if reply.returncode != 0 or reply.stdout != b"running-bound-physical=restored\n":
+            raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_OUTCOME_UNCERTAIN")
+        first = restored()
+    os.fsync(config_fd)
+    if restored() != first or store.read() != record:
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_READBACK_CHANGED")
+    # Same standard restored-owner record. Preserve failed generation and
+    # both immutable pins; old owner is selected by committed_owner().
+    result = {k: v for k, v in record.items() if k != "running_predecessor"}
+    result["phase"] = "restored"
+    store._persist_record(result)
+    if store.read() != result:
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_READBACK_REQUIRED")
+    return result
+
+
 def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
                                        source: SourceGateReceipt, semantic: OriginalSemanticReceipt) -> dict:
     """Private original FD9 coordinator, one PHP save; public admission fenced."""

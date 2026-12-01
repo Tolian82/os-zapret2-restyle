@@ -2184,6 +2184,24 @@ def main(argv: list[str] | None = None) -> int:
             _managed_refusal_trace(error)
             print("ERROR: original first running base guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] in ("recover-running-bound-config-locked", "guard-running-bound-restore-shell"):
+        if len(argv) != 3:
+            return 64
+        try:
+            from neutral_shared_apply_source_gate import (
+                native_finish_running_bound_recovery_locked,
+                native_guard_running_bound_restore_shell_locked)
+            if argv[0] == "guard-running-bound-restore-shell":
+                mode = native_guard_running_bound_restore_shell_locked(argv[1], argv[2], config_fd=4)
+                print("running-bound-restore-shell=" + mode)
+            else:
+                record = native_finish_running_bound_recovery_locked(argv[1], argv[2], config_fd=4)
+                print(json.dumps({"result": record["phase"], "id": record["detail"]["id"]},
+                                 separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original RUNNING bound recovery refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "guard-running-bound-shell":
         if len(argv) != 4:
             return 64

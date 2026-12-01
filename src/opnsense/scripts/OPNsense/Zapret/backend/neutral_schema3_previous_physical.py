@@ -490,7 +490,7 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
             type(record) is not dict or "running_predecessor" not in record or
             stage not in ("before", "staged", "restored", "saved", "final") or
             record.get("phase") not in {
-                "before": ("activating",), "restored": ("activating",),
+                "before": ("activating",), "restored": ("activating", "activated"),
                 "staged": ("activating", "activated"),
                 "saved": ("config-saved",), "final": ("config-saved",),
             }[stage]):

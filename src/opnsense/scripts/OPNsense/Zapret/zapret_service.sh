@@ -4940,6 +4940,33 @@ service_dispatch()
             [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
             printf '%s\n' saved-start-physical=activated
             ;;
+        shared-apply-running-bound-restore-physical)
+            # Original inherited FD9 and FD4, exact base Config witness and
+            # durable staged receipt. No new Stop/Start executor.
+            [ "$#" -eq 3 ] || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _running_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-running-bound-restore-shell "$2" "$3") || return 69
+            apply_runtime_clear
+            case "$_running_restore_guard" in
+                running-bound-restore-shell=1) APPLY_NEW_RUNNING=1; APPLY_NEW="$ACTIVE_DIR" ;;
+                running-bound-restore-shell=0) APPLY_NEW_RUNNING=0; APPLY_NEW=- ;;
+                *) return 69 ;;
+            esac
+            APPLY_PHASE=activated
+            APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+            APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            APPLY_OLD="$APPLY_BACKUP"
+            APPLY_OLD_RUNNING=1
+            APPLY_IPFW_INSTALLED=1
+            apply_runtime_restore >/dev/null 4<&- || return 70
+            [ "$APPLY_PHASE" = idle ] || return 70
+            printf '%s\n' running-bound-physical=restored
+            ;;
         shared-apply-running-bound-physical)
             # Original inherited FD9 and Config FD4 only.
             [ "$#" -eq 4 ] || return 64

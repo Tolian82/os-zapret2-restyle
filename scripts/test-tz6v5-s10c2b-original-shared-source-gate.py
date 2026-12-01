@@ -1366,6 +1366,93 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         self.assertEqual(store.read(),result)
                 self.assertEqual(clear.call_count,0 if case in ("foreign","pid-drift") else 1)
 
+    def test_s13_running_recovery_keeps_original_running_owner(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import subprocess
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        op, old_id = "a" * 32, "b" * 32
+        base, candidate, root, old_root, plan = (c * 64 for c in "cdef1")
+        prior = {"id": old_id, "page": "strategies", "base": "2" * 64,
+                 "candidate": base, "changed_fields": ["strategy.trafficargs"]}
+        detail = {"id": op, "page": "strategies", "base": base,
+                  "candidate": candidate, "changed_fields": ["strategy.trafficargs"]}
+        def pin(d, r):
+            return {"schema": 1, "generation": d["id"], "root_sha256": r,
+                    "seal_sha256": "3" * 64, "candidate_sha256": d["candidate"]}
+        before = {"schema": 1, "phase":"prepared", "detail":detail, "previous":prior,
+                  "manifest":pin(detail,root), "previous_manifest":pin(prior,old_root)}
+        old = LockedRunningPredecessor(op, old_id, old_root, base, "4"*64,
+            PriorRunningToken(101,"old",102,"monitor","5"*64), None,
+            executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+        restored = replace(old, running=replace(old.running,pid=301))
+        for case in ("pristine","auto-restored","restart","off","foreign","staged-drift",
+                     "restore-fail","cold-gap","saved","saved-base","save-unproven"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                enabled = case != "off"
+                receipt = RunningBoundCutoverReceipt(op,root,base,"7"*64,old.release_sha256,
+                    enabled,PriorRunningToken(201,"new",202,"monitor","8"*64) if enabled else None,
+                    old.executable_identity if enabled else None,"native-managed-kernel-staged")
+                record = {**before,"phase":"activating","running_predecessor":
+                          journal._running_predecessor_pin(before,old)}
+                if case not in ("pristine","auto-restored","cold-gap","save-unproven"):
+                    record["phase"] = "config-saved" if case == "saved-base" else "activated"
+                    record["running_predecessor"]["activated_sha256"] = gate._managed_handoff_digest(receipt)
+                store = SharedApplyOperation(Path(folder)/"journal")
+                store._persist_record(record)
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"plan.json":plan}}))
+                stack.enter_context(patch.object(gate,"_read",return_value=b'{"capture":{"wan":"tun0"}}'))
+                stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",return_value="tun0"))
+                state = [case in ("pristine","auto-restored")]
+                def observe(current, *, config_fd, config_digest, stage):
+                    self.assertEqual(store.read(),current)
+                    if stage == "restored":
+                        if not state[0]:
+                            raise physical.PreviousPhysicalRefused("old not running")
+                        return old if case=="pristine" else restored
+                    self.assertEqual(stage,"staged")
+                    return replace(receipt,release_sha256="9"*64) if case=="staged-drift" else receipt
+                stack.enter_context(patch.object(physical,"attest_running_bound_cutover_locked",side_effect=observe))
+                def activate(command, **kw):
+                    self.assertEqual(command[-3], "shared-apply-running-bound-restore-physical")
+                    self.assertEqual(kw["pass_fds"][0],9)
+                    self.assertEqual(store.read(),record)
+                    if case=="restore-fail":
+                        return subprocess.CompletedProcess(command,70,b"")
+                    state[0]=True
+                    return subprocess.CompletedProcess(command,0,b"running-bound-physical=restored\n")
+                joined=stack.enter_context(patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",side_effect=activate))
+                saved=stack.enter_context(patch.object(gate,"native_checkpoint_running_bound_config_fd9",
+                    return_value={**before,"phase":"committed"}))
+                image = candidate if case in ("saved","save-unproven") else base
+                witness = journal._config_observation_witness(detail,plan,image)
+                if case=="foreign":
+                    witness="0"*64
+                with open(Path(folder)/"config","w+b") as config:
+                    fd=config.fileno()
+                    if case in ("foreign","staged-drift","restore-fail","cold-gap","saved-base","save-unproven"):
+                        with self.assertRaises((OriginalSourceGateRefused,RuntimeError,ValueError)):
+                            gate.native_finish_running_bound_recovery_locked(op,witness,config_fd=fd)
+                        self.assertEqual(store.read(),record)
+                    elif case=="saved":
+                        self.assertEqual(gate.native_finish_running_bound_recovery_locked(
+                            op,witness,config_fd=fd),{**before,"phase":"committed"})
+                    else:
+                        result=gate.native_finish_running_bound_recovery_locked(op,witness,config_fd=fd)
+                        self.assertEqual(result,{**before,"phase":"restored"})
+                        self.assertEqual(store.read(),result)
+                        self.assertEqual(journal.committed_owner(result),prior)
+                self.assertEqual(joined.call_count,1 if case in ("restart","off","restore-fail") else 0)
+                self.assertEqual(saved.call_count,1 if case=="saved" else 0)
+
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy
         from unittest.mock import patch
