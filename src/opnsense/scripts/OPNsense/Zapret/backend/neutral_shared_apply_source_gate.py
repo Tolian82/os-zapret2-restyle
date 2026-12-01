@@ -3344,6 +3344,54 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
     return choice, operation
 
 
+def native_first_inert_gui_handoff_fd9(operation: str, raw_pipe: bytes,
+                                       candidate: str) -> str:
+    """First changed Strategies All/List on a genuinely empty original owner.
+
+    Existing PREPARED, immutable binding, quiescent proof and sole original
+    PHP writer. A failed bound attempt cannot select a legacy actuator.
+    """
+    from shared_apply_operation import SharedApplyOperation, DIGEST, native_bound_inert_saved_state
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate)):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    if decode_pipe(raw_pipe)["mode"] not in (b"all", b"list"):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_MODE_REQUIRED")
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or set(before) != {"schema", "phase", "detail"} or
+            before["phase"] != "prepared" or before["detail"]["id"] != operation or
+            before["detail"]["page"] != "strategies" or before["detail"]["candidate"] != candidate or
+            before["detail"]["base"] == candidate or not before["detail"]["changed_fields"]):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_OWNER_REQUIRED")
+    source = native_original_bound_effective_fd9(operation, raw_pipe)
+    if (type(source) is not SourceGateReceipt or source.generation != operation or
+            source.mode not in ("all", "list") or type(source.requested_enabled) is not bool or
+            type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
+            store.read() != before):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_SOURCE_REQUIRED")
+    route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
+    enabled = source.requested_enabled
+    expected_route = "first-enabled-committed" if enabled else "first-disabled-committed"
+    choice = "START" if enabled else "SAVE_ONLY"
+    pins = {"first_running_sha256"} if enabled else set()
+    require_lifecycle_lock()
+    if (route != expected_route or actual != source or semantic.lifecycle_proposal != choice or
+            type(result) is not dict or result.get("phase") != "committed" or
+            result.get("manifest", {}).get("schema") != 1 or result.get("detail") != before["detail"] or
+            set(result) != {"schema", "phase", "detail", "manifest"} | pins or
+            any(type(result.get(pin)) is not str or not DIGEST.fullmatch(result[pin]) for pin in pins) or
+            store.read() != result):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_OUTCOME_UNCERTAIN")
+    if (native_bound_inert_saved_state(operation, "strategies") !=
+            ("on-running" if enabled else "off-stopped") or store.read() != result):
+        raise OriginalSourceGateRefused("S13_FIRST_INERT_RUNTIME_UNVERIFIED")
+    return choice
+
+
 def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
                                       candidate: str) -> None:
     """Narrow original combined Apply child: first enabled Auto only.
@@ -3449,6 +3497,17 @@ def main(argv: list[str] | None = None) -> int:
             # evidence, never a recoverable preflight or plaintext leak.
             print("ORIGINAL_SOURCE_GATE_REFUSAL=S11_SAVED_START_BIND_REFUSED",
                   file=sys.stderr)
+            return 70
+    if "--first-inert-apply" in args:
+        if len(args) != 3 or args[-1] != "--first-inert-apply":
+            return 64
+        try:
+            choice = native_first_inert_gui_handoff_fd9(
+                args[0], sys.stdin.buffer.read(MAX_PIPE + 1), args[1])
+            print("apply-decision=" + choice + "\napplied-id=" + args[0])
+            return 0
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_FIRST_INERT_APPLY_REFUSED", file=sys.stderr)
             return 70
     if "--first-auto-apply" in args:
         if len(args) != 3 or args[-1] != "--first-auto-apply":

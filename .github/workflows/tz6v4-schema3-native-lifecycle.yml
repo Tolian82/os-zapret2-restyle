@@ -140,7 +140,9 @@ jobs:
           python3.13 scripts/test-auto-detect-post-drop.py
           python3.13 scripts/test-auto-detect-owner.py
           python3.13 scripts/test-voice-firewall-transaction.py
-          python3.13 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
+          python3.13 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests \
+            OriginalQuiescentTests.test_first_inert_wan_uses_sealed_candidate_not_disabled_base \
+            OriginalQuiescentTests.test_first_learning_wan_uses_sealed_candidate_before_config_save
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
@@ -167,6 +169,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
             OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
             OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
+            OriginalFd9SourceGate.test_s13_first_inert_public_handoff_only_original_bound_coordinator \
             OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
             OriginalFd9SourceGate.test_s13_managed_found_preview_uses_original_p1_cas \
             OriginalFd9SourceGate.test_s13_running_promotion_checkpoints_original_wal_before_any_stop \
@@ -270,6 +273,41 @@ jobs:
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
             fi
+
+  native-stopped-list:
+    needs: source
+    name: Native first schema1 and changed STOPPED All/List Apply matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Qualified one-use OPNsense 26.7 filesystem and real engine
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
 
   native-crash:
     if: github.event_name != 'push'

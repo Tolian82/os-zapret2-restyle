@@ -238,8 +238,8 @@ def _verify_prior_idle_inode_identity(queue, expected: tuple) -> None:
 
 
 def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
-                                  config_fd: int | None = None) -> str:
-    """First enabled Auto uses its sealed candidate WAN, not the OFF base.
+                                  config_fd: int | None = None, inert: bool = False) -> str:
+    """First enabled Auto or explicit inert All/List uses the sealed candidate WAN.
 
     The original PHP preflight/FD4 witness attests the logical Config
     candidate. This only reuses the original physical interface resolver
@@ -251,9 +251,10 @@ def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
     from shared_apply_seal import verify_seal, FILES, ID
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
 
-    if (type(record) is not dict or record.get("phase") not in ("prepared", "activating") or
+    if (type(inert) is not bool or type(record) is not dict or
+            record.get("phase") not in ("prepared", "activating") or
             any(key in record for key in ("previous", "previous_manifest", "found")) or
-            record.get("manifest", {}).get("schema") != 2 or
+            record.get("manifest", {}).get("schema") != (1 if inert else 2) or
             not ID.fullmatch(record["detail"]["id"]) or
             record["detail"]["base"] == record["detail"]["candidate"]):
         raise QuiescentPreimageRefused("FIRST_LEARNING_WAN_SCOPE_REQUIRED")
@@ -270,7 +271,7 @@ def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
         nodes = xml_snapshot(raw)
         logical = nodes["general"].get("waninterface", "").strip()
         if (nodes["general"].get("enabled") != "1" or
-                nodes["hostlist"].get("mode") != "auto" or
+                nodes["hostlist"].get("mode") not in (("all", "list") if inert else ("auto",)) or
                 not logical or not _DEVICE.fullmatch(logical) or len(logical) > 32 or
                 logical in _WAN_STATE_MARKERS):
             raise QuiescentPreimageRefused("FIRST_LEARNING_WAN_CANDIDATE_REQUIRED")
@@ -330,8 +331,8 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
                     raise QuiescentPreimageRefused("QUIESCENT_OLD_WORK_RESIDUE")
                 config = _qualified_config(
                     _native_preflight(generation, detail["page"]), detail, enabled)
-                wan = (_first_learning_candidate_wan(before, parent=parent, owner_uid=owner_uid)
-                       if schema3 else _native_wan() if enabled else None)
+                wan = (_first_learning_candidate_wan(before, parent=parent, owner_uid=owner_uid,
+                           **({} if schema3 else {"inert": True})) if enabled else None)
                 old_hash = None
                 old_state, retirement = "first-install-empty", "no-prior-data"
             else:
@@ -1851,8 +1852,8 @@ def native_guard_first_enabled_shell_locked(operation: str, candidate: str,
         _first_enabled_checkpoint("D29")
         if (result[0] is not None or result[1] is not None or
                 result[2] not in ("native-kernel-absent", "native-managed-kernel-empty") or
-                (_first_learning_candidate_wan(record, parent=WORK, owner_uid=0,
-                    config_fd=config_fd) if learning else _native_wan_locked(config_fd)) != wan):
+                _first_learning_candidate_wan(record, parent=WORK, owner_uid=0,
+                    config_fd=config_fd, **({} if learning else {"inert": True})) != wan):
             raise QuiescentPreimageRefused("FIRST_ENABLED_SHELL_PREIMAGE_CHANGED")
         _first_enabled_checkpoint("D30")
         return result
@@ -1906,8 +1907,8 @@ def native_install_first_enabled_bound_locked(record: dict, *, preimage: Quiesce
         _first_enabled_checkpoint("D08")
         if (root["service"]["enabled"] is not True or
                 root["service"]["target_mode"] not in (("auto",) if learning else ("all", "list")) or
-                (_first_learning_candidate_wan(record, parent=WORK, owner_uid=0,
-                    config_fd=config_fd) if learning else _native_wan_locked(config_fd)) != wan):
+                _first_learning_candidate_wan(record, parent=WORK, owner_uid=0,
+                    config_fd=config_fd, **({} if learning else {"inert": True})) != wan):
             raise QuiescentPreimageRefused("FIRST_ENABLED_INSTALL_MODE_CHANGED")
         _first_enabled_checkpoint("D09")
         layout = _first_inert_recovery_layout(record, config_fd=config_fd,

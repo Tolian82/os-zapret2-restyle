@@ -870,6 +870,59 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 ("running-committed",committed,source,replace(semantic,lifecycle_proposal="RESTART")))
             writer.assert_called_once()
 
+    def test_s13_first_inert_public_handoff_only_original_bound_coordinator(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        from neutral_effective_diff import EffectiveSnapshot
+        op, base, candidate, digest = "a"*32, "b"*64, "c"*64, "d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":candidate,
+                "changed_fields":["general.waninterface"]}
+        before={"schema":1,"phase":"prepared","detail":detail}
+        for mode in ("all","list"):
+            for enabled in (True,False):
+                for fault in ("ok","old-owner","same-image","external","route","state","journal"):
+                    with self.subTest(mode=mode,enabled=enabled,fault=fault), ExitStack() as stack:
+                        stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                        stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                        stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                        stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":mode.encode()}))
+                        store=stack.enter_context(patch.object(journal,"SharedApplyOperation")).return_value
+                        current=before
+                        if fault=="old-owner":
+                            current={**before,"previous":detail}
+                        if fault=="same-image":
+                            current={**before,"detail":{**detail,"base":candidate,"changed_fields":[]}}
+                        store.read.return_value=current
+                        eff=EffectiveSnapshot("1"*64,"2"*64,(),(),1 if fault=="external" else 0)
+                        source=gate.SourceGateReceipt(mode,digest,(),generation=op,
+                            requested_enabled=enabled,effective=eff)
+                        source_read=stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",
+                            return_value=source))
+                        choice="START" if enabled else "SAVE_ONLY"
+                        result={**before,"phase":"committed","manifest":{"schema":1}}
+                        if enabled:
+                            result["first_running_sha256"]=digest
+                        expected_route="first-enabled-committed" if enabled else "first-disabled-committed"
+                        def dispatch(identity,frame):
+                            self.assertEqual((identity,frame),(op,b"frame"))
+                            store.read.return_value=result if fault!="journal" else before
+                            return ("wrong" if fault=="route" else expected_route),result,source,Mock(lifecycle_proposal=choice)
+                        coordinator=stack.enter_context(patch.object(gate,"native_coordinate_original_prepared_fd9",side_effect=dispatch))
+                        stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
+                            return_value="on-stopped" if fault=="state" else ("on-running" if enabled else "off-stopped")))
+                        if fault=="ok":
+                            self.assertEqual(gate.native_first_inert_gui_handoff_fd9(op,b"frame",candidate),choice)
+                        else:
+                            with self.assertRaises(gate.OriginalSourceGateRefused):
+                                gate.native_first_inert_gui_handoff_fd9(op,b"frame",candidate)
+                        if fault in ("old-owner","same-image","external"):
+                            coordinator.assert_not_called()
+                        else:
+                            coordinator.assert_called_once_with(op,b"frame")
+                        store.advance.assert_not_called()
+                        store._persist_record.assert_not_called()
+
     def test_s13_stopped_unchanged_choice_retains_original_owner(self):
         from unittest.mock import Mock
         from contextlib import ExitStack

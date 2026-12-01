@@ -137,6 +137,48 @@ class OriginalQuiescentTests(unittest.TestCase):
             with self.assertRaises(gate.QuiescentPreimageRefused):
                 call()
 
+    def test_first_inert_wan_uses_sealed_candidate_not_disabled_base(self):
+        import hashlib
+        import subprocess
+        op = "a"*32
+        record = {"phase":"prepared","detail":{"id":op,"base":"b"*64,"candidate":"c"*64},
+                  "manifest":{"schema":1}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+            lock = stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            read = stack.enter_context(patch("auto_detect_owner._secure_bytes"))
+            seal = stack.enter_context(patch("shared_apply_seal.verify_seal"))
+            run = stack.enter_context(patch.object(gate.subprocess,"run",
+                return_value=subprocess.CompletedProcess([],0,b"tun7\n",b"")))
+            def call(owner=record, fd=None, inert=True):
+                return gate._first_learning_candidate_wan(owner,parent=self.root,
+                    owner_uid=os.geteuid(),config_fd=fd,inert=inert)
+            def image(mode,enabled="1"):
+                raw = (f"<opnsense><OPNsense><Zapret><general><enabled>{enabled}</enabled>"
+                    "<waninterface>opt7</waninterface></general>"
+                    f"<hostlist><mode>{mode}</mode></hostlist></Zapret></OPNsense></opnsense>").encode()
+                read.return_value=raw
+                seal.return_value={"sha256":{"candidate.xml":hashlib.sha256(raw).hexdigest()}}
+            for mode in ("all","list"):
+                image(mode)
+                self.assertEqual(call(),"tun7")
+                self.assertEqual(call({**record,"phase":"activating"},4),"tun7")
+                self.assertEqual(run.call_args.args[0][-1],"opt7")
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    call(inert=False)
+            self.assertEqual(lock.call_count,4)
+            for mode,enabled in (("auto","1"),("list","0")):
+                image(mode,enabled)
+                run.reset_mock()
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    call()
+                run.assert_not_called()
+            image("list")
+            for bad in ({**record,"previous":{}},{**record,"manifest":{"schema":2}},
+                        {**record,"detail":{**record["detail"],"candidate":"b"*64}}):
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    call(bad)
+
     def test_first_learning_handoff_requires_inherited_queue_and_both_pins(self):
         import io
         import json

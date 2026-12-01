@@ -2315,7 +2315,7 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
             detail=detail, binding=pin, parent=WORK, owner_uid=0))
         work = WORK / detail["id"]
         if (root["service"]["target_mode"] not in ("all", "list") or
-                (detail == old and root["service"]["enabled"] is not True) or
+                type(root["service"]["enabled"]) is not bool or
                 inspect_inert_release(work / "release", owner_uid=0) != "inactive" or
                 _present(EPOCH_ROOT / detail["id"])):
             raise SharedOperationError("restored inert sealed owner changed")

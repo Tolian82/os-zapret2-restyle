@@ -2291,6 +2291,19 @@ shared_apply_execute_service()
         esac
     fi
     _shared_first_auto=0
+    _shared_first_inert=0
+    # Only the genuine first combined Strategies Apply selects the bound
+    # schema1 coordinator. No migration of existing unbound owners.
+    if [ "$#" -eq 2 ] &&
+       [ "$_shared_found_scope:$_shared_apply_page:${_shared_run_page:-}" = ordinary:strategies:strategies ] &&
+       [ -n "${_shared_run_encoded:-}" ] &&
+       [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ] &&
+       [ "$_shared_apply_base" != "$_shared_apply_candidate" ] &&
+       [ "$_shared_apply_fields" != - ] && ! shared_apply_has_record_service; then
+        case "${HOSTLIST_MODE:-}" in
+            all|list) _shared_first_inert=1 ;;
+        esac
+    fi
     # Re-read the original source-to-native profile mapping after seal.
     # Each schema has a DIFFERENT independently authenticated verifier.
     # Schema3 can never be accepted by the old schema2 observer verifier.
@@ -2371,6 +2384,10 @@ shared_apply_execute_service()
     # A failed transition must not permanently poison the common journal
     # when no kernel or Config change has even been attempted.
     if ! apply_runtime_probe "$_shared_apply_root/release" "$_shared_apply_mode"; then
+        printf '%s\n' preflight-rejected=runtime-preflight
+        return 0
+    fi
+    if [ "$_shared_first_inert" = 1 ] && [ "$_apply_engine" != 0 ]; then
         printf '%s\n' preflight-rejected=runtime-preflight
         return 0
     fi
@@ -2476,6 +2493,13 @@ shared_apply_execute_service()
     else
         shared_apply_record_service prepared "$_shared_apply_id" "$_shared_apply_page" \
             "$_shared_apply_base" "$_shared_apply_candidate" "$_shared_apply_fields" || return 69
+    fi
+    if [ "$_shared_first_inert" = 1 ]; then
+        # Same original PREPARED and FD9 -> bound root -> PHP Config
+        # transaction. Never fall into legacy activation on refusal.
+        shared_apply_original_source_gate "$_shared_apply_id" \
+            "$_shared_apply_candidate" --first-inert-apply
+        return $?
     fi
     if [ "$_shared_first_auto" = 1 ]; then
         # The existing original scalar frame is the ONLY source. From the
@@ -3673,7 +3697,8 @@ shared_apply_original_source_gate()
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
         } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
-               [ "${2:-}" = --bound-list-stopped-apply ]; then
+               [ "${2:-}" = --bound-list-stopped-apply ] ||
+               [ "${3:-}" = --first-inert-apply ]; then
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
         else
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
@@ -3681,7 +3706,14 @@ shared_apply_original_source_gate()
     )
     _shared_original_gate_rc=$?
     if [ "$_shared_original_gate_rc" -eq 0 ]; then
-        if [ "${2:-}" = --bound-list-stopped-apply ]; then
+        if [ "${2:-}" = --bound-list-stopped-apply ] ||
+           [ "${3:-}" = --first-inert-apply ]; then
+            if [ "${3:-}" = --first-inert-apply ]; then
+                case "$_shared_original_gate_output" in
+                    "$(printf 'apply-decision=START\napplied-id=%s' "$1")"|"$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")") ;;
+                    *) return 70 ;;
+                esac
+            fi
             shared_apply_finish_stopped_choice_service "$1" "$_shared_original_gate_output"
             return $?
         elif [ "${2:-}" = --bound-list-restart ]; then

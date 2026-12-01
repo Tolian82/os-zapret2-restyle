@@ -664,8 +664,101 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     }
 
 
+def stopped_list_matrix(head: str, baseline: str, runtime) -> dict:
+    """Genuine clean installed original schema1 first OFF + four STOPPED deltas.
+
+    No Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
+    Prove old and new exact pins, Config model, actual process and foreign rules.
+    """
+    backend = SERVICE.parent / "backend"
+    sys.path.insert(0, str(backend))
+    from shared_apply_seal import verify_seal, _release_hash, WORK
+    from voice_live_inspect import _ipfw_kernel_confirmed_absent
+    foreign = runtime.foreign_rules()
+    require(foreign is not None or _ipfw_kernel_confirmed_absent(),
+            "S13_STOPPED_LIST_FOREIGN_RULES_UNREADABLE")
+    previous = None
+    results = []
+    def kernel(enabled):
+        nonlocal foreign
+        current = runtime.foreign_rules()
+        if current is None:
+            require(not enabled and foreign is None and _ipfw_kernel_confirmed_absent(),
+                    "S13_STOPPED_LIST_KERNEL_UNREADABLE")
+            return
+        if foreign is None:
+            # First legitimate IPFW load has only the inherent default
+            # foreign rule; do not treat absent kernel as read failure.
+            require(all(re.match(r"^65535\\s", row) for row in current),
+                    "S13_STOPPED_LIST_UNEXPECTED_FIRST_FOREIGN_RULE")
+            foreign = current
+        require(current == foreign and bool(runtime.owned_rules()) == enabled,
+                "S13_STOPPED_LIST_KERNEL_CHANGED")
+    def apply(label, fields, enabled, mode):
+        nonlocal previous
+        require(not PID.exists(), "S13_STOPPED_LIST_PREDECESSOR_NOT_STOPPED")
+        check_process(False)
+        reply = subprocess.run([str(SERVICE), "shared-apply-run", "strategies",
+                                envelope(fields, baseline)],
+            env=owner_service_environment(), capture_output=True, text=True, timeout=420, check=False)
+        ident = committed_id() if reply.returncode == 0 else None
+        choice = "START" if enabled else "SAVE_ONLY"
+        require(reply.returncode == 0 and
+                reply.stdout.splitlines() == ["apply-decision=" + choice, "applied-id=" + str(ident)],
+                "S13_STOPPED_LIST_" + label + "_APPLY_REFUSED:rc=" + str(reply.returncode) +
+                ":" + (reply.stdout + reply.stderr)[-500:])
+        record = json.loads(JOURNAL.read_bytes())
+        require(record["manifest"]["schema"] == 1 and
+                record["manifest"]["generation"] == ident and
+                record["manifest"]["candidate_sha256"] == record["detail"]["candidate"] and
+                "stopped_predecessor" not in record and "found" not in record and
+                "running_predecessor" not in record and
+                (previous is None or
+                 (ident != previous["detail"]["id"] and
+                  record["previous"] == previous["detail"] and
+                  record["previous_manifest"] == previous["manifest"] and
+                  record["detail"]["base"] == previous["detail"]["candidate"])),
+                "S13_STOPPED_LIST_" + label + "_WAL_SCOPE")
+        if previous is None:
+            require("previous" not in record and "previous_manifest" not in record,
+                    "S13_STOPPED_LIST_FIRST_PREDECESSOR_INVENTED")
+        release = verify_seal(WORK / ident, owner=0)["sha256"]["release"]
+        require(_release_hash(ACTIVE, 0) == release,
+                "S13_STOPPED_LIST_" + label + "_TREE_CHANGED")
+        if previous is not None:
+            backup = ACTIVE.with_name("runtime-v2-backups") / (ACTIVE.name + "-" + ident)
+            require(_release_hash(backup, 0) ==
+                    verify_seal(WORK / previous["detail"]["id"], owner=0)["sha256"]["release"],
+                    "S13_STOPPED_LIST_" + label + "_BACKUP_CHANGED")
+        root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(root is not None and root.findtext("general/enabled") == ("1" if enabled else "0") and
+                root.findtext("general/waninterface") == "lo0" and root.findtext("hostlist/mode") == mode,
+                "S13_STOPPED_LIST_" + label + "_CONFIG_CHANGED")
+        pid = check_process(enabled)
+        kernel(enabled)
+        require(committed_id() == ident, "S13_STOPPED_LIST_" + label + "_OWNER_CHANGED")
+        previous = record
+        results.append({"case":label, "generation":ident, "pid":pid, "decision":choice})
+        print("S13_NATIVE_STOPPED_LIST_" + label + "=PASS", flush=True)
+        if enabled:
+            saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+            service_action("stop")
+            check_process(False)
+            kernel(False)
+            require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
+                    "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
+                        "hostlist":{"mode":"list"}}, False, "list")
+    apply("OFF_OFF", {"hostlist":{"mode":"all"}}, False, "all")
+    apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
+    apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
+    apply("ON_OFF", {"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, False, "list")
+    return {"status":"PASS_S13_NATIVE_STOPPED_LIST_MATRIX","source_sha":head,"cases":results}
+
+
 def execute(*, crash: bool = False, start_preflight: bool = False,
-            start_physical: bool = False, stopped_p2c: bool = False) -> dict:
+            start_physical: bool = False, stopped_p2c: bool = False,
+            stopped_list: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -716,6 +809,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
+    if stopped_list:
+        return stopped_list_matrix(head, saved, g04_runtime)
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
     if start_physical:
@@ -2602,14 +2697,15 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
         record = execute(crash=sys.argv[1:] == ["--native-crash"],
                          start_preflight=sys.argv[1:] == ["--native-start-preflight"],
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
-                         stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"])
+                         stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
+                         stopped_list=sys.argv[1:] == ["--native-stopped-list"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
