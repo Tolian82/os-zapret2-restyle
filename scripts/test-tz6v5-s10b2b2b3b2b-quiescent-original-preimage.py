@@ -1354,6 +1354,100 @@ class OriginalQuiescentTests(unittest.TestCase):
                 with self.assertRaises(gate.QuiescentPreimageRefused):
                     gate.attest_inert_bound_cold_recovery(forbidden, restored=False)
 
+    def test_running_wal_cold_observation_requires_both_empty_manifests(self):
+        import json
+        old = {"id": "a" * 32, "page": "strategies", "base": "b" * 64,
+               "candidate": "c" * 64, "changed_fields": []}
+        new = {"id": "d" * 32, "page": "strategies", "base": old["candidate"],
+               "candidate": "e" * 64, "changed_fields": ["strategy.trafficargs"]}
+        pin = lambda d: dict(schema=1, generation=d["id"],
+                             root_sha256="f" * 64, seal_sha256="0" * 64,
+                             candidate_sha256=d["candidate"])
+        old_hash, new_hash = "1" * 64, "2" * 64
+        marker = dict(schema=1, state="running", previous_id=old["id"],
+                      root_sha256=pin(old)["root_sha256"], release_sha256=old_hash,
+                      config_sha256=new["base"], proof_sha256="3" * 64)
+        record = dict(schema=1, phase="activating", detail=new, previous=old,
+                      manifest=pin(new), previous_manifest=pin(old),
+                      running_predecessor=marker)
+        store = Mock(read=Mock(return_value=record))
+        stage = self.active.parent / f".{self.active.name}.stage.{new['id']}"
+        stage.mkdir()
+        backup = self.active.with_name("runtime-v2-backups") / f"{self.active.name}-{new['id']}"
+        def seal(work, **_):
+            return {"sha256": {"release": old_hash if work.name == old["id"] else new_hash}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, "platform", "freebsd15"))
+            stack.enter_context(patch.object(os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(gate, "require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch.object(gate, "SharedApplyOperation", return_value=store))
+            stack.enter_context(patch.object(gate, "COMMON_ACTIVE", self.active))
+            stack.enter_context(patch.object(gate, "_cold_locked_producer", return_value=(None, None)))
+            process = stack.enter_context(patch.object(gate, "_zero_processes"))
+            stack.enter_context(patch.object(gate, "inspect_inert_release", return_value="inactive"))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch("neutral_root_stage._original_plan_matches", return_value=True))
+            root = stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                return_value=json.dumps({"service":{"enabled":True,"target_mode":"list"}}).encode()))
+            stack.enter_context(patch("shared_apply_seal.verify_seal", side_effect=seal))
+            stack.enter_context(patch("shared_apply_seal._stat"))
+            artifact = stack.enter_context(patch("shared_apply_seal._release_hash",
+                side_effect=lambda path, uid: old_hash if path == self.active else new_hash))
+            stack.enter_context(patch.object(gate, "_full_prior_tree", return_value=old_hash))
+            stack.enter_context(patch.object(gate, "shared_release_manifest",
+                return_value={"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}))
+            kernel = stack.enter_context(patch.object(gate, "_empty_kernel",
+                return_value="native-managed-kernel-empty"))
+            stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
+            found = stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+
+            def call(current, image, *, restored=False, explicit=True):
+                store.read.return_value = current
+                return gate.attest_inert_bound_cold_recovery(current, restored=restored,
+                    config_fd=4, config_digest=image, running_cold=explicit)
+
+            call(record, new["base"])
+            self.assertEqual([x.args[0].parent.name for x in kernel.call_args_list],
+                [old["id"], new["id"]] * 2)
+            self.assertEqual(found.call_count, 2)
+            call(record, new["base"], restored=True)
+            with self.assertRaises(ValueError):
+                call(record, new["base"], explicit=False)
+            with self.assertRaises(ValueError):
+                call(record, new["candidate"])
+            process.side_effect = ValueError("foreign process")
+            with self.assertRaises(ValueError):
+                call(record, new["base"])
+            process.side_effect = None
+            kernel.side_effect = VoiceFirewallError("foreign rule")
+            with self.assertRaises(VoiceFirewallError):
+                call(record, new["base"])
+            kernel.side_effect = None
+            root.return_value = json.dumps({"service":{"enabled":True,"target_mode":"auto"}}).encode()
+            with self.assertRaises(ValueError):
+                call(record, new["base"])
+            root.return_value = json.dumps({"service":{"enabled":True,"target_mode":"all"}}).encode()
+            found.side_effect = ValueError("Found changed")
+            with self.assertRaises(ValueError):
+                call(record, new["base"])
+            found.side_effect = None
+
+            stage.rmdir()
+            backup.parent.mkdir(exist_ok=True)
+            backup.mkdir()
+            artifact.side_effect = lambda path, uid: old_hash if path == backup else new_hash
+            activated = {**record, "phase":"activated", "running_predecessor":
+                         {**marker, "activated_sha256":"4"*64}}
+            call(activated, new["candidate"])
+            saved = {**activated, "phase":"config-saved"}
+            call(saved, new["candidate"])
+            with self.assertRaises(ValueError):
+                call(saved, new["base"])
+            backup.rmdir()
+            with self.assertRaises(ValueError):
+                call(saved, new["candidate"])
+
     def test_bound_parked_restore_preserves_original_evidence(self):
         import shutil
         import tempfile

@@ -721,8 +721,14 @@ def _cold_locked_producer(record: dict, queue_fd: int | None) -> tuple:
 def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                                      config_fd: int | None = None,
                                      config_digest: str | None = None,
-                                     queue_fd: int | None = None) -> None:
-    """Qualify only the existing original ordinary cold rollback route.
+                                     queue_fd: int | None = None,
+                                     running_cold: bool = False) -> None:
+    """Qualify the existing original ordinary cold recovery route.
+
+    Explicit running_cold is only the original locked RUNNING WAL route:
+    both sealed All/List releases and EMPTY physical kernel are required.
+    Never project a RUNNING predecessor into a STOPPED journal.
+
 
     Before the shell's existing parked/pristine/installed recovery, require
     exact pinned work, saved predecessor Config and no live process.
@@ -735,7 +741,7 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
     candidates and Found remain outside this route.
     """
     from neutral_root_stage import (
-        verify_original_operation_pins, _original_plan_matches)
+        verify_original_operation_pins, _original_plan_matches, _verify_original_pinned_root)
     from shared_apply_seal import verify_seal
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     import json
@@ -751,10 +757,13 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             (not locked and (config_digest is not None or queue_fd is not None))):
         raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_LOCK_SCOPE_INVALID")
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-    if (type(restored) is not bool or type(record) is not dict or
+    if (type(running_cold) is not bool or
+            (running_cold and (not locked or queue_fd is not None)) or
+            type(restored) is not bool or type(record) is not dict or
             store.read() != record or record.get("phase") not in (
-                "activating", "activated") or "found" in record or
-            "running_predecessor" in record or
+                ("activating", "activated", "config-saved") if running_cold else
+                ("activating", "activated")) or "found" in record or
+            ("running_predecessor" in record) != running_cold or
             record.get("manifest", {}).get("schema") != 1 or
             ("previous_manifest" in record and
              record["previous_manifest"]["schema"] not in (1, 2)) or
@@ -762,11 +771,22 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             record["previous"]["candidate"] != record["detail"]["base"]):
         raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_OWNER_REQUIRED")
 
+    if running_cold:
+        from shared_apply_operation import _validate_running_predecessor
+        _validate_running_predecessor(record)
+
     def check_config_lock():
         if locked:
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             detail = record["detail"]
-            if (config_digest != detail["base"] or
+            if running_cold:
+                if (detail["base"] == detail["candidate"] or
+                        (config_digest == detail["base"] and record["phase"] == "config-saved") or
+                        (config_digest == detail["candidate"] and
+                         (restored or record["phase"] not in ("activated", "config-saved"))) or
+                        config_digest not in (detail["base"], detail["candidate"])):
+                    raise QuiescentPreimageRefused("RUNNING_COLD_CONFIG_OUTCOME_UNCERTAIN")
+            elif (config_digest != detail["base"] or
                     (detail["base"] == detail["candidate"] and record["phase"] != "activating")):
                 raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_CONFIG_OUTCOME_UNCERTAIN")
 
@@ -794,6 +814,23 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                 continue
             if inspect_inert_release(work / "release", owner_uid=0) != "inactive":
                 raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_SOURCE_CHANGED")
+        if running_cold:
+            old_root = json.loads(_verify_original_pinned_root(
+                detail=old, binding=record["previous_manifest"], parent=WORK, owner_uid=0))
+            new_root = json.loads(_verify_original_pinned_root(
+                detail=new, binding=record["manifest"], parent=WORK, owner_uid=0))
+            if (old_root["service"]["enabled"] is not True or
+                    type(new_root["service"]["enabled"]) is not bool or
+                    any(root["service"]["target_mode"] not in ("all", "list")
+                        for root in (old_root, new_root)) or
+                    seals[0]["sha256"]["release"] != record["running_predecessor"]["release_sha256"]):
+                raise QuiescentPreimageRefused("RUNNING_COLD_PIN_CHANGED")
+            from auto_detect_destination_commit import (
+                exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+            from auto_detect_gui_hostlist import AUTO_LOCK
+            with exclusive_destination_lock(AUTO_LOCK, 0):
+                _attest_managed_unchanged_found_locked(new_work, seals[1], 0)
+            _reject_cold_recovery_residue(COMMON_ACTIVE)
         saved_raw = saved = None
         if not locked:
             saved_raw = _native_call((
@@ -819,11 +856,22 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             seals[1]["sha256"]["release"], phase=record["phase"],
             restored=restored, owner_uid=0)
         kernel = active_hash = None
+        if running_cold:
+            # Never infer the prior RUNNING kernel from a sealed manifest.
+            # Both manifests must observe the full ordinary interval empty.
+            if any(shared_release_manifest(work / "release")["rule_max"] != 19099
+                   for work in (old_work, new_work)):
+                raise QuiescentPreimageRefused("RUNNING_COLD_KERNEL_SCOPE")
+            kernel = (_empty_kernel(old_work / "release"), _empty_kernel(new_work / "release"))
+            if config_digest == new["candidate"] and trees != (
+                    seals[1]["sha256"]["release"], None, None, seals[0]["sha256"]["release"]):
+                raise QuiescentPreimageRefused("RUNNING_COLD_SAVED_TREE_REQUIRED")
         if restored:
             active_hash = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
             if active_hash != trees[0]:
                 raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_ACTIVE_TREE_CHANGED")
-            kernel = _empty_kernel(old_work / "release")
+            if not running_cold:
+                kernel = _empty_kernel(old_work / "release")
         config_image = (config_digest if locked else _cold_rollback_config_image(record, saved))
         check_config_lock()
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
@@ -874,7 +922,8 @@ def _reject_cold_recovery_residue(active: Path) -> None:
 
 
 def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
-                                      config_digest: str, queue_fd: int | None) -> bool:
+                                      config_digest: str, queue_fd: int | None,
+                                      running_cold: bool = False) -> bool:
     """Original ACTIVATING rename gap, with retained exact old and new trees.
 
     Only a missing active tree, complete new stage, exactly one old
@@ -898,7 +947,7 @@ def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
     def exact():
         attest_inert_bound_cold_recovery(
             record, restored=False, config_fd=config_fd,
-            config_digest=config_digest, queue_fd=queue_fd)
+            config_digest=config_digest, queue_fd=queue_fd, running_cold=running_cold)
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         trees = _cold_recovery_trees(
             COMMON_ACTIVE, new["id"], old_hash, new_hash, phase="activating",
@@ -928,7 +977,7 @@ def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
         raise QuiescentPreimageRefused("BOUND_COLD_PARKED_RESTORE_FAILED")
     attest_inert_bound_cold_recovery(
         record, restored=True, config_fd=config_fd,
-        config_digest=config_digest, queue_fd=queue_fd)
+        config_digest=config_digest, queue_fd=queue_fd, running_cold=running_cold)
     _reject_cold_recovery_residue(COMMON_ACTIVE)
     after = _cold_recovery_trees(
         COMMON_ACTIVE, new["id"], old_hash, new_hash, phase="activating",
@@ -940,7 +989,8 @@ def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
 
 
 def _restore_bound_installed_cold_locked(record: dict, *, config_fd: int,
-                                         config_digest: str, queue_fd: int | None) -> bool:
+                                         config_digest: str, queue_fd: int | None,
+                                         running_cold: bool = False) -> bool:
     """Restore an exact installed inert candidate over a cold predecessor.
 
     Only an empty kernel or the exact staged candidate from EMPTY qualifies.
@@ -971,7 +1021,7 @@ def _restore_bound_installed_cold_locked(record: dict, *, config_fd: int,
     def exact():
         attest_inert_bound_cold_recovery(
             record, restored=False, config_fd=config_fd,
-            config_digest=config_digest, queue_fd=queue_fd)
+            config_digest=config_digest, queue_fd=queue_fd, running_cold=running_cold)
         if _cold_recovery_trees(
                 COMMON_ACTIVE, new["id"], old_hash, new_hash, phase=record["phase"],
                 restored=False, owner_uid=0) != (new_hash, None, None, old_hash):
@@ -987,7 +1037,12 @@ def _restore_bound_installed_cold_locked(record: dict, *, config_fd: int,
     if desired["rule_base"] != 19000 or desired["rule_max"] not in (19010, 19099):
         raise QuiescentPreimageRefused("BOUND_COLD_INSTALLED_KERNEL_SCOPE_INVALID")
     empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
-    if not _ipfw_kernel_confirmed_absent():
+    if running_cold:
+        # Never authorize the STOPPED-specific staged-from-empty rollback
+        # of IPFW for a previous RUNNING owner.
+        _empty_kernel(old_work / "release")
+        _empty_kernel(release)
+    elif not _ipfw_kernel_confirmed_absent():
         reader = FreeBSDIPFWAdapter(19000, 19099)
         try:
             verify_prior_state(reader, empty, desired)

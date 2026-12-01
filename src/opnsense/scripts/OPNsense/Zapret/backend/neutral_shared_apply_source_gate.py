@@ -2312,24 +2312,83 @@ def native_guard_running_bound_restore_shell_locked(operation: str, witness: str
     return "1" if receipt.enabled else "0"
 
 
+def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config_fd: int) -> dict:
+    """Resume exact inert old/new trees under the SAME FD9, FD4 and WAL."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_quiescent_preimage import (
+        attest_inert_bound_cold_recovery, _restore_bound_parked_cold_locked,
+        _restore_bound_installed_cold_locked, _remove_bound_pristine_stage_locked)
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    def observe(current, *, restored=False):
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != current:
+            raise OriginalSourceGateRefused("S13_RUNNING_COLD_OWNER_CHANGED")
+        attest_inert_bound_cold_recovery(current, restored=restored,
+            config_fd=config_fd, config_digest=image, running_cold=True)
+        if store.read() != current:
+            raise OriginalSourceGateRefused("S13_RUNNING_COLD_OWNER_CHANGED")
+
+    observe(record)
+    current = record
+    if image == record["detail"]["base"]:
+        if not _restore_bound_parked_cold_locked(record, config_fd=config_fd,
+                config_digest=image, queue_fd=None, running_cold=True):
+            _restore_bound_installed_cold_locked(record, config_fd=config_fd,
+                config_digest=image, queue_fd=None, running_cold=True)
+        observe(record, restored=True)
+        if _remove_bound_pristine_stage_locked(record, config_fd=config_fd, queue_fd=None):
+            observe(record, restored=True)
+        terminal = "restored"
+    else:
+        # Saved image can only complete the new owner. The kernel is EMPTY,
+        # so there is no staged rule cleanup and no old PID to replay.
+        if image != record["detail"]["candidate"] or record["phase"] not in ("activated", "config-saved"):
+            raise OriginalSourceGateRefused("S13_RUNNING_COLD_SAVED_IMAGE_REQUIRED")
+        os.fsync(config_fd)
+        observe(record)
+        if record["phase"] == "activated":
+            current = {**record, "phase": "config-saved"}
+            store._persist_record(current)
+            observe(current)
+        terminal = "committed"
+    os.fsync(config_fd)
+    observe(current, restored=terminal == "restored")
+    result = {k: v for k, v in current.items() if k != "running_predecessor"}
+    result["phase"] = terminal
+    store._persist_record(result)
+    if store.read() != result:
+        raise OriginalSourceGateRefused("S13_RUNNING_COLD_READBACK_REQUIRED")
+    return result
+
+
 def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
                                                 config_fd: int) -> dict:
-    """Warm recovery with exact original Config: never replay its save.
+    """Recover exact original Config: never replay its save.
 
-    Old tree already RUNNING: attest and close, no signal.
-    Exact ACTIVATED candidate + base Config: join original physical restore
-    once, then prove previous runtime RUNNING. Candidate Config: only the
-    existing saved checkpoint/cleanup route. All other states stay pending,
-    including cold reboot and incomplete physical rename/stop gaps.
+    Select the cold route only on independent EMPTY physical evidence;
+    otherwise require the existing exact warm owner or staged receipt.
+    Never fall back to another actuator after an attempted cold mutation.
     """
     from neutral_schema3_previous_physical import (
         LockedRunningPredecessor, attest_running_bound_cutover_locked)
-    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from neutral_schema3_quiescent_preimage import (
+        _run_bound_restore_joined, SCRIPT, attest_inert_bound_cold_recovery)
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_ipfw_adapter import require_lifecycle_lock
 
     store, record, image = _running_bound_recovery_scope(operation, witness, config_fd=config_fd)
     detail = record["detail"]
+    try:
+        attest_inert_bound_cold_recovery(record, restored=False, config_fd=config_fd,
+                                        config_digest=image, running_cold=True)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # Read-only cold refusal grants no authority. The warm route must
+        # independently prove its exact process/tree/kernel receipt.
+        pass
+    else:
+        return _finish_running_bound_cold_locked(store, record, image, config_fd=config_fd)
     if image == detail["candidate"]:
         if record["phase"] not in ("activated", "config-saved"):
             raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_UNPROVEN_SAVE")

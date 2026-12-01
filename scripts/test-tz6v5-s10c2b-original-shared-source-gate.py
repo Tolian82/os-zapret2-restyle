@@ -1372,6 +1372,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
         import subprocess
         import shared_apply_operation as journal
         import neutral_schema3_previous_physical as physical
+        import neutral_schema3_quiescent_preimage as cold
         from neutral_schema3_previous_physical import (
             LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
         op, old_id = "a" * 32, "b" * 32
@@ -1390,7 +1391,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
             executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
         restored = replace(old, running=replace(old.running,pid=301))
         for case in ("pristine","auto-restored","restart","off","foreign","staged-drift",
-                     "restore-fail","cold-gap","saved","saved-base","save-unproven"):
+                     "restore-fail","cold-gap","saved","saved-base","save-unproven",
+                     "cold-base","cold-saved","cold-config-saved","cold-restore-fail"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 enabled = case != "off"
                 receipt = RunningBoundCutoverReceipt(op,root,base,"7"*64,old.release_sha256,
@@ -1399,7 +1401,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 record = {**before,"phase":"activating","running_predecessor":
                           journal._running_predecessor_pin(before,old)}
                 if case not in ("pristine","auto-restored","cold-gap","save-unproven"):
-                    record["phase"] = "config-saved" if case == "saved-base" else "activated"
+                    record["phase"] = "config-saved" if case in ("saved-base","cold-config-saved") else "activated"
                     record["running_predecessor"]["activated_sha256"] = gate._managed_handoff_digest(receipt)
                 store = SharedApplyOperation(Path(folder)/"journal")
                 store._persist_record(record)
@@ -1432,19 +1434,39 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 joined=stack.enter_context(patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",side_effect=activate))
                 saved=stack.enter_context(patch.object(gate,"native_checkpoint_running_bound_config_fd9",
                     return_value={**before,"phase":"committed"}))
-                image = candidate if case in ("saved","save-unproven") else base
+                cold_cases = ("cold-base","cold-saved","cold-config-saved","cold-restore-fail")
+                def cold_observe(current, *, restored, config_fd, config_digest, running_cold):
+                    self.assertTrue(running_cold)
+                    self.assertEqual(store.read(), current)
+                    if case not in cold_cases:
+                        raise cold.QuiescentPreimageRefused("not an empty cold image")
+                    if restored:
+                        self.assertEqual(case, "cold-base")
+                cold_probe = stack.enter_context(patch.object(cold,"attest_inert_bound_cold_recovery",
+                    side_effect=cold_observe))
+                parked = stack.enter_context(patch.object(cold,"_restore_bound_parked_cold_locked",
+                    return_value=False))
+                installed = stack.enter_context(patch.object(cold,"_restore_bound_installed_cold_locked",
+                    side_effect=cold.QuiescentPreimageRefused("uncertain restore")
+                        if case == "cold-restore-fail" else None, return_value=True))
+                remove = stack.enter_context(patch.object(cold,"_remove_bound_pristine_stage_locked",
+                    return_value=False))
+                image = candidate if case in ("saved","save-unproven","cold-saved","cold-config-saved") else base
                 witness = journal._config_observation_witness(detail,plan,image)
                 if case=="foreign":
                     witness="0"*64
                 with open(Path(folder)/"config","w+b") as config:
                     fd=config.fileno()
-                    if case in ("foreign","staged-drift","restore-fail","cold-gap","saved-base","save-unproven"):
+                    if case in ("foreign","staged-drift","restore-fail","cold-gap","saved-base","save-unproven",
+                                "cold-restore-fail"):
                         with self.assertRaises((OriginalSourceGateRefused,RuntimeError,ValueError)):
                             gate.native_finish_running_bound_recovery_locked(op,witness,config_fd=fd)
                         self.assertEqual(store.read(),record)
-                    elif case=="saved":
+                    elif case in ("saved","cold-saved","cold-config-saved"):
                         self.assertEqual(gate.native_finish_running_bound_recovery_locked(
                             op,witness,config_fd=fd),{**before,"phase":"committed"})
+                        if case != "saved":
+                            self.assertEqual(store.read(),{**before,"phase":"committed"})
                     else:
                         result=gate.native_finish_running_bound_recovery_locked(op,witness,config_fd=fd)
                         self.assertEqual(result,{**before,"phase":"restored"})
@@ -1452,6 +1474,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         self.assertEqual(journal.committed_owner(result),prior)
                 self.assertEqual(joined.call_count,1 if case in ("restart","off","restore-fail") else 0)
                 self.assertEqual(saved.call_count,1 if case=="saved" else 0)
+                self.assertEqual(parked.call_count,1 if case in ("cold-base","cold-restore-fail") else 0)
+                self.assertEqual(installed.call_count,parked.call_count)
+                self.assertEqual(remove.call_count,1 if case=="cold-base" else 0)
+                if case in cold_cases:
+                    self.assertGreaterEqual(cold_probe.call_count,2)
 
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy
