@@ -124,59 +124,7 @@ CI_SHA=${ZAPRET2_CURL_CI_ARCHIVE_SHA:-}
 cache_archive_ok() {
     [ -f "$1" ] && [ ! -L "$1" ] &&
         printf '%s\n' "${1##*/}" |
-            LC_ALL=C grep -Eq '^curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg
-[ -n "${PKG_FILE}" ] && [ -f "${PKG_FILE}" ] || {
-    echo 'ERROR: signed FreeBSD latest curl-impersonate package not found' >&2
-    exit 1
-}
-tar -xf "${PKG_FILE}" -C "${TMP}/root"
-ROOT="${TMP}/root/usr/local"
-BIN="${ROOT}/bin/curl-impersonate"
-[ -f "${BIN}" ] || { echo 'ERROR: private curl binary missing' >&2; exit 1; }
-[ -x "${BIN}" ] || { echo 'ERROR: private curl binary is not executable' >&2; exit 1; }
-
-# Select a concrete Chrome wrapper shipped by the actual package. Never pin
-# a browser version; this is a package-local discovery, not a network fallback.
-PROFILE=$(find "${ROOT}/bin" -type f -name 'curl_chrome[0-9]*' |
-    sed -n 's|.*/curl_\(chrome[0-9][0-9]*\)$|\1|p' |
-    awk '{v=$0; sub(/^chrome/, "", v); print v " " $0}' |
-    sort -nr | head -n 1 | awk '{print $2}')
-[ -n "${PROFILE}" ] || {
-    echo 'ERROR: FreeBSD curl-impersonate has no supported Chrome wrapper' >&2
-    exit 1
-}
-LICENSE_DIR=$(find "${ROOT}/share/licenses" -mindepth 1 -maxdepth 1 -type d -name 'curl-impersonate-*' | head -n 1)
-[ -n "${LICENSE_DIR}" ] || { echo 'ERROR: curl-impersonate licenses are missing' >&2; exit 1; }
-
-# The signed pkg catalogue, not the archive filename's build suffix, owns
-# semantic version. Exact fetched archive identity is separately SHA-pinned.
-VERSION="${CATALOG_VERSION}"
-ABI=$(pkg config abi)
-ci_progress binary-probe
-VERSION_OUT=$("${BIN}" -V)
-printf '%s\n' "${VERSION_OUT}" | grep -q 'HTTP3' || {
-    echo 'ERROR: private curl does not advertise HTTP3 support' >&2
-    exit 1
-}
-printf '%s\n' "${VERSION_OUT}" | grep -Eiq '^Protocols:.*(^|[[:space:]])https([[:space:]]|$)' || {
-    echo 'ERROR: private curl does not advertise HTTPS support' >&2
-    exit 1
-}
-ci_progress bundle-copy
-rm -rf "${DEST}"
-mkdir -p "${DEST}/bin" "${DEST}/licenses"
-cp "${BIN}" "${DEST}/bin/curl-impersonate"
-chmod 755 "${DEST}/bin/curl-impersonate"
-cp -R "${LICENSE_DIR}/." "${DEST}/licenses/"
-printf '%s\n' "${PROFILE}" > "${DEST}/CHROME_PROFILE"
-printf '%s\n' "${VERSION}" > "${DEST}/UPSTREAM_VERSION"
-printf '%s\n' "${ABI}" > "${DEST}/FREEBSD_ABI"
-sha256 -q "${PKG_FILE}" > "${DEST}/SOURCE_PKG_SHA256"
-sha256 -q "${DEST}/bin/curl-impersonate" > "${DEST}/BINARY_SHA256"
-echo "==> signed FreeBSD curl-impersonate: version=${VERSION}, profile=${PROFILE}, pinned=$([ -n "${PINNED_VERSION}" ] && echo yes || echo no)"
-echo "==> source pkg SHA256: $(cat "${DEST}/SOURCE_PKG_SHA256")"
-ci_progress complete
- &&
+            LC_ALL=C grep -Eq '^curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg$' &&
         [ "$(sha256 -q "$1")" = "$CI_SHA" ]
 }
 if [ -n "$CI_CACHE" ] || [ -n "$CI_SHA" ]; then
@@ -184,59 +132,7 @@ if [ -n "$CI_CACHE" ] || [ -n "$CI_SHA" ]; then
         [ "${GITHUB_ACTIONS:-}" = true ] &&
         [ "${ZAPRET2_NATIVE_BUILD_CI:-}" = 1 ] &&
         [ -n "$PINNED_VERSION" ] && [ -n "$CI_CACHE" ] &&
-        printf '%s\n' "$CI_SHA" | LC_ALL=C grep -Eq '^[a-f0-9]{64}
-[ -n "${PKG_FILE}" ] && [ -f "${PKG_FILE}" ] || {
-    echo 'ERROR: signed FreeBSD latest curl-impersonate package not found' >&2
-    exit 1
-}
-tar -xf "${PKG_FILE}" -C "${TMP}/root"
-ROOT="${TMP}/root/usr/local"
-BIN="${ROOT}/bin/curl-impersonate"
-[ -f "${BIN}" ] || { echo 'ERROR: private curl binary missing' >&2; exit 1; }
-[ -x "${BIN}" ] || { echo 'ERROR: private curl binary is not executable' >&2; exit 1; }
-
-# Select a concrete Chrome wrapper shipped by the actual package. Never pin
-# a browser version; this is a package-local discovery, not a network fallback.
-PROFILE=$(find "${ROOT}/bin" -type f -name 'curl_chrome[0-9]*' |
-    sed -n 's|.*/curl_\(chrome[0-9][0-9]*\)$|\1|p' |
-    awk '{v=$0; sub(/^chrome/, "", v); print v " " $0}' |
-    sort -nr | head -n 1 | awk '{print $2}')
-[ -n "${PROFILE}" ] || {
-    echo 'ERROR: FreeBSD curl-impersonate has no supported Chrome wrapper' >&2
-    exit 1
-}
-LICENSE_DIR=$(find "${ROOT}/share/licenses" -mindepth 1 -maxdepth 1 -type d -name 'curl-impersonate-*' | head -n 1)
-[ -n "${LICENSE_DIR}" ] || { echo 'ERROR: curl-impersonate licenses are missing' >&2; exit 1; }
-
-# The signed pkg catalogue, not the archive filename's build suffix, owns
-# semantic version. Exact fetched archive identity is separately SHA-pinned.
-VERSION="${CATALOG_VERSION}"
-ABI=$(pkg config abi)
-ci_progress binary-probe
-VERSION_OUT=$("${BIN}" -V)
-printf '%s\n' "${VERSION_OUT}" | grep -q 'HTTP3' || {
-    echo 'ERROR: private curl does not advertise HTTP3 support' >&2
-    exit 1
-}
-printf '%s\n' "${VERSION_OUT}" | grep -Eiq '^Protocols:.*(^|[[:space:]])https([[:space:]]|$)' || {
-    echo 'ERROR: private curl does not advertise HTTPS support' >&2
-    exit 1
-}
-ci_progress bundle-copy
-rm -rf "${DEST}"
-mkdir -p "${DEST}/bin" "${DEST}/licenses"
-cp "${BIN}" "${DEST}/bin/curl-impersonate"
-chmod 755 "${DEST}/bin/curl-impersonate"
-cp -R "${LICENSE_DIR}/." "${DEST}/licenses/"
-printf '%s\n' "${PROFILE}" > "${DEST}/CHROME_PROFILE"
-printf '%s\n' "${VERSION}" > "${DEST}/UPSTREAM_VERSION"
-printf '%s\n' "${ABI}" > "${DEST}/FREEBSD_ABI"
-sha256 -q "${PKG_FILE}" > "${DEST}/SOURCE_PKG_SHA256"
-sha256 -q "${DEST}/bin/curl-impersonate" > "${DEST}/BINARY_SHA256"
-echo "==> signed FreeBSD curl-impersonate: version=${VERSION}, profile=${PROFILE}, pinned=$([ -n "${PINNED_VERSION}" ] && echo yes || echo no)"
-echo "==> source pkg SHA256: $(cat "${DEST}/SOURCE_PKG_SHA256")"
-ci_progress complete
- || {
+        printf '%s\n' "$CI_SHA" | LC_ALL=C grep -Eq '^[a-f0-9]{64}$' || {
         echo 'ERROR: invalid pinned CI cache context' >&2
         exit 1
     }

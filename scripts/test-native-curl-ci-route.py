@@ -89,7 +89,7 @@ if "rquery" in args:
     sys.exit(0)
 if "fetch" in args:
     assert "-U" in args
-    p = Path(args[args.index("-o", 1)+1]) if args.count("-o") == 1 else Path(args[args.index("-o", 1+args.index("-o"))+1])
+    p = Path(args[args.index("-o", args.index("fetch"))+1])
     assert (p/"All"/"curl-impersonate-2.3.2.pkg").read_bytes() == b"fixture pinned bytes"
     Path(os.environ["CAPTURE"]).write_text("fetch invoked with seed")
     sys.exit(42)
