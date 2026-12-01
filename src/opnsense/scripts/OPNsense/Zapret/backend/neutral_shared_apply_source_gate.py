@@ -2362,7 +2362,7 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from neutral_schema3_quiescent_preimage import (
         attest_inert_bound_cold_recovery, _restore_bound_parked_cold_locked,
-        _restore_bound_installed_cold_locked, _remove_bound_pristine_stage_locked)
+        _restore_bound_installed_cold_locked, _retire_running_rollback_residue_locked)
     from voice_ipfw_adapter import require_lifecycle_lock
 
     def observe(current, *, restored=False):
@@ -2384,8 +2384,8 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
             _restore_bound_installed_cold_locked(record, config_fd=config_fd,
                 config_digest=image, queue_fd=None, running_cold=True)
         observe(record, restored=True)
-        if _remove_bound_pristine_stage_locked(record, config_fd=config_fd, queue_fd=None):
-            observe(record, restored=True)
+        _retire_running_rollback_residue_locked(record, config_fd=config_fd, config_digest=image)
+        observe(record, restored=True)
         terminal = "restored"
     else:
         # Saved image can only complete the new owner. The kernel is EMPTY,
@@ -2976,6 +2976,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     """
     from shared_apply_operation import (
         SharedApplyOperation, native_bound_list_running_gate, native_bound_start_preflight,
+        committed_owner, committed_manifest,
     )
     from shared_apply_seal import WORK, _release_hash
     from auto_detect_destination_commit import DestinationRefused, _managed_unchanged_found_rows
@@ -2993,8 +2994,8 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S13_LIST_APPLY_NATIVE_REQUIRED")
     store = SharedApplyOperation(owner=0)
     before = native_bound_list_running_gate()
-    prior, pin = before["detail"], before["manifest"]
-    if operation in (prior["id"], (before.get("previous") or {}).get("id")):
+    prior, pin = committed_owner(before), committed_manifest(before)
+    if operation in (before["detail"]["id"], prior["id"], (before.get("previous") or {}).get("id")):
         raise OriginalSourceGateRefused("S13_LIST_APPLY_ID_REUSED")
     old_work, work = WORK / prior["id"], WORK / operation
 

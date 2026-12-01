@@ -2245,8 +2245,14 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
     if any(item.name.startswith((f".{name}.stage.", f".{name}.old.")) and
            item.name not in allowed for item in COMMON_ACTIVE.parent.iterdir()):
         raise SharedOperationError("restored inert foreign atomic residue")
-    return _cold_recovery_trees(COMMON_ACTIVE, new["id"], *hashes,
+    trees = _cold_recovery_trees(COMMON_ACTIVE, new["id"], *hashes,
         phase="activating", restored=True, owner_uid=0)
+    # A preserved aborted stage belongs to this exact sealed candidate.
+    from shared_apply_seal import _release_hash
+    archived = COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{new['id']}-aborted-stage"
+    if _present(archived) and (_release_hash(archived, 0) != hashes[1] or trees[1] is not None):
+        raise SharedOperationError("restored inert archived stage changed")
+    return trees
 
 
 def restored_linked_start_owner(record: dict | None) -> bool:
@@ -3282,8 +3288,9 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
     store = SharedApplyOperation(owner=0)
     record = store.read()
     restored = restored_retired_found_owner(record)
+    restored_inert = running_off is True and restored_inert_owner(record)
     if (type(record) is not dict or
-            (record.get("phase") != "committed" and not restored) or
+            (record.get("phase") != "committed" and not restored and not restored_inert) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
             "found" in record or "failure" in record or bool({"stop_force", "stop_cleanup"} & record.keys()) or
             operation in (record["detail"]["id"], record.get("previous", {}).get("id"))):
@@ -3292,6 +3299,8 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
     retired = committed_manifest(record)["schema"] == 2
     if retired and native_bound_stopped_gui_gate() != 2:
         raise SharedOperationError("bound prepare retired predecessor refused")
+    if restored_inert and native_bound_list_running_gate() != record:
+        raise SharedOperationError("bound prepare restored predecessor refused")
     work = WORK / operation
 
     def observe():
@@ -3376,6 +3385,8 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False) -> N
         raise SharedOperationError("bound prepare detached source changed")
     if retired and (native_bound_stopped_gui_gate() != 2 or store.read() != record):
         raise SharedOperationError("bound prepare retired predecessor changed")
+    if restored_inert and native_bound_list_running_gate() != record:
+        raise SharedOperationError("bound prepare restored predecessor changed")
 
 
 
@@ -3411,7 +3422,7 @@ def _saved_start_plan_scope(plan: object, saved_digest: str) -> None:
 
 
 def native_bound_list_running_gate(operation: str | None = None) -> dict:
-    """Original committed inert schema1 RUNNING owner; detached build only."""
+    """Original terminal inert schema1 RUNNING owner; detached build only."""
     from shared_apply_seal import WORK
     from neutral_root_stage import _verify_original_pinned_root
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -3423,13 +3434,16 @@ def native_bound_list_running_gate(operation: str | None = None) -> dict:
     store = SharedApplyOperation(owner=0)
     record = store.read()
     prior, pin = committed_owner(record), committed_manifest(record)
-    if (type(record) is not dict or record.get("phase") != "committed" or
+    restored = restored_inert_owner(record)
+    if (type(record) is not dict or (record.get("phase") != "committed" and not restored) or
             {"found", "failure", "stop_force", "stop_cleanup"} & record.keys() or
             type(prior) is not dict or type(pin) is not dict or
             pin.get("schema") != 1 or prior["page"] != "strategies" or
             (operation is not None and operation in
-             (prior["id"], (record.get("previous") or {}).get("id")))):
-        raise SharedOperationError("bound List Apply requires ordinary committed schema1")
+             (record["detail"]["id"], prior["id"], (record.get("previous") or {}).get("id")))):
+        raise SharedOperationError("bound List Apply requires ordinary terminal schema1")
+    if restored and _attest_restored_inert_layout(record)[1:3] != (None, None):
+        raise SharedOperationError("bound List Apply requires closed restored atomic residue")
     root = json.loads(_verify_original_pinned_root(
         detail=prior, binding=pin, parent=WORK, owner_uid=0))
     if (root["service"]["target_mode"] not in ("all", "list") or

@@ -1084,6 +1084,85 @@ def _restore_bound_installed_cold_locked(record: dict, *, config_fd: int,
     return True
 
 
+def _retire_running_rollback_residue_locked(record: dict, *, config_fd: int,
+                                           config_digest: str) -> None:
+    """Finish only a proved cold RUNNING rollback before closing its WAL.
+
+    Parked old tree goes to its original deterministic backup. The complete
+    abandoned stage is retained beside that backup, not recursively deleted.
+    Each rename is separately durable and recoverable under the SAME WAL.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from shared_apply_seal import _stat, _release_hash, verify_seal
+
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if (record.get("phase") not in ("activating", "activated") or
+            "running_predecessor" not in record or config_digest != record["detail"]["base"]):
+        raise QuiescentPreimageRefused("RUNNING_ROLLBACK_RESIDUE_SCOPE")
+    generation = record["detail"]["id"]
+    active = COMMON_ACTIVE
+    backups = active.with_name("runtime-v2-backups")
+    stage = active.parent / f".{active.name}.stage.{generation}"
+    parked = active.parent / f".{active.name}.old.{generation}"
+    backup = backups / f"{active.name}-{generation}"
+    aborted_stage = backups / f"{active.name}-{generation}-aborted-stage"
+    old_hash = verify_seal(WORK / record["previous"]["id"], owner=0)["sha256"]["release"]
+    new_hash = verify_seal(WORK / generation, owner=0)["sha256"]["release"]
+
+    def observe():
+        attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd,
+            config_digest=config_digest, running_cold=True)
+        _stat(active.parent, 0, directory=True)
+        if _present(backups):
+            _stat(backups, 0, directory=True)
+        if any(item.name.startswith((f".{active.name}.stage.", f".{active.name}.old.",
+                                      f"{active.name}.rollback-old.")) and item not in (stage, parked)
+               for item in active.parent.iterdir()):
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_FOREIGN_RESIDUE")
+        trees = _cold_recovery_trees(active, generation, old_hash, new_hash,
+            phase=record["phase"], restored=True, owner_uid=0)
+        archived = _release_hash(aborted_stage, 0) if _present(aborted_stage) else None
+        if archived is not None and (archived != new_hash or trees[1] is not None):
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_STAGE_ARCHIVE_CHANGED")
+        if (trees[1] is not None or trees[2] is not None) and not _present(backups):
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_BACKUP_PARENT_MISSING")
+        return trees, archived
+
+    def sync_parents():
+        # Both entries must survive a cold reboot before the terminal WAL.
+        for directory in (backups, active.parent):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    first = observe()
+    if observe() != first:
+        raise QuiescentPreimageRefused("RUNNING_ROLLBACK_RESIDUE_CHANGED")
+    trees, archived = first
+    if trees[2] is not None:
+        if trees[3] is not None or _present(backup):
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_BACKUP_COLLISION")
+        os.rename(parked, backup)
+        sync_parents()
+        first = ((old_hash, trees[1], None, old_hash), archived)
+        if observe() != first:
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_PARK_READBACK")
+    if first[0][1] is not None:
+        if _present(aborted_stage) or observe() != first:
+            raise QuiescentPreimageRefused("RUNNING_ROLLBACK_STAGE_COLLISION")
+        os.rename(stage, aborted_stage)
+        sync_parents()
+        first = ((old_hash, None, None, first[0][3]), new_hash)
+    # Retry after rename but before fsync must also establish durability.
+    if _present(backups):
+        sync_parents()
+    if observe() != first or first[0][1:3] != (None, None):
+        raise QuiescentPreimageRefused("RUNNING_ROLLBACK_RESIDUE_READBACK")
+
+
 def _remove_bound_pristine_stage_locked(record: dict, *, config_fd: int,
                                        queue_fd: int | None) -> bool:
     """Remove only the exact uninstalled stage, under original FD9/FD4.
