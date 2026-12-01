@@ -153,6 +153,7 @@ jobs:
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           sh scripts/test-shared-apply-stop.sh
           sh scripts/test-shared-apply-run.sh
+          sh scripts/test-s13-stopped-apply-receipt.sh
           sh scripts/test-voice-common-apply-runtime.sh
           sh scripts/test-voice-common-engine-census.sh
           python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
@@ -165,6 +166,7 @@ jobs:
           python3.13 scripts/test-tz6v5-s13-no-change.py
           python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
             OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
+            OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
             OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
             OriginalFd9SourceGate.test_s13_managed_found_preview_uses_original_p1_cas \
             OriginalFd9SourceGate.test_s13_running_promotion_checkpoints_original_wal_before_any_stop \

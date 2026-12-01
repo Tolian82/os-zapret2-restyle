@@ -871,6 +871,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
             writer.assert_called_once()
 
     def test_s13_stopped_unchanged_choice_retains_original_owner(self):
+        from unittest.mock import Mock
         from contextlib import ExitStack
         from tempfile import TemporaryDirectory
         import shared_apply_operation as journal
@@ -887,16 +888,23 @@ class OriginalFd9SourceGate(unittest.TestCase):
         restored = {"schema":1,"phase":"restored","detail":aborted,"previous":prior,
                     "manifest":{**pin,"generation":aborted["id"],"candidate_sha256":candidate},
                     "previous_manifest":pin}
-        for case in ("on","off","restored-on","changed","tree-drift","found-drift",
-                     "state-drift","external-ref","owner-drift"):
+        cases = ("on","off","restored-on","changed-on-on","changed-off-off",
+                 "changed-off-on","changed-on-off","changed-restored-on","tree-drift",
+                 "found-drift","state-drift","external-ref","owner-drift",
+                 "changed-wan","changed-producer","changed-ref","changed-kernel",
+                 "changed-delta","changed-dispatch","changed-runtime","changed-receipt")
+        for case in cases:
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
-                before = restored if case == "restored-on" else normal
-                enabled = case != "off"
-                changed = case == "changed"
-                fields = ["general.enabled"] if changed else []
+                before = restored if case in ("restored-on","changed-restored-on") else normal
+                changed = case.startswith("changed-")
+                old_enabled = case not in ("off","changed-off-off","changed-off-on")
+                enabled = case not in ("off","changed-off-off","changed-on-off")
+                fields = ["general.enabled"] if changed and case!="changed-delta" else []
                 digest = candidate if changed else base
                 work = Path(folder)/operation
                 work.mkdir()
+                (work/"release").mkdir()
+                (work/"release/voice-plan.json").write_text(json.dumps({"capture":{"wan":"tun0"}}))
                 plan = {"page":"strategies","result":"prepared","dependencies":base,"changed_fields":fields}
                 raw = json.dumps(plan).encode()
                 seal_raw = b"sealed"
@@ -905,6 +913,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 source = gate.SourceGateReceipt("list","e"*64,(),generation=operation,
                     requested_enabled=enabled,original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
                     effective=replace(old,external_ref_count=1) if case=="external-ref" else old)
+                old_effective = replace(old,external_ref_count=1) if case=="changed-ref" else old
                 stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
                 stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
@@ -912,8 +921,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 store.read.return_value=before
                 stack.enter_context(patch.object(journal,"native_bound_list_stopped_gate",
                     side_effect=[before,None] if case=="owner-drift" else None,return_value=before))
-                stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
-                    return_value="on-running" if case=="state-drift" else ("on-stopped" if enabled else "off-stopped")))
+                def state(identity,page):
+                    self.assertEqual(page,"strategies")
+                    if identity==old_id:
+                        return "on-running" if case=="state-drift" else ("on-stopped" if old_enabled else "off-stopped")
+                    self.assertEqual(identity,operation)
+                    return "on-stopped" if case=="changed-runtime" else ("on-running" if enabled else "off-stopped")
+                stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",side_effect=state))
                 stack.enter_context(patch.object(seal,"WORK",Path(folder)))
                 stack.enter_context(patch.object(seal,"_release_hash",return_value="old"))
                 stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
@@ -921,10 +935,16 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch.object(config,"_native_preflight",return_value={
                     "result":"prepared","snapshot":digest,"enabled":"1" if enabled else "0",
                     "changes":len(fields),"base":base,"candidate":digest,"fields":fields}))
+                stack.enter_context(patch.object(config,"_native_wan",
+                    return_value="tun9" if case=="changed-wan" else "tun0"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory",
+                    side_effect=ValueError("producer residue") if case=="changed-producer" else None))
+                stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",
+                    return_value={"rule_base":19000,"rule_max":19010 if case=="changed-kernel" else 19099}))
                 stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={
                     "engine_version":"v1.0.7","engine_sha256":"f"*64}))
                 stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
-                stack.enter_context(patch.object(gate,"_read_pinned_effective",return_value=(old,enabled)))
+                stack.enter_context(patch.object(gate,"_read_pinned_effective",return_value=(old_effective,old_enabled)))
                 stack.enter_context(patch.object(gate,"verify_seal",side_effect=lambda path,owner:{
                     "sha256":{"release":"different" if case=="tree-drift" and path.name==operation else "old",
                               "plan.json":hashlib.sha256(raw).hexdigest()}}))
@@ -932,13 +952,40 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
                 stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked",
                     side_effect=DestinationRefused("changed source") if case=="found-drift" else None))
+                detail = {"id":operation,"page":"strategies","base":base,"candidate":digest,"changed_fields":fields}
+                result = {"schema":1,"phase":"committed","detail":detail,"previous":prior,
+                          "previous_manifest":pin,"manifest":{**pin,"generation":operation,"candidate_sha256":digest}}
+                choice = "START" if enabled else "SAVE_ONLY"
+                def dispatch(identity, frame, *, stopped_choice):
+                    self.assertEqual((identity,frame,stopped_choice),(operation,b"frame",choice))
+                    store.advance.assert_called_once_with("prepared",detail)
+                    if case=="changed-dispatch":
+                        raise gate.BoundListChoiceRefused("post-PREPARED refusal")
+                    store.read.return_value=result
+                    semantic = Mock(decision=gate._ordinary_effective_decision(
+                        (old_effective,old_enabled),(source.effective,enabled)),lifecycle_proposal=choice)
+                    return ("wrong" if case=="changed-receipt" else "stopped-committed"),result,source,semantic
+                coordinator=stack.enter_context(patch.object(gate,"native_coordinate_original_prepared_fd9",side_effect=dispatch))
+                changed_success=("changed-on-on","changed-off-off","changed-off-on",
+                                 "changed-on-off","changed-restored-on")
+                post_prepare_fail=("changed-dispatch","changed-runtime","changed-receipt")
                 if case in ("on","off","restored-on"):
                     self.assertEqual(gate.native_bound_list_stopped_gui_fd9(operation,b"frame"),
-                                     ("START" if enabled else "SAVE_ONLY",old_id))
+                                     (choice,old_id))
+                elif case in changed_success:
+                    self.assertEqual(gate.native_bound_list_stopped_gui_fd9(operation,b"frame"),
+                                     (choice,operation))
                 else:
-                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                    with self.assertRaises(gate.OriginalSourceGateRefused) as refused:
                         gate.native_bound_list_stopped_gui_fd9(operation,b"frame")
-                store.advance.assert_not_called()
+                    if case in post_prepare_fail:
+                        self.assertNotIsInstance(refused.exception,gate.BoundListChoiceRefused)
+                if case in changed_success + post_prepare_fail:
+                    store.advance.assert_called_once_with("prepared",detail)
+                    coordinator.assert_called_once()
+                else:
+                    store.advance.assert_not_called()
+                    coordinator.assert_not_called()
                 store._persist_record.assert_not_called()
 
     def test_s13_public_list_dispatch_uses_only_original_managed_writer(self):

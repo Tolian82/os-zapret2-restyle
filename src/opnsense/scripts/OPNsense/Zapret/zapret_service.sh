@@ -3626,9 +3626,21 @@ shared_apply_finish_stopped_choice_service()
     _stopped_choice_id=$(printf '%s\n' "$_stopped_choice_owner" | cut -d ' ' -f 2)
     case "$_stopped_choice_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_stopped_choice_id}" -eq 32 ] &&
-        [ "$_stopped_choice_owner" = "committed $_stopped_choice_id strategies" ] &&
-        [ "$_stopped_choice_id" != "$1" ] || return 69
-    if [ "$2" = "start-required=$_stopped_choice_id" ]; then
+        [ "$_stopped_choice_owner" = "committed $_stopped_choice_id strategies" ] || return 69
+    if [ "$_stopped_choice_id" = "$1" ]; then
+        # Changed Apply is already physically committed by the original
+        # transaction. Do not call saved Start, even if the receipt is bad.
+        case "$2" in
+            "$(printf 'apply-decision=START\napplied-id=%s' "$1")")
+                _stopped_expected=on-running ;;
+            "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")")
+                _stopped_expected=off-stopped ;;
+            *) return 70 ;;
+        esac
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$1" strategies)" = "bound-inert-saved=$_stopped_expected" ] &&
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] || return 70
+        printf '%s\n' "$2"
+    elif [ "$2" = "start-required=$_stopped_choice_id" ]; then
         [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$_stopped_choice_id" strategies)" = bound-inert-saved=on-stopped ] || return 69
         _stopped_choice_boot=$(shared_apply_boot_service "$_stopped_choice_owner" start) || return 70
         [ "$_stopped_choice_boot" = "native-common-boot=$_stopped_choice_id" ] || return 70
@@ -3706,6 +3718,20 @@ shared_apply_original_source_gate()
                 _shared_original_gate_reason=UNCLASSIFIED_PARITY_REFUSAL
             ;;
     esac
+    if [ "${2:-}" = --bound-list-stopped-apply ]; then
+        # The joined Python/PHP worker has returned. Reconcile only the
+        # SAME operation under the still-held FD9, never replay Apply.
+        # A recovered old/new owner does not turn a failed request into
+        # success. Unknown or partially owned physical images stay fenced.
+        _stopped_pending=$(shared_apply_inspect_service) || return 70
+        case "$_stopped_pending" in
+            "prepared $1 strategies")
+                shared_apply_recover_prepared_service "$_stopped_pending" >/dev/null || return 70 ;;
+            "stopped-activating $1 strategies "*|"stopped-activated $1 strategies "*|"stopped-config-saved $1 strategies "*)
+                shared_apply_recover_running_service "$_stopped_pending" >/dev/null || return 70 ;;
+        esac
+        return 70
+    fi
     return "$_shared_original_gate_rc"
 }
 # Prepare one complete Voice+Strategies release from the detached OPNsense
