@@ -2,6 +2,14 @@
 # Bundle signed FreeBSD curl privately; pinned release inputs must match.
 set -eu
 
+# Optional fixed progress markers for the disposable native builder only.
+# No command, timeout, repository, signature or pin policy changes.
+ci_progress() {
+    if [ "${ZAPRET2_CURL_CI_PROGRESS:-0}" = 1 ]; then
+        printf 'CURL_CI_PROGRESS=%s\n' "$1" >&2
+    fi
+}
+
 DEST=${1:?usage: build-curl-impersonate.sh DEST}
 command -v pkg >/dev/null 2>&1 || { echo 'ERROR: pkg is required' >&2; exit 1; }
 command -v sha256 >/dev/null 2>&1 || { echo 'ERROR: sha256 is required' >&2; exit 1; }
@@ -33,7 +41,9 @@ CONFIG
 # FreeBSD latest package metadata may target a newer 15.x userland.
 # Permit OSVERSION drift only for signed catalog access and package fetch;
 # the fetched binary must still actually run on the 15.0 appliance/CI.
+ci_progress catalog-update
 IGNORE_OSVERSION=yes pkg -o REPOS_DIR="${TMP}/repos" update -f -r FreeBSD
+ci_progress catalog-query
 # Signed repository metadata carries the semantic version. FreeBSD archive
 # names may append a repository-specific ~N$build suffix: do not mistake
 # that filename suffix for the pkg version. SHA-256 still pins exact bytes.
@@ -47,6 +57,7 @@ printf '%s\n' "${CATALOG_VERSION}" |
 if [ -n "$PINNED_VERSION" ] &&
    [ "$CATALOG_VERSION" != "$PINNED_VERSION" ]; then
     if [ "${ZAPRET2_CURL_SIGNED_DISCOVERY:-0}" = 1 ]; then
+        ci_progress discovery-fetch
         # Observational signed-source probe in the existing disposable CI.
         # The required manifest pin still refuses any different ELF.
         if IGNORE_OSVERSION=yes pkg -o REPOS_DIR="$TMP/repos" \
@@ -79,7 +90,9 @@ if [ -n "$PINNED_VERSION" ] &&
     echo "ERROR: pinned curl-impersonate $PINNED_VERSION unavailable (got $CATALOG_VERSION)" >&2
     exit 1
 fi
+ci_progress package-fetch
 IGNORE_OSVERSION=yes pkg -o REPOS_DIR="${TMP}/repos" fetch -y -r FreeBSD -o "${TMP}/packages" curl-impersonate
+ci_progress package-extract
 
 PKG_FILE=$(find "${TMP}/packages" -type f -name 'curl-impersonate-*.pkg' | head -n 1)
 [ -n "${PKG_FILE}" ] && [ -f "${PKG_FILE}" ] || {
@@ -109,6 +122,7 @@ LICENSE_DIR=$(find "${ROOT}/share/licenses" -mindepth 1 -maxdepth 1 -type d -nam
 # semantic version. Exact fetched archive identity is separately SHA-pinned.
 VERSION="${CATALOG_VERSION}"
 ABI=$(pkg config abi)
+ci_progress binary-probe
 VERSION_OUT=$("${BIN}" -V)
 printf '%s\n' "${VERSION_OUT}" | grep -q 'HTTP3' || {
     echo 'ERROR: private curl does not advertise HTTP3 support' >&2
@@ -118,6 +132,7 @@ printf '%s\n' "${VERSION_OUT}" | grep -Eiq '^Protocols:.*(^|[[:space:]])https([[
     echo 'ERROR: private curl does not advertise HTTPS support' >&2
     exit 1
 }
+ci_progress bundle-copy
 rm -rf "${DEST}"
 mkdir -p "${DEST}/bin" "${DEST}/licenses"
 cp "${BIN}" "${DEST}/bin/curl-impersonate"
@@ -130,3 +145,4 @@ sha256 -q "${PKG_FILE}" > "${DEST}/SOURCE_PKG_SHA256"
 sha256 -q "${DEST}/bin/curl-impersonate" > "${DEST}/BINARY_SHA256"
 echo "==> signed FreeBSD curl-impersonate: version=${VERSION}, profile=${PROFILE}, pinned=$([ -n "${PINNED_VERSION}" ] && echo yes || echo no)"
 echo "==> source pkg SHA256: $(cat "${DEST}/SOURCE_PKG_SHA256")"
+ci_progress complete

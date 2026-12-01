@@ -191,6 +191,40 @@ def smoke_private_launchers(folder):
             "real_quic_handshake_verified": False}
 
 
+CURL_PROGRESS = ("catalog-update", "catalog-query", "discovery-fetch",
+                 "package-fetch", "package-extract", "binary-probe",
+                 "bundle-copy", "complete")
+
+
+def report_curl_progress(stderr):
+    # TimeoutExpired.stderr is bytes even with text=True. Never print raw
+    # package output or trust an arbitrary line as a progress marker.
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", "replace")
+    accepted = {b"CURL_CI_PROGRESS=" + stage.encode("ascii"): stage
+                for stage in CURL_PROGRESS}
+    stages = [accepted[line] for line in (stderr or b"").splitlines()
+              if line in accepted]
+    print("PRIVATE_CURL_CI_PROGRESS=" + ",".join(stages[-len(CURL_PROGRESS):]),
+          flush=True)
+
+
+def prepare_signed_curl(source, destination):
+    env = dict(os.environ, ZAPRET2_CURL_CI_PROGRESS="1")
+    try:
+        p = subprocess.run(["sh", str(source), str(destination)], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=295)
+    except subprocess.TimeoutExpired as exc:
+        report_curl_progress(exc.stderr)
+        raise old.Refusal("NATIVE_COMMAND_UNAVAILABLE_OR_TIMEOUT:sh") from None
+    except (OSError, subprocess.SubprocessError):
+        raise old.Refusal("NATIVE_COMMAND_UNAVAILABLE_OR_TIMEOUT:sh") from None
+    report_curl_progress(p.stderr)
+    require(p.returncode == 0, "NATIVE_COMMAND_FAILED:sh:" +
+            (p.stdout + p.stderr)[-500:])
+
+
 def prepare_private(plugin, work):
     dest = plugin / "src" / PRIVATE_REL
     require(not dest.exists(), "PRIVATE_NATIVE_SOURCE_COLLISION")
@@ -201,7 +235,7 @@ def prepare_private(plugin, work):
         tracked_file(ROOT / "scripts" / name, "100755")
     # Existing production signed repo path is isolated REPOS_DIR, the pkg
     # catalog signature must pass; never touch live FreeBSD.conf / pkgdb.
-    old.cmd(["sh", str(source), str(dest / "curl-impersonate")], timeout=295)
+    prepare_signed_curl(source, dest / "curl-impersonate")
     for name in LAUNCHERS:
         shutil.copy2(ROOT / "scripts" / name, dest / name)
     evidence = validate_bundle(dest)
