@@ -1890,9 +1890,9 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
     result = store._record_running_bound_activated(record, config_fd=config_fd,
         config_digest=config_digest, receipt=receipt)
-    if (store.read() != result or result["phase"] != "activated" or
-            {k: v for k, v in result.items() if k != "running_predecessor"} !=
-                {**record, "phase": "activated"}):
+    expected = {**record, "phase": "activated", "running_predecessor": {
+        **record["running_predecessor"], "activated_sha256": _managed_handoff_digest(receipt)}}
+    if store.read() != result or result != expected:
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_READBACK_REQUIRED")
     return result, receipt
 
@@ -2020,15 +2020,19 @@ def _managed_handoff_scope(record, operation: str) -> dict:
 
 
 def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
-                          raw_pipe: bytes) -> bytes:
+                          raw_pipe: bytes, *, running: bool = False) -> bytes:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage
 
     if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or
             type(semantic.previous_physical) is not CompletePriorPreimage or
-            _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None or
+            type(running) is not bool or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
-            source.requested_enabled is not True or source.generation != semantic.generation or
+            type(source.requested_enabled) is not bool or source.generation != semantic.generation or
+            (running and (semantic.lifecycle_proposal not in ("RESTART", "STOP") or
+                _running_lifecycle_proposal(source.requested_enabled, semantic.decision) != semantic.lifecycle_proposal)) or
+            (not running and (source.requested_enabled is not True or
+                _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None)) or
             type(raw_pipe) is not bytes or len(raw_pipe) > MAX_PIPE):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PROPOSAL_REQUIRED")
     header = _managed_handoff_json({"source": _managed_handoff_digest(source),
@@ -2039,7 +2043,8 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
     return header + b"\n" + raw_pipe
 
 
-def native_write_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int) -> dict:
+def native_write_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int,
+                                        running: bool = False) -> dict:
     """Private stdin from original FD9 parent, re-attested under native FD4.
 
     The transport carries observations only, never a phase grant. Rebuild
@@ -2082,7 +2087,8 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     if (_managed_handoff_json(asdict(physical)) != _managed_handoff_json(data) or
             any(type(data[k]) is not int or data[k] <= 0 for k in ("prior_pid", "supervisor_pid")) or
             any(type(data[k]) is not str or not 0 < len(data[k]) <= 256 for k in fields
-                if k not in ("prior_pid", "supervisor_pid"))):
+                if k not in ("prior_pid", "supervisor_pid") and
+                not (running and k == "resolved_wan_device" and data[k] is None))):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PHYSICAL_INVALID")
     raw = stream.read(MAX_PIPE + 1)
     if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (b"all", b"list"):
@@ -2100,9 +2106,21 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     semantic = OriginalSemanticReceipt(operation, before["previous"]["id"],
         pin["root_sha256"], old_pin["root_sha256"], decision, physical,
         lifecycle_proposal=_running_lifecycle_proposal(source.requested_enabled, decision))
+    wire = (_managed_handoff_wire(source, semantic, raw, running=True) if running else
+            _managed_handoff_wire(source, semantic, raw))
     if (_managed_handoff_digest(semantic) != header["semantic"] or
-            _managed_handoff_wire(source, semantic, raw) != line + raw or store.read() != before):
+            wire != line + raw or store.read() != before):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SEMANTIC_CHANGED")
+    if running:
+        activated, physical = native_begin_running_bound_promotion_fd9(operation, raw,
+            source=source, semantic=semantic, config_fd=config_fd, config_digest=detail["base"])
+        installed, _ = native_install_running_bound_locked(activated, preimage=physical,
+            config_fd=config_fd, config_digest=detail["base"])
+        verified = native_checkpoint_running_bound_config_fd9(operation, witness,
+            config_fd=config_fd, saved=False)
+        if verified != installed:
+            raise OriginalSourceGateRefused("S13_RUNNING_PRE_SAVE_READBACK_REQUIRED")
+        return verified
     return native_write_running_managed_file_fd9(operation, raw, source=source,
         semantic=semantic, config_fd=config_fd, config_digest=detail["base"])
 
@@ -2139,6 +2157,123 @@ def native_run_managed_apply_fd9(operation: str, raw_pipe: bytes, *,
             _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
             store.read() != expected):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_OUTCOME_UNCERTAIN")
+    return expected
+
+
+def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: str, *,
+                                                 config_fd: int, saved: bool) -> dict:
+    """Original PHP Config owner before save and after exact candidate relock.
+
+    CONFIG-SAVED is durable before IPFW cleanup. No engine action or second
+    Config writer. A failed cleanup retains the original WAL for reconciliation.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, attest_running_bound_cutover_locked)
+    from neutral_root_stage import _verify_original_pinned_root
+    from shared_apply_operation import (
+        SharedApplyOperation, DIGEST, _config_save_witness, _config_observation_witness)
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import cleanup_committed
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(witness_sha256) is not str or not DIGEST.fullmatch(witness_sha256) or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or type(saved) is not bool):
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_NATIVE_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") not in (
+            ("activated", "config-saved") if saved else ("activated",)) or
+            "running_predecessor" not in record or record["detail"]["id"] != operation):
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_OWNER_REQUIRED")
+    detail = record["detail"]
+    base, candidate = detail["base"], detail["candidate"]
+    if base == candidate:
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_IMAGE_AMBIGUOUS")
+    plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    witness = (_config_observation_witness(detail, plan, candidate) if saved else
+               _config_save_witness(detail, plan))
+    if witness_sha256 != witness:
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_WITNESS_CHANGED")
+    pinned = record["running_predecessor"]["activated_sha256"]
+
+    def observe(current, stage):
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != current or verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"] != plan:
+            raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_OWNER_CHANGED")
+        receipt = attest_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=candidate if saved else base, stage=stage)
+        if (type(receipt) is not RunningBoundCutoverReceipt or
+                _managed_handoff_digest(replace(receipt, kernel_state="native-managed-kernel-staged")) != pinned or
+                store.read() != current):
+            raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_PHYSICAL_CHANGED")
+        return receipt
+
+    current = record
+    first = observe(current, "staged" if current["phase"] == "activated" else "saved")
+    if not saved:
+        return current
+    os.fsync(config_fd)
+    if current["phase"] == "activated":
+        if observe(current, "staged") != first:
+            raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_PHYSICAL_CHANGED")
+        current = {**record, "phase": "config-saved"}
+        store._persist_record(current)
+        if store.read() != current:
+            raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_READBACK_REQUIRED")
+    observe(current, "saved")
+    previous = shared_release_manifest(WORK / current["previous"]["id"] / "release")
+    desired = (shared_release_manifest(WORK / operation / "release") if first.enabled else
+               {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}})
+    if any((m["rule_base"], m["rule_max"]) != (19000, 19099) for m in (previous, desired)):
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_KERNEL_SCOPE")
+    # The cleanup adapter independently checks the exact staged rules and
+    # tables. It can resume an interrupted cleanup only with saved Config.
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    cleanup_committed(FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True), previous, desired)
+    observe(current, "final")
+    result = {k: v for k, v in current.items() if k != "running_predecessor"}
+    result["phase"] = "committed"
+    store._persist_record(result)
+    if store.read() != result:
+        raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_READBACK_REQUIRED")
+    return result
+
+
+def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
+                                       source: SourceGateReceipt, semantic: OriginalSemanticReceipt) -> dict:
+    """Private original FD9 coordinator, one PHP save; public admission fenced."""
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+    from shared_apply_operation import SharedApplyOperation
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    detail = _managed_handoff_scope(before, operation)
+    wire = _managed_handoff_wire(source, semantic, raw_pipe, running=True)
+    if (source.generation != operation or semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
+            semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
+            store.read() != before):
+        raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_OWNER_CHANGED")
+    command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
+               "running-bound-apply", operation, "strategies"]
+    reply = _run_bound_restore_joined(command, budget=180, capture_output=True,
+                                      pass_fds=(9,), input_data=wire)
+    expected = {**before, "phase": "committed"}
+    receipt = {"result": "saved", "saved": True, "applied": False,
+               "snapshot": detail["candidate"], "change_count": len(detail["changed_fields"])}
+    require_lifecycle_lock()
+    if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 16384 or
+            _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
+            store.read() != expected):
+        raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_OUTCOME_UNCERTAIN")
     return expected
 
 

@@ -1287,6 +1287,85 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     self.assertEqual(store.read(), record)
                 self.assertEqual(joined.call_count, 0 if case == "preimage-drift" else 1)
 
+    def test_s13_running_config_commit_only_after_saved_proof(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        op, old_id = "a" * 32, "b" * 32
+        base, candidate, root, old_root, plan = (c * 64 for c in "cdef1")
+        prior = {"id": old_id, "page": "strategies", "base": "2" * 64,
+                 "candidate": base, "changed_fields": ["strategy.trafficargs"]}
+        detail = {"id": op, "page": "strategies", "base": base,
+                  "candidate": candidate, "changed_fields": ["strategy.trafficargs"]}
+        def pin(d, r):
+            return {"schema": 1, "generation": d["id"], "root_sha256": r,
+                    "seal_sha256": "3" * 64, "candidate_sha256": d["candidate"]}
+        before = {"schema": 1, "phase": "prepared", "detail": detail, "previous": prior,
+                  "manifest": pin(detail, root), "previous_manifest": pin(prior, old_root)}
+        old = LockedRunningPredecessor(op, old_id, old_root, base, "4" * 64,
+            PriorRunningToken(101,"old",102,"monitor","5" * 64), None,
+            executable_identity=(1,2,33261,0,0,1,100,4,5,"6" * 64))
+        saved = journal._config_observation_witness(detail, plan, candidate)
+        pre = journal._config_save_witness(detail, plan)
+        manifest = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
+        for case in ("restart", "off", "resume", "foreign", "pid-drift", "cleanup-fail"):
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                enabled = case != "off"
+                receipt = RunningBoundCutoverReceipt(op, root, base, "7" * 64, old.release_sha256,
+                    enabled, PriorRunningToken(201,"new",202,"monitor","8"*64) if enabled else None,
+                    old.executable_identity if enabled else None, "native-managed-kernel-staged")
+                record = {**before, "phase":"activated","running_predecessor":{
+                    **journal._running_predecessor_pin(before, old),
+                    "activated_sha256":gate._managed_handoff_digest(receipt)}}
+                if case == "resume":
+                    record["phase"] = "config-saved"
+                store = SharedApplyOperation(Path(folder)/"journal")
+                store._persist_record(record)
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"plan.json":plan}}))
+                stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",return_value=manifest))
+                stack.enter_context(patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"))
+                def observe(current, *, config_fd, config_digest, stage):
+                    self.assertEqual(store.read(),current)
+                    if case == "pid-drift":
+                        return replace(receipt,running=replace(receipt.running,pid=999))
+                    return replace(receipt,kernel_state="native-managed-kernel-"+stage)
+                # staged/saved/final are independent native observations.
+                stack.enter_context(patch.object(physical,"attest_running_bound_cutover_locked",side_effect=observe))
+                def cleanup(*args):
+                    self.assertEqual(store.read()["phase"],"config-saved")
+                    if case == "cleanup-fail":
+                        raise RuntimeError("interrupted cleanup")
+                clear = stack.enter_context(patch("voice_firewall_transaction.cleanup_committed",side_effect=cleanup))
+                if case not in ("resume","pid-drift"):
+                    self.assertEqual(gate.native_checkpoint_running_bound_config_fd9(
+                        op,pre,config_fd=4,saved=False),record)
+                    clear.assert_not_called()
+                # Use a real file descriptor for the original fsync seam.
+                with open(Path(folder)/"config","w+b") as config:
+                    fd = config.fileno()
+                    if fd == 9:
+                        self.fail("unexpected FD9 test descriptor")
+                    if case in ("foreign","pid-drift","cleanup-fail"):
+                        with self.assertRaises((OriginalSourceGateRefused,RuntimeError)):
+                            gate.native_checkpoint_running_bound_config_fd9(op,
+                                "0"*64 if case=="foreign" else saved,config_fd=fd,saved=True)
+                        self.assertEqual(store.read()["phase"],
+                            "config-saved" if case=="cleanup-fail" else "activated")
+                    else:
+                        result = gate.native_checkpoint_running_bound_config_fd9(op,saved,
+                            config_fd=fd,saved=True)
+                        self.assertEqual(result,{**before,"phase":"committed"})
+                        self.assertEqual(store.read(),result)
+                self.assertEqual(clear.call_count,0 if case in ("foreign","pid-drift") else 1)
+
     def test_cli_entry_uses_canonical_module_for_exact_root_receipt_type(self):
         import runpy
         from unittest.mock import patch

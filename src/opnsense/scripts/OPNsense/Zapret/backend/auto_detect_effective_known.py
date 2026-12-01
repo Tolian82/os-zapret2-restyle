@@ -2115,6 +2115,24 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             print("ERROR: original ordinary locked Config save refused", file=sys.stderr)
             return 69
+    if argv and argv[0] in ("write-running-bound-handoff-locked", "confirm-running-bound-config-locked"):
+        if len(argv) != 3:
+            return 64
+        try:
+            from neutral_shared_apply_source_gate import (
+                native_write_managed_handoff_locked, native_checkpoint_running_bound_config_fd9)
+            if argv[0] == "write-running-bound-handoff-locked":
+                record = native_write_managed_handoff_locked(
+                    argv[1], argv[2], sys.stdin.buffer, config_fd=4, running=True)
+            else:
+                record = native_checkpoint_running_bound_config_fd9(
+                    argv[1], argv[2], config_fd=4, saved=True)
+            print(json.dumps({"result": record["phase"], "id": record["detail"]["id"]},
+                             separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original RUNNING bound Config handoff refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "write-managed-handoff-locked":
         if len(argv) != 3:
             return 64

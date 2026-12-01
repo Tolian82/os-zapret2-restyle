@@ -253,6 +253,16 @@ denies(fn()=>Worker::classifyManagedConfigImage($partialPreview, $state));
 $foreignPreview = $preview;
 $foreignPreview['found_intent']['config_revision'] = str_repeat('0',64);
 denies(fn()=>Worker::classifyManagedConfigImage($foreignPreview, $state));
+$projectManaged = new \ReflectionMethod(Worker::class, 'managedModelPlan');
+$originalPreview = $preview;
+must($projectManaged->invoke(null, $preview) === $plan,
+     'managed model-only plan projection differs from sealed ordinary fields');
+must($preview === $originalPreview, 'sealed Found preview was mutated');
+must($projectManaged->invoke(null, $plan) === $plan, 'ordinary model plan changed');
+foreach ([$changedPreview, $partialPreview, $foreignPreview] as $untrustedPreview) {
+    denies(fn()=>$projectManaged->invoke(null, $untrustedPreview));
+}
+echo "S13_MANAGED_MODEL_PLAN_UNCHANGED_FOUND_PREVIEW=PASS\n";
 
 // Current-format candidate and live Config require the same sealed digest.
 $previousShape = $plan;

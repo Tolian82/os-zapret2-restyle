@@ -479,15 +479,21 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
     from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
     from shared_apply_operation import _validate_running_predecessor, _running_predecessor_pin
     from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
-    from voice_firewall_transaction import verify_prior_state, verify_staged_state
+    from voice_firewall_transaction import (
+        verify_prior_state, verify_staged_state, plan_postcommit_cleanup)
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _attest_managed_unchanged_found_locked)
     from auto_detect_gui_hostlist import AUTO_LOCK
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-            type(record) is not dict or record.get("phase") != "activating" or
-            "running_predecessor" not in record or stage not in ("before", "staged", "restored")):
+            type(record) is not dict or "running_predecessor" not in record or
+            stage not in ("before", "staged", "restored", "saved", "final") or
+            record.get("phase") not in {
+                "before": ("activating",), "restored": ("activating",),
+                "staged": ("activating", "activated"),
+                "saved": ("config-saved",), "final": ("config-saved",),
+            }[stage]):
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_SCOPE_REQUIRED")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
@@ -495,7 +501,10 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     detail, prior = record["detail"], record["previous"]
     pin, old_pin = record["manifest"], record["previous_manifest"]
-    if store.read() != record or config_digest != detail["base"]:
+    allowed = (detail["candidate"],) if stage in ("saved", "final") else (
+        (detail["base"], detail["candidate"]) if stage == "staged" and
+        record["phase"] == "activated" else (detail["base"],))
+    if store.read() != record or config_digest not in allowed:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_REQUIRED")
     old_work, work = WORK / prior["id"], WORK / detail["id"]
     old_release, release = old_work / "release", work / "release"
@@ -536,12 +545,17 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                for m in (old_manifest, new_manifest)):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
         reader = FreeBSDIPFWAdapter(19000, 19099)
-        if stage == "staged":
+        if stage in ("staged", "saved", "final"):
             tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             old_tree = _full_prior_tree(old_work, backup, 0)
             if old_tree != record["running_predecessor"]["release_sha256"]:
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_CHANGED")
-            verify_staged_state(reader, old_manifest, new_manifest)
+            if stage == "staged":
+                verify_staged_state(reader, old_manifest, new_manifest)
+            elif stage == "saved":
+                plan_postcommit_cleanup(reader, old_manifest, new_manifest)
+            else:
+                verify_prior_state(reader, new_manifest, new_manifest)
             running = executable = None
             if enabled:
                 running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
@@ -551,8 +565,10 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
             else:
                 _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
             result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"],
-                config_digest, tree, old_tree, enabled, running, executable,
-                "native-managed-kernel-staged")
+                detail["base"], tree, old_tree, enabled, running, executable,
+                {"staged": "native-managed-kernel-staged",
+                 "saved": "native-managed-kernel-saved",
+                 "final": "native-managed-kernel-final"}[stage])
         else:
             if _present(backup):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_RESIDUE")

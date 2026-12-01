@@ -436,11 +436,11 @@ def _validate_running_predecessor(record: dict) -> None:
     old_pin = record.get("previous_manifest")
     fields = {"schema", "state", "previous_id", "root_sha256", "release_sha256",
               "config_sha256", "proof_sha256"}
-    if record["phase"] == "activated":
+    if record["phase"] in ("activated", "config-saved"):
         fields.add("activated_sha256")
     if (type(value) is not dict or set(value) != fields or
             type(value["schema"]) is not int or value["schema"] != 1 or
-            value["state"] != "running" or record["phase"] not in ("activating", "activated") or
+            value["state"] != "running" or record["phase"] not in ("activating", "activated", "config-saved") or
             ("activated_sha256" in value and
              (type(value["activated_sha256"]) is not str or
               not DIGEST.fullmatch(value["activated_sha256"]))) or
