@@ -550,7 +550,7 @@ final class SharedApplyConfigWorker
                     'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked', 'write-first-enabled-handoff-locked',
                     'attest-saved-start-locked', 'execute-saved-start-locked',
                     'write-stopped-bound-handoff-locked', 'confirm-stopped-bound-config-locked',
-                    'recover-stopped-bound-config-locked', 'confirm-running-bound-config-locked',
+                    'recover-stopped-bound-config-locked', 'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
                     'recover-running-bound-config-locked'], true))) ||
             ($savedStartExecute && !is_resource($queueStream))) {
             throw new \RuntimeException('Unqualified original cold native mode');
@@ -1201,7 +1201,7 @@ final class SharedApplyConfigWorker
                 'ordinary-restore-finish', 'managed-save-recover',
                 'ordinary-first-recover', 'ordinary-first-archive', 'first-enabled-apply',
                 'saved-start-locked-preflight', 'saved-start-locked-execute',
-                'stopped-bound-apply', 'stopped-bound-recover', 'running-bound-recover'], true) &&
+                'stopped-bound-apply', 'stopped-bound-recover', 'running-bound-apply', 'running-bound-recover'], true) &&
             count($argv) === 5 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[4], $matches) === 1);
@@ -1583,7 +1583,7 @@ final class SharedApplyConfigWorker
                 }
                 if ($runningBound && $mode === 'begin-managed-config-save-locked') {
                     return self::originalLockedFileEvidence(
-                        $config, $id, 'write-running-bound-handoff-locked', $digest)
+                        $config, $id, 'write-running-bound-handoff-locked', $digest, null, null, $queueStream)
                         === ['result'=>'activated', 'id'=>$id];
                 }
                 if ($runningBound && $mode === 'confirm-managed-config-save-locked') {
