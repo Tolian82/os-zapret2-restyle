@@ -15,11 +15,12 @@ NAME = b.ROUTES["pkg-reboot"][0]
 
 class TestDispatch(unittest.TestCase):
     def setUp(self):
-        self.job = {"schema": 1, "source": SHA, "route": "pkg-reboot", "reason": "reboot-disposable"}
-        self.issue = {"number": 17, "title": b.TITLE, "user": {"id": b.OWNER}, "state": "open"}
-        self.issue["body"] = json.dumps(self.job, sort_keys=True, separators=(",", ":"))
-        self.event = {"action": "opened", "sender": {"id": b.OWNER}, "repository": {"full_name": b.REPO}, "issue": self.issue}
-        self.responses = {"/issues/17": self.issue,
+        self.job = {"schema": 1, "source": SHA, "route": "pkg-reboot", "reason": "reboot-disposable", "request_id": "c" * 32}
+        self.body = json.dumps(self.job, sort_keys=True, separators=(",", ":")) + "\n"
+        self.head, self.parent = "d" * 40, "e" * 40
+        self.changed = [b.REQUEST]
+        self.event = {"ref": b.CONTROL, "sender": {"id": b.OWNER}, "repository": {"full_name": b.REPO}, "after": self.head, "before": self.parent, "created": False, "deleted": False, "forced": False}
+        self.responses = {
             "/git/ref/heads/" + REF: {"ref": "refs/heads/" + REF, "object": {"type": "commit", "sha": SHA}},
             "/actions/workflows/" + NAME: {"id": 21, "state": "active", "path": ".github/workflows/" + NAME},
             "/contents/.github/workflows/" + NAME + "?ref=" + SHA: {"type": "file", "path": ".github/workflows/" + NAME},
@@ -28,15 +29,15 @@ class TestDispatch(unittest.TestCase):
         self.api = Mock(side_effect=lambda path, data=None: copy.deepcopy(self.responses[path]))
 
     def run_job(self, attempt="1"):
-        return b.dispatch(self.event, self.api, attempt)
+        return b.dispatch(self.event, self.body, self.head, self.parent, self.changed, self.api, attempt)
 
     def posts(self):
         return [c for c in self.api.call_args_list if len(c.args) == 2]
 
     def test_exact_dispatch(self):
-        self.assertEqual(self.run_job(), {"state": "DISPATCHED", "source": SHA, "route": "pkg-reboot", "run_id": 55, "issue": 17})
+        self.assertEqual(self.run_job(), {"state": "DISPATCHED", "source": SHA, "route": "pkg-reboot", "run_id": 55, "request_id": "c" * 32, "control_sha": self.head})
         self.assertEqual(len(self.posts()), 1)
-        self.assertEqual(self.posts()[0].args, ("/actions/workflows/21/dispatches", {"ref": REF, "return_run_details": True}))
+        self.assertEqual(self.posts()[0].args, ("/actions/workflows/21/dispatches", {"ref": REF}))
 
     def test_replay(self):
         with self.assertRaises(ValueError): self.run_job("2")
@@ -52,16 +53,16 @@ class TestDispatch(unittest.TestCase):
         with self.assertRaises(ValueError): self.run_job()
         self.assertEqual(self.posts(), [])
 
-    def test_mutated_issue(self):
-        self.responses["/issues/17"] = dict(self.issue, state="closed")
+    def test_changed_control_code(self):
+        self.changed.append(".github/workflows/cloud-ci-dispatch.yml")
         with self.assertRaises(ValueError): self.run_job()
         self.assertEqual(self.posts(), [])
 
     def test_invalid_requests(self):
         for change in ({"route": "release"}, {"source": "main"}, {"reason": "routine"}, {"schema": True}, {"args": ["--force"]}):
             with self.subTest(change=change):
-                self.issue["body"] = json.dumps(dict(self.job, **change), sort_keys=True, separators=(",", ":"))
-                with self.assertRaises(ValueError): b.parse(self.issue)
+                self.body = json.dumps(dict(self.job, **change), sort_keys=True, separators=(",", ":")) + "\n"
+                with self.assertRaises(ValueError): b.parse(self.body)
         self.api.assert_not_called()
 
     def test_missing_run_id(self):
@@ -74,9 +75,25 @@ class TestDispatch(unittest.TestCase):
         with self.assertRaises(ValueError): self.run_job()
         self.assertEqual(len(self.posts()), 1)
 
+    def test_probe_only_reviewed_source_and_fast_only(self):
+        probe = dict(self.job, route="dispatch-probe", reason="dispatch-qualification")
+        self.body = json.dumps(probe, sort_keys=True, separators=(",", ":")) + "\n"
+        with self.assertRaises(ValueError): self.run_job()
+        self.api.assert_not_called()
+        sha = b.PROBE_SOURCE
+        ref = "ci/cloud/" + sha
+        name = b.ROUTES["dispatch-probe"][0]
+        self.body = json.dumps(dict(probe, source=sha), sort_keys=True, separators=(",", ":")) + "\n"
+        self.responses["/git/ref/heads/" + ref] = {"ref": "refs/heads/" + ref, "object": {"type": "commit", "sha": sha}}
+        self.responses["/actions/workflows/" + name] = {"id": 21, "state": "active", "path": ".github/workflows/" + name}
+        self.responses["/contents/.github/workflows/" + name + "?ref=" + sha] = {"type": "file", "path": ".github/workflows/" + name}
+        self.responses["/actions/runs/55"].update(head_sha=sha, head_branch=ref)
+        self.assertEqual(self.run_job()["source"], sha)
+        self.assertEqual(self.posts()[0].args, ("/actions/workflows/21/dispatches", {"ref": ref, "inputs": {"fast_only": "true"}}))
+
     def test_ufs_is_not_routine_zfs(self):
-        self.issue["body"] = json.dumps(dict(self.job, route="schema3-ufs", reason="routine"), sort_keys=True, separators=(",", ":"))
-        with self.assertRaises(ValueError): b.parse(self.issue)
+        self.body = json.dumps(dict(self.job, route="schema3-ufs", reason="routine"), sort_keys=True, separators=(",", ":")) + "\n"
+        with self.assertRaises(ValueError): b.parse(self.body)
 
 
 if __name__ == "__main__":

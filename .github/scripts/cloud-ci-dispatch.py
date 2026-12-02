@@ -4,19 +4,24 @@ import json
 import os
 import re
 import sys
+import subprocess
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
 
 REPO = "Tolian82/os-zapret2-restyle"
 OWNER = 309637356
-TITLE = "CI-CLOUD-v1"
+CONTROL = "refs/heads/ci/cloud-dispatch-bridge"
+REQUEST = ".github/cloud-ci-request.json"
+PROBE_SOURCE = "f4d059292b0729b9fed9563401476a87e60aad5e"
 # Reviewed, existing test-only workflows on the default branch. The first
 # route is an intentional UFS regression, never an equivalent ZFS result.
 ROUTES = {
     "schema3-ufs": ("tz6v4-schema3-native-lifecycle.yml", "ufs-specific"),
     "pkg-reboot": ("stage0-opnsense-real-boot-pkg-recovery.yml", "reboot-disposable"),
     "voice-reboot": ("stage5-native-real-shared-voice-reboot.yml", "reboot-disposable"),
+    "dispatch-probe": ("stage5-native-real-shared-voice-reboot.yml", "dispatch-qualification"),
 }
 
 
@@ -25,34 +30,30 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def parse(issue):
-    require(issue.get("title") == TITLE and issue.get("user", {}).get("id") == OWNER
-            and issue.get("state") == "open" and "pull_request" not in issue,
-            "Unauthorized or closed request")
-    body = issue.get("body")
+def parse(body):
     require(isinstance(body, str) and len(body) <= 512, "Request size")
     obj = json.loads(body)
-    require(type(obj) is dict and set(obj) == {"schema", "source", "route", "reason"}
+    require(type(obj) is dict and set(obj) == {"schema", "source", "route", "reason", "request_id"}
             and type(obj["schema"]) is int and obj["schema"] == 1, "Request schema")
     require(type(obj["source"]) is str and re.fullmatch(r"[0-9a-f]{40}", obj["source"]),
             "Exact source SHA required")
+    require(type(obj["request_id"]) is str and re.fullmatch(r"[0-9a-f]{32}", obj["request_id"]),
+            "Request identity required")
     require(type(obj["route"]) is str and obj["route"] in ROUTES, "Unknown cloud route")
     require(obj["reason"] == ROUTES[obj["route"]][1], "Route reason mismatch")
-    require(body == json.dumps(obj, sort_keys=True, separators=(",", ":")), "Noncanonical request")
+    require(obj["route"] != "dispatch-probe" or obj["source"] == PROBE_SOURCE, "Probe source not reviewed")
+    require(body == json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n", "Noncanonical request")
     return obj
 
 
-def dispatch(event, api, attempt, sleep=time.sleep):
+def dispatch(event, body, head, parent, changed, api, attempt, sleep=time.sleep):
     require(attempt == "1", "Replay refused; inspect the original run")
-    require(event.get("action") == "opened" and event.get("sender", {}).get("id") == OWNER
-            and event.get("repository", {}).get("full_name") == REPO, "Unauthorized event")
-    issue = event["issue"]
-    n = issue.get("number")
-    require(type(n) is int and 0 < n < 10**9, "Invalid issue number")
-    job = parse(issue)
-    path = "/issues/" + str(n)
-    current = api(path)
-    require(current.get("number") == n and parse(current) == job, "Request changed")
+    require(event.get("ref") == CONTROL and event.get("sender", {}).get("id") == OWNER
+            and event.get("repository", {}).get("full_name") == REPO
+            and all(event.get(k) is False for k in ("created", "deleted", "forced")), "Unauthorized event")
+    require(event.get("after") == head and event.get("before") == parent
+            and changed == [REQUEST], "Only one direct request-only commit is permitted")
+    job = parse(body)
     sha = job["source"]
     ref = "ci/cloud/" + sha
     ref_path = "/git/ref/heads/" + ref
@@ -69,12 +70,12 @@ def dispatch(event, api, attempt, sleep=time.sleep):
             and wf.get("path") == ".github/workflows/" + name, "Workflow unavailable")
     target = api("/contents/.github/workflows/" + name + "?ref=" + sha)
     require(target.get("type") == "file" and target.get("path") == wf["path"], "Workflow missing at source")
-    current = api(path)
-    require(current.get("number") == n and parse(current) == job, "Request changed before dispatch")
     check_ref()
     # Exactly one POST. A timeout or ambiguous result is never retried.
-    result = api("/actions/workflows/" + str(wid) + "/dispatches",
-                 {"ref": ref, "return_run_details": True})
+    payload = {"ref": ref}
+    if job["route"] == "dispatch-probe":
+        payload["inputs"] = {"fast_only": "true"}
+    result = api("/actions/workflows/" + str(wid) + "/dispatches", payload)
     run_id = result.get("workflow_run_id")
     require(type(run_id) is int and run_id > 0, "Dispatch unconfirmed; inspect Actions, do not retry")
     print("CLOUD_DISPATCH_RUN_ID=" + str(run_id), flush=True)
@@ -92,12 +93,12 @@ def dispatch(event, api, attempt, sleep=time.sleep):
             and run.get("head_branch") == ref, "Dispatched run identity mismatch")
     check_ref()
     return {"state": "DISPATCHED", "source": sha, "route": job["route"],
-            "run_id": run_id, "issue": n}
+            "run_id": run_id, "request_id": job["request_id"], "control_sha": head}
 
 
 def main():
     require(os.environ.get("GITHUB_REPOSITORY") == REPO, "Repository mismatch")
-    require(os.environ.get("GITHUB_EVENT_NAME") == "issues", "Event mismatch")
+    require(os.environ.get("GITHUB_EVENT_NAME") == "push", "Event mismatch")
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
         event = json.load(f)
     token = os.environ["GH_TOKEN"]
@@ -111,7 +112,15 @@ def main():
             })
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.load(response)
-    report = dispatch(event, api, os.environ.get("GITHUB_RUN_ATTEMPT"))
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+    lineage = git("rev-list", "--parents", "-n1", "HEAD").split()
+    require(len(lineage) == 2, "Direct single-parent commit required")
+    head, parent = lineage
+    require(head == os.environ.get("GITHUB_SHA"), "Checkout mismatch")
+    changed = git("diff", "--name-only", parent, head).splitlines()
+    body = Path(REQUEST).read_text(encoding="utf-8")
+    report = dispatch(event, body, head, parent, changed, api, os.environ.get("GITHUB_RUN_ATTEMPT"))
     print(json.dumps(report, sort_keys=True))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
         f.write("## Cloud dispatch accepted (not test PASS)\n\n")
