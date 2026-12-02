@@ -1088,7 +1088,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                  "found-drift","state-drift","external-ref","owner-drift",
                  "changed-wan","changed-wan-on","changed-wan-off","changed-wan-wrong",
                  "changed-wan-noip","changed-producer","changed-ref","changed-kernel",
-                 "changed-delta","changed-dispatch","changed-runtime","changed-receipt")
+                 "changed-delta","changed-dispatch","changed-runtime","changed-receipt",
+                 "changed-idle","changed-idle-drift","changed-idle-after")
         for case in cases:
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 before = restored if case in ("restored-on","changed-restored-on") else normal
@@ -1138,8 +1139,15 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     return_value="tun9" if case=="changed-wan-wrong" else "tun0"))
                 address = stack.enter_context(patch("neutral_schema3_quiescent_preimage._require_candidate_wan_address",
                     side_effect=ValueError("no IP") if case=="changed-wan-noip" else None))
-                stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory",
-                    side_effect=ValueError("producer residue") if case=="changed-producer" else None))
+                idle_rows = ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                             (7,12,0,hashlib.sha256(b"").hexdigest()))
+                different = (idle_rows[0],(7,13,0,idle_rows[1][3]))
+                idle = idle_rows if case.startswith("changed-idle") else None
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer",
+                    return_value=idle,
+                    side_effect=(ValueError("producer residue") if case=="changed-producer" else
+                        [idle,different] if case=="changed-idle-drift" else
+                        [idle,idle,different] if case=="changed-idle-after" else None)))
                 stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",
                     return_value={"rule_base":19000,"rule_max":19010 if case=="changed-kernel" else 19099}))
                 stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={
@@ -1157,8 +1165,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 result = {"schema":1,"phase":"committed","detail":detail,"previous":prior,
                           "previous_manifest":pin,"manifest":{**pin,"generation":operation,"candidate_sha256":digest}}
                 choice = "START" if enabled else "SAVE_ONLY"
-                def dispatch(identity, frame, *, stopped_choice):
-                    self.assertEqual((identity,frame,stopped_choice),(operation,b"frame",choice))
+                def dispatch(identity, frame, *, stopped_choice, stopped_idle=None):
+                    self.assertEqual((identity,frame,stopped_choice,stopped_idle),(operation,b"frame",choice,idle))
                     store.advance.assert_called_once_with("prepared",detail)
                     if case=="changed-dispatch":
                         raise gate.BoundListChoiceRefused("post-PREPARED refusal")
@@ -1168,8 +1176,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     return ("wrong" if case=="changed-receipt" else "stopped-committed"),result,source,semantic
                 coordinator=stack.enter_context(patch.object(gate,"native_coordinate_original_prepared_fd9",side_effect=dispatch))
                 changed_success=("changed-on-on","changed-off-off","changed-off-on",
-                                 "changed-on-off","changed-restored-on","changed-wan-on","changed-wan-off")
-                post_prepare_fail=("changed-dispatch","changed-runtime","changed-receipt")
+                                 "changed-on-off","changed-restored-on","changed-wan-on","changed-wan-off",
+                                 "changed-idle")
+                post_prepare_fail=("changed-dispatch","changed-runtime","changed-receipt","changed-idle-after")
                 if case in ("on","off","restored-on"):
                     self.assertEqual(gate.native_bound_list_stopped_gui_fd9(operation,b"frame"),
                                      (choice,old_id))
