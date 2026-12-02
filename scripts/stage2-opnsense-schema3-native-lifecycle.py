@@ -116,6 +116,30 @@ def render_running_saved_exit(original: bytes) -> bytes:
     return source.replace(anchor, replacement).encode("utf-8")
 
 
+def render_stopped_retired_activated_exit(original: bytes) -> bytes:
+    """Disposable-only exit after original stopped cutover, before Config save."""
+    anchor = """                if ($stoppedBound && $mode === 'begin-managed-config-save-locked') {
+                    return self::originalLockedFileEvidence(
+                        $config, $id, 'write-stopped-bound-handoff-locked', $digest, null, null, $queueStream)
+                        === ['result'=>'activated', 'id'=>$id];
+                }"""
+    replacement = """                if ($stoppedBound && $mode === 'begin-managed-config-save-locked') {
+                    $activated = self::originalLockedFileEvidence(
+                        $config, $id, 'write-stopped-bound-handoff-locked', $digest, null, null, $queueStream)
+                        === ['result'=>'activated', 'id'=>$id];
+                    if ($activated) {
+                        fwrite(STDERR, "S13_DISPOSABLE_RETIRED_EXIT_AFTER_ACTIVATED\\n");
+                        exit(86);
+                    }
+                    return $activated;
+                }"""
+    source = original.decode("utf-8")
+    require(source.count(anchor) == 1 and
+            "S13_DISPOSABLE_RETIRED_EXIT_AFTER_ACTIVATED" not in source,
+            "S13_RETIRED_ACTIVATED_FAULT_ANCHOR_REFUSED")
+    return source.replace(anchor, replacement).encode("utf-8")
+
+
 def self_test() -> None:
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
@@ -136,6 +160,16 @@ def self_test() -> None:
             "CANARY_DISPOSABLE_OVERLAY_PROJECTION_INVALID")
     php_source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
     original_php = php_source.read_bytes()
+    stopped_overlay = render_stopped_retired_activated_exit(original_php)
+    require(stopped_overlay.count(b"S13_DISPOSABLE_RETIRED_EXIT_AFTER_ACTIVATED") == 1 and
+            stopped_overlay.count(b"exit(86);") == original_php.count(b"exit(86);") + 1,
+            "S13_RETIRED_ACTIVATED_FAULT_PROJECTION_INVALID")
+    try:
+        render_stopped_retired_activated_exit(stopped_overlay)
+    except Refused:
+        pass
+    else:
+        raise Refused("S13_RETIRED_ACTIVATED_DOUBLE_OVERLAY_ACCEPTED")
     overlay_php = render_running_activated_exit(original_php)
     require(overlay_php.count(b"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED") == 1 and
             overlay_php.count(b"exit(86);") == original_php.count(b"exit(86);") + 1,
@@ -3846,6 +3880,60 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                                   (PRODUCERS / name).read_bytes())
                             for name in ("inbox.txt", "debug.log", "worker.lock")}
             disable_epochs = set(p.name for p in EPOCHS.iterdir())
+            # Real original PHP exit before the only Config save. The
+            # original outer FD9 must restore the retired owner and return
+            # failure, not replay the request. Retry via the same GUI route.
+            from shared_apply_seal import _release_hash
+            disable_base = CONFIG.read_bytes()
+            disable_meta = config_identity(CONFIG.lstat())
+            disable_old_release = _release_hash(ACTIVE, 0)
+            php_path = SERVICE.with_name("shared_apply_config.php")
+            php_repo = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
+            native_root()
+            require(php_path.is_file() and not php_path.is_symlink() and
+                    php_repo.is_file() and not php_repo.is_symlink() and
+                    php_path.read_bytes() == php_repo.read_bytes(),
+                    "S13_RETIRED_ACTIVATED_INSTALLED_PHP_NOT_EXACT")
+            php_original = php_path.read_bytes()
+            php_overlay = render_stopped_retired_activated_exit(php_original)
+            _install_disposable_retirement_overlay(php_path, php_overlay, php_original)
+            try:
+                require(command("/usr/local/bin/php", "-l", str(php_path), timeout=20).returncode == 0,
+                        "S13_RETIRED_ACTIVATED_OVERLAY_LINT_REFUSED")
+                failed_disable = subprocess.run(
+                    [str(SERVICE), "shared-apply-run", "strategies",
+                     envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+                    env=owner_service_environment(), capture_output=True, text=True,
+                    timeout=420, check=False)
+            finally:
+                _install_disposable_retirement_overlay(php_path, php_original, php_overlay)
+            restored_disable = json.loads(JOURNAL.read_bytes())
+            failed_disable_id = restored_disable.get("detail", {}).get("id", "")
+            require(failed_disable.returncode != 0 and
+                    not any(line.startswith(("apply-decision=", "applied-id="))
+                            for line in failed_disable.stdout.splitlines()) and
+                    restored_disable.get("phase") == "restored" and
+                    restored_disable.get("previous") == retry_wal["detail"] and
+                    restored_disable.get("previous_manifest") == retry_wal["manifest"] and
+                    restored_disable.get("manifest", {}).get("schema") == 1 and
+                    re.fullmatch(r"[a-f0-9]{32}", failed_disable_id) and
+                    failed_disable_id != retry_id and
+                    set(restored_disable["detail"]["changed_fields"]) == {"general.enabled","hostlist.mode"} and
+                    CONFIG.read_bytes() == disable_base and
+                    config_identity(CONFIG.lstat()) == disable_meta and
+                    _release_hash(ACTIVE, 0) == disable_old_release and
+                    completed_history_snapshot() == disable_history and
+                    set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
+                    {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
+                     for name in disable_idle} == disable_idle and
+                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before and
+                    php_path.read_bytes() == php_original,
+                    "S13_NATIVE_RETIRED_AUTO_DISABLE_ROLLBACK_REFUSED:rc=" +
+                    str(failed_disable.returncode) + ":phase=" +
+                    str(restored_disable.get("phase")))
+            check_process(False)
+            stopped_receipts(retry_id, disable_learning, disable_debug)
+            print("S13_NATIVE_RETIRED_AUTO_DISABLE_ACTIVATED_RESTORE=PASS", flush=True)
             disable_reply = subprocess.run(
                 [str(SERVICE), "shared-apply-run", "strategies",
                  envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
@@ -3859,7 +3947,7 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             saved_model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
             require(disable_reply.stdout.splitlines() ==
                     ["apply-decision=SAVE_ONLY", "applied-id=" + disable_id] and
-                    disable_id not in (retry_id, restart_id, aborted) and
+                    disable_id not in (retry_id, restart_id, aborted, failed_disable_id) and
                     disable_wal["previous"] == retry_wal["detail"] and
                     disable_wal["previous_manifest"] == retry_wal["manifest"] and
                     disable_wal["manifest"]["schema"] == 1 and
@@ -3915,6 +4003,7 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                     "restored_auto_apply_generation": retry_id,
                     "restored_auto_apply_pid": retry_pid,
                     "retired_auto_disable_save_only": True,
+                    "retired_auto_disable_activated_restore": True,
                     "retired_auto_disable_generation": disable_id}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
