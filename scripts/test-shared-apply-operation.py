@@ -30,6 +30,57 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_published_wal_inode_is_synced_after_rename_and_directory(self):
+        import os
+        import stat
+        import shared_apply_operation as journal
+        real_sync, real_replace = os.fsync, os.replace
+        for fault in ("none", "final-sync", "foreign-inode"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                store = SharedApplyOperation(Path(folder)/"journal")
+                target = store.root / "operation.json"
+                events = []
+                written = {}
+                def replace(src, dst):
+                    self.assertEqual(dst, target)
+                    original = src.stat()
+                    written["inode"] = (original.st_dev, original.st_ino)
+                    real_replace(src, dst)
+                    events.append("rename")
+                def sync(fd):
+                    info = os.fstat(fd)
+                    if stat.S_ISDIR(info.st_mode):
+                        events.append("directory")
+                        if fault == "foreign-inode":
+                            substitute = store.root / "foreign"
+                            substitute.write_bytes(target.read_bytes())
+                            substitute.chmod(0o600)
+                            real_replace(substitute, target)
+                    elif target.exists():
+                        events.append("published")
+                        self.assertEqual((info.st_dev,info.st_ino),written["inode"])
+                        self.assertEqual((target.stat().st_dev,target.stat().st_ino),written["inode"])
+                        if fault == "final-sync":
+                            raise OSError("test final fsync failure")
+                    else:
+                        events.append("temporary")
+                    real_sync(fd)
+                with patch.object(journal.os,"replace",side_effect=replace), \
+                     patch.object(journal.os,"fsync",side_effect=sync):
+                    if fault == "none":
+                        record = store.advance("prepared",detail())
+                        self.assertEqual(events,["temporary","rename","directory","published"])
+                        self.assertEqual(store.read(),record)
+                    else:
+                        with self.assertRaises((OSError,SharedOperationError)):
+                            store.advance("prepared",detail())
+                        self.assertEqual(events,["temporary","rename","directory"] +
+                                         (["published"] if fault=="final-sync" else []))
+                # An uncertain published result must not remove or rewrite
+                # the checkpoint; original recovery still owns its outcome.
+                self.assertEqual(store.read()["phase"],"prepared")
+                self.assertEqual(set(os.listdir(store.root)),{"operation.json"})
+
     def test_bound_inert_saved_state_requires_saved_config_and_exact_physical_owner(self):
         import os
         from unittest.mock import Mock

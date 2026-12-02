@@ -1791,15 +1791,31 @@ class SharedApplyOperation:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(fd)
+            # Retain this exact writer inode through publication. A rename
+            # can update inode metadata after the pre-rename data sync.
+            # Persist the directory entry, then sync the SAME published
+            # inode before any caller observes a terminal checkpoint.
+            # No extra scratch, journal, rewrite or timestamp adjustment.
+            target = self.root / RECORD
+            os.replace(temporary, target)
+            dirfd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                            getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(dirfd)
+                pinned = os.fstat(fd)
+                named = _secure(target, directory=False, owner=self.owner)
+                identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mode,
+                                       st.st_uid, st.st_gid, st.st_nlink)
+                if identity(pinned) != identity(named) or pinned.st_size != len(raw):
+                    raise SharedOperationError("published common Apply inode changed")
+                os.fsync(fd)
+                if (identity(os.fstat(fd)) != identity(pinned) or
+                        identity(_secure(target, directory=False, owner=self.owner)) != identity(pinned)):
+                    raise SharedOperationError("published common Apply inode changed")
+            finally:
+                os.close(dirfd)
         finally:
             os.close(fd)
-        os.replace(temporary, self.root / RECORD)
-        dirfd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
-                        getattr(os, "O_NOFOLLOW", 0))
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
         return record
 
     def finish_found_prepared_pristine(
