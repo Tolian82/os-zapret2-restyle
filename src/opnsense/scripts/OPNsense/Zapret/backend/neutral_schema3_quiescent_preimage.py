@@ -367,7 +367,10 @@ def _stopped_changed_candidate_wan(record: dict, *, parent: Path, capture: str,
                                   config_fd=config_fd, inert=True)
     if device != capture:
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
-    _require_candidate_wan_address(device)
+    try:
+        _require_candidate_wan_address(device)
+    except QuiescentPreimageRefused:
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_ADDRESS_UNAVAILABLE") from None
     return device
 
 

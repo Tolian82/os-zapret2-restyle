@@ -2222,6 +2222,35 @@ class OriginalQuiescentTests(unittest.TestCase):
 
 
 class StoppedBoundPhysicalTests(unittest.TestCase):
+    def test_changed_stopped_wan_uses_sealed_candidate_with_original_config_fd(self):
+        record = {"detail":{"id":"a"*32,"page":"strategies","base":"b"*64,
+                            "candidate":"c"*64,"changed_fields":["general.waninterface"]}}
+        parent = Path("/var/db/zapret2/shared-work")
+        with patch.object(gate, "_sealed_candidate_wan", return_value="tun7") as resolve, \
+                patch.object(gate, "_require_candidate_wan_address") as address:
+            def call(proof=record, capture="tun7"):
+                return gate._stopped_changed_candidate_wan(proof, parent=parent,
+                                                          capture=capture, config_fd=4)
+            self.assertEqual(call(), "tun7")
+            resolve.assert_called_once_with(record, parent=parent, owner_uid=0,
+                                            config_fd=4, inert=True)
+            address.assert_called_once_with("tun7")
+            resolve.reset_mock()
+            address.reset_mock()
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                call(capture="lo0")
+            resolve.assert_called_once()
+            address.assert_not_called()
+            for fields in ([], ["hostlist.mode"]):
+                resolve.reset_mock()
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    call({"detail":{**record["detail"],"changed_fields":fields}})
+                resolve.assert_not_called()
+            address.side_effect = gate.QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
+            with self.assertRaisesRegex(gate.QuiescentPreimageRefused,
+                                        "S13_STOPPED_INSTALL_WAN_ADDRESS_UNAVAILABLE"):
+                call()
+
     def test_stopped_bound_install_joins_one_original_actuator_and_pins_backup(self):
         import subprocess
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64

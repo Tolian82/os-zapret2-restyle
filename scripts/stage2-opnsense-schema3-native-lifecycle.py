@@ -986,6 +986,9 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         require(root is not None and root.findtext("general/enabled") == ("1" if enabled else "0") and
                 root.findtext("general/waninterface") == wan and root.findtext("hostlist/mode") == mode,
                 "S13_STOPPED_LIST_" + label + "_CONFIG_CHANGED")
+        if set(fields) == {"general"} and set(fields["general"]) == {"waninterface"}:
+            require(record["detail"]["changed_fields"] == ["general.waninterface"],
+                    "S13_STOPPED_LIST_" + label + "_WAN_DELTA_CHANGED")
         if device is not None:
             require(enabled, "S13_STOPPED_LIST_WAN_DEVICE_EXPECTS_ENABLED")
             capture = json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]
@@ -1022,8 +1025,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     apply("OFF_OFF", {"hostlist":{"mode":"all"}}, False, "all")
     apply("OFF_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
           False, "all", wan=temporary_wan)
-    apply("OFF_ON", {"general":{"enabled":"1","waninterface":"lo0"},"hostlist":{"mode":"list"}},
-          True, "list", device="lo0")
+    apply("OFF_WAN_RETURN", {"general":{"waninterface":"lo0"}}, False, "all")
+    apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
     apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
     apply("ON_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
           True, "all", wan=temporary_wan, device=temporary_device)
