@@ -1233,6 +1233,7 @@ class SharedApplyOperation:
                                 first_running_sha256: str | None = None,
                                 first_pretraffic_sha256: str | None = None,
                                 running_predecessor=None,
+                                running_idle_producer: tuple | None = None,
                                 stopped_enabled: bool | None = None,
                                 stopped_running_sha256: str | None = None,
                                 stopped_idle_producer: tuple | None = None) -> dict:
@@ -1263,11 +1264,14 @@ class SharedApplyOperation:
             raise SharedOperationError("bound ordinary predecessor Config mismatch")
 
         next_record = {**before, "phase": phase}
+        if running_idle_producer is not None and running_predecessor is None:
+            raise SharedOperationError("unscoped RUNNING idle producer pin")
         if running_predecessor is not None:
             if (phase != "activating" or before["phase"] != "prepared" or
                     first_running_sha256 is not None or first_pretraffic_sha256 is not None):
                 raise SharedOperationError("bound RUNNING predecessor checkpoint scope refused")
-            next_record["running_predecessor"] = _running_predecessor_pin(before, running_predecessor)
+            next_record["running_predecessor"] = _running_predecessor_pin(
+                before, running_predecessor, idle_producer=running_idle_producer)
             _validate_running_predecessor(next_record)
         if stopped_idle_producer is not None and stopped_enabled is None:
             raise SharedOperationError("unscoped STOPPED idle producer pin")
