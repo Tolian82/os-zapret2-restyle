@@ -140,6 +140,26 @@ def render_stopped_retired_activated_exit(original: bytes) -> bytes:
     return source.replace(anchor, replacement).encode("utf-8")
 
 
+def render_stopped_retired_saved_exit(original: bytes) -> bytes:
+    """Disposable-only exit after original stopped Config save, before confirmation."""
+    anchor = """                if ($stoppedBound && $mode === 'confirm-managed-config-save-locked') {
+                    return self::originalLockedFileEvidence(
+                        $config, $id, 'confirm-stopped-bound-config-locked',
+                        hash('sha256', $digest . "\\0" . $candidate), null, null, $queueStream)
+                        === ['result'=>'committed', 'id'=>$id];
+                }"""
+    replacement = anchor.replace(
+        "                    return self::originalLockedFileEvidence(",
+        '                    fwrite(STDERR, "S13_DISPOSABLE_RETIRED_EXIT_AFTER_CONFIG_SAVE\\n");\n'
+        "                    exit(86);\n"
+        "                    return self::originalLockedFileEvidence(", 1)
+    source = original.decode("utf-8")
+    require(source.count(anchor) == 1 and
+            "S13_DISPOSABLE_RETIRED_EXIT_AFTER_CONFIG_SAVE" not in source,
+            "S13_RETIRED_SAVED_FAULT_ANCHOR_REFUSED")
+    return source.replace(anchor, replacement).encode("utf-8")
+
+
 def self_test() -> None:
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
@@ -170,6 +190,17 @@ def self_test() -> None:
         pass
     else:
         raise Refused("S13_RETIRED_ACTIVATED_DOUBLE_OVERLAY_ACCEPTED")
+    retired_saved_overlay = render_stopped_retired_saved_exit(original_php)
+    require(retired_saved_overlay.count(b"S13_DISPOSABLE_RETIRED_EXIT_AFTER_CONFIG_SAVE") == 1 and
+            retired_saved_overlay.count(b"exit(86);") == original_php.count(b"exit(86);") + 1 and
+            b"S13_DISPOSABLE_RETIRED_EXIT_AFTER_ACTIVATED" not in retired_saved_overlay,
+            "S13_RETIRED_SAVED_FAULT_PROJECTION_INVALID")
+    try:
+        render_stopped_retired_saved_exit(retired_saved_overlay)
+    except Refused:
+        pass
+    else:
+        raise Refused("S13_RETIRED_SAVED_DOUBLE_OVERLAY_ACCEPTED")
     overlay_php = render_running_activated_exit(original_php)
     require(overlay_php.count(b"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED") == 1 and
             overlay_php.count(b"exit(86);") == original_php.count(b"exit(86);") + 1,
@@ -2123,7 +2154,7 @@ def completed_history_snapshot():
 
 def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
                            foreign_before, g04_runtime, _release_hash,
-                           excluded_ids=()):
+                           excluded_ids=(), post_save=False):
     """Existing original PHP pre-save rollback and normal retry oracle."""
     # One actual stopped Auto -> disabled All/List transition.
     # Use the real stopped epoch produced by the just-tested
@@ -2193,6 +2224,95 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
     check_process(False)
     stopped_receipts(retry_id, disable_learning, disable_debug)
     print("S13_NATIVE_RETIRED_AUTO_DISABLE_ACTIVATED_RESTORE=PASS", flush=True)
+    if post_save:
+        # Private complementary qualification: after the original pre-save
+        # rollback, interrupt the retry AFTER Config save/readback. The
+        # outer FD9 must adopt the candidate but never report Apply success.
+        saved_overlay = render_stopped_retired_saved_exit(php_original)
+        _install_disposable_retirement_overlay(php_path, saved_overlay, php_original)
+        try:
+            require(command("/usr/local/bin/php", "-l", str(php_path), timeout=20).returncode == 0,
+                    "S13_RETIRED_SAVED_OVERLAY_LINT_REFUSED")
+            disable_reply = subprocess.run(
+                [str(SERVICE), "shared-apply-run", "strategies",
+                 envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+                env=owner_service_environment(), capture_output=True, text=True,
+                timeout=420, check=False)
+        finally:
+            _install_disposable_retirement_overlay(php_path, php_original, saved_overlay)
+        disable_wal = json.loads(JOURNAL.read_bytes())
+        saved_disable_bytes = CONFIG.read_bytes()
+        saved_disable_meta = config_identity(CONFIG.lstat())
+        require(disable_reply.returncode != 0 and
+                any(re.fullmatch(
+                    r"S13_STOPPED_APPLY_REFUSAL=S13_STOPPED_(?:ACTIVATED_[A-Z0-9]+|HANDOFF_OUTCOME_UNCERTAIN_ACTIVATED)",
+                    line) for line in disable_reply.stderr.splitlines()) and
+                not any(line.startswith(("apply-decision=", "applied-id="))
+                        for line in disable_reply.stdout.splitlines()) and
+                disable_wal.get("phase") == "committed" and
+                "stopped_predecessor" not in disable_wal and
+                saved_disable_bytes != disable_base and
+                php_path.read_bytes() == php_original,
+                "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_RECOVERY_REFUSED:rc=" +
+                str(disable_reply.returncode) + ":phase=" +
+                str(disable_wal.get("phase")))
+        disable_id = committed_id()
+        from shared_apply_seal import verify_seal as verify_disable_seal, WORK as disable_work
+        disable_seal = verify_disable_seal(disable_work / disable_id, owner=0)
+        saved_model = ET.fromstring(saved_disable_bytes).find("./OPNsense/Zapret")
+        require(_release_hash(ACTIVE, 0) == disable_seal["sha256"]["release"] and
+                disable_id not in (retry_id, failed_disable_id, *excluded_ids) and
+                disable_wal["previous"] == retry_wal["detail"] and
+                disable_wal["previous_manifest"] == retry_wal["manifest"] and
+                disable_wal["manifest"]["schema"] == 1 and
+                disable_wal["detail"]["base"] == retry_wal["detail"]["candidate"] and
+                disable_wal["detail"]["candidate"] != disable_wal["detail"]["base"] and
+                set(disable_wal["detail"]["changed_fields"]) == {"general.enabled","hostlist.mode"} and
+                saved_model is not None and saved_model.findtext("general/enabled") == "0" and
+                saved_model.findtext("hostlist/mode") == "list" and
+                "found" not in disable_wal and not (ACTIVE / "auto-detect-generation.json").exists() and
+                set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
+                completed_history_snapshot() == disable_history and
+                {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
+                 for name in disable_idle} == disable_idle and
+                not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
+                "S13_NATIVE_RETIRED_AUTO_DISABLE_OUTCOME")
+        check_process(False)
+        stopped_receipts(retry_id, disable_learning, disable_debug)
+        require(CONFIG.read_bytes() == saved_disable_bytes and
+                config_identity(CONFIG.lstat()) == saved_disable_meta and
+                json.loads(JOURNAL.read_bytes()) == disable_wal,
+                "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_READBACK_DRIFT")
+        print("S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE_COMMIT=PASS", flush=True)
+        # Re-submit the same public request, now against saved OFF/List.
+        # Recovery adopted the candidate: this must not perform a second
+        # Config save, generate an owner, or launch a process.
+        committed_wal_bytes = JOURNAL.read_bytes()
+        committed_wal_meta = config_identity(JOURNAL.lstat())
+        repeated_disable = subprocess.run(
+            [str(SERVICE), "shared-apply-run", "strategies",
+             envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+            env=owner_service_environment(), capture_output=True, text=True,
+            timeout=420, check=False)
+        require(repeated_disable.returncode == 0 and
+                repeated_disable.stdout.splitlines() ==
+                ["apply-decision=SAVE_ONLY", "applied-id=" + disable_id],
+                "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_RETRY_REFUSED:rc=" +
+                str(repeated_disable.returncode))
+        check_process(False)
+        require(CONFIG.read_bytes() == saved_disable_bytes and
+                config_identity(CONFIG.lstat()) == saved_disable_meta and
+                JOURNAL.read_bytes() == committed_wal_bytes and
+                config_identity(JOURNAL.lstat()) == committed_wal_meta and
+                _release_hash(ACTIVE, 0) == disable_seal["sha256"]["release"] and
+                completed_history_snapshot() == disable_history and
+                set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
+                {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
+                 for name in disable_idle} == disable_idle and
+                not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
+                "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_RETRY_MUTATED_OWNER")
+        print("S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE_RETRY=PASS", flush=True)
+        return disable_id
     disable_reply = subprocess.run(
         [str(SERVICE), "shared-apply-run", "strategies",
          envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
@@ -2374,12 +2494,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S13_RETIRED_DISABLE_FOCUSED_LINKED_PREDECESSOR")
         disable_id = retired_disable_journey(
             saved, linked_id, linked_pid, linked, foreign,
-            g04_runtime, _release_hash, (ident,))
-        return {"status": "PASS_S13_NATIVE_RETIRED_AUTO_DISABLE",
+            g04_runtime, _release_hash, (ident,), post_save=True)
+        return {"status": "PASS_S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE",
                 "source_sha": head, "generation": disable_id,
                 "previous_generation": linked_id,
                 "retired_auto_disable_activated_restore": True,
-                "retired_auto_disable_save_only": True,
+                "retired_auto_disable_post_save_commit": True,
+                "retired_auto_disable_post_save_retry": True,
                 "focused_only": True}
 
     if not crash:
