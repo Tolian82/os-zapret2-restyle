@@ -1,0 +1,62 @@
+name: NCE final integration source qualification
+on:
+  push:
+    branches: [work/nce-final-integration]
+    paths: ['.github/workflows/nce-final-source.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b7d98840fedb409b59ad9403e09c10a1ca346681
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          test "$(git rev-parse HEAD)" = "b7d98840fedb409b59ad9403e09c10a1ca346681"
+          python3 -B scripts/test-nce-auto-lifecycle-source.py -v
+          python3 -B scripts/test-nce-list-lifecycle-source.py -v
+          python3 -B scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+      - name: Verify preserved native functions and focused cloud scope
+        run: |
+          python3 -B - <<'PY'
+          import ast, pathlib, subprocess
+          path = "scripts/stage2-opnsense-schema3-native-lifecycle.py"
+          active = "3789cdf96c4de0cb9fd59099c7db792be9d28dfb"
+          nce = "284066f24bf14b985925ab20da162894869e5355"
+          def funcs(text):
+              return {x.name: x for x in ast.parse(text).body if isinstance(x, ast.FunctionDef)}
+          def prior(sha):
+              return funcs(subprocess.check_output(["git", "show", sha + ":" + path]))
+          old, reusable = prior(active), prior(nce)
+          combined = funcs(pathlib.Path(path).read_bytes())
+          def equal(a,b):
+              assert ast.dump(a) == ast.dump(b)
+          assert set(combined) == set(old) | set(reusable)
+          for name in set(old) - {"execute","main","stopped_list_matrix"}:
+              equal(old[name], combined[name])
+          for name in set(reusable) - {"execute","main","self_test"}:
+              if name not in old or name == "stopped_list_matrix":
+                  equal(reusable[name], combined[name])
+          def branch(func, condition):
+              result, = [x for x in func.body if isinstance(x,ast.If) and ast.unparse(x.test) == condition]
+              return result
+          equal(branch(old["execute"],"retired_disable"),branch(combined["execute"],"retired_disable"))
+          equal(branch(reusable["execute"],"auto_no_change"),branch(combined["execute"],"auto_no_change"))
+          assert "nce_foreign_rules" in ast.unparse(combined["execute"])
+          assert "foreign_rules" not in {x.id for x in ast.walk(combined["execute"]) if isinstance(x,ast.Name) and isinstance(x.ctx,ast.Store)}
+          for file in ("scripts/native-ci-suites.json","scripts/test-nce-list-lifecycle-source.py"):
+              assert pathlib.Path(file).read_bytes() == subprocess.check_output(["git","show",nce+":"+file])
+          changed = subprocess.check_output(["git","diff","--name-only",active,"HEAD"],text=True).splitlines()
+          assert len(changed) == 6 and all(x.startswith(("scripts/","docs/verification/")) for x in changed)
+          print("NCE_FINAL_SOURCE_PRESERVATION=PASS")
+          PY
+      - name: Existing original source gates relevant to merged harness
+        run: |
+          python3 -B scripts/test-tz6v5-s11-saved-start-build.py
+          python3 -B scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+            OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file \
+            OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared
