@@ -2234,7 +2234,8 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: original ordinary locked Config save refused", file=sys.stderr)
             return 69
     if argv and argv[0] in ("write-running-bound-handoff-locked", "confirm-running-bound-config-locked"):
-        if len(argv) != 3:
+        if (len(argv) != 3 and not (len(argv) == 4 and
+                argv[0] == "confirm-running-bound-config-locked" and argv[3] == "--inherited-queue")):
             return 64
         try:
             from neutral_shared_apply_source_gate import (
@@ -2244,7 +2245,8 @@ def main(argv: list[str] | None = None) -> int:
                     argv[1], argv[2], sys.stdin.buffer, config_fd=4, running=True)
             else:
                 record = native_checkpoint_running_bound_config_fd9(
-                    argv[1], argv[2], config_fd=4, saved=True)
+                    argv[1], argv[2], config_fd=4, saved=True,
+                    **({"queue_fd": 3} if len(argv) == 4 else {}))
             print(json.dumps({"result": record["phase"], "id": record["detail"]["id"]},
                              separators=(",", ":")))
             return 0
@@ -2304,17 +2306,19 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: original first running base guard refused", file=sys.stderr)
             return 69
     if argv and argv[0] in ("recover-running-bound-config-locked", "guard-running-bound-restore-shell"):
-        if len(argv) != 3:
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
             return 64
         try:
             from neutral_shared_apply_source_gate import (
                 native_finish_running_bound_recovery_locked,
                 native_guard_running_bound_restore_shell_locked)
             if argv[0] == "guard-running-bound-restore-shell":
-                mode = native_guard_running_bound_restore_shell_locked(argv[1], argv[2], config_fd=4)
+                mode = native_guard_running_bound_restore_shell_locked(argv[1], argv[2], config_fd=4,
+                    **({"queue_fd": 3} if len(argv) == 4 else {}))
                 print("running-bound-restore-shell=" + mode)
             else:
-                record = native_finish_running_bound_recovery_locked(argv[1], argv[2], config_fd=4)
+                record = native_finish_running_bound_recovery_locked(argv[1], argv[2], config_fd=4,
+                    **({"queue_fd": 3} if len(argv) == 4 else {}))
                 print(json.dumps({"result": record["phase"], "id": record["detail"]["id"]},
                                  separators=(",", ":")))
             return 0
@@ -2322,11 +2326,12 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: original RUNNING bound recovery refused", file=sys.stderr)
             return 69
     if argv and argv[0] == "guard-running-bound-shell":
-        if len(argv) != 4:
+        if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
             return 64
         try:
             from neutral_schema3_previous_physical import native_guard_running_bound_shell_locked
-            native_guard_running_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4)
+            native_guard_running_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4,
+                **({"queue_fd": 3} if len(argv) == 5 else {}))
             print("running-bound-shell=qualified")
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
