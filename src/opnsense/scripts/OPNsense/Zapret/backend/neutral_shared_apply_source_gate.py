@@ -3771,12 +3771,16 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if "--bound-list-stopped-apply" in args:
-        if len(args) != 2 or args[-1] != "--bound-list-stopped-apply":
+    if "--bound-list-stopped-apply" in args or "--bound-retired-disable-apply" in args:
+        if len(args) != 2 or args[-1] not in ("--bound-list-stopped-apply", "--bound-retired-disable-apply"):
             return 64
         try:
+            retired = args[-1] == "--bound-retired-disable-apply"
             choice, applied = native_bound_list_stopped_gui_fd9(
-                args[0], sys.stdin.buffer.read(MAX_PIPE + 1))
+                args[0], sys.stdin.buffer.read(MAX_PIPE + 1),
+                **({"retired_disable": True} if retired else {}))
+            if retired and (choice != "SAVE_ONLY" or applied != args[0]):
+                raise OriginalSourceGateRefused("S13_STOPPED_RETIRED_OUTCOME_UNCERTAIN")
             if choice == "START" and applied != args[0]:
                 print("start-required=" + applied)
             else:
