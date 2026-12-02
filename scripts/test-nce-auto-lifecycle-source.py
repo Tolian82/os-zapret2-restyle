@@ -53,6 +53,24 @@ class ReusableAutoSource(unittest.TestCase):
         for forbidden in ("write_bytes(", "unlink(", "mkdir(", "chmod(", "flock("):
             self.assertNotIn(forbidden, source)
 
+    def test_focused_and_reusable_routes_separate(self):
+        execute = ast.unparse(FUNCS["execute"])
+        self.assertIn("if start_physical or auto_no_change:", execute)
+        self.assertIn("nc_after = verify_auto_no_change(ident, first_pid, saved)", execute)
+        self.assertIn("nc_after[0][0]", execute)
+        self.assertIn("return nc_after", ast.unparse(FUNCS["verify_auto_no_change"]))
+        self.assertLess(execute.index("PASS_S13_NATIVE_AUTO_NO_CHANGE"), execute.index("return ordinary_auto_lifecycle("))
+        self.assertIn("NCE_AUTO_SCHEDULER_NOT_OFF", execute)
+        self.assertIn("PASS_NCE_AUTO_ORDINARY_LIFECYCLE", ast.unparse(FUNCS["ordinary_auto_lifecycle"]))
+        h = load_harness()
+        with mock.patch.object(h, "native_root") as cloud, mock.patch.object(h, "reusable_auto_context") as local:
+            for modes in ({"auto_no_change": True, "reusable_auto": True},
+                          {"auto_no_change": True, "crash": True}):
+                with self.assertRaisesRegex(h.Refused, "NCE_REUSABLE_MODE_CONFLICT"):
+                    h.execute(**modes)
+            cloud.assert_not_called()
+            local.assert_not_called()
+
     def test_ordinary_scope(self):
         node = FUNCS["ordinary_auto_lifecycle"]
         self.assertEqual([n.args[0].value for n in ast.walk(node)

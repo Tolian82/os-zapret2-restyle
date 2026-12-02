@@ -171,6 +171,56 @@
           "NCE_NATIVE_AUTO_FINAL_STOPPED=PASS"
         ]
       }
+    },
+    "s13-auto-no-change": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-auto-no-change"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_S13_NATIVE_AUTO_NO_CHANGE",
+        "source_field": "source_sha",
+        "fields": {
+          "same_running_owner": true,
+          "exact_no_change_witness": true,
+          "terminal_stopped": true,
+          "foreign_ipfw_preserved": true,
+          "no_fault_overlay": true,
+          "actual_reboot": false
+        },
+        "hex_fields": {
+          "generation": 32
+        },
+        "markers": [
+          "S11_NATIVE_FIRST_BOUND_AUTO_NO_REGRESSION=PASS",
+          "S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS",
+          "S13_NATIVE_AUTO_NO_CHANGE_TERMINAL_STOPPED=PASS"
+        ]
+      }
     }
   }
 }

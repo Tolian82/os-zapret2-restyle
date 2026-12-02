@@ -120,3 +120,18 @@ registry are absent from this snapshot; must reconcile their exact
 result and source/ancestry before future protected fast-forward.
 No changes to active or protected refs, control main, queue or guest.
 NCE-3 portable contract GO; promotion and NCE-4 native gate OPEN.
+
+## NCE integration — concurrent focused route retained
+
+Combined isolated candidate with protected focused-route ancestor
+9b2e31fb305ce19b4655075b92b33c4dbccdbdad. Retain exact original focused terminal branch and registry
+entry (daily preference), share unchanged strict NO_CHANGE image
+oracle, returning nc_after to its original Config identity check.
+NCE reusable route remains scheduler Off. Conflicting modes refuse
+before setup. Existing C3, All/List, full cloud physical and protected
+source routing preserved; no production payload or workflow changes.
+This is isolated source reconciliation, NOT result of #54 and NOT
+permission to move ci/tnas-approved. #54 still open without canonical
+receipt at reconciliation. No rerun or purge; its coordinating task owns
+the result/cleanup. Combined exact-source tests remain OPEN pending a
+bounded source-only run. No native admission.

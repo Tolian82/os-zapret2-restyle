@@ -2138,6 +2138,7 @@ def verify_auto_no_change(ident, first_pid, saved):
             "S13_NATIVE_BOUND_AUTO_NO_CHANGE_REFUSED_OR_MUTATED:rc=" +
             str(nc.returncode))
     print("S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS", flush=True)
+    return nc_after
 
 
 def verify_stopped_auto_apply(ident, learning, debug_inode, saved,
@@ -2316,9 +2317,11 @@ def ordinary_auto_lifecycle(head, ident, first_pid, learning, debug_inode, saved
 def execute(*, crash: bool = False, start_preflight: bool = False,
             start_physical: bool = False, stopped_p2c: bool = False,
             stopped_list: bool = False, first_on: bool = False,
-            reusable_auto: bool = False) -> dict:
-    require(not reusable_auto or not any((crash, start_preflight, start_physical,
-                                          stopped_p2c, stopped_list, first_on)),
+            reusable_auto: bool = False, auto_no_change: bool = False) -> dict:
+    require(not (reusable_auto or auto_no_change) or
+            (not (reusable_auto and auto_no_change) and
+             not any((crash, start_preflight, start_physical,
+                      stopped_p2c, stopped_list, first_on))),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = reusable_auto_context() if reusable_auto else native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
@@ -2393,7 +2396,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "NCE_AUTO_INITIAL_IPFW_REFUSED")
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
-    if start_physical:
+    if start_physical or auto_no_change:
+        # Match the real push job preference for the same NO_CHANGE route.
         # The installed push job executes --native-start-physical, not
         # --native. Enable the actual scheduler through this genuine first
         # Strategies Apply; never fake its PHP preference or drift the bound
@@ -2442,11 +2446,37 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             saved_root.findtext("general/enabled") == "1" and
             saved_root.findtext("general/waninterface") == "lo0" and
             saved_root.findtext("hostlist/mode") == "auto" and
-            (not start_physical or saved_root.findtext("general/autorestart") == "daily"),
+            (not (start_physical or auto_no_change) or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
 
     if not crash:
-        verify_auto_no_change(ident, first_pid, saved)
+        nc_after = verify_auto_no_change(ident, first_pid, saved)
+
+    if auto_no_change:
+        # Routine ZFS scope: the exact preceding native NO_CHANGE oracle,
+        # followed by ordinary Stop and existing retirement readback only.
+        # No PHP overlays, foreign interface fixtures, forced process
+        # operations or reboot; preserve the guest's unrelated IPFW.
+        before_stop = stopped_list_kernel_census()
+        require(before_stop is not None and bool(before_stop[0]),
+                "S13_TNAS_AUTO_NO_CHANGE_KERNEL_UNAVAILABLE")
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+        after_stop = stopped_list_kernel_census()
+        meta = CONFIG.stat()
+        require(committed_id() == ident and
+                (CONFIG.read_bytes(), meta.st_dev, meta.st_ino, meta.st_size,
+                 meta.st_mtime_ns, meta.st_ctime_ns) == nc_after[0][0] and
+                after_stop is not None and not after_stop[0] and
+                after_stop[1] == before_stop[1],
+                "S13_TNAS_AUTO_NO_CHANGE_STOP_PREIMAGE_CHANGED")
+        print("S13_NATIVE_AUTO_NO_CHANGE_TERMINAL_STOPPED=PASS", flush=True)
+        return {"status": "PASS_S13_NATIVE_AUTO_NO_CHANGE",
+                "source_sha": head, "generation": ident,
+                "same_running_owner": True, "exact_no_change_witness": True,
+                "terminal_stopped": True, "foreign_ipfw_preserved": True,
+                "no_fault_overlay": True, "actual_reboot": False}
 
     if reusable_auto:
         require(run.stdout.splitlines().count("applied-id=" + ident) == 1
@@ -4393,7 +4423,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -4403,7 +4433,8 @@ def main() -> int:
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
                           first_on=sys.argv[1:] == ["--native-first-on-list"],
-                          reusable_auto=sys.argv[1:] == ["--native-reusable-auto"])
+                          reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
+                         auto_no_change=sys.argv[1:] == ["--native-auto-no-change"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
