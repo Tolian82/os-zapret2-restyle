@@ -221,6 +221,74 @@
           "S13_NATIVE_AUTO_NO_CHANGE_TERMINAL_STOPPED=PASS"
         ]
       }
+    },
+    "s13-list-lifecycle": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-reusable-list"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_NCE_LIST_ORDINARY_LIFECYCLE",
+        "source_field": "source_sha",
+        "fields": {
+          "stopped_matrix": true,
+          "running_no_change": true,
+          "running_explicit_restart": true,
+          "running_structural_restart": true,
+          "running_managed_reload": true,
+          "running_managed_save_only": true,
+          "running_disable": true,
+          "foreign_config_preserved": true,
+          "foreign_ipfw_preserved": true,
+          "final_stopped": true,
+          "assigned_opt_fixture": false,
+          "disposable_fault_injection": false,
+          "actual_power_reboot": false
+        },
+        "hex_fields": {
+          "generation": 32
+        },
+        "markers": [
+          "S13_NATIVE_STOPPED_LIST_FIRST_OFF=PASS",
+          "S13_NATIVE_STOPPED_LIST_OFF_OFF=PASS",
+          "S13_NATIVE_STOPPED_LIST_OFF_ON=PASS",
+          "S13_NATIVE_STOPPED_LIST_ON_ON=PASS",
+          "S13_NATIVE_STOPPED_LIST_ON_OFF=PASS",
+          "S13_NATIVE_STOPPED_LIST_ORDINARY_RUNNING_START=PASS",
+          "S13_NATIVE_RUNNING_LIST_NO_CHANGE=PASS",
+          "S13_NATIVE_RUNNING_LIST_EXPLICIT_RESTART=PASS",
+          "S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS",
+          "S13_NATIVE_RUNNING_LIST_MANAGED_SEED=PASS",
+          "S13_NATIVE_RUNNING_LIST_RELOAD=PASS",
+          "S13_NATIVE_RUNNING_LIST_SAVE_ONLY=PASS",
+          "S13_NATIVE_RUNNING_LIST_DISABLE=PASS",
+          "NCE_NATIVE_LIST_FINAL_STOPPED=PASS"
+        ]
+      }
     }
   }
 }

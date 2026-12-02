@@ -156,6 +156,33 @@ class ReusableAutoGuard(unittest.TestCase):
         self.assertEqual(self.h.reusable_auto_context(), self.sha)
         self.assertEqual(self.cmd.call_count, 5)
 
+    def test_exact_list_context_and_cross_suite_refusal(self):
+        list_job = {**self.job, "suite": "s13-list-lifecycle"}
+        self.write(self.jobdir / "request.json", self.canonical(list_job))
+        self.write(self.root / "pending.json", self.canonical({"id": 53, "job": list_job}))
+        self.assertEqual(self.h.reusable_auto_context("s13-list-lifecycle"), self.sha)
+        self.assertEqual(self.cmd.call_count, 5)
+        self.cmd.reset_mock()
+        with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
+            self.h.reusable_auto_context()
+        self.cmd.assert_not_called()
+
+    def test_list_mode_conflicts_refused_before_setup(self):
+        with mock.patch.object(self.h, "reusable_auto_context") as guard:
+            for other in ("reusable_auto", "auto_no_change", "first_on",
+                          "stopped_list", "crash", "start_physical", "stopped_p2c"):
+                with self.subTest(other=other), self.assertRaisesRegex(
+                        self.h.Refused, "NCE_REUSABLE_MODE_CONFLICT"):
+                    self.h.execute(reusable_list=True, **{other: True})
+            guard.assert_not_called()
+
+    def test_unregistered_context_refused(self):
+        with mock.patch.object(self.h, "native_root") as root:
+            with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_MODE_CONFLICT"):
+                self.h.reusable_auto_context("s13-c3-stopped")
+            root.assert_not_called()
+        self.cmd.assert_not_called()
+
     def test_wrong_request(self):
         self.write(self.jobdir / "request.json", self.canonical({**self.job, "suite": "s13-c3-stopped"}))
         with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
