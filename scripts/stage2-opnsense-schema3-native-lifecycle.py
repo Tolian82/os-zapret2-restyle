@@ -2088,7 +2088,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
             start_physical: bool = False, stopped_p2c: bool = False,
-            stopped_list: bool = False, first_on: bool = False) -> dict:
+            stopped_list: bool = False, first_on: bool = False,
+            auto_no_change: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -2154,7 +2155,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         _release_hash = native_seal._release_hash
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
-    if start_physical:
+    if start_physical or auto_no_change:
+        # Match the real push job preference for the same NO_CHANGE route.
         # The installed push job executes --native-start-physical, not
         # --native. Enable the actual scheduler through this genuine first
         # Strategies Apply; never fake its PHP preference or drift the bound
@@ -2203,7 +2205,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             saved_root.findtext("general/enabled") == "1" and
             saved_root.findtext("general/waninterface") == "lo0" and
             saved_root.findtext("hostlist/mode") == "auto" and
-            (not start_physical or saved_root.findtext("general/autorestart") == "daily"),
+            (not (start_physical or auto_no_change) or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
 
     if not crash:
@@ -2258,6 +2260,32 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S13_NATIVE_BOUND_AUTO_NO_CHANGE_REFUSED_OR_MUTATED:rc=" +
                 str(nc.returncode))
         print("S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS", flush=True)
+
+    if auto_no_change:
+        # Routine ZFS scope: the exact preceding native NO_CHANGE oracle,
+        # followed by ordinary Stop and existing retirement readback only.
+        # No PHP overlays, foreign interface fixtures, forced process
+        # operations or reboot; preserve the guest's unrelated IPFW.
+        before_stop = stopped_list_kernel_census()
+        require(before_stop is not None and bool(before_stop[0]),
+                "S13_TNAS_AUTO_NO_CHANGE_KERNEL_UNAVAILABLE")
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+        after_stop = stopped_list_kernel_census()
+        meta = CONFIG.stat()
+        require(committed_id() == ident and
+                (CONFIG.read_bytes(), meta.st_dev, meta.st_ino, meta.st_size,
+                 meta.st_mtime_ns, meta.st_ctime_ns) == nc_after[0][0] and
+                after_stop is not None and not after_stop[0] and
+                after_stop[1] == before_stop[1],
+                "S13_TNAS_AUTO_NO_CHANGE_STOP_PREIMAGE_CHANGED")
+        print("S13_NATIVE_AUTO_NO_CHANGE_TERMINAL_STOPPED=PASS", flush=True)
+        return {"status": "PASS_S13_NATIVE_AUTO_NO_CHANGE",
+                "source_sha": head, "generation": ident,
+                "same_running_owner": True, "exact_no_change_witness": True,
+                "terminal_stopped": True, "foreign_ipfw_preserved": True,
+                "no_fault_overlay": True, "actual_reboot": False}
 
     if start_physical:
         # The actual push native job comes here before its proven S11/S12
@@ -4229,7 +4257,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-auto-no-change"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -4238,7 +4266,8 @@ def main() -> int:
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
-                         first_on=sys.argv[1:] == ["--native-first-on-list"])
+                         first_on=sys.argv[1:] == ["--native-first-on-list"],
+                         auto_no_change=sys.argv[1:] == ["--native-auto-no-change"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
