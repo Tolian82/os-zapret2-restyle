@@ -508,16 +508,52 @@ class RunningBoundCutoverReceipt:
     kernel_state: str
 
 
+def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
+                                             queue_fd: int | None) -> tuple | None:
+    """Observe the original idle P2a scope; never acquire P2a under FD4.
+
+    The absent/empty layout remains the legacy branch. A pinned idle root
+    must use the exact inherited original lock and both original inodes,
+    not a recreated empty producer or a retired learning receipt.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _safe_empty_directory, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+    from shared_apply_operation import _running_idle_producer_digest, DIGEST
+    from auto_detect_post_drop import _original_epoch_queue
+
+    marker = record["running_predecessor"].get("idle_producer_sha256")
+    if marker is None:
+        if queue_fd is not None:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
+        _safe_empty_directory(PRODUCER_ROOT, 0)
+        return None
+    if (type(marker) is not str or not DIGEST.fullmatch(marker) or
+            type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1 or
+            record.get("detail", {}).get("page") != "strategies" or
+            record.get("previous", {}).get("page") != "strategies"):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_ORIGINAL_SCOPE")
+    with queue.inherited_exclusive(queue_fd):
+        idle = _verify_idle_producer(queue, receipts)
+        if _running_idle_producer_digest(idle) != marker:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PIN_CHANGED")
+        return idle
+
+
 def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
-                                        config_digest: str, stage: str):
+                                        config_digest: str, stage: str,
+                                        queue_fd: int | None = None):
     """Original old/staged/restored physical image, never a new writer."""
     import sys
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_minute import inspect_inert_release
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_quiescent_preimage import (
-        _safe_empty_directory, _zero_processes, _present,
-        _reject_cold_recovery_residue, PRODUCER_ROOT, DAEMON_PID)
+        _zero_processes, _present, _reject_cold_recovery_residue, DAEMON_PID)
     from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
     from shared_apply_operation import _validate_running_predecessor, _running_predecessor_pin
     from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
@@ -579,8 +615,9 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                 inspect_inert_release(old_release, owner_uid=0) != "inactive" or
                 inspect_inert_release(release, owner_uid=0) != "inactive"):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_INERT_REQUIRED")
-        # No learning or idle producer ownership is granted here.
-        _safe_empty_directory(PRODUCER_ROOT, 0)
+        # Original P2a is inherited, never acquired under Config.
+        idle = _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                                                       queue_fd=queue_fd)
         with exclusive_destination_lock(AUTO_LOCK, 0):
             _attest_managed_unchanged_found_locked(work, verify_seal(work, owner=0), 0)
         _reject_cold_recovery_residue(COMMON_ACTIVE)
@@ -632,11 +669,14 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                 executable_identity=executable)
             if (tree != record["running_predecessor"]["release_sha256"] or
                     (stage == "before" and
-                     _running_predecessor_pin(record, result) != record["running_predecessor"])):
+                     _running_predecessor_pin(record, result, idle_producer=idle) !=
+                     record["running_predecessor"])):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_PREIMAGE_CHANGED")
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if store.read() != record or _s10_native_bound_engine_readback() != engine:
+        if (store.read() != record or _s10_native_bound_engine_readback() != engine or
+                _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                    queue_fd=queue_fd) != idle):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
         return result
 
