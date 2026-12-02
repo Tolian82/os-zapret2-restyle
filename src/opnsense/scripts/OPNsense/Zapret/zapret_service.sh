@@ -5430,9 +5430,23 @@ service_dispatch()
             _stopped_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             _stopped_bound_save=
             [ "$4" != 0 ] || _stopped_bound_save=1
-            APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
-                apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- || {
+            # The preceding native guard proves exact retired history
+            # while borrowing the parent's P2a. Carry that SAME FD into
+            # the original preflight when the active tree is retired Auto.
+            # The inert idle-queue path keeps its original closed-FD call.
+            _stopped_activation_rc=0
+            if [ "$#" -eq 5 ] && [ "$4" = 0 ] &&
+               [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+               [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ]; then
+                APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 \
+                    apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" --inherited-queue >/dev/null 4<&- ||
                     _stopped_activation_rc=$?
+            else
+                APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
+                    apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- ||
+                    _stopped_activation_rc=$?
+            fi
+            if [ "$_stopped_activation_rc" -ne 0 ]; then
                     # These are finite observations from the original
                     # actuator, not engine exit codes or recovery authority.
                     case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
@@ -5450,7 +5464,7 @@ service_dispatch()
                             esac ;;
                     esac
                     return 70
-                }
+            fi
             printf '%s\n' S13_STOPPED_TRACE=SH03 >&2
             [ "$APPLY_PHASE" = activated ] &&
             [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
