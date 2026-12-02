@@ -1689,6 +1689,88 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         **record["running_predecessor"], "previous_id": op}})
                 self.assertEqual(store.read(), record)
 
+    def test_s13_running_idle_producer_pin_and_inherited_observation(self):
+        from contextlib import ExitStack, nullcontext
+        from dataclasses import asdict
+        from unittest.mock import Mock
+        import hashlib
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        import neutral_schema3_quiescent_preimage as cold
+
+        op, old_id = "a"*32, "b"*32
+        base, candidate, root, old_root, release = (c*64 for c in "cdef1")
+        prior = {"id":old_id, "page":"strategies", "candidate":base}
+        detail = {"id":op, "page":"strategies", "base":base, "candidate":candidate}
+        record = {"schema":1,"phase":"activating","detail":detail,"previous":prior,
+                  "manifest":{"schema":1,"root_sha256":root},
+                  "previous_manifest":{"schema":1,"root_sha256":old_root}}
+        running = physical.PriorRunningToken(101,"old",102,"monitor","2"*64)
+        proof = physical.LockedRunningPredecessor(op,old_id,old_root,base,release,
+            running,None,executable_identity=(1,2,33261,0,0,1,100,4,5,"3"*64))
+        legacy = journal._running_predecessor_pin(record,proof)
+        self.assertNotIn("idle_producer_sha256", legacy)
+        self.assertEqual(legacy["proof_sha256"], hashlib.sha256(json.dumps(
+            asdict(proof),sort_keys=True,separators=(",",":"),ensure_ascii=True,
+            allow_nan=False).encode("ascii")).hexdigest())
+        absent = {**record,"running_predecessor":legacy}
+        journal._validate_running_predecessor(absent)
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((7,11,0,empty),(7,12,0,empty))
+        digest = journal._running_idle_producer_digest(rows)
+        self.assertNotEqual(digest, journal._stopped_idle_producer_digest(rows))
+        self.assertNotEqual(digest, journal._running_idle_producer_digest(rows[::-1]))
+        self.assertNotEqual(digest, journal._running_idle_producer_digest(
+            ((7,13,0,empty),rows[1])))
+        for bad in ((rows[0],rows[0]), ((7,11,1,empty),rows[1]), list(rows)):
+            with self.assertRaises(journal.SharedOperationError):
+                journal._running_idle_producer_digest(bad)
+        marker = journal._running_predecessor_pin(record,proof,idle_producer=rows)
+        self.assertEqual(marker, {**legacy,"idle_producer_sha256":digest})
+        marked = {**record,"running_predecessor":marker}
+        journal._validate_running_predecessor(marked)
+        for phase in ("activated","config-saved"):
+            journal._validate_running_predecessor({**marked,"phase":phase,
+                "running_predecessor":{**marker,"activated_sha256":"4"*64}})
+        for bad in ({**marker,"idle_producer_sha256":None},
+                    {**marker,"idle_producer_sha256":"x"*64},
+                    {**marker,"unexpected":True}):
+            with self.assertRaises(journal.SharedOperationError):
+                journal._validate_running_predecessor({**record,"running_predecessor":bad})
+        foreign = {**marked,"detail":{**detail,"page":"voice"}}
+        with self.assertRaises(journal.SharedOperationError):
+            journal._validate_running_predecessor(foreign)
+        with ExitStack() as stack:
+            queue = Mock(root=cold.PRODUCER_ROOT,uid=0)
+            queue.inherited_exclusive.side_effect = lambda fd: nullcontext()
+            receipts = Mock(root=cold.EPOCH_ROOT)
+            original = stack.enter_context(patch(
+                "auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+            empty_check = stack.enter_context(patch.object(cold,"_safe_empty_directory"))
+            idle_check = stack.enter_context(patch.object(cold,"_verify_idle_producer",return_value=rows))
+            observe = physical._attest_running_cutover_producer_locked
+            self.assertIsNone(observe(absent,config_fd=4,queue_fd=None))
+            empty_check.assert_called_once_with(cold.PRODUCER_ROOT,0)
+            for current, fd in ((absent,3),(marked,None),(marked,4),(marked,9),(marked,True)):
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    observe(current,config_fd=4,queue_fd=fd)
+            original.assert_not_called()
+            self.assertEqual(observe(marked,config_fd=4,queue_fd=3),rows)
+            queue.inherited_exclusive.assert_called_once_with(3)
+            idle_check.assert_called_once_with(queue,receipts)
+            queue.exclusive.assert_not_called()
+            self.assertEqual(cold._cold_locked_producer(marked,3,config_fd=4),(None,rows))
+            with self.assertRaises(cold.QuiescentPreimageRefused):
+                cold._cold_locked_producer(marked,None)
+            idle_check.return_value = ((7,13,0,empty),rows[1])
+            with self.assertRaises(physical.PreviousPhysicalRefused):
+                observe(marked,config_fd=4,queue_fd=3)
+            queue.root = cold.PRODUCER_ROOT.with_name("foreign")
+            with self.assertRaises(physical.PreviousPhysicalRefused):
+                observe(marked,config_fd=4,queue_fd=3)
+            self.assertEqual(empty_check.call_count,1)
+            queue.exclusive.assert_not_called()
+
     def test_s13_running_cutover_real_observer_changed_and_unchanged_config(self):
         # Exercise the actual observer, not a mock of the function under test.
         # Old code raises UnboundLocalError on changed Config before P1 proof.
