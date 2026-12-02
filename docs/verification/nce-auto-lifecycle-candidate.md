@@ -54,3 +54,38 @@ Local checkout blocked by DNS. The branch-only one-shot source workflow
 runs existing harness self-test and focused tests, no guest or native
 job, no registry changes. Workflow is qualification-only; exclude it
 from product promotion. Synthetic test metadata is not host attestation.
+
+## NCE-2 source qualification / NCE-3 isolated registry candidate (2026-12-02)
+
+Original isolated run 46940415784 failed before job creation: YAML plain
+scalar contained colon-space in commit message. Reproduced local PyYAML
+ScannerError, corrected to folded scalar; no harness or test changes.
+Exact corrected workflow blob 65fddcf825f30571f3a40be4527d0cf0d3998699:
+local BaseLoader structural assertions and bash -n PASS, remote blob
+identical. Actual [run 46940953787](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46940953787),
+exact e81bcdfe73582e23304733d2d31ae6d0738f8bf8, job 143675026988 SUCCESS,
+original log: contents/metadata read, 14/14 focused tests (0.413 s), original
+TZ6V4_SCHEMA3_NATIVE_SOURCE=PASS. Source scope GO, not FreeBSD/native GO.
+
+Added isolated s13-auto-lifecycle registry entry only; old entries
+unchanged. TNAS/ZFS only, original shared bootstrap compatibility flags
+(no C3-only diagnostic flag), original executor's 1100-second maximum,
+six exact markers, ten boolean fields and four generation IDs. Exact
+entrypoint, receipt fields and marker strings reviewed against unchanged
+harness and deployed executor source; registry checks here are static
+shape/oracle consistency, not executed executor validation. 1100 seconds
+is an enforced upper bound, not a measured runtime; native time budget
+and behavior still need qualification. Do not extend timeout, bypass
+guards, or retry on refusal.
+
+Shared release cache lives within product-owned /var/db/zapret2-restyle;
+ordinary path adds no custom OPT/network fixture or injected installed
+code. Package provides its existing cron file and ordinary scheduler
+remains off; stock minute collector may still run while active. Actual
+native stability and removal of package-owned cron/cache on purge not
+measured here. Source review of original package/registration/purge is
+not proof of native cleanup. Preserve exact pinned purge, independent
+CLEAN, and inspect required cleanup evidence in NCE-4; do not broaden
+purge. No automatic native job, approved-ref update or worker changes.
+Qualification-only workflow must be excluded from product promotion.
+NCE-3 actual executor validation/admission review OPEN; NCE-4 OPEN.
