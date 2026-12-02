@@ -2512,6 +2512,82 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                     child.assert_called_once()
                     self.assertEqual(events,["php"] if fault=="empty-root" else ["lock","php","unlock"])
 
+    def test_running_recovery_parent_retains_original_idle_queue_until_php_returns(self):
+        import hashlib
+        import json
+        import subprocess
+        import auto_detect_effective_known as effective
+        from shared_apply_operation import _running_idle_producer_digest
+        rows = ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                (7,12,0,hashlib.sha256(b"").hexdigest()))
+        old, op, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
+        for fault in ("ok","empty-root","changed","changed-after","wrong-result","wrong-wal"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                marker = {"schema":1,"state":"running","previous_id":old,
+                          "root_sha256":"e"*64,"release_sha256":"f"*64,
+                          "config_sha256":base,"proof_sha256":"1"*64}
+                if fault!="empty-root":
+                    marker["idle_producer_sha256"] = _running_idle_producer_digest(rows)
+                record = {"schema":1,"phase":"activating",
+                    "previous":{"id":old,"page":"strategies","candidate":base},
+                    "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                              "changed_fields":["general.enabled"]},
+                    "previous_manifest":{"schema":1,"root_sha256":"e"*64},"manifest":{"schema":1},
+                    "running_predecessor":marker}
+                terminal = {k:v for k,v in record.items() if k!="running_predecessor"}
+                terminal["phase"] = "restored"
+                store = Mock(read=Mock(return_value=record))
+                queue = Mock(root=gate.PRODUCER_ROOT,uid=0,locked_fd=7)
+                receipts = Mock(root=gate.EPOCH_ROOT)
+                events = []
+                from contextlib import contextmanager
+                @contextmanager
+                def lock(*,existing_only):
+                    self.assertTrue(existing_only)
+                    events.append("lock")
+                    try:
+                        yield queue
+                    finally:
+                        events.append("unlock")
+                queue.exclusive.side_effect=lock
+                def observe(*args):
+                    self.assertEqual(args,(queue,receipts))
+                    self.assertEqual(events[0],"lock")
+                    if fault=="changed" or (fault=="changed-after" and "php" in events):
+                        return (rows[0],(7,13,0,rows[1][3]))
+                    return rows
+                def invoke(command,*,budget,pass_fds,capture_output):
+                    self.assertEqual(events,[] if fault=="empty-root" else ["lock"])
+                    events.append("php")
+                    self.assertEqual(pass_fds,(9,) if fault=="empty-root" else (9,7))
+                    self.assertEqual(command[-3:] if fault=="empty-root" else command[-4:],
+                        ["running-bound-recover",op,"strategies"] +
+                        ([] if fault=="empty-root" else ["--queue-fd=7"]))
+                    if fault!="wrong-wal":
+                        store.read.return_value=terminal
+                    return subprocess.CompletedProcess(command,0,
+                        (json.dumps({"result":"committed" if fault=="wrong-result" else "restored",
+                                     "id":op})+"\n").encode(),b"")
+                stack.enter_context(patch("sys.platform","freebsd15"))
+                stack.enter_context(patch("os.geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                stack.enter_context(patch.object(gate,"_verify_idle_producer",side_effect=observe))
+                child = stack.enter_context(patch.object(gate,"_run_bound_restore_joined",side_effect=invoke))
+                if fault in ("ok","empty-root"):
+                    self.assertEqual(effective.native_running_recover_original_fd9(op),
+                                     {"result":"restored","id":op})
+                else:
+                    with self.assertRaises(effective.EffectiveKnownRefused):
+                        effective.native_running_recover_original_fd9(op)
+                if fault=="changed":
+                    child.assert_not_called()
+                    self.assertEqual(events,["lock","unlock"])
+                else:
+                    child.assert_called_once()
+                    self.assertEqual(events,["php"] if fault=="empty-root" else ["lock","php","unlock"])
+
     def test_stopped_predecessor_marker_scope(self):
         from shared_apply_operation import _validate_stopped_predecessor
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
