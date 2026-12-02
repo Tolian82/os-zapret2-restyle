@@ -5266,14 +5266,14 @@ service_dispatch()
         shared-apply-running-bound-restore-physical)
             # Original inherited FD9 and FD4, exact base Config witness and
             # durable staged receipt. No new Stop/Start executor.
-            [ "$#" -eq 3 ] || return 64
+            [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#3}" -eq 64 ] || return 64
             [ -x "$PYTHON_RUNTIME" ] || return 69
             _running_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-running-bound-restore-shell "$2" "$3") || return 69
+                guard-running-bound-restore-shell "$2" "$3" ${4:+"$4"}) || return 69
             apply_runtime_clear
             case "$_running_restore_guard" in
                 running-bound-restore-shell=1) APPLY_NEW_RUNNING=1; APPLY_NEW="$ACTIVE_DIR" ;;
@@ -5286,13 +5286,13 @@ service_dispatch()
             APPLY_OLD="$APPLY_BACKUP"
             APPLY_OLD_RUNNING=1
             APPLY_IPFW_INSTALLED=1
-            apply_runtime_restore >/dev/null 4<&- || return 70
+            apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
             [ "$APPLY_PHASE" = idle ] || return 70
             printf '%s\n' running-bound-physical=restored
             ;;
         shared-apply-running-bound-physical)
-            # Original inherited FD9 and Config FD4 only.
-            [ "$#" -eq 4 ] || return 64
+            # Original inherited FD9, Config FD4 and optional P2a FD3.
+            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -5301,12 +5301,12 @@ service_dispatch()
             [ -x "$PYTHON_RUNTIME" ] || return 69
             printf '%s\n' S13_RUNNING_TRACE=SH01 >&2
             _running_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-running-bound-shell "$2" "$3" "$4") || return 69
+                guard-running-bound-shell "$2" "$3" "$4" ${5:+"$5"}) || return 69
             [ "$_running_bound_guard" = running-bound-shell=qualified ] || return 69
             printf '%s\n' S13_RUNNING_TRACE=SH02 >&2
             _running_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             # One existing physical transaction. Never a Stop+Boot fallback.
-            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || {
+            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- || {
                 case "$APPLY_ACTIVATION_STEP" in
                     D14|D15|D16|D17|D18|D19|D20)
                         printf '%s\n' "S13_RUNNING_TRACE=SH${APPLY_ACTIVATION_STEP#D}" >&2 ;;
