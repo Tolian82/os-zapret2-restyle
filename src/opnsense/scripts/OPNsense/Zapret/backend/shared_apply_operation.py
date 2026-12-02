@@ -438,7 +438,12 @@ def _validate_running_predecessor(record: dict) -> None:
               "config_sha256", "proof_sha256"}
     if record["phase"] in ("activated", "config-saved"):
         fields.add("activated_sha256")
-    if (type(value) is not dict or set(value) != fields or
+    if (type(value) is not dict or set(value) - {"idle_producer_sha256"} != fields or
+            ("idle_producer_sha256" in value and
+             (type(value["idle_producer_sha256"]) is not str or
+              not DIGEST.fullmatch(value["idle_producer_sha256"]) or
+              record.get("detail", {}).get("page") != "strategies" or
+              type(prior) is not dict or prior.get("page") != "strategies")) or
             type(value["schema"]) is not int or value["schema"] != 1 or
             value["state"] != "running" or record["phase"] not in ("activating", "activated", "config-saved") or
             ("activated_sha256" in value and
@@ -457,7 +462,7 @@ def _validate_running_predecessor(record: dict) -> None:
         raise SharedOperationError("untrusted original RUNNING predecessor checkpoint")
 
 
-def _running_predecessor_pin(record: dict, proof) -> dict:
+def _running_predecessor_pin(record: dict, proof, *, idle_producer: tuple | None = None) -> dict:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
 
@@ -483,11 +488,17 @@ def _running_predecessor_pin(record: dict, proof) -> dict:
             type(proof.executable_identity[-1]) is not str or
             not DIGEST.fullmatch(proof.executable_identity[-1])):
         raise SharedOperationError("bound RUNNING predecessor proof refused")
-    return {"schema": 1, "state": "running", "previous_id": proof.previous_generation,
-            "root_sha256": proof.previous_root_sha256, "release_sha256": proof.release_sha256,
-            "config_sha256": proof.config_base_sha256,
-            "proof_sha256": hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
-                separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()}
+    value = {"schema": 1, "state": "running", "previous_id": proof.previous_generation,
+             "root_sha256": proof.previous_root_sha256, "release_sha256": proof.release_sha256,
+             "config_sha256": proof.config_base_sha256,
+             "proof_sha256": hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
+                 separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()}
+    if idle_producer is not None:
+        if (record.get("manifest", {}).get("schema") != 1 or old_pin.get("schema") != 1 or
+                record["detail"].get("page") != "strategies" or prior.get("page") != "strategies"):
+            raise SharedOperationError("unscoped RUNNING idle producer witness")
+        value["idle_producer_sha256"] = _running_idle_producer_digest(idle_producer)
+    return value
 
 
 def _stopped_idle_producer_digest(rows: tuple) -> str:
@@ -510,6 +521,14 @@ def _stopped_idle_producer_digest(rows: tuple) -> str:
     wire = json.dumps(rows, separators=(",", ":"), ensure_ascii=True,
                       allow_nan=False).encode("ascii")
     return hashlib.sha256(b"stopped-idle-producer-v1\0" + wire).hexdigest()
+
+
+def _running_idle_producer_digest(rows: tuple) -> str:
+    """Bind the same ordered empty inode rows, in the RUNNING WAL domain."""
+    # Reuse the original STOPPED row validator. Its canonical digest is
+    # already bound to device, inode, order, size and empty content SHA.
+    witness = _stopped_idle_producer_digest(rows)
+    return hashlib.sha256(b"running-idle-producer-v1\0" + bytes.fromhex(witness)).hexdigest()
 
 
 def _validate_stopped_predecessor(record: dict) -> None:
