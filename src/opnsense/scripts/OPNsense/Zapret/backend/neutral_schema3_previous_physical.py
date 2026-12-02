@@ -687,7 +687,8 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
 
 
 def native_guard_running_bound_shell_locked(operation: str, candidate: str,
-                                            mode: str, *, config_fd: int = 4) -> None:
+                                            mode: str, *, config_fd: int = 4,
+                                            queue_fd: int | None = None) -> None:
     """Reattest the exact durable RUNNING checkpoint before original Stop."""
     from shared_apply_operation import OP_ID, DIGEST
     from neutral_root_stage import _verify_original_pinned_root
@@ -713,7 +714,8 @@ def native_guard_running_bound_shell_locked(operation: str, candidate: str,
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IPFW_POLICY")
     def before():
         return attest_running_bound_cutover_locked(record, config_fd=config_fd,
-            config_digest=record["detail"]["base"], stage="before")
+            config_digest=record["detail"]["base"], stage="before",
+            **({} if queue_fd is None else {"queue_fd": queue_fd}))
 
     if mode == "1" and "general.waninterface" in record["detail"]["changed_fields"]:
         from neutral_schema3_quiescent_preimage import _running_inert_changed_wan_locked
