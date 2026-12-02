@@ -535,18 +535,25 @@ def _validate_stopped_predecessor(record: dict) -> None:
     marker = record["stopped_predecessor"]
     phase = record["phase"]
     detail, prior = record["detail"], record.get("previous", {})
+    retired = record.get("previous_manifest", {}).get("schema") == 2
     if (type(marker) is not dict or type(marker.get("enabled")) is not bool or
             phase not in ("activating", "activated", "config-saved") or
-            set(marker) - {"idle_producer_sha256"} != ({"enabled", "running_sha256"} if
+            set(marker) - {"idle_producer_sha256", "retired_ready_sha256"} != ({"enabled", "running_sha256"} if
                 marker["enabled"] and phase != "activating" else {"enabled"}) or
             ("idle_producer_sha256" in marker and
              (type(marker["idle_producer_sha256"]) is not str or
               not DIGEST.fullmatch(marker["idle_producer_sha256"]))) or
+            (retired != ("retired_ready_sha256" in marker)) or
+            (retired and (marker["enabled"] is not False or
+                          "idle_producer_sha256" not in marker or
+                          type(marker["retired_ready_sha256"]) is not str or
+                          not DIGEST.fullmatch(marker["retired_ready_sha256"]) or
+                          not {"general.enabled", "hostlist.mode"} <= set(detail["changed_fields"]))) or
             ("running_sha256" in marker and (type(marker["running_sha256"]) is not str or
                                             not DIGEST.fullmatch(marker["running_sha256"]))) or
             set(record) != {"schema", "phase", "detail", "previous", "manifest",
                             "previous_manifest", "stopped_predecessor"} or
-            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] not in (1, 2) or
             detail["page"] != "strategies" or prior.get("page") != "strategies" or
             prior.get("candidate") != detail["base"] or
             detail["base"] == detail["candidate"] or not detail["changed_fields"]):
@@ -1236,7 +1243,8 @@ class SharedApplyOperation:
                                 running_idle_producer: tuple | None = None,
                                 stopped_enabled: bool | None = None,
                                 stopped_running_sha256: str | None = None,
-                                stopped_idle_producer: tuple | None = None) -> dict:
+                                stopped_idle_producer: tuple | None = None,
+                                stopped_retired_ready_sha256: str | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1275,6 +1283,9 @@ class SharedApplyOperation:
             _validate_running_predecessor(next_record)
         if stopped_idle_producer is not None and stopped_enabled is None:
             raise SharedOperationError("unscoped STOPPED idle producer pin")
+        if stopped_retired_ready_sha256 is not None and (
+                stopped_enabled is not False or stopped_idle_producer is None):
+            raise SharedOperationError("unscoped STOPPED retired history pin")
         if stopped_enabled is not None:
             if (type(stopped_enabled) is not bool or phase != "activating" or
                     before["phase"] != "prepared" or running_predecessor is not None or
@@ -1284,6 +1295,8 @@ class SharedApplyOperation:
             if stopped_idle_producer is not None:
                 next_record["stopped_predecessor"]["idle_producer_sha256"] = (
                     _stopped_idle_producer_digest(stopped_idle_producer))
+            if stopped_retired_ready_sha256 is not None:
+                next_record["stopped_predecessor"]["retired_ready_sha256"] = stopped_retired_ready_sha256
         elif "stopped_predecessor" in before:
             if phase == "activated" and before["phase"] == "activating":
                 if before["stopped_predecessor"]["enabled"]:
