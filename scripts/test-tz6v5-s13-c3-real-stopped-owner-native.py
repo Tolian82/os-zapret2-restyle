@@ -231,7 +231,8 @@ def private_fstat_process_churn_probe() -> dict:
     import time
     from collections import Counter
     sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/Zapret/backend")
-    from auto_detect_fd import _census_stderr_category, _all_rows, FDState
+    from auto_detect_fd import (_census_stderr_category, _all_rows, FDState,
+                                _probe_attested_original_inode)
     outcomes = {}
     try:
         with tempfile.TemporaryDirectory(prefix="s13-c3-fstat-churn-") as name:
@@ -297,6 +298,57 @@ def private_fstat_process_churn_probe() -> dict:
                     return {"status": "private_inode_changed"}
             finally:
                 os.close(fd)
+            # Exercise the actual retry implementation on the same private
+            # inode, using only real kernel replies. Stop our short-lived
+            # child workload after the first eligible warning to give the
+            # fresh scan a chance to complete. This attests a private test
+            # inode, NOT a real lifecycle owner or authority to ACK.
+            retry_outcomes = []
+            for _ in range(8):
+                stop = threading.Event()
+                errors = []
+                spawned = [0]
+                seen = []
+                worker = threading.Thread(target=churn)
+                def private_attestation():
+                    st = path.lstat()
+                    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) == (
+                        initial.st_dev, initial.st_ino, initial.st_size, initial.st_mtime_ns)
+                def real_census(args, **kwargs):
+                    require(args == ["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
+                            "S13_C3_PRIVATE_RETRY_NOT_GLOBAL")
+                    reply = subprocess.run(args, **kwargs)
+                    category = ("rc" if reply.returncode != 0 else
+                                _census_stderr_category(reply.stderr) if reply.stderr else
+                                "invalid_output" if not reply.stdout or len(reply.stdout) > 131072 else
+                                "clean")
+                    seen.append(category)
+                    if len(seen) == 1 and category == "fd_census_stderr_process_gone":
+                        stop.set()
+                        worker.join(timeout=5)
+                        require(not worker.is_alive(), "S13_C3_PRIVATE_RETRY_WORKER_NOT_JOINED")
+                    return reply
+                try:
+                    worker.start()
+                    state = _probe_attested_original_inode(
+                        path, initial.st_dev, initial.st_ino,
+                        runner=real_census, attest_owner=private_attestation)
+                finally:
+                    stop.set()
+                    worker.join(timeout=5)
+                    require(not worker.is_alive(), "S13_C3_PRIVATE_RETRY_WORKER_NOT_JOINED")
+                require(len(seen) <= 2, "S13_C3_PRIVATE_RETRY_NOT_BOUNDED")
+                if state == FDState.DRAINED:
+                    require(seen in (["clean"], ["fd_census_stderr_process_gone", "clean"]),
+                            "S13_C3_PRIVATE_RETRY_GRANTED_PARTIAL_CENSUS")
+                retry_outcomes.append({"scans": seen, "state": state.value,
+                                       "children": spawned[0], "worker_error": bool(errors)})
+                if seen == ["fd_census_stderr_process_gone", "clean"] and state == FDState.DRAINED:
+                    break
+            outcomes["retry"] = {"attempts": retry_outcomes,
+                                 "real_warning_then_clean_drain": any(
+                                     x["scans"] == ["fd_census_stderr_process_gone", "clean"] and
+                                     x["state"] == "drained" for x in retry_outcomes)}
         return {"status": "sampled", **outcomes}
     except (OSError, ValueError, RuntimeError, TypeError, UnicodeError,
             subprocess.SubprocessError):
