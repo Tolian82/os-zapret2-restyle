@@ -6,6 +6,7 @@ on:
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/native-opnsense-package.py
+      - scripts/native-ci-suites.json
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
@@ -25,16 +26,28 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
       - .github/workflows/tz6v5-s13-c3-real-owner.yml
   workflow_dispatch:
+    inputs:
+      native_reason:
+        description: Explicit reason for an independent cloud UFS native test
+        required: true
+        type: choice
+        options:
+          - ufs-specific
+          - independent-release
+          - tnas-unavailable
 
 permissions:
   contents: read
 
 concurrency:
-  group: tz6v5-s13-c3-real-owner-${{ github.ref }}
+  # New routing generation must not cancel an already-running legacy native job.
+  group: tz6v5-s13-c3-real-owner-route-v2-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   source:
+    outputs:
+      cloud_native: ${{ steps.routing.outputs.cloud_native }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -87,8 +100,44 @@ jobs:
           grep -Fq NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL \
             /tmp/s13-c3-source-refusal.log
 
+      - name: Record native routing boundary
+        id: routing
+        shell: bash
+        env:
+          NATIVE_EVENT: ${{ github.event_name }}
+          NATIVE_REASON: ${{ inputs.native_reason }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          reason=""
+          case "$NATIVE_EVENT" in
+            workflow_dispatch)
+              case "$NATIVE_REASON" in
+                ufs-specific|independent-release|tnas-unavailable) reason="$NATIVE_REASON" ;;
+                *) echo '::error::Explicit C3 cloud reason required'; exit 1 ;;
+              esac ;;
+            push)
+              while [[ "$HEAD_MESSAGE" == *$'\n' ]]; do HEAD_MESSAGE="${HEAD_MESSAGE%$'\n'}"; done
+              case "${HEAD_MESSAGE##*$'\n'}" in
+                "CI-C3-CLOUD: ufs-specific") reason=ufs-specific ;;
+                "CI-C3-CLOUD: independent-release") reason=independent-release ;;
+                "CI-C3-CLOUD: tnas-unavailable") reason=tnas-unavailable ;;
+                CI-C3-CLOUD:*) echo '::error::Unknown C3 cloud reason'; exit 1 ;;
+              esac ;;
+            *) echo '::error::Unsupported C3 event'; exit 1 ;;
+          esac
+          if [[ -n "$reason" ]]; then
+            echo "cloud_native=true" >> "$GITHUB_OUTPUT"
+            echo "C3_NATIVE_ROUTE=GITHUB_UFS_EXPLICIT:$reason" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "cloud_native=false" >> "$GITHUB_OUTPUT"
+            echo 'C3_NATIVE_ROUTE=TNAS_ZFS_REQUIRED_IF_SELECTED; CLOUD_NATIVE_NOT_RUN; SOURCE_PASS_IS_NOT_NATIVE_PASS' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   native:
     needs: source
+    # The same validated route controls the summary and the native job.
+    if: needs.source.outputs.cloud_native == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 80
     steps:
