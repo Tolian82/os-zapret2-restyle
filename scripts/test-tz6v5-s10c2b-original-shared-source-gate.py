@@ -909,6 +909,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
                 stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer", return_value=None))
                 stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
                 stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
                 stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
@@ -959,6 +960,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
             stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
             stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
             stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer", return_value=None))
             stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
             stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
             stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
@@ -1241,6 +1243,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                      "uncertain", "pid-drift", "save-only", "save-projection", "save-pid-drift",
                      "save-uncertain", "save-wrong-receipt", "restart", "off",
                      "restart-wan", "restart-producer", "restart-pid-same", "off-running",
+                     "restart-idle", "restart-idle-drift", "restart-idle-after",
                      "restart-uncertain", "explicit-restart", "explicit-pid-same",
                      "explicit-config-drift", "explicit-tree-drift"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
@@ -1257,13 +1260,18 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 root = Path(folder)
                 work = root / operation
                 work.mkdir()
+                idle = ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                        (7,12,0,hashlib.sha256(b"").hexdigest())) if case.startswith("restart-idle") else None
                 if structural:
                     for rel, wan in ((root/old_id/"release", "tun0"),
                                      (work/"release", "tun1" if case == "restart-wan" else "tun0")):
                         rel.mkdir(parents=True)
                         (rel/"voice-plan.json").write_text(json.dumps({"capture":{"wan":wan}}))
-                    stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory",
-                        side_effect=ValueError("foreign producer") if case == "restart-producer" else None))
+                    stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer",
+                        side_effect=(ValueError("foreign producer") if case == "restart-producer" else
+                                     [idle,None] if case == "restart-idle-drift" else
+                                     [idle,idle,None] if case == "restart-idle-after" else None),
+                        return_value=idle))
                 fields = [] if equal else ["general.enabled"] if not enabled else ["hostlist.customips"]
                 digest = base if equal else candidate
                 plan = {"page": "strategies", "result": "prepared", "dependencies": base,
@@ -1322,13 +1330,18 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 proc = stack.enter_context(patch.object(physical, "_running_native", return_value=token))
                 stack.enter_context(patch.object(physical, "_running_executable_identity", return_value=("binary",)))
                 decision = gate._ordinary_effective_decision((old,True),(new,enabled))
+                options = ({"running_choice":"RESTART_UNCHANGED" if explicit else proposal}
+                           if structural else {})
+                if idle is not None:
+                    options["running_idle"] = idle
                 def coordinate(*args, **kwargs):
                     self.assertEqual(state[0]["phase"], "prepared")
-                    self.assertEqual(kwargs, {"running_choice":"RESTART_UNCHANGED" if explicit else proposal} if structural else {})
+                    self.assertEqual(kwargs, options)
                     if case in ("uncertain", "save-uncertain", "restart-uncertain"):
                         raise gate.OriginalSourceGateRefused("uncertain")
                     state[0] = committed
-                    if case in ("pid-drift", "save-pid-drift", "restart", "explicit-restart","restored-restart"):
+                    if case in ("pid-drift", "save-pid-drift", "restart", "explicit-restart","restored-restart",
+                                "restart-idle","restart-idle-after"):
                         proc.return_value = SimpleNamespace(pid=456,monitor_pid=457,birth="replacement")
                     return "running-committed" if structural else "managed-committed", committed, source, SimpleNamespace(
                         decision=decision, lifecycle_proposal="RELOAD" if case == "save-wrong-receipt" else proposal)
@@ -1341,21 +1354,22 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(abandoned["id"],b"frame")
                 elif case in ("reload", "found-preview", "save-only", "restart", "off", "explicit-restart",
-                              "restored-reload","restored-restart"):
+                              "restored-reload","restored-restart","restart-idle"):
                     self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit),
                                      (proposal,operation))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit)
                 if case in ("projection","nochange","found-write","save-projection","restart-wan","restart-producer",
-                            "explicit-config-drift","explicit-tree-drift","restored-nochange","restored-aborted-id"):
+                            "explicit-config-drift","explicit-tree-drift","restored-nochange","restored-aborted-id",
+                            "restart-idle-drift"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)
                 else:
                     store.advance.assert_called_once_with("prepared",detail)
                     run.assert_called_once_with(operation,b"frame",
-                        **({"running_choice":"RESTART_UNCHANGED" if explicit else proposal} if structural else {}))
+                        **options)
 
     def test_s13_managed_found_preview_uses_original_p1_cas(self):
         import auto_detect_destination_commit as destination
@@ -1622,7 +1636,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
             PriorRunningToken(5432, "birth", 6543, "monitor-birth", "8" * 64),
             None, executable_identity=(1, 2, 33261, 0, 0, 1, 100, 4, 5, "9" * 64))
         for case in ("restart", "off", "race", "wrong-owner", "reload", "missing-exe",
-                     "foreign-epoch", "wrong-fd"):
+                     "foreign-epoch", "wrong-fd", "idle-ok", "idle-race"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 store = SharedApplyOperation(Path(folder) / "journal")
                 store._persist_record(before)
@@ -1638,6 +1652,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode": b"list"}))
                 recheck = stack.enter_context(patch.object(gate, "native_recheck_running_prepared_fd9",
                     return_value=physical))
+                idle = ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                        (7,12,0,hashlib.sha256(b"").hexdigest())) if case.startswith("idle-") else None
+                check_idle = stack.enter_context(patch(
+                    "neutral_schema3_previous_physical._attest_running_cutover_producer_locked",
+                    return_value=idle, side_effect=[idle,None] if case=="idle-race" else None))
                 proposal, current = semantic, source
                 if case == "off":
                     current = replace(source, requested_enabled=False)
@@ -1658,9 +1677,10 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 def run():
                     return gate.native_begin_running_bound_promotion_fd9(op, b"frame",
                         source=current, semantic=proposal, config_fd=9 if case == "wrong-fd" else 4,
-                        config_digest=base)
+                        config_digest=base, **({} if idle is None else {
+                            "idle_pin":journal._running_idle_producer_digest(idle),"queue_fd":3}))
 
-                if case not in ("restart", "off"):
+                if case not in ("restart", "off","idle-ok"):
                     with self.assertRaises((OriginalSourceGateRefused, SharedOperationError)):
                         run()
                     self.assertEqual((store.root / "operation.json").read_bytes(), original)
@@ -1669,6 +1689,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 self.assertEqual(actual, physical)
                 self.assertEqual(record["phase"], "activating")
                 self.assertEqual(record["running_predecessor"]["state"], "running")
+                self.assertEqual(record["running_predecessor"].get("idle_producer_sha256"),
+                    None if idle is None else journal._running_idle_producer_digest(idle))
                 self.assertEqual(record["running_predecessor"]["previous_id"], old_id)
                 self.assertEqual(record["running_predecessor"]["root_sha256"], old_root)
                 self.assertEqual(record["running_predecessor"]["config_sha256"], base)
