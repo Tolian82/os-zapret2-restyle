@@ -1110,7 +1110,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         require(exact, "S13_RUNNING_LIST_" + choice + "_REFUSED:rc=" +
                 str(reply.returncode))
 
-    def verify_running_successor(prior, before, reply, choice, mode, *, unchanged=False):
+    def verify_running_successor(prior, before, reply, choice, mode, *, unchanged=False, wan="lo0"):
         ident = committed_id() if reply.returncode == 0 else ""
         exact_apply_receipt(reply, choice, ident)
         record = json.loads(JOURNAL.read_bytes())
@@ -1131,7 +1131,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
         require(root is not None and root.findtext("general/enabled") ==
                 ("0" if choice == "STOP" else "1") and
-                root.findtext("general/waninterface") == "lo0" and
+                root.findtext("general/waninterface") == wan and
                 root.findtext("hostlist/mode") == mode,
                 "S13_RUNNING_LIST_" + choice + "_CONFIG_CHANGED")
         if unchanged:
@@ -1197,6 +1197,36 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     results.append({"case":"RUNNING_STRUCTURAL_RESTART","generation":previous["detail"]["id"],
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS", flush=True)
+
+    # A real different physical interface, without changing the guest's
+    # actual uplink, routes or assignments. Both temporary test endpoints
+    # have IP addresses. Never run this outside the disposable native VM.
+    native_root()
+    created = command("/sbin/ifconfig", "lo", "create", timeout=15)
+    temporary_wan = created.stdout.strip()
+    require(created.returncode == 0 and
+            re.fullmatch(r"lo[1-9][0-9]*", temporary_wan),
+            "S13_RUNNING_LIST_WAN_PRIVATE_INTERFACE_REFUSED")
+    addr = command("/sbin/ifconfig", temporary_wan, "inet",
+                   "192.0.2.10", "netmask", "255.255.255.255", "up", timeout=15)
+    require(addr.returncode == 0, "S13_RUNNING_LIST_WAN_PRIVATE_ADDRESS_REFUSED")
+    # Leave failed state intact for diagnosis in the throwaway guest.
+    # Destroy only our exact interface, and only after the successful
+    # return to lo0, never while a candidate may still own it.
+    for wan, label in ((temporary_wan, "RUNNING_WAN_CHANGE"), ("lo0", "RUNNING_WAN_RETURN")):
+        before = running_image()
+        reply = public_apply({"general":{"waninterface":wan}})
+        previous, pid = verify_running_successor(previous, before, reply,
+                                                  "RESTART", "list", wan=wan)
+        require(previous["detail"]["changed_fields"] == ["general.waninterface"] and
+                json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]["wan"] == wan,
+                "S13_RUNNING_LIST_WAN_CAPTURE_NOT_EXACT")
+        results.append({"case":label,"generation":previous["detail"]["id"],
+                        "pid":pid,"decision":"RESTART"})
+        print("S13_NATIVE_" + label + "=PASS", flush=True)
+    require(command("/sbin/ifconfig", temporary_wan, "destroy",
+                    timeout=15).returncode == 0,
+            "S13_RUNNING_LIST_WAN_PRIVATE_INTERFACE_CLEANUP_REFUSED")
 
     # Establish one explicit Strategies-owned HOSTLIST selector. Use
     # reserved example domains, no Voice-owned IPSET edit or network probe.
