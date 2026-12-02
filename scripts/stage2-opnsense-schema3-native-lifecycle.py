@@ -921,7 +921,8 @@ echo "accepted\n";
     return logical, device
 
 
-def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> dict:
+def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
+                        reusable: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -932,7 +933,14 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
-    temporary_wan, temporary_device = prepare_private_wan_assignment()
+    require(not reusable or not first_on, "NCE_LIST_MODE_CONFLICT")
+    if reusable:
+        foreign_config = reusable_config_projection()
+        node = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(node is not None and node.findtext("general/autorestart", "off") == "off",
+                "NCE_LIST_SCHEDULER_NOT_OFF")
+    else:
+        temporary_wan, temporary_device = prepare_private_wan_assignment()
     initial = stopped_list_kernel_census()
     require(initial is not None or _ipfw_kernel_confirmed_absent(),
             "S13_STOPPED_LIST_FOREIGN_RULES_UNREADABLE")
@@ -1069,15 +1077,17 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
                             "hostlist":{"mode":"list"}}, False, "list")
     apply("OFF_OFF", {"hostlist":{"mode":"all"}}, False, "all")
-    apply("OFF_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
-          False, "all", wan=temporary_wan)
-    apply("OFF_WAN_RETURN", {"general":{"waninterface":"lo0"}}, False, "all")
+    if not reusable:
+        apply("OFF_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
+              False, "all", wan=temporary_wan)
+        apply("OFF_WAN_RETURN", {"general":{"waninterface":"lo0"}}, False, "all")
     apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
     apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
-    apply("ON_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
-          True, "all", wan=temporary_wan, device=temporary_device)
-    apply("ON_WAN_RETURN", {"general":{"waninterface":"lo0"}},
-          True, "all", device="lo0")
+    if not reusable:
+        apply("ON_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
+              True, "all", wan=temporary_wan, device=temporary_device)
+        apply("ON_WAN_RETURN", {"general":{"waninterface":"lo0"}},
+              True, "all", device="lo0")
     apply("ON_OFF", {"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, False, "list")
     # Reuse the same real-child early-exit proof for absent and existing
     # idle producer, never introduce another fault mechanism.
@@ -1202,7 +1212,12 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         print("S13_NATIVE_STOPPED_LIST_" + ("IDLE_" if idle_pin is not None else "") +
               "RESTORED_RETRY=PASS", flush=True)
         return old_id, aborted, fresh
-    old_id, aborted, fresh = stopped_early_exit_then_retry()
+    if reusable:
+        apply("ORDINARY_RUNNING_START",
+              {"general":{"enabled":"1"},"hostlist":{"mode":"all"}},
+              True, "all", stop_after=False)
+    else:
+        old_id, aborted, fresh = stopped_early_exit_then_retry()
     # Ordinary public RUNNING actions on the very same installed schema1
     # owner. No fake live witness, forced restart, or direct Config changes.
     monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
@@ -1371,23 +1386,24 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS", flush=True)
 
-    # Select the actual assigned OPT, not a raw unassigned kernel device.
-    # The assignment and physical IP were qualified BEFORE first Apply.
-    # Retain this private guest interface until the one-use VM is destroyed;
-    # never edit interface assignments with a live plugin owner.
-    for wan, device, label in ((temporary_wan, temporary_device, "RUNNING_WAN_CHANGE"),
-                               ("lo0", "lo0", "RUNNING_WAN_RETURN")):
-        before = running_image()
-        reply = public_apply({"general":{"waninterface":wan}})
-        previous, pid = verify_running_successor(previous, before, reply,
-                                                  "RESTART", "list", wan=wan)
-        capture = json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]
-        require(previous["detail"]["changed_fields"] == ["general.waninterface"] and
-                capture["logical_wan"] == wan and capture["wan"] == device,
-                "S13_RUNNING_LIST_WAN_CAPTURE_NOT_EXACT")
-        results.append({"case":label,"generation":previous["detail"]["id"],
-                        "pid":pid,"decision":"RESTART"})
-        print("S13_NATIVE_" + label + "=PASS", flush=True)
+    if not reusable:
+        # Select the actual assigned OPT, not a raw unassigned kernel device.
+        # The assignment and physical IP were qualified BEFORE first Apply.
+        # Retain this private guest interface until the one-use VM is destroyed;
+        # never edit interface assignments with a live plugin owner.
+        for wan, device, label in ((temporary_wan, temporary_device, "RUNNING_WAN_CHANGE"),
+                                   ("lo0", "lo0", "RUNNING_WAN_RETURN")):
+            before = running_image()
+            reply = public_apply({"general":{"waninterface":wan}})
+            previous, pid = verify_running_successor(previous, before, reply,
+                                                      "RESTART", "list", wan=wan)
+            capture = json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]
+            require(previous["detail"]["changed_fields"] == ["general.waninterface"] and
+                    capture["logical_wan"] == wan and capture["wan"] == device,
+                    "S13_RUNNING_LIST_WAN_CAPTURE_NOT_EXACT")
+            results.append({"case":label,"generation":previous["detail"]["id"],
+                            "pid":pid,"decision":"RESTART"})
+            print("S13_NATIVE_" + label + "=PASS", flush=True)
 
     # Establish one explicit Strategies-owned HOSTLIST selector. Use
     # reserved example domains, no Voice-owned IPSET edit or network probe.
@@ -1463,6 +1479,40 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
 
     for name, field, _, value, choice in MANAGED_LIST_CASES:
         previous = verify_single_managed_change(previous, name, field, value, choice)
+
+    def disable_running():
+        nonlocal previous, pid
+        before = running_image()
+        reply = public_apply({"general":{"enabled":"0"}})
+        previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
+        results.append({"case":"RUNNING_DISABLE","generation":previous["detail"]["id"],
+                        "pid":pid,"decision":"STOP"})
+        print("S13_NATIVE_RUNNING_LIST_DISABLE=PASS", flush=True)
+
+    if reusable:
+        disable_running()
+        root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(root is not None and root.findtext("general/autorestart", "off") == "off"
+                and reusable_config_projection() == foreign_config
+                and check_process(False) is None,
+                "NCE_LIST_FINAL_CONFIG_OR_PROCESS_DRIFT")
+        kernel(False)
+        expected = ["FIRST_OFF", "OFF_OFF", "OFF_ON", "ON_ON", "ON_OFF",
+                    "ORDINARY_RUNNING_START", "RUNNING_EXPLICIT_RESTART",
+                    "RUNNING_STRUCTURAL_RESTART", "RUNNING_MANAGED_SEED",
+                    "RUNNING_RELOAD", "RUNNING_SAVE_ONLY", "RUNNING_DISABLE"]
+        require([row["case"] for row in results] == expected,
+                "NCE_LIST_CASE_SCOPE_CHANGED")
+        print("NCE_NATIVE_LIST_FINAL_STOPPED=PASS", flush=True)
+        return {"status": "PASS_NCE_LIST_ORDINARY_LIFECYCLE", "source_sha": head,
+                "generation": previous["detail"]["id"],
+                "stopped_matrix": True, "running_no_change": True,
+                "running_explicit_restart": True, "running_structural_restart": True,
+                "running_managed_reload": True, "running_managed_save_only": True,
+                "running_disable": True, "foreign_config_preserved": True,
+                "foreign_ipfw_preserved": True, "final_stopped": True,
+                "assigned_opt_fixture": False, "disposable_fault_injection": False,
+                "actual_power_reboot": False}
 
     # Real changed RUNNING Restart early exit, before Config save.
     # A distinct filter identifies the candidate child, never the old
@@ -1921,12 +1971,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "pid":saved_pid,"decision":"RECOVER_COMMITTED"})
     print("S13_NATIVE_RUNNING_LIST_SAVED_EXIT_RECOVERY=PASS", flush=True)
 
-    before = running_image()
-    reply = public_apply({"general":{"enabled":"0"}})
-    previous, pid = verify_running_successor(previous, before, reply, "STOP", "list")
-    results.append({"case":"RUNNING_DISABLE","generation":previous["detail"]["id"],
-                    "pid":pid,"decision":"STOP"})
-    print("S13_NATIVE_RUNNING_LIST_DISABLE=PASS", flush=True)
+    disable_running()
+
 
     # Genuine existing original idle root, prepared after the baseline
     # matrix for both STOPPED and RUNNING structural transactions.
@@ -2181,12 +2227,14 @@ def verify_stopped_auto_apply(ident, learning, debug_inode, saved,
     return ident, first_pid, learning, debug_inode
 
 
-def reusable_auto_context():
+def reusable_auto_context(suite="s13-auto-lifecycle"):
     """Additional dedicated-executor binding; legacy CI flags are not authority.
 
     Source-only candidate; the registry/admission and actual guest safety
     remain separate gates. Never use this as a manual root test entrypoint.
     """
+    require(suite in ("s13-auto-lifecycle", "s13-list-lifecycle"),
+            "NCE_REUSABLE_MODE_CONFLICT")
     head = native_root()
     root = Path("/root/zapret2-ci-tools/universal-v1")
     work = HERE.parent
@@ -2200,7 +2248,7 @@ def reusable_auto_context():
                 stat.S_IMODE(meta.st_mode) == 0o700,
                 "NCE_REUSABLE_CONTEXT_REFUSED")
     job = {"operation": "native", "schema": 2, "source": head,
-           "suite": "s13-auto-lifecycle"}
+           "suite": suite}
     def exact_private(path, value):
         meta = path.lstat()
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and
@@ -2317,13 +2365,15 @@ def ordinary_auto_lifecycle(head, ident, first_pid, learning, debug_inode, saved
 def execute(*, crash: bool = False, start_preflight: bool = False,
             start_physical: bool = False, stopped_p2c: bool = False,
             stopped_list: bool = False, first_on: bool = False,
-            reusable_auto: bool = False, auto_no_change: bool = False) -> dict:
-    require(not (reusable_auto or auto_no_change) or
-            (not (reusable_auto and auto_no_change) and
+            reusable_auto: bool = False, auto_no_change: bool = False,
+            reusable_list: bool = False) -> dict:
+    require(not (reusable_auto or auto_no_change or reusable_list) or
+            (sum((reusable_auto, auto_no_change, reusable_list)) == 1 and
              not any((crash, start_preflight, start_physical,
                       stopped_p2c, stopped_list, first_on))),
             "NCE_REUSABLE_MODE_CONFLICT")
-    head = reusable_auto_context() if reusable_auto else native_root()
+    head = (reusable_auto_context("s13-list-lifecycle") if reusable_list else
+            reusable_auto_context() if reusable_auto else native_root())
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
     # upstream v1.0.7 as ordinary G04/G07. No direct Config XML editing.
@@ -2373,6 +2423,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
+    if reusable_list:
+        return stopped_list_matrix(head, saved, reusable=True)
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
     if start_physical:
@@ -4423,7 +4475,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -4434,7 +4486,8 @@ def main() -> int:
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
                           first_on=sys.argv[1:] == ["--native-first-on-list"],
                           reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
-                         auto_no_change=sys.argv[1:] == ["--native-auto-no-change"])
+                         auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],
+                         reusable_list=sys.argv[1:] == ["--native-reusable-list"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
