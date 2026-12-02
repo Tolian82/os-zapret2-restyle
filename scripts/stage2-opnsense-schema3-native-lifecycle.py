@@ -790,16 +790,115 @@ def stopped_list_kernel_census():
     return stopped_list_rule_scope(reply.stdout.splitlines())
 
 
+def prepare_private_wan_assignment() -> tuple[str, str]:
+    """Disposable guest setup ONLY, before any original lifecycle owner exists.
+
+    InterfaceField exposes assigned logical handles, not arbitrary devices
+    created by ifconfig. Use the native OPNsense Config owner to add one
+    private OPT assignment before the first plugin Apply. No Zapret model
+    save here, no assignment edit while a generation exists.
+    """
+    native_root()
+    require(not any(p.exists() or p.is_symlink() for p in (JOURNAL, ACTIVE, PID)),
+            "S13_WAN_FIXTURE_NOT_VIRGIN")
+    check_process(False)
+    before = ET.fromstring(CONFIG.read_bytes())
+    original_interfaces = before.find("./interfaces")
+    original_zapret = before.find("./OPNsense/Zapret")
+    require(original_interfaces is not None and original_zapret is not None,
+            "S13_WAN_FIXTURE_CONFIG_INVALID")
+    created = command("/sbin/ifconfig", "lo", "create", timeout=15)
+    device = created.stdout.strip()
+    require(created.returncode == 0 and
+            re.fullmatch(r"lo[1-9][0-9]*", device),
+            "S13_WAN_FIXTURE_PRIVATE_INTERFACE_REFUSED")
+    addr = command("/sbin/ifconfig", device, "inet",
+                   "192.0.2.10", "netmask", "255.255.255.255", "up", timeout=15)
+    require(addr.returncode == 0, "S13_WAN_FIXTURE_PRIVATE_ADDRESS_REFUSED")
+    # Native Config API, not a raw write to config.xml. This only creates
+    # a guest network fixture; backup=false avoids a config-event reload.
+    # No production plugin code, GUI model override or second owner.
+    assignment = r'''
+require_once('script/load_phalcon.php');
+$c = \OPNsense\Core\Config::getInstance();
+$c->lock();
+try {
+    $device = $argv[1] ?? '';
+    if (!preg_match('/^lo[1-9][0-9]*$/D', $device)) { exit(64); }
+    $root = $c->object();
+    if (!isset($root->interfaces) || !isset($root->OPNsense->Zapret)) { exit(65); }
+    foreach ($root->interfaces->children() as $existing) {
+        if ((string)$existing->if === $device) { exit(65); }
+    }
+    $name = '';
+    for ($i = 1; $i <= 255; $i++) {
+        $key = 'opt' . $i;
+        if (!isset($root->interfaces->$key)) { $name = $key; break; }
+    }
+    if ($name === '') { exit(65); }
+    $entry = $root->interfaces->addChild($name);
+    $entry->addChild('if', $device);
+    $entry->addChild('descr', 'Disposable S13 WAN test');
+    $entry->addChild('enable', '1');
+    $entry->addChild('ipaddr', '192.0.2.10');
+    $entry->addChild('subnet', '32');
+    $c->save('Disposable S13 WAN test assignment', false);
+    echo $name, "\n";
+} finally {
+    $c->unlock();
+}
+'''
+    saved = command("/usr/local/bin/php", "-r", assignment, device, timeout=30)
+    logical = saved.stdout.strip()
+    require(saved.returncode == 0 and re.fullmatch(r"opt[1-9][0-9]*", logical),
+            "S13_WAN_FIXTURE_NATIVE_ASSIGNMENT_REFUSED")
+    after = ET.fromstring(CONFIG.read_bytes())
+    interfaces = after.find("./interfaces")
+    entry = interfaces.find(logical) if interfaces is not None else None
+    # Compare parsed content rather than native Config serialization
+    # whitespace/revision metadata; no change to the original assignments
+    # or to any Zapret model leaf is allowed.
+    def image(node):
+        return (node.tag, tuple(sorted(node.attrib.items())),
+                (node.text or "") if not len(node) else (node.text or "").strip(),
+                tuple(image(child) for child in node))
+    zapret = after.find("./OPNsense/Zapret")
+    require(entry is not None and entry.findtext("if") == device and
+            entry.findtext("ipaddr") == "192.0.2.10" and entry.findtext("subnet") == "32" and
+            [image(child) for child in interfaces if child.tag != logical] ==
+            [image(child) for child in original_interfaces] and
+            zapret is not None and image(zapret) == image(original_zapret) and
+            not any(p.exists() or p.is_symlink() for p in (JOURNAL, ACTIVE, PID)),
+            "S13_WAN_FIXTURE_ASSIGNMENT_DRIFT")
+    # Check the actual installed model's native acceptance before making
+    # the first generation, not a mocked InterfaceField or bypass.
+    probe = r'''
+require_once('script/load_phalcon.php');
+$m = new \OPNsense\Zapret\Zapret();
+if ($m->setNodeByReference('general.waninterface', $argv[1]) !== true) { exit(65); }
+if (count($m->performValidation(false)) !== 0) { exit(66); }
+echo "accepted\n";
+'''
+    for name in (logical, "lo0"):
+        reply = command("/usr/local/bin/php", "-r", probe, name, timeout=30)
+        require(reply.returncode == 0 and reply.stdout == "accepted\n",
+                "S13_WAN_FIXTURE_NATIVE_MODEL_REFUSED:rc=" + str(reply.returncode))
+    print("S13_NATIVE_WAN_ASSIGNED_OPT_FIXTURE=PASS", flush=True)
+    return logical, device
+
+
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
-    No Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
+    No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
+    One private assigned OPT is prepared via native Config before first Apply.
     Prove old and new exact pins, Config model, actual process and foreign rules.
     """
     backend = SERVICE.parent / "backend"
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
+    temporary_wan, temporary_device = prepare_private_wan_assignment()
     initial = stopped_list_kernel_census()
     require(initial is not None or _ipfw_kernel_confirmed_absent(),
             "S13_STOPPED_LIST_FOREIGN_RULES_UNREADABLE")
@@ -1198,35 +1297,23 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "pid":pid,"decision":"RESTART"})
     print("S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS", flush=True)
 
-    # A real different physical interface, without changing the guest's
-    # actual uplink, routes or assignments. Both temporary test endpoints
-    # have IP addresses. Never run this outside the disposable native VM.
-    native_root()
-    created = command("/sbin/ifconfig", "lo", "create", timeout=15)
-    temporary_wan = created.stdout.strip()
-    require(created.returncode == 0 and
-            re.fullmatch(r"lo[1-9][0-9]*", temporary_wan),
-            "S13_RUNNING_LIST_WAN_PRIVATE_INTERFACE_REFUSED")
-    addr = command("/sbin/ifconfig", temporary_wan, "inet",
-                   "192.0.2.10", "netmask", "255.255.255.255", "up", timeout=15)
-    require(addr.returncode == 0, "S13_RUNNING_LIST_WAN_PRIVATE_ADDRESS_REFUSED")
-    # Leave failed state intact for diagnosis in the throwaway guest.
-    # Destroy only our exact interface, and only after the successful
-    # return to lo0, never while a candidate may still own it.
-    for wan, label in ((temporary_wan, "RUNNING_WAN_CHANGE"), ("lo0", "RUNNING_WAN_RETURN")):
+    # Select the actual assigned OPT, not a raw unassigned kernel device.
+    # The assignment and physical IP were qualified BEFORE first Apply.
+    # Retain this private guest interface until the one-use VM is destroyed;
+    # never edit interface assignments with a live plugin owner.
+    for wan, device, label in ((temporary_wan, temporary_device, "RUNNING_WAN_CHANGE"),
+                               ("lo0", "lo0", "RUNNING_WAN_RETURN")):
         before = running_image()
         reply = public_apply({"general":{"waninterface":wan}})
         previous, pid = verify_running_successor(previous, before, reply,
                                                   "RESTART", "list", wan=wan)
+        capture = json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]
         require(previous["detail"]["changed_fields"] == ["general.waninterface"] and
-                json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]["wan"] == wan,
+                capture["logical_wan"] == wan and capture["wan"] == device,
                 "S13_RUNNING_LIST_WAN_CAPTURE_NOT_EXACT")
         results.append({"case":label,"generation":previous["detail"]["id"],
                         "pid":pid,"decision":"RESTART"})
         print("S13_NATIVE_" + label + "=PASS", flush=True)
-    require(command("/sbin/ifconfig", temporary_wan, "destroy",
-                    timeout=15).returncode == 0,
-            "S13_RUNNING_LIST_WAN_PRIVATE_INTERFACE_CLEANUP_REFUSED")
 
     # Establish one explicit Strategies-owned HOSTLIST selector. Use
     # reserved example domains, no Voice-owned IPSET edit or network probe.
