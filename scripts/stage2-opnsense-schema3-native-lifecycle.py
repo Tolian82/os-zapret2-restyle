@@ -1541,6 +1541,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                 json.loads(JOURNAL.read_bytes()) == stable_owner and running_image() == stable and
                 expected_filter in stable["birth"].split() and excluded_filter not in stable["birth"].split(),
                 marker + "_PREIMAGE_DRIFT")
+        callback_log = Path("/var/log/zapret2/supervisor.log")
+        log_before = callback_log.stat() if callback_log.is_file() and not callback_log.is_symlink() else None
         os.kill(stable["pid"], signal.SIGKILL)
         deadline = time.monotonic() + 180
         observed = None
@@ -1561,6 +1563,36 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
             "pidfile_present": PID.exists(),
             "monitor_present": monitor.exists()
         }, sort_keys=True), flush=True)
+        if not isinstance(event, dict):
+            # No public Status here: it can reconcile. Observe only the
+            # fixed log tokens appended since this callback and read-only
+            # scoped kernel state. Never emit raw process or log contents.
+            categories = []
+            try:
+                now = callback_log.lstat()
+                if (log_before is not None and stat.S_ISREG(now.st_mode) and
+                        (now.st_dev, now.st_ino) == (log_before.st_dev, log_before.st_ino) and
+                        0 <= now.st_size - log_before.st_size <= 16384):
+                    with callback_log.open("rb") as stream:
+                        stream.seek(log_before.st_size)
+                        raw = stream.read(16385)
+                    if len(raw) <= 16384:
+                        categories = [line.decode("ascii").split("=", 1)[1]
+                                      for line in raw.splitlines()
+                                      if re.fullmatch(rb"S13_RUNTIME_CALLBACK_REFUSAL=(?:LOCK_BUSY|OWNER|MONITOR|PREIMAGE|STOP_MONITOR|STOP_CHILD|ZERO|EXIT_PROOF|IPFW|FINAL|RECORD)", line)][:32]
+            except OSError:
+                pass
+            census = stopped_list_kernel_census()
+            current = json.loads(JOURNAL.read_bytes())
+            print(marker + "_REFUSAL_DIAGNOSTIC=" + json.dumps({
+                "categories": categories,
+                "same_wal": current == stable_owner,
+                "phase": current.get("phase") if current.get("phase") in ("restored", "committed") else "other",
+                "owned_ipfw_count": len(census[0]) if census is not None else None,
+                "foreign_ipfw_same": census is not None and census[1] == foreign,
+                "supervisor_daemon_pidfile_present": Path("/var/run/zapret2-supervisor-daemon.pid").exists(),
+                "release_unchanged": _release_hash(ACTIVE, 0) == stable["release"],
+            }, sort_keys=True), flush=True)
         require(isinstance(event, dict) and observed == {**stable_owner, "failure": event} and
                 set(event) == {"schema", "code", "action", "operation_id", "observed_at", "exit_status"} and
                 event["schema"] == 1 and event["code"] == "ENGINE_EXIT_AFTER_READY" and

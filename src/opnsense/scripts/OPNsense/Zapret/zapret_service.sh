@@ -1367,8 +1367,24 @@ shared_apply_callback_monitor_service()
     [ "$_cb_monitor" = "$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE")" ] || return 69
 }
 
+# Fixed best-effort refusal diagnostics in the existing supervisor log.
+# No user input, PID, path, Config, second journal or authority. The
+# callback can outlive its monitor, so do not depend on its stdout pipe.
+shared_apply_callback_refusal_log()
+{
+    case "${1:-}" in
+        LOCK_BUSY|OWNER|MONITOR|PREIMAGE|STOP_MONITOR|STOP_CHILD|ZERO|EXIT_PROOF|IPFW|FINAL|RECORD) ;;
+        *) return 0 ;;
+    esac
+    if [ -f "$SUPERVISOR_LOG" ] && [ ! -L "$SUPERVISOR_LOG" ]; then
+        printf 'S13_RUNTIME_CALLBACK_REFUSAL=%s\n' "$1" 2>/dev/null >> "$SUPERVISOR_LOG" || :
+    fi
+    return 0
+}
+
 shared_apply_stop_service()
 {
+    _shared_callback_point=MONITOR
     [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
     # The original supervisor's *live* PID+birth+exact pinned-child argv
     # supplies post-ready provenance after daemon(8) has removed its child
@@ -1402,6 +1418,7 @@ shared_apply_stop_service()
             [ "$_shared_stop_failed_pid" = "$_shared_stop_recorded_pid" ] || return 69
         fi
     fi
+    _shared_callback_point=PREIMAGE
     case "$1" in committed\ *) ;; *) return 69 ;; esac
     _shared_stop_id=$(printf "%s\n" "$1" | cut -d " " -f 2)
     _shared_stop_page=$(printf "%s\n" "$1" | cut -d " " -f 3)
@@ -1623,7 +1640,9 @@ shared_apply_stop_service()
             common-bound-auto-stop-force-complete "$_shared_stop_id") || return 70
         [ "$_shared_stop_force_result" = native-common-stop-force=recovered ] || return 70
     elif [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
+    _shared_callback_point=STOP_MONITOR
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
+    _shared_callback_point=STOP_CHILD
     # Explicit force delegates the original launcher TERM and, only on
     # its typed timeout with the same complete owner, the protected signal.
     if [ "$_shared_stop_force" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
@@ -1671,6 +1690,7 @@ shared_apply_stop_service()
     fi
     fi
     fi
+    _shared_callback_point=ZERO
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&
@@ -1688,10 +1708,12 @@ shared_apply_stop_service()
             common-bound-auto-stop-finalization "$_shared_stop_id") || return 70
         [ "$_shared_stop_finalization" = native-common-stop-finalization=qualified ] || return 70
     fi
+    _shared_callback_point=EXIT_PROOF
     if [ "$_shared_stop_inert_callback" = 1 ]; then
         [ "$(preflight_shared_apply_journal common-bound-inert-exited \
             "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=exited ] || return 70
     fi
+    _shared_callback_point=IPFW
     # Common IPFW transaction installs an empty rule set, then commits
     # removal only for objects attested to this precise common release.
     # Failure retains committed ownership; no blind rule/table sweep.
@@ -1715,6 +1737,7 @@ shared_apply_stop_service()
         firewall_shared_runtime install "$ACTIVE_DIR" - || return 70
         firewall_shared_runtime commit "$ACTIVE_DIR" - || return 70
     fi
+    _shared_callback_point=FINAL
     # COMMIT removed the reversible kernel stage; do not report successful
     # Stop if an old monitor survives, a child respawns, the installed
     # traffic/IPSET release drifts, or IPFW changes at this boundary.
@@ -6103,7 +6126,10 @@ EOF_FIRST
                 # Common committed runtime must NOT execute the old blind
                 # orchestrator cleanup. Bind the callback to its original
                 # child PID; stale callbacks after a new Apply are rejected.
-                _shared_owner=$(ordinary_service_owner_service terminal) || return 69
+                _shared_owner=$(ordinary_service_owner_service terminal) || {
+                    shared_apply_callback_refusal_log OWNER
+                    return 69
+                }
                 if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
@@ -6111,10 +6137,17 @@ EOF_FIRST
                             # Original live monitor must match the exact
                             # child PID pinned at start; kernel/Config/seal
                             # must still qualify before any cleanup.
-                            shared_apply_stop_service "$_shared_owner" "$3" "$4" || return $?
+                            shared_apply_stop_service "$_shared_owner" "$3" "$4" || {
+                                _callback_rc=$?
+                                shared_apply_callback_refusal_log "$_shared_callback_point"
+                                return "$_callback_rc"
+                            }
                             _exit_owner_id=$(printf '%s\n' "$_shared_owner" | cut -d ' ' -f 2)
                             "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
-                                runtime-exit-record "$_exit_owner_id" >/dev/null || return 70
+                                runtime-exit-record "$_exit_owner_id" >/dev/null || {
+                                shared_apply_callback_refusal_log RECORD
+                                return 70
+                            }
                             return 0
                             ;;
                         *) return 69 ;;
@@ -6249,7 +6282,10 @@ case "${1:-}" in
         # behind that operation and risk tearing down the replacement runtime.
         service_with_lifecycle_lock 0 "$@"
         _service_status=$?
-        [ "${_service_status}" -ne 75 ] || exit 0
+        [ "${_service_status}" -ne 75 ] || {
+            shared_apply_callback_refusal_log LOCK_BUSY
+            exit 0
+        }
         exit "${_service_status}"
         ;;
     start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-run|shared-apply-wan|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
