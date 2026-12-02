@@ -62,7 +62,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair, work/s13-retired-disable-focused]
+    branches: [draft/tz6v5-s10-integration-repair]
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/native-opnsense-package.py
@@ -304,7 +304,7 @@ jobs:
             /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
             /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
-            if [ '${{ github.event_name }}' = push ] && [ '${{ github.ref }}' = refs/heads/work/s13-retired-disable-focused ]; then
+            if [ '${{ github.event_name }}' = workflow_dispatch ] && [ '${{ github.ref }}' = 'refs/heads/ci/cloud/${{ github.sha }}' ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-retired-disable
             elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
@@ -313,9 +313,8 @@ jobs:
             fi
 
   native-stopped-list:
-    # The focused branch qualifies only the retired Auto transition.
-    # The original full matrix remains mandatory on its normal route.
-    if: github.event_name != 'push' || github.ref != 'refs/heads/work/s13-retired-disable-focused'
+    # This private candidate's exact-SHA cloud route qualifies retired Auto only.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
@@ -392,7 +391,7 @@ jobs:
 
 
   native-crash:
-    if: github.event_name != 'push'
+    if: ${{ github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Real original worker crash after fsynced N then original FD9 Boot repair
     runs-on: ubuntu-latest
