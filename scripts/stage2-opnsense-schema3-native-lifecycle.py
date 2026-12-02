@@ -2141,6 +2141,17 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
+    if start_physical:
+        # The installed backend is not on the canary script's import path.
+        # Resolve the original read-only seal helper before starting the
+        # expensive physical lifecycle, just as stopped_list_matrix does.
+        installed_backend = SERVICE.parent / "backend"
+        sys.path.insert(0, str(installed_backend))
+        import shared_apply_seal as native_seal
+        require(Path(native_seal.__file__).resolve() ==
+                (installed_backend / "shared_apply_seal.py").resolve(),
+                "CANARY_INSTALLED_SEAL_IMPORT_SCOPE")
+        _release_hash = native_seal._release_hash
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
     if start_physical:
@@ -3883,7 +3894,6 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             # Real original PHP exit before the only Config save. The
             # original outer FD9 must restore the retired owner and return
             # failure, not replay the request. Retry via the same GUI route.
-            from shared_apply_seal import _release_hash
             disable_base = CONFIG.read_bytes()
             disable_meta = config_identity(CONFIG.lstat())
             disable_old_release = _release_hash(ACTIVE, 0)
