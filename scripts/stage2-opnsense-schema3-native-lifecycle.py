@@ -2154,9 +2154,16 @@ def completed_history_snapshot():
 
 def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
                            foreign_before, g04_runtime, _release_hash,
-                           excluded_ids=(), post_save=False, restored_start=False):
+                           excluded_ids=(), post_save=False, restored_start=False,
+                           enable=False):
     """Existing original PHP pre-save rollback and normal retry oracle."""
-    # One actual stopped Auto -> disabled All/List transition.
+    require(not enable or (not post_save and not restored_start),
+            "S13_RETIRED_ENABLE_FIXTURE_SCOPE")
+    delta = ({"hostlist":{"mode":"list"}} if enable else
+             {"general":{"enabled":"0"},"hostlist":{"mode":"list"}})
+    expected_fields = ({"hostlist.mode"} if enable else
+                       {"general.enabled", "hostlist.mode"})
+    # One actual stopped Auto -> inert All/List transition.
     # Use the real stopped epoch produced by the just-tested
     # linked Start; no synthetic Found intent or new guest.
     disable_learning, disable_debug = schema3_receipts(retry_id, retry_pid)
@@ -2189,7 +2196,7 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
                 "S13_RETIRED_ACTIVATED_OVERLAY_LINT_REFUSED")
         failed_disable = subprocess.run(
             [str(SERVICE), "shared-apply-run", "strategies",
-             envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+             envelope(delta, saved)],
             env=owner_service_environment(), capture_output=True, text=True,
             timeout=420, check=False)
     finally:
@@ -2208,7 +2215,7 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
             restored_disable.get("manifest", {}).get("schema") == 1 and
             re.fullmatch(r"[a-f0-9]{32}", failed_disable_id) and
             failed_disable_id != retry_id and
-            set(restored_disable["detail"]["changed_fields"]) == {"general.enabled","hostlist.mode"} and
+            set(restored_disable["detail"]["changed_fields"]) == expected_fields and
             CONFIG.read_bytes() == disable_base and
             config_identity(CONFIG.lstat()) == disable_meta and
             _release_hash(ACTIVE, 0) == disable_old_release and
@@ -2223,7 +2230,8 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
             str(restored_disable.get("phase")))
     check_process(False)
     stopped_receipts(retry_id, disable_learning, disable_debug)
-    print("S13_NATIVE_RETIRED_AUTO_DISABLE_ACTIVATED_RESTORE=PASS", flush=True)
+    print(("S13_NATIVE_RETIRED_AUTO_ENABLE_ACTIVATED_RESTORE=PASS" if enable else
+           "S13_NATIVE_RETIRED_AUTO_DISABLE_ACTIVATED_RESTORE=PASS"), flush=True)
     if restored_start:
         # Exact red/green user journey: the rejected changed Apply restored
         # the previous real STOPPED Auto. Public Start must now use that
@@ -2340,7 +2348,7 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
         return disable_id
     disable_reply = subprocess.run(
         [str(SERVICE), "shared-apply-run", "strategies",
-         envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+         envelope(delta, saved)],
         env=owner_service_environment(), capture_output=True, text=True,
         timeout=420, check=False)
     require(disable_reply.returncode == 0,
@@ -2350,33 +2358,43 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
     disable_wal = json.loads(JOURNAL.read_bytes())
     saved_model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
     require(disable_reply.stdout.splitlines() ==
-            ["apply-decision=SAVE_ONLY", "applied-id=" + disable_id] and
+            ["apply-decision=" + ("START" if enable else "SAVE_ONLY"), "applied-id=" + disable_id] and
             disable_id not in (retry_id, failed_disable_id, *excluded_ids) and
             disable_wal["previous"] == retry_wal["detail"] and
             disable_wal["previous_manifest"] == retry_wal["manifest"] and
             disable_wal["manifest"]["schema"] == 1 and
             disable_wal["detail"]["base"] == retry_wal["detail"]["candidate"] and
             disable_wal["detail"]["candidate"] != disable_wal["detail"]["base"] and
-            set(disable_wal["detail"]["changed_fields"]) == {"general.enabled","hostlist.mode"} and
-            saved_model is not None and saved_model.findtext("general/enabled") == "0" and
+            set(disable_wal["detail"]["changed_fields"]) == expected_fields and
+            saved_model is not None and saved_model.findtext("general/enabled") == ("1" if enable else "0") and
             saved_model.findtext("hostlist/mode") == "list" and
             "found" not in disable_wal and not (ACTIVE / "auto-detect-generation.json").exists() and
             set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
             completed_history_snapshot() == disable_history and
             {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
              for name in disable_idle} == disable_idle and
-            not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
+            bool(g04_runtime.owned_rules()) is enable and foreign_rules() == foreign_before,
             "S13_NATIVE_RETIRED_AUTO_DISABLE_OUTCOME")
-    check_process(False)
-    stopped_receipts(retry_id, disable_learning, disable_debug)
-    print("S13_NATIVE_RETIRED_AUTO_DISABLE_SAVE_ONLY=PASS", flush=True)
+    if enable:
+        pid = check_process(True)
+        require(pid is not None and pid != retry_pid, "S13_RETIRED_ENABLE_NEW_PROCESS_REQUIRED")
+        from shared_apply_seal import verify_seal as verify_enable_seal, WORK as enable_work
+        require(_release_hash(ACTIVE, 0) ==
+                verify_enable_seal(enable_work / disable_id, owner=0)["sha256"]["release"],
+                "S13_RETIRED_ENABLE_RELEASE_REQUIRED")
+        print("S13_NATIVE_RETIRED_AUTO_ENABLE_START=PASS", flush=True)
+    else:
+        check_process(False)
+        stopped_receipts(retry_id, disable_learning, disable_debug)
+        print("S13_NATIVE_RETIRED_AUTO_DISABLE_SAVE_ONLY=PASS", flush=True)
     return disable_id
 
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
             start_physical: bool = False, stopped_p2c: bool = False,
             stopped_list: bool = False, first_on: bool = False,
-            retired_disable: bool = False) -> dict:
+            retired_disable: bool = False,
+            retired_enable: bool = False) -> dict:
     head = native_root()
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
@@ -2429,7 +2447,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
-    if start_physical or retired_disable:
+    if start_physical or retired_disable or retired_enable:
         # The installed backend is not on the canary script's import path.
         # Resolve the original read-only seal helper before starting the
         # expensive physical lifecycle, just as stopped_list_matrix does.
@@ -2442,7 +2460,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         _release_hash = native_seal._release_hash
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
-    if start_physical or retired_disable:
+    if start_physical or retired_disable or retired_enable:
         # Match the saved daily preference of the full physical route.
         # The installed push job executes --native-start-physical, not
         # --native. Enable the actual scheduler through this genuine first
@@ -2492,10 +2510,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             saved_root.findtext("general/enabled") == "1" and
             saved_root.findtext("general/waninterface") == "lo0" and
             saved_root.findtext("hostlist/mode") == "auto" and
-            (not (start_physical or retired_disable) or saved_root.findtext("general/autorestart") == "daily"),
+            (not (start_physical or retired_disable or retired_enable) or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
 
-    if retired_disable:
+    if retired_disable or retired_enable:
         # Focus only on the unqualified retired transition. Create an
         # actual linked Auto owner first, as in the full native journey.
         # NO_CHANGE is separately required and is not claimed by this mode.
@@ -2519,7 +2537,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S13_RETIRED_DISABLE_FOCUSED_LINKED_PREDECESSOR")
         disable_id = retired_disable_journey(
             saved, linked_id, linked_pid, linked, foreign,
-            g04_runtime, _release_hash, (ident,), restored_start=True)
+            g04_runtime, _release_hash, (ident,),
+            restored_start=not retired_enable, enable=retired_enable)
+        if retired_enable:
+            return {"status": "PASS_S13_NATIVE_RETIRED_AUTO_ENABLE_START",
+                    "source_sha": head, "generation": disable_id,
+                    "previous_generation": linked_id,
+                    "retired_auto_enable_activated_restore": True,
+                    "retired_auto_enable_start": True, "focused_only": True}
         return {"status": "PASS_S13_NATIVE_RESTORED_CHANGED_AUTO_START",
                 "source_sha": head, "generation": disable_id,
                 "previous_generation": linked_id,
@@ -4424,7 +4449,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-retired-disable"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-retired-disable"], ["--native-retired-enable"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -4434,7 +4459,8 @@ def main() -> int:
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
                          first_on=sys.argv[1:] == ["--native-first-on-list"],
-                         retired_disable=sys.argv[1:] == ["--native-retired-disable"])
+                         retired_disable=sys.argv[1:] == ["--native-retired-disable"],
+                         retired_enable=sys.argv[1:] == ["--native-retired-enable"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
