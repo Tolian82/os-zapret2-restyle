@@ -24,3 +24,31 @@ registry compatibility and native qualification remain OPEN. Re-review
 guard scope and actual cleanup before registering; no automatic purge
 or new permissions. No concurrent change to #54, active draft or
 protected ref. NCE-5A is preparatory while NCE-4 waits for queue.
+
+## NCE-5B — portable route verification (cycle 8)
+
+Exact original candidate 7925ea7a retained. Local git ls-remote still
+refuses DNS; no claim of full checkout or full harness execution.
+Extracted controlling stopped_list_matrix statements up to first
+reusable terminal return, replacing nine nested native helper bodies
+with pass placeholders; 199 lines including trailing newline,
+FNV-1a b3735582 verified locally against remote extraction. Compiled
+projection and executed focused tests: 10/10 PASS, 0.164s. Test file
+git blob 4fbffd9d37780c8f5df80edf1d603c02f1e66c82. Same tests can
+read the full harness AST; local result used the verified projection,
+not actual FreeBSD operations. Native oracles, kernel/process checks,
+installed module imports and actuators explicitly mocked. Fixtures in
+temporary directory; no privileged or network commands. Positive
+12-transition exact sequence incl managed RELOAD/SAVE_ONLY and final
+STOP; nine negative cases (first_on conflict, scheduler on, owned
+initial rule, unreadable census, NO_CHANGE drift, wrong managed seed,
+foreign Config drift, process leak, case order drift). No native PASS,
+no actual backend or full-cloud regression result. Registry entry not
+added. Existing full source/qualification and admission gates remain.
+
+Auto combined 84838432 source result still unobserved, #54 narrow PASS
+receipt available but no confirmed completed purge/CLEAN yet; do not
+interfere with product chat or advance protected ref. Next: use actual
+combined source gate, check ready queue and qualify NCE-4; then review
+List binding/registry and qualify necessary native route. No additional
+workflow, no repeated native job, no changes to deployed infrastructure.
