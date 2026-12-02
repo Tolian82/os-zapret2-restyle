@@ -2373,6 +2373,60 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         store._record_native_bound_activated.assert_not_called()
 
 
+    def test_stopped_idle_producer_pin_binds_both_original_inodes(self):
+        import hashlib
+        from shared_apply_operation import _stopped_idle_producer_digest, _validate_stopped_predecessor
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((7, 11, 0, empty), (7, 12, 0, empty))
+        pin = _stopped_idle_producer_digest(rows)
+        self.assertNotEqual(pin, _stopped_idle_producer_digest(rows[::-1]))
+        self.assertNotEqual(pin, _stopped_idle_producer_digest((rows[0], (7, 13, 0, empty))))
+        for bad in (None, [], list(rows), (rows[0],), (rows[0],rows[0]),
+                    (rows[0],(8,12,0,empty)), (rows[0],(7,12,1,empty)),
+                    (rows[0],(7,12,0,"f"*64)), (rows[0],(7,True,0,empty)),
+                    (rows[0],(7,0,0,empty))):
+            with self.subTest(bad=bad), self.assertRaises(SharedOperationError):
+                _stopped_idle_producer_digest(bad)
+        old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
+        record = {"schema":1,"phase":"activating",
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                      "changed_fields":["general.enabled"]},
+            "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":digest},
+            "stopped_predecessor":{"enabled":False,"idle_producer_sha256":pin}}
+        queue = Mock(root=gate.PRODUCER_ROOT,uid=0)
+        receipts = Mock(root=gate.EPOCH_ROOT)
+        from contextlib import nullcontext
+        queue.inherited_exclusive.side_effect = lambda fd: nullcontext()
+        with patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)) as original, \
+                patch.object(gate,"_safe_empty_directory") as empty_root, \
+                patch.object(gate,"_verify_idle_producer",return_value=rows) as observe:
+            _validate_stopped_predecessor(record)
+            self.assertEqual(gate._cold_locked_producer(record,3),(None,rows))
+            queue.inherited_exclusive.assert_called_once_with(3)
+            observe.assert_called_once_with(queue,receipts)
+            empty_root.assert_not_called()
+            for phase in ("activated","config-saved"):
+                _validate_stopped_predecessor({**record,"phase":phase})
+            for bad in (None, "", 1, "g"*64):
+                with self.assertRaises(SharedOperationError):
+                    _validate_stopped_predecessor({**record,"stopped_predecessor":{
+                        "enabled":False,"idle_producer_sha256":bad}})
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,None)
+            plain = {**record,"stopped_predecessor":{"enabled":False}}
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(plain,3)
+            self.assertEqual(gate._cold_locked_producer(plain,None),(None,None))
+            empty_root.assert_called_once_with(gate.PRODUCER_ROOT,0)
+            observe.return_value = (rows[0],(7,13,0,empty))
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,3)
+            observe.return_value = rows[::-1]
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,3)
+            self.assertEqual(original.call_count,3)
+
     def test_stopped_predecessor_marker_scope(self):
         from shared_apply_operation import _validate_stopped_predecessor
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64

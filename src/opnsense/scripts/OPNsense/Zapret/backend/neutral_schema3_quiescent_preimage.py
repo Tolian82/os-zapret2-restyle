@@ -584,6 +584,12 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         learning = pin["schema"] == 2
         retired = record.get("previous_manifest", {}).get("schema") == 2
         prior_idle = preimage.idle_producer
+        if "stopped_predecessor" in record:
+            from shared_apply_operation import _stopped_idle_producer_digest
+            pinned_idle = record["stopped_predecessor"].get("idle_producer_sha256")
+            if pinned_idle != (None if prior_idle is None else
+                               _stopped_idle_producer_digest(prior_idle)):
+                raise QuiescentPreimageRefused("S13_STOPPED_STAGED_IDLE_PIN_CHANGED")
         needs_queue = learning or retired or prior_idle is not None
         if ((needs_queue and (type(queue_fd) is not int or queue_fd < 3 or
                               queue_fd in (9, config_fd))) or
@@ -822,6 +828,14 @@ def _cold_locked_producer(record: dict, queue_fd: int | None) -> tuple:
     from auto_detect_post_drop import _original_epoch_queue
 
     retired = record.get("previous_manifest", {}).get("schema") == 2
+    stopped = "stopped_predecessor" in record
+    pinned_idle = None
+    if stopped:
+        from shared_apply_operation import _validate_stopped_predecessor
+        _validate_stopped_predecessor(record)
+        pinned_idle = record["stopped_predecessor"].get("idle_producer_sha256")
+        if (pinned_idle is None) != (queue_fd is None):
+            raise QuiescentPreimageRefused("S13_STOPPED_IDLE_QUEUE_SCOPE_REQUIRED")
     if queue_fd is None:
         if retired:
             raise QuiescentPreimageRefused("BOUND_COLD_RETIRED_QUEUE_REQUIRED")
@@ -836,6 +850,10 @@ def _cold_locked_producer(record: dict, queue_fd: int | None) -> tuple:
             ready = _retired_ready_digest(EPOCH_ROOT, record["previous"]["id"], 0)
             _verify_retired_history(record, queue, receipts, ready)
         idle = _verify_idle_producer(queue, receipts)
+        if stopped:
+            from shared_apply_operation import _stopped_idle_producer_digest
+            if _stopped_idle_producer_digest(idle) != pinned_idle:
+                raise QuiescentPreimageRefused("S13_STOPPED_IDLE_PRODUCER_PIN_CHANGED")
         if retired and _retired_ready_digest(EPOCH_ROOT, record["previous"]["id"], 0) != ready:
             raise QuiescentPreimageRefused("BOUND_COLD_RETIRED_READY_CHANGED")
         return (ready, idle) if retired else None, idle
