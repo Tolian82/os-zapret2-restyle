@@ -62,7 +62,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, work/s13-retired-disable-focused]
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/native-opnsense-package.py
@@ -304,13 +304,18 @@ jobs:
             /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
             /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
-            if [ '${{ github.event_name }}' = push ]; then
+            if [ '${{ github.event_name }}' = push ] && [ '${{ github.ref }}' = refs/heads/work/s13-retired-disable-focused ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-retired-disable
+            elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
             fi
 
   native-stopped-list:
+    # The focused branch qualifies only the retired Auto transition.
+    # The original full matrix remains mandatory on its normal route.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/work/s13-retired-disable-focused'
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
