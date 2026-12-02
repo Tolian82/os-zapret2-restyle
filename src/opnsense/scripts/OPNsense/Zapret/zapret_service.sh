@@ -766,6 +766,10 @@ shared_apply_native_config()
         "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-found-original "$2"
         return $?
     fi
+    if [ "$#" -eq 3 ] && [ "$1" = running-bound-recover ] && [ "$3" = strategies ]; then
+        "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-running-original "$2"
+        return $?
+    fi
     if [ "$#" -eq 3 ] && [ "$1" = stopped-bound-recover ] && [ "$3" = strategies ]; then
         "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-stopped-original "$2"
         return $?
