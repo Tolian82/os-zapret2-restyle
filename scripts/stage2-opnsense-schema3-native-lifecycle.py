@@ -3833,6 +3833,51 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             schema3_receipts(retry_id, retry_pid)
             verify_completed_history(retry_history, restart_id)
             print("S13_NATIVE_RESTORED_AUTO_UNCHANGED_APPLY_START=PASS", flush=True)
+
+            # One actual stopped Auto -> disabled All/List transition.
+            # Use the real stopped epoch produced by the just-tested
+            # linked Start; no synthetic Found intent or new guest.
+            disable_learning, disable_debug = schema3_receipts(retry_id, retry_pid)
+            service_action("stop")
+            check_process(False)
+            stopped_receipts(retry_id, disable_learning, disable_debug)
+            disable_history = completed_history_snapshot()
+            disable_idle = {name: ((PRODUCERS / name).stat().st_ino,
+                                  (PRODUCERS / name).read_bytes())
+                            for name in ("inbox.txt", "debug.log", "worker.lock")}
+            disable_epochs = set(p.name for p in EPOCHS.iterdir())
+            disable_reply = subprocess.run(
+                [str(SERVICE), "shared-apply-run", "strategies",
+                 envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+                env=owner_service_environment(), capture_output=True, text=True,
+                timeout=420, check=False)
+            require(disable_reply.returncode == 0,
+                    "S13_NATIVE_RETIRED_AUTO_DISABLE_REFUSED:rc=" +
+                    str(disable_reply.returncode) + ":" + disable_reply.stderr[-500:])
+            disable_id = committed_id()
+            disable_wal = json.loads(JOURNAL.read_bytes())
+            saved_model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+            require(disable_reply.stdout.splitlines() ==
+                    ["apply-decision=SAVE_ONLY", "applied-id=" + disable_id] and
+                    disable_id not in (retry_id, restart_id, aborted) and
+                    disable_wal["previous"] == retry_wal["detail"] and
+                    disable_wal["previous_manifest"] == retry_wal["manifest"] and
+                    disable_wal["manifest"]["schema"] == 1 and
+                    disable_wal["detail"]["base"] == retry_wal["detail"]["candidate"] and
+                    disable_wal["detail"]["candidate"] != disable_wal["detail"]["base"] and
+                    set(disable_wal["detail"]["changed_fields"]) == {"general.enabled","hostlist.mode"} and
+                    saved_model is not None and saved_model.findtext("general/enabled") == "0" and
+                    saved_model.findtext("hostlist/mode") == "list" and
+                    "found" not in disable_wal and not (ACTIVE / "auto-detect-generation.json").exists() and
+                    set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
+                    completed_history_snapshot() == disable_history and
+                    {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
+                     for name in disable_idle} == disable_idle and
+                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
+                    "S13_NATIVE_RETIRED_AUTO_DISABLE_OUTCOME")
+            check_process(False)
+            stopped_receipts(retry_id, disable_learning, disable_debug)
+            print("S13_NATIVE_RETIRED_AUTO_DISABLE_SAVE_ONLY=PASS", flush=True)
             return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
@@ -3868,7 +3913,9 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                     "public_restart_failed_pid": terminated_test_pid[0],
                     "restored_auto_apply_start": True,
                     "restored_auto_apply_generation": retry_id,
-                    "restored_auto_apply_pid": retry_pid}
+                    "restored_auto_apply_pid": retry_pid,
+                    "retired_auto_disable_save_only": True,
+                    "retired_auto_disable_generation": disable_id}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,
