@@ -4,6 +4,22 @@
 
 ---
 
+## Current handoff — 2 December 2026: restored Auto Apply native GO; retired Auto disable candidate
+
+Exact [545d5263](https://github.com/Tolian82/os-zapret2-restyle/commit/545d52634098c16e6e781ef07ec60a1061862fb5) Lifecycle [#46931244911](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46931244911) SUCCESS. Source job 143640155780 explicit S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS; native Auto job 143640535615 explicit S13_NATIVE_RESTORED_AUTO_UNCHANGED_APPLY_START=PASS, PID 20232, fresh generation 083201cd2b41faa5daaa1c0a6b9290c9, exact original Config/old ACK archives/foreign IPFW. Native All/List job 143640535190 exact 33-case PASS incl both idle producer paths. Independent crash job skipped as configured. S12 and C3 source workflows SUCCESS; previous TNAS C3 exact be80d383 and independent CLEAN unchanged.
+
+Next private implementation at 77843f5e: fully retired STOPPED Auto ON to disabled All/List, actual enabled + target-mode delta, no Found plan. Existing FD9, original P2a before Config, one PHP save, same WAL with exact retired-ready digest and idle inode pin. Physical SAVE_ONLY borrows original FD3 through existing retirement preflight; no second flock, new engine or IPFW attach. Native fixture adds a real original PHP exit after durable ACTIVATED but before save, requires bounded ACTIVATED refusal, old Config metadata/old release/ACK/producer retained, then a fresh public Apply retry to committed List OFF. Source-only fixtures and native self-test added to existing gate, not separate workflows. Candidate not yet executed at publication; full acceptance requires exact source/native PASS. Post-save interrupted retired-disabled route not independently natively exercised, and explicit Start from a restored changed retired successor remains outside this block. Wider changed Auto, ON transitions, genuine Found edits remain open. No TNAS/SDR/main changes; main _241 / internal _242. S13 OPEN; S14 not admitted.
+
+---
+
+## Current handoff — 2 December 2026: STOPPED saved ON Auto unchanged Apply native GO
+
+Exact [917cd1c9](https://github.com/Tolian82/os-zapret2-restyle/commit/917cd1c97d704ab0b00ec88cc0887f48f64fd8d8) Lifecycle [#46928319328](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46928319328) SUCCESS, source 143629462340, native Auto 143629904176 explicit S13_NATIVE_STOPPED_AUTO_UNCHANGED_APPLY_START=PASS and PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK, native All/List 143629904205 exact 33-case PASS incl STOPPED/RUNNING idle Producer/recovery. Separate original retirement crash job SKIPPED. Earlier be80d383 TNAS C3, purge, independent CLEAN complete; protected ci/tnas-approved unchanged. DEV-047 observed 5 cycles and 2559s (0.711 runner-hours), one product gap first found by review, separate fixture/trigger defects. See [#1365 acceptance](https://github.com/Tolian82/os-zapret2-restyle/issues/1365#issuecomment-7352844853).
+
+Next candidate [2c383fa3](https://github.com/Tolian82/os-zapret2-restyle/commit/2c383fa3476b52ae0a5b3be8f225fa8159d25094) enables only detached unchanged GUI Apply stage for verified restored linked saved Auto Start owner, reusing original stopped preflight and original physical Start. Source test stage/negative guards and existing native failed Restart rollback journey extended with unchanged Apply retry. Not yet executed. Guarded publication after previous exact native GO. Separately stacked work/s13-retired-auto-disable at 7ab0371f is incomplete, not admitted: only private WAL and locked proof/parent handoff/recovery for fully retired STOPPED Auto to disabled All/List, no genuine Found writes; public selector/build, terminal/retry semantics and native qualification remain. Preserve current acceptance evidence when integrating that later branch. No infrastructure or main changes. S13 OPEN; S14 not admitted; main _241 / internal _242.
+
+---
+
 ## Current handoff — 2 December 2026: integrated C3 CLEAN; stopped Auto Apply source fixture repaired
 
 TNAS exact be80d383 C3 [#48](https://github.com/Tolian82/os-zapret2-ci-control/issues/48) PASS STOPPED, [#49 purge](https://github.com/Tolian82/os-zapret2-ci-control/issues/49#issuecomment-7351520576) PASS clean=true / observer 46922345991 SUCCESS, [#50 independent status](https://github.com/Tolian82/os-zapret2-ci-control/issues/50#issuecomment-7351823159) PASS clean=true, package_present=false / observer 46923405351 SUCCESS. All three closed. Protected ci/tnas-approved remains be80d383.
