@@ -2442,6 +2442,38 @@ def restored_linked_start_owner(record: dict | None) -> bool:
     except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
 
+def restored_changed_auto_start_owner(record: dict | None) -> bool:
+    """Narrow restored STOPPED Auto -> disabled All/List predecessor shape.
+
+    This is only a WAL classifier, not a Start permit. The original Start
+    preflight must still verify both immutable roots, saved Config, actual
+    retired learning owner, idle producers and empty physical runtime.
+    """
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        _validate_record(record)
+        if set(record) != {"schema", "phase", "detail", "previous",
+                           "manifest", "previous_manifest"}:
+            return False
+        failed, prior = record["detail"], record["previous"]
+        return (record["manifest"]["schema"] == 1 and
+                record["previous_manifest"]["schema"] == 2 and
+                failed["page"] == prior["page"] == "strategies" and
+                set(failed["changed_fields"]) == {"general.enabled", "hostlist.mode"} and
+                failed["base"] == prior["candidate"] and
+                failed["candidate"] != failed["base"] and
+                failed["id"] != prior["id"])
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+
+def restored_auto_start_owner(record: dict | None) -> bool:
+    """Only the two explicitly qualified historical Start scopes."""
+    return (restored_linked_start_owner(record) or
+            restored_changed_auto_start_owner(record))
+
+
 def _attest_restored_linked_start_retirement(record: dict) -> tuple:
     """Read-only original retirement proof for the private RESTORED Start.
 
@@ -2461,7 +2493,7 @@ def _attest_restored_linked_start_retirement(record: dict) -> tuple:
 
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
-    if store.read() != record or not restored_linked_start_owner(record):
+    if store.read() != record or not restored_auto_start_owner(record):
         raise SharedOperationError("restored linked Start retirement owner changed")
     prior = record["previous"]
     queue, receipts = _original_epoch_queue()
@@ -2780,7 +2812,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
         record = store.read()
-        restored_auto = restored_linked_start_owner(record)
+        restored_auto = restored_auto_start_owner(record)
         restored_inert = restored_inert_owner(record)
         restored = restored_auto or restored_inert
         if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
@@ -2827,6 +2859,15 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                 # The abandoned candidate must have no unfinished epoch or
                 # atomic install artifacts. Its sealed work remains immutable.
                 aborted = record["detail"]["id"]
+                if restored_changed_auto_start_owner(record):
+                    # Read the abandoned sealed candidate, never activate it.
+                    # Only the failed disabled All/List successor is admitted.
+                    failed_root = json.loads(_verify_original_pinned_root(
+                        detail=record["detail"], binding=record["manifest"],
+                        parent=WORK, owner_uid=0))
+                    if (failed_root["service"]["target_mode"] not in ("all", "list") or
+                            failed_root["service"]["enabled"] is not False):
+                        raise SharedOperationError("restored changed Auto Start successor scope refused")
                 name = COMMON_ACTIVE.name
                 locations = (
                     EPOCH_ROOT / aborted,
@@ -3916,7 +3957,7 @@ def native_bound_saved_start_build_gate(operation: str) -> None:
     pin = committed_manifest(record)
     prior = committed_owner(record)
     if (type(record) is not dict or
-            (record.get("phase") != "committed" and not restored_linked_start_owner(record)) or
+            (record.get("phase") != "committed" and not restored_auto_start_owner(record)) or
             pin is None or pin["schema"] != 2 or type(prior) is not dict or
             prior["page"] != "strategies" or "failure" in record or
             "found" in record or "first_retry_archive" in record or
@@ -4020,7 +4061,7 @@ def native_bound_saved_start_sealed_gate(operation: str) -> None:
     pin = committed_manifest(record)
     prior = committed_owner(record)
     if (type(record) is not dict or
-            (record.get("phase") != "committed" and not restored_linked_start_owner(record)) or
+            (record.get("phase") != "committed" and not restored_auto_start_owner(record)) or
             "failure" in record or "found" in record or type(prior) is not dict or
             pin is None or pin["schema"] != 2 or
             prior["page"] != "strategies" or
@@ -4081,7 +4122,7 @@ def native_bound_saved_start_record_prepared(operation: str) -> dict:
     pin = committed_manifest(predecessor)
     if (type(predecessor) is not dict or
             (predecessor.get("phase") != "committed" and
-             not restored_linked_start_owner(predecessor)) or
+             not restored_auto_start_owner(predecessor)) or
             type(prior) is not dict or pin is None or pin.get("schema") != 2 or
             prior["page"] != "strategies" or "found" in predecessor or
             "failure" in predecessor or operation in (

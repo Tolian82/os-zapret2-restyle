@@ -161,5 +161,53 @@ for requested, runtime, race, allowed in (
             check.assert_called_once_with(oldgen, "strategies")
         else:
             check.assert_not_called()
+# A distinct changed disabled successor is admissible only as a historical
+# Start shape; do not broaden the existing linked-GUI or Found predicates.
+from shared_apply_operation import (
+    restored_changed_auto_start_owner, restored_auto_start_owner)
+changed = copy.deepcopy(restored)
+changed["detail"]["candidate"] = "f" * 64
+changed["detail"]["changed_fields"] = ["general.enabled", "hostlist.mode"]
+changed["manifest"]["schema"] = 1
+changed["manifest"]["candidate_sha256"] = changed["detail"]["candidate"]
+assert restored_changed_auto_start_owner(changed)
+assert restored_auto_start_owner(changed)
+assert not restored_linked_start_owner(changed)
+assert restored_auto_start_owner(restored)
+assert not restored_changed_auto_start_owner(restored)
+for key, value in (("phase", "activated"), ("phase", "committed"),
+                   ("phase", "restore-failed"), ("found", {}),
+                   ("failure", {}), ("stop_force", {}), ("stopped_predecessor", {})):
+    bad = {**changed, key: value}
+    assert not restored_auto_start_owner(bad), key
+for key, value in (("base", "a" * 64), ("page", "voice"),
+                   ("changed_fields", ["hostlist.mode"]),
+                   ("changed_fields", ["general.enabled", "hostlist.mode", "general.waninterface"]),
+                   ("id", oldgen)):
+    bad = copy.deepcopy(changed)
+    bad["detail"][key] = value
+    assert not restored_auto_start_owner(bad), key
+for key, value in (("schema", 1), ("candidate_sha256", "a" * 64)):
+    bad = copy.deepcopy(changed)
+    bad["previous_manifest"][key] = value
+    assert not restored_auto_start_owner(bad), key
+bad = copy.deepcopy(changed)
+bad["detail"]["candidate"] = digest
+bad["manifest"]["candidate_sha256"] = digest
+assert not restored_auto_start_owner(bad)
+# A valid historical shape alone cannot grant Force Start or accept a
+# different operation ID. Exercise the actual early native preflight gate.
+from shared_apply_operation import native_bound_start_preflight
+for operation, force in ((oldgen, True), (gen, False)):
+    with patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+         patch("shared_apply_operation.SharedApplyOperation") as store:
+        store.return_value.read.return_value = changed
+        try:
+            native_bound_start_preflight(operation, "strategies", force=force)
+        except SharedOperationError:
+            pass
+        else:
+            raise AssertionError("restored changed Auto granted invalid Start")
+print("S13_RESTORED_CHANGED_AUTO_START_SCOPE_SOURCE=PASS")
 print("S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS")
 print("S11_SAVED_START_BUILD_READONLY_SOURCE=PASS")
