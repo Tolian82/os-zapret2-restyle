@@ -205,13 +205,22 @@ class OriginalQuiescentTests(unittest.TestCase):
             stack.enter_context(patch("auto_detect_owner._secure_bytes",return_value=raw))
             stack.enter_context(patch("shared_apply_seal.verify_seal",
                 return_value={"sha256":{"candidate.xml":hashlib.sha256(raw).hexdigest()}}))
+            def replies(address):
+                return [subprocess.CompletedProcess([],0,b"tun7\n",b""),
+                        subprocess.CompletedProcess([],0,address,b"")]
             run = stack.enter_context(patch.object(gate.subprocess,"run",
-                return_value=subprocess.CompletedProcess([],0,b"tun7\n",b"")))
+                side_effect=replies(b"tun7: flags=1\n\tinet6 fe80::1%tun7 prefixlen 64\n")))
             self.assertEqual(gate._running_inert_changed_wan_locked(record,config_fd=4),"tun7")
-            self.assertEqual(run.call_args.args[0][-1],"opt7")
-            self.assertEqual(run.call_args.kwargs["pass_fds"],())
+            self.assertEqual(run.call_args_list[0].args[0][-1],"opt7")
+            self.assertEqual(run.call_args_list[1].args[0],("/sbin/ifconfig","tun7"))
+            self.assertTrue(all(call.kwargs["pass_fds"] == () for call in run.call_args_list))
             self.assertEqual(pins.call_count,2)
             self.assertEqual(lock.call_count,4)
+            run.side_effect = replies(b"tun7: flags=1\n")
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._running_inert_changed_wan_locked(record,config_fd=4)
+            run.side_effect = replies(b"tun7: flags=1\n\tinet 192.0.2.10 netmask 0xffffffff\n")
+            self.assertEqual(gate._running_inert_changed_wan_locked(record,config_fd=4),"tun7")
             for bad in ({**record,"phase":"prepared"},{**record,"manifest":{"schema":2}},
                         {**record,"detail":{**record["detail"],"changed_fields":["hostlist.mode"]}},
                         {**record,"previous":{**record["previous"],"candidate":"d"*64}}):
@@ -219,6 +228,7 @@ class OriginalQuiescentTests(unittest.TestCase):
                 with self.assertRaises(gate.QuiescentPreimageRefused):
                     gate._running_inert_changed_wan_locked(bad,config_fd=4)
                 run.assert_not_called()
+            run.side_effect = replies(b"tun7: flags=1\n\tinet 192.0.2.10 netmask 0xffffffff\n")
             store.read.side_effect=[record,{**record,"phase":"activated"}]
             with self.assertRaises(gate.QuiescentPreimageRefused):
                 gate._running_inert_changed_wan_locked(record,config_fd=4)

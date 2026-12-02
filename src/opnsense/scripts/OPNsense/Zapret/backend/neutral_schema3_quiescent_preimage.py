@@ -346,6 +346,31 @@ def _running_inert_changed_wan_locked(record: dict, *, config_fd: int) -> str:
     attest()
     device = _sealed_candidate_wan(record, parent=WORK, owner_uid=0,
                                   config_fd=config_fd, inert=True)
+    # The common resolver proves existence/assignment, not address readiness.
+    # This changed ordinary WAN requires an actual IP, including IPv6-only
+    # TUN/OPT. Do not query or relock PHP; no descriptor escapes to ifconfig.
+    import ipaddress
+    reply = subprocess.run(("/sbin/ifconfig", device), stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=5, check=False, close_fds=True, pass_fds=(),
+        env={"LC_ALL": "C", "PATH": "/sbin:/bin:/usr/sbin:/usr/bin"})
+    if (reply.returncode != 0 or reply.stderr or type(reply.stdout) is not bytes or
+            not 0 < len(reply.stdout) <= 65536):
+        raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
+    addresses = []
+    for line in reply.stdout.decode("ascii").splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0] not in ("inet", "inet6"):
+            continue
+        try:
+            address = ipaddress.ip_address(fields[1].split("%", 1)[0])
+        except ValueError:
+            raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE") from None
+        if address.version != (4 if fields[0] == "inet" else 6):
+            raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
+        if not address.is_unspecified and not address.is_multicast:
+            addresses.append(address)
+    if not addresses:
+        raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
     attest()
     return device
 
