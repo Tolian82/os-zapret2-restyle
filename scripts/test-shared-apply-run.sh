@@ -14,6 +14,10 @@ LOG="$TMP/log"
 ID=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 preflight_shared_apply_journal() {
     echo "guard:$1" >> "$LOG"
+    if [ "${BOUND_GUI:-0}" = 1 ]; then
+        [ "$1" = common-bound-stopped-stage ]
+        return $?
+    fi
     if [ "${BOUND_NC:-0}" = 1 ]; then
         case "$1" in
             common-bound-no-change-stage) return 0 ;;
@@ -41,6 +45,10 @@ shared_apply_build_service() {
     if [ "${BUILD_REFUSED:-0}" = 1 ]; then
         _shared_build_receipt=preflight-rejected=candidate
         echo "$_shared_build_receipt"
+        return 0
+    fi
+    if [ "${AUTO_SAVED:-0}" = 1 ]; then
+        _shared_build_receipt="saved-start-id=${AUTO_ID:-$ID}"
         return 0
     fi
     # These are the original in-memory generator scalars. A subshell
@@ -146,6 +154,57 @@ BOUND_LIST=0; LIST_REFUSED=0
     FOUND_CHOICE=invalid
     check 69 strategies c2FmZQ
     ! grep -Eq '^(execute|found|source):' "$LOG" || fail "malformed Found plan dispatched"
+)
+(
+    BOUND_GUI=1; AUTO_SAVED=1
+    OLD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    AUTO_ID=$ID
+    shared_apply_inspect_service() {
+        printf '%s\n' "${AUTO_OWNER:-committed $OLD strategies}"
+    }
+    extra_resources_block_pending_start_service() {
+        echo extra >> "$LOG"
+        [ "${AUTO_FAULT:-}" != extra ]
+    }
+    wan_first_service() {
+        echo wan >> "$LOG"
+        [ "$1" = require ] && [ "${AUTO_FAULT:-}" != wan ]
+    }
+    shared_apply_saved_start_public_service() {
+        echo "saved-start:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$OLD" ] && [ "$2" = "$ID" ] || return 69
+        [ "${AUTO_FAULT:-}" != physical ] || return 70
+        printf 'native-common-boot=%s\n' "${AUTO_REPLY:-$ID}"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "STOPPED Auto Apply receipt"
+    [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage build:c2FmZQ:bound-stopped-gui extra wan saved-start:$OLD:$ID " ] ||
+        fail "STOPPED Auto did not use original saved Start"
+    for AUTO_FAULT in extra wan physical; do
+        case "$AUTO_FAULT" in extra) expected=69 ;; wan) expected=1 ;; physical) expected=70 ;; esac
+        check "$expected" strategies c2FmZQ
+        [ ! -s "$TMP/response" ] || fail "STOPPED Auto false success"
+        ! grep -Eq '^(execute|source|found):' "$LOG" || fail "STOPPED Auto fallback"
+        [ "$(grep -c '^saved-start:' "$LOG" || true)" -le 1 ] || fail "STOPPED Auto retried"
+    done
+    AUTO_FAULT=; AUTO_REPLY=$OLD
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "wrong saved Start receipt"
+    AUTO_REPLY=; AUTO_ID=$OLD
+    check 69 strategies c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "reused generation accepted"
+    AUTO_ID=$ID; AUTO_OWNER="committed $OLD voice"
+    check 69 strategies c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "foreign owner accepted"
+    AUTO_OWNER=
+    check 69 voice c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "Voice saved Auto route accepted"
+    # Existing disabled Found path retains its ordinary prepared receipt.
+    AUTO_SAVED=0
+    check 0 strategies c2FmZQ
+    grep -Fqx "execute:$ID:strategies" "$LOG" || fail "disabled Found path lost"
+    ! grep -q '^saved-start:' "$LOG" || fail "ordinary prepared candidate started"
 )
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ
