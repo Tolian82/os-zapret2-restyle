@@ -2154,7 +2154,7 @@ def completed_history_snapshot():
 
 def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
                            foreign_before, g04_runtime, _release_hash,
-                           excluded_ids=(), post_save=False):
+                           excluded_ids=(), post_save=False, restored_start=False):
     """Existing original PHP pre-save rollback and normal retry oracle."""
     # One actual stopped Auto -> disabled All/List transition.
     # Use the real stopped epoch produced by the just-tested
@@ -2224,6 +2224,31 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
     check_process(False)
     stopped_receipts(retry_id, disable_learning, disable_debug)
     print("S13_NATIVE_RETIRED_AUTO_DISABLE_ACTIVATED_RESTORE=PASS", flush=True)
+    if restored_start:
+        # Exact red/green user journey: the rejected changed Apply restored
+        # the previous real STOPPED Auto. Public Start must now use that
+        # owner, not the abandoned disabled List successor.
+        service_action("start")
+        started_id, started_pid = committed_id(), check_process(True)
+        started_wal = json.loads(JOURNAL.read_bytes())
+        require(started_pid is not None and
+                started_pid != retry_pid and
+                started_id not in (retry_id, failed_disable_id, *excluded_ids) and
+                started_wal["previous"] == retry_wal["detail"] and
+                started_wal["previous_manifest"] == retry_wal["manifest"] and
+                started_wal["manifest"]["schema"] == 2 and
+                started_wal["detail"]["base"] == started_wal["detail"]["candidate"] ==
+                    retry_wal["detail"]["candidate"] and
+                started_wal["detail"]["changed_fields"] == [] and
+                CONFIG.read_bytes() == disable_base and
+                config_identity(CONFIG.lstat()) == disable_meta and
+                completed_history_snapshot() == disable_history and
+                set(p.name for p in EPOCHS.iterdir()) == disable_epochs | {started_id} and
+                bool(g04_runtime.owned_rules()) and foreign_rules() == foreign_before,
+                "S13_NATIVE_RESTORED_CHANGED_AUTO_START_WRONG_OWNER")
+        schema3_receipts(started_id, started_pid)
+        print("S13_NATIVE_RESTORED_CHANGED_AUTO_START=PASS", flush=True)
+        return started_id
     if post_save:
         # Private complementary qualification: after the original pre-save
         # rollback, interrupt the retry AFTER Config save/readback. The
@@ -2494,13 +2519,12 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "S13_RETIRED_DISABLE_FOCUSED_LINKED_PREDECESSOR")
         disable_id = retired_disable_journey(
             saved, linked_id, linked_pid, linked, foreign,
-            g04_runtime, _release_hash, (ident,), post_save=True)
-        return {"status": "PASS_S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE",
+            g04_runtime, _release_hash, (ident,), restored_start=True)
+        return {"status": "PASS_S13_NATIVE_RESTORED_CHANGED_AUTO_START",
                 "source_sha": head, "generation": disable_id,
                 "previous_generation": linked_id,
                 "retired_auto_disable_activated_restore": True,
-                "retired_auto_disable_post_save_commit": True,
-                "retired_auto_disable_post_save_retry": True,
+                "restored_changed_auto_start": True,
                 "focused_only": True}
 
     if not crash:
