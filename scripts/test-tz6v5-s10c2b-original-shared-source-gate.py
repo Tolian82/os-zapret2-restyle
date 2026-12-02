@@ -1603,6 +1603,105 @@ class OriginalFd9SourceGate(unittest.TestCase):
             store.return_value._advance_bound_ordinary.assert_not_called()
             nested.assert_not_called()
 
+    def test_s13_running_apply_parent_retains_original_idle_queue(self):
+        from contextlib import ExitStack, contextmanager
+        from unittest.mock import Mock
+        import subprocess
+        import io
+        import shared_apply_operation as journal
+        import neutral_schema3_quiescent_preimage as cold
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        op, old_id = "a"*32, "b"*32
+        base, candidate, root, old_root, seal = (c*64 for c in "cdef1")
+        detail = {"id":op,"page":"strategies","base":base,"candidate":candidate,
+                  "changed_fields":["hostlist.mode"]}
+        record = {"phase":"prepared","detail":detail,
+                  "previous":{"id":old_id,"page":"strategies","candidate":base},
+                  "manifest":{"schema":1,"root_sha256":root,"seal_sha256":seal},
+                  "previous_manifest":{"schema":1,"root_sha256":old_root}}
+        terminal = {**record,"phase":"committed"}
+        old = EffectiveSnapshot("2"*64,"3"*64,(),(),0)
+        new = replace(old,structural_sha256="4"*64)
+        source = gate.SourceGateReceipt("list","3"*64,(),generation=op,
+            original_seal_sha256=seal,effective=new,requested_enabled=True)
+        proof = CompletePriorPreimage(op,root,old_id,"5"*64,"5"*64,base,"tun0",
+                                      101,"old",102,"monitor","3"*64)
+        semantic = gate.OriginalSemanticReceipt(op,old_id,root,old_root,
+            gate._ordinary_effective_decision((old,True),(new,True)),proof,
+            lifecycle_proposal="RESTART")
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((7,11,0,empty),(7,12,0,empty))
+        pin = journal._running_idle_producer_digest(rows)
+        wire = gate._managed_handoff_wire(source,semantic,b"frame",running=True,idle_pin=pin)
+        self.assertEqual(json.loads(wire.split(b"\n",1)[0])["idle_producer_sha256"],pin)
+        for fault in ("ok","drift","after","wrong-wal"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                events = []
+                store = Mock(read=Mock(return_value=record))
+                queue = Mock(root=cold.PRODUCER_ROOT,uid=0,locked_fd=7)
+                receipts = Mock(root=cold.EPOCH_ROOT)
+
+                @contextmanager
+                def lock(*,existing_only):
+                    self.assertTrue(existing_only)
+                    events.append("lock")
+                    try:
+                        yield queue
+                    finally:
+                        events.append("unlock")
+
+                queue.exclusive.side_effect=lock
+                def observe(q,r):
+                    self.assertEqual((q,r),(queue,receipts))
+                    self.assertIn("lock",events)
+                    self.assertNotIn("unlock",events)
+                    return ((7,13,0,empty),rows[1]) if (
+                        fault=="drift" or fault=="after" and "php" in events) else rows
+
+                def php(command,**kwargs):
+                    self.assertEqual(events,["lock"])
+                    events.append("php")
+                    self.assertEqual(command[-4:],["running-bound-apply",op,"strategies","--queue-fd=7"])
+                    self.assertEqual(kwargs["pass_fds"],(9,7))
+                    self.assertEqual(kwargs["input_data"],wire)
+                    if fault!="wrong-wal":
+                        store.read.return_value=terminal
+                    return subprocess.CompletedProcess(command,0,json.dumps({
+                        "result":"saved","saved":True,"applied":False,
+                        "snapshot":candidate,"change_count":1}).encode(),b"")
+
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                stack.enter_context(patch.object(cold,"_verify_idle_producer",side_effect=observe))
+                child = stack.enter_context(patch.object(cold,"_run_bound_restore_joined",side_effect=php))
+                if fault=="ok":
+                    self.assertEqual(gate.native_run_running_bound_apply_fd9(op,b"frame",
+                        source=source,semantic=semantic,idle=rows),terminal)
+                else:
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        gate.native_run_running_bound_apply_fd9(op,b"frame",
+                            source=source,semantic=semantic,idle=rows)
+                self.assertEqual(events,["lock","unlock"] if fault=="drift" else ["lock","php","unlock"])
+                self.assertEqual(child.call_count,0 if fault=="drift" else 1)
+
+        # A digest without the actual inherited FD3 is not a valid input.
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+            stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=Mock(read=Mock(return_value=record))))
+            stack.enter_context(patch.object(gate,"verify_seal",return_value={"sha256":{"plan.json":"6"*64}}))
+            witness = journal._config_save_witness(detail,"6"*64)
+            promotion = stack.enter_context(patch.object(gate,"native_begin_running_bound_promotion_fd9"))
+            with self.assertRaises(OriginalSourceGateRefused):
+                gate.native_write_managed_handoff_locked(op,witness,io.BytesIO(wire),config_fd=4,running=True)
+            with self.assertRaises(OriginalSourceGateRefused):
+                gate.native_write_managed_handoff_locked(op,witness,io.BytesIO(wire),config_fd=4,running=False,queue_fd=3)
+            promotion.assert_not_called()
+
     def test_s13_running_promotion_checkpoints_original_wal_before_any_stop(self):
         from contextlib import ExitStack
         from tempfile import TemporaryDirectory
