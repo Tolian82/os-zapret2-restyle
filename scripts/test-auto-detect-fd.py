@@ -340,6 +340,70 @@ class FDPortable(unittest.TestCase):
         self.assertIn("fd-census-stderr", codes)
         self.assertNotIn("fd-census-stderr-process-gone", codes)
 
+    def test_exact_process_gone_requires_fresh_complete_global_scan(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process\n"
+        first = subprocess.CompletedProcess([], 0, HEADER, gone)
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        attest = mock.Mock(return_value=proof)
+        runner = mock.Mock(side_effect=[first, clean])
+        codes = []
+        self.assertEqual(self.stopped_probe(runner, attest, learning=True,
+                         retiring=True, refusal=codes.append), mod.FDState.DRAINED)
+        self.assertEqual(attest.call_count, 3)
+        self.assertEqual(runner.call_count, 2)
+        for call in runner.call_args_list:
+            self.assertEqual(call.args[0], ["/usr/bin/fstat", "-n", "-v", "-m", str(self.segment)])
+        self.assertEqual(codes, [])
+
+    def test_retry_is_bounded_and_never_uses_incomplete_evidence(self):
+        proof = SimpleNamespace(owner=self.owner)
+        gone = "fstat: kinfo_getfile(): No such process\n"
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        warned = subprocess.CompletedProcess([], 0, HEADER, gone)
+        row = (f"root previous 991 7 {self.devid} {self.stat.st_ino} "
+               f"100600 8 w {self.segment}\n")
+        busy = subprocess.CompletedProcess([], 0, HEADER + row, "")
+        for first, second, expected, calls in (
+            (warned, warned, mod.FDState.UNKNOWN, 2),
+            (warned, busy, mod.FDState.BUSY, 2),
+            (warned, subprocess.CompletedProcess([], 0, HEADER, "other warning"), mod.FDState.UNKNOWN, 2),
+            (warned, subprocess.CompletedProcess([], 0, "bad header", ""), mod.FDState.UNKNOWN, 2),
+            (warned, subprocess.TimeoutExpired("fstat", 5), mod.FDState.UNKNOWN, 2),
+            (subprocess.CompletedProcess([], 0, HEADER + row, gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 0, "bad header", gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 1, HEADER, gone), clean, mod.FDState.UNKNOWN, 1),
+            (subprocess.CompletedProcess([], 0, HEADER, gone + "other warning\n"), clean, mod.FDState.UNKNOWN, 1),
+            (busy, clean, mod.FDState.BUSY, 1),
+        ):
+            with self.subTest(first=first, second=second):
+                runner = mock.Mock(side_effect=[first, second])
+                self.assertEqual(self.stopped_probe(runner,
+                    mock.Mock(return_value=proof), learning=True), expected)
+                self.assertEqual(runner.call_count, calls)
+
+    def test_retry_rechecks_owner_and_pinned_file_before_and_after(self):
+        proof = SimpleNamespace(owner=self.owner)
+        stale = SimpleNamespace(owner=mod.OwnerToken(
+            self.owner.pid + 1, self.owner.started, self.owner.executable))
+        warned = subprocess.CompletedProcess([], 0, HEADER,
+            "fstat: kinfo_getfile(): No such process\n")
+        clean = subprocess.CompletedProcess([], 0, HEADER, "")
+        for owners, calls in (([proof, stale], 1), ([proof, proof, stale], 2)):
+            with self.subTest(calls=calls):
+                runner = mock.Mock(side_effect=[warned, clean])
+                self.assertEqual(self.stopped_probe(runner,
+                    mock.Mock(side_effect=owners), learning=True), mod.FDState.UNKNOWN)
+                self.assertEqual(runner.call_count, calls)
+        def changed_file(*args, **kwargs):
+            with self.segment.open("ab") as stream:
+                stream.write(b"changed\n")
+            return warned
+        runner = mock.Mock(side_effect=changed_file)
+        self.assertEqual(self.stopped_probe(runner,
+            mock.Mock(return_value=proof), learning=True), mod.FDState.UNKNOWN)
+        self.assertEqual(runner.call_count, 1)
+
     def test_platform_and_bad_owner_refuse(self):
         r = FakeRunner()
         self.assertEqual(mod.probe_pending_fd(self.segment, self.stat.st_dev, self.stat.st_ino,

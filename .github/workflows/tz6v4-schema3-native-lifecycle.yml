@@ -7,6 +7,8 @@ on:
       - scripts/native-opnsense-package.py
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
+      - scripts/test-auto-detect-fd.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -65,6 +67,8 @@ on:
       - scripts/native-opnsense-package.py
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
+      - scripts/test-auto-detect-fd.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -235,6 +239,7 @@ jobs:
           php scripts/test-tz6v5-s11-typed-physical-failure.php
           python3.13 scripts/test-tz6v5-s11-cli-early-args.py
           python3.13 scripts/test-extra-resources-upstream-guard.py
+          python3.13 scripts/test-auto-detect-fd.py --self-test
           sh scripts/test-auto-detect-fd9-launch.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh

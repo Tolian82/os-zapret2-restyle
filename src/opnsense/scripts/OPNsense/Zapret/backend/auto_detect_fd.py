@@ -70,8 +70,20 @@ def _census_stderr_category(stderr: str) -> str:
     return next(iter(categories)) if len(categories) == 1 else "fd_census_stderr_mixed"
 
 
-def _command(args: list[str], runner, *, diagnostic=None) -> str:
+class _CensusProcessGone(ValueError):
+    """Private retry eligibility, never a successful census or an ACK."""
+    def __init__(self, partial: str):
+        super().__init__("native_census_process_gone")
+        self.partial = partial
+
+
+def _command(args: list[str], runner, *, diagnostic=None,
+             retry_process_gone=False) -> str:
     reply = runner(args, capture_output=True, text=True, timeout=5, check=False)
+    if (retry_process_gone and reply.returncode == 0 and
+            0 < len(reply.stdout) <= 131072 and
+            _census_stderr_category(reply.stderr) == "fd_census_stderr_process_gone"):
+        raise _CensusProcessGone(reply.stdout)
     if reply.returncode != 0 or reply.stderr or len(reply.stdout) > 131072 or not reply.stdout:
         if diagnostic is not None:
             diagnostic("fd_census_rc" if reply.returncode != 0 else
@@ -218,8 +230,45 @@ def _probe_attested_original_inode(segment: Path, device_id: int, inode: int, *,
                         else tag.replace("_", "-"))
         diagnostic = {"diagnostic": census_diagnostic} if (
             _s13_ci_step is not None or refusal is not None) else {}
-        evidence = _command(["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
-                            runner, **diagnostic)
+        census_args = ["/usr/bin/fstat", "-n", "-v", "-m", str(path)]
+        try:
+            evidence = _command(census_args, runner, retry_process_gone=True,
+                                **diagnostic)
+        except _CensusProcessGone as incomplete:
+            # FreeBSD can lose an unrelated process between global process
+            # enumeration and its descriptor query (native churn reproduced).
+            # The incomplete census can ONLY veto a retry: never use it to
+            # grant DRAINED, even if its parsed rows appear clear.
+            if _all_rows(incomplete.partial, before.st_dev, inode,
+                         inspector_pid=os.getpid(), inspector_fd=fd) != FDState.DRAINED:
+                census_diagnostic("fd_census_stderr_process_gone")
+                return unknown("fd-exception")
+            # At most ONE fresh all-PID census. Keep the same pinned read FD,
+            # re-attest the original owner and verify the full pin again.
+            # Do not retry a BUSY result, other warning, malformed output,
+            # nonzero rc, timeout, owner loss or inode/path drift.
+            point = "fd-owner-pre"
+            observe("fd_owner_pre")
+            if not attest_owner():
+                return unknown(point)
+            observe("fd_owner")
+            point = "fd-inode-post"
+            retry_pin, retry_path = os.fstat(fd), path.lstat()
+            fields = ("st_dev", "st_ino", "st_nlink", "st_size",
+                      "st_mtime_ns", "st_mode", "st_uid", "st_gid")
+            if any(getattr(retry_pin, key) != getattr(before, key) for key in fields):
+                return unknown(point)
+            if (retry_path.st_dev, retry_path.st_ino, retry_path.st_nlink,
+                    retry_path.st_size, retry_path.st_mtime_ns) != (
+                    before.st_dev, before.st_ino, before.st_nlink,
+                    before.st_size, before.st_mtime_ns):
+                return unknown("fd-path-post")
+            observe("fd_census_pre")
+            point = "fd-exception"
+            # Deliberately omit retry_process_gone: any second warning is
+            # UNKNOWN. The only possible positive evidence is this complete,
+            # warning-free global scan plus the normal post-attestation.
+            evidence = _command(census_args, runner, **diagnostic)
         observe("fd_census")
         state = _all_rows(evidence, before.st_dev, inode,
                           inspector_pid=os.getpid(), inspector_fd=fd, refusal=refusal)
