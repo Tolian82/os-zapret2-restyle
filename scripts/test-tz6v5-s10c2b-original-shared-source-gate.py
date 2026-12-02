@@ -1078,15 +1078,17 @@ class OriginalFd9SourceGate(unittest.TestCase):
         cases = ("on","off","restored-on","changed-on-on","changed-off-off",
                  "changed-off-on","changed-on-off","changed-restored-on","tree-drift",
                  "found-drift","state-drift","external-ref","owner-drift",
-                 "changed-wan","changed-producer","changed-ref","changed-kernel",
+                 "changed-wan","changed-wan-on","changed-wan-off","changed-wan-wrong",
+                 "changed-wan-noip","changed-producer","changed-ref","changed-kernel",
                  "changed-delta","changed-dispatch","changed-runtime","changed-receipt")
         for case in cases:
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
                 before = restored if case in ("restored-on","changed-restored-on") else normal
                 changed = case.startswith("changed-")
-                old_enabled = case not in ("off","changed-off-off","changed-off-on")
-                enabled = case not in ("off","changed-off-off","changed-on-off")
-                fields = ["general.enabled"] if changed and case!="changed-delta" else []
+                old_enabled = case not in ("off","changed-off-off","changed-off-on","changed-wan-off")
+                enabled = case not in ("off","changed-off-off","changed-on-off","changed-wan-off")
+                fields = (["general.waninterface"] if case.startswith("changed-wan-") else
+                          ["general.enabled"] if changed and case!="changed-delta" else [])
                 digest = candidate if changed else base
                 work = Path(folder)/operation
                 work.mkdir()
@@ -1123,7 +1125,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     "result":"prepared","snapshot":digest,"enabled":"1" if enabled else "0",
                     "changes":len(fields),"base":base,"candidate":digest,"fields":fields}))
                 stack.enter_context(patch.object(config,"_native_wan",
-                    return_value="tun9" if case=="changed-wan" else "tun0"))
+                    return_value="tun9" if case=="changed-wan" or case.startswith("changed-wan-") else "tun0"))
+                resolve = stack.enter_context(patch("neutral_schema3_quiescent_preimage._sealed_candidate_wan",
+                    return_value="tun9" if case=="changed-wan-wrong" else "tun0"))
+                address = stack.enter_context(patch("neutral_schema3_quiescent_preimage._require_candidate_wan_address",
+                    side_effect=ValueError("no IP") if case=="changed-wan-noip" else None))
                 stack.enter_context(patch("neutral_schema3_quiescent_preimage._safe_empty_directory",
                     side_effect=ValueError("producer residue") if case=="changed-producer" else None))
                 stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",
@@ -1154,7 +1160,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     return ("wrong" if case=="changed-receipt" else "stopped-committed"),result,source,semantic
                 coordinator=stack.enter_context(patch.object(gate,"native_coordinate_original_prepared_fd9",side_effect=dispatch))
                 changed_success=("changed-on-on","changed-off-off","changed-off-on",
-                                 "changed-on-off","changed-restored-on")
+                                 "changed-on-off","changed-restored-on","changed-wan-on","changed-wan-off")
                 post_prepare_fail=("changed-dispatch","changed-runtime","changed-receipt")
                 if case in ("on","off","restored-on"):
                     self.assertEqual(gate.native_bound_list_stopped_gui_fd9(operation,b"frame"),
@@ -1173,6 +1179,21 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 else:
                     store.advance.assert_not_called()
                     coordinator.assert_not_called()
+                if case == "changed-wan-on":
+                    self.assertEqual(resolve.call_count, 2)
+                    resolve.assert_called_with({"detail": detail}, parent=Path(folder),
+                                               owner_uid=0, config_fd=None, inert=True)
+                    self.assertEqual(address.call_count, 2)
+                    address.assert_called_with("tun0")
+                elif case == "changed-wan-wrong":
+                    resolve.assert_called_once()
+                    address.assert_not_called()
+                elif case == "changed-wan-noip":
+                    resolve.assert_called_once()
+                    address.assert_called_once_with("tun0")
+                else:
+                    resolve.assert_not_called()
+                    address.assert_not_called()
                 store._persist_record.assert_not_called()
 
     def test_s13_public_list_dispatch_uses_only_original_managed_writer(self):

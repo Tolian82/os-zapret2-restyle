@@ -926,7 +926,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         require(current == foreign and bool(owned) == enabled,
                 "S13_STOPPED_LIST_KERNEL_CHANGED:owned=" + str(len(owned)) +
                 ":foreign_equal=" + str(current == foreign))
-    def apply(label, fields, enabled, mode, *, stop_after=True):
+    def apply(label, fields, enabled, mode, *, stop_after=True, wan="lo0", device=None):
         nonlocal previous
         require(not PID.exists(), "S13_STOPPED_LIST_PREDECESSOR_NOT_STOPPED")
         check_process(False)
@@ -984,8 +984,14 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "S13_STOPPED_LIST_" + label + "_BACKUP_CHANGED")
         root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
         require(root is not None and root.findtext("general/enabled") == ("1" if enabled else "0") and
-                root.findtext("general/waninterface") == "lo0" and root.findtext("hostlist/mode") == mode,
+                root.findtext("general/waninterface") == wan and root.findtext("hostlist/mode") == mode,
                 "S13_STOPPED_LIST_" + label + "_CONFIG_CHANGED")
+        if device is not None:
+            require(enabled, "S13_STOPPED_LIST_WAN_DEVICE_EXPECTS_ENABLED")
+            capture = json.loads((ACTIVE / "voice-plan.json").read_bytes())["capture"]
+            require(capture["logical_wan"] == wan and capture["wan"] == device and
+                    "general.waninterface" in record["detail"]["changed_fields"],
+                    "S13_STOPPED_LIST_" + label + "_WAN_CAPTURE_CHANGED")
         pid = check_process(enabled)
         kernel(enabled)
         require(committed_id() == ident, "S13_STOPPED_LIST_" + label + "_OWNER_CHANGED")
@@ -1014,8 +1020,15 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
                             "hostlist":{"mode":"list"}}, False, "list")
     apply("OFF_OFF", {"hostlist":{"mode":"all"}}, False, "all")
-    apply("OFF_ON", {"general":{"enabled":"1"},"hostlist":{"mode":"list"}}, True, "list")
+    apply("OFF_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
+          False, "all", wan=temporary_wan)
+    apply("OFF_ON", {"general":{"enabled":"1","waninterface":"lo0"},"hostlist":{"mode":"list"}},
+          True, "list", device="lo0")
     apply("ON_ON", {"hostlist":{"mode":"all"}}, True, "all")
+    apply("ON_WAN_CHANGE", {"general":{"waninterface":temporary_wan}},
+          True, "all", wan=temporary_wan, device=temporary_device)
+    apply("ON_WAN_RETURN", {"general":{"waninterface":"lo0"}},
+          True, "all", device="lo0")
     apply("ON_OFF", {"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, False, "list")
     # Separate physical failure after the full ordinary matrix. No mock
     # engine, source overlay, Config edit or synthetic WAL. Only the NEW

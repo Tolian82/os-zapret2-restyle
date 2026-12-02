@@ -3413,7 +3413,7 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                 raise BoundListChoiceRefused("S13_STOPPED_APPLY_UNCHANGED_TREE_MISMATCH")
         else:
             # The physical coordinator admits only inert schema1 All/List,
-            # no producer or foreign references, and the same resolved WAN
+            # no producer or foreign references, and the exact resolved WAN
             # for ON. Check that scope before recording PREPARED.
             from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
             from voice_ipfw_adapter import shared_release_manifest
@@ -3427,7 +3427,11 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                 if enabled:
                     from neutral_schema3_saved_wan_preimage import _native_wan
                     capture = json.loads(_read(work / "release/voice-plan.json", 0, MAX_FILE))["capture"]
-                    if capture["wan"] != _native_wan():
+                    if "general.waninterface" in detail["changed_fields"]:
+                        from neutral_schema3_quiescent_preimage import _stopped_changed_candidate_wan
+                        _stopped_changed_candidate_wan({"detail": detail}, parent=WORK,
+                            capture=capture["wan"], config_fd=None)
+                    elif capture["wan"] != _native_wan():
                         raise BoundListChoiceRefused("S13_STOPPED_APPLY_WAN_CHANGED")
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
                 raise BoundListChoiceRefused("S13_STOPPED_APPLY_PHYSICAL_SCOPE") from exc

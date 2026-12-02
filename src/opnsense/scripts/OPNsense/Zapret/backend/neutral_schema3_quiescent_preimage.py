@@ -351,6 +351,26 @@ def _running_inert_changed_wan_locked(record: dict, *, config_fd: int) -> str:
     return device
 
 
+def _stopped_changed_candidate_wan(record: dict, *, parent: Path, capture: str,
+                                   config_fd: int | None) -> str:
+    """Resolve the enabled STOPPED candidate; caller owns exact stopped scope.
+
+    No old WAN readiness requirement: restoring a STOPPED predecessor does
+    not launch it. Both callers independently attest the original seals,
+    Config image and zero-process/kernel state around this observation.
+    """
+    detail = record["detail"]
+    if (detail["page"] != "strategies" or detail["base"] == detail["candidate"] or
+            "general.waninterface" not in detail["changed_fields"]):
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
+    device = _sealed_candidate_wan(record, parent=parent, owner_uid=0,
+                                  config_fd=config_fd, inert=True)
+    if device != capture:
+        raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
+    _require_candidate_wan_address(device)
+    return device
+
+
 def _require_candidate_wan_address(device: str) -> None:
     """Read-only IP presence check; callers supply independently resolved WAN."""
     if (type(device) is not str or not _DEVICE.fullmatch(device) or
@@ -2144,10 +2164,14 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
         wan = None
         if enabled == "1":
             capture = json.loads(_secure_bytes(work / "release/voice-plan.json", 1048576, 0))["capture"]
-            wan = _native_wan_locked(config_fd)
-            if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
-                    capture["wan"] != wan):
-                raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
+            if "general.waninterface" in detail["changed_fields"]:
+                wan = _stopped_changed_candidate_wan(record, parent=WORK,
+                    capture=capture["wan"], config_fd=config_fd)
+            else:
+                wan = _native_wan_locked(config_fd)
+                if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
+                        capture["wan"] != wan):
+                    raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
         _safe_empty_directory(PRODUCER_ROOT, 0)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         if store.read() != record:
