@@ -3910,6 +3910,9 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             restored_disable = json.loads(JOURNAL.read_bytes())
             failed_disable_id = restored_disable.get("detail", {}).get("id", "")
             require(failed_disable.returncode != 0 and
+                    any(re.fullmatch(
+                        r"S13_STOPPED_APPLY_REFUSAL=S13_STOPPED_(?:ACTIVATED_[A-Z0-9]+|HANDOFF_OUTCOME_UNCERTAIN_ACTIVATED)",
+                        line) for line in failed_disable.stderr.splitlines()) and
                     not any(line.startswith(("apply-decision=", "applied-id="))
                             for line in failed_disable.stdout.splitlines()) and
                     restored_disable.get("phase") == "restored" and
