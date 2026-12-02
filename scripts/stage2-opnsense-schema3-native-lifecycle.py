@@ -96,8 +96,8 @@ def managed_list_seed():
 
 def render_running_activated_exit(original: bytes) -> bytes:
     """Disposable-only PHP worker exit after original ACTIVATED, before save."""
-    anchor = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest)\n                        === ['result'=>'activated', 'id'=>$id];\n                }"
-    replacement = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    $activated = self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest)\n                        === ['result'=>'activated', 'id'=>$id];\n                    if ($activated) {\n                        fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED\\n\");\n                        exit(86);\n                    }\n                    return $activated;\n                }"
+    anchor = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest, null, null, $queueStream)\n                        === ['result'=>'activated', 'id'=>$id];\n                }"
+    replacement = "                if ($runningBound && $mode === 'begin-managed-config-save-locked') {\n                    $activated = self::originalLockedFileEvidence(\n                        $config, $id, 'write-running-bound-handoff-locked', $digest, null, null, $queueStream)\n                        === ['result'=>'activated', 'id'=>$id];\n                    if ($activated) {\n                        fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED\\n\");\n                        exit(86);\n                    }\n                    return $activated;\n                }"
     source = original.decode("utf-8")
     require(source.count(anchor) == 1 and
             "S13_DISPOSABLE_EXIT_AFTER_ACTIVATED" not in source,
@@ -107,8 +107,8 @@ def render_running_activated_exit(original: bytes) -> bytes:
 
 def render_running_saved_exit(original: bytes) -> bytes:
     """Exit original PHP after save and fresh model readback, before WAL confirmation."""
-    anchor = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate))\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
-    replacement = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE\\n\");\n                    exit(86);\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate))\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
+    anchor = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate), null, null, $queueStream)\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
+    replacement = "                if ($runningBound && $mode === 'confirm-managed-config-save-locked') {\n                    fwrite(STDERR, \"S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE\\n\");\n                    exit(86);\n                    return self::originalLockedFileEvidence(\n                        $config, $id, 'confirm-running-bound-config-locked',\n                        hash('sha256', $digest . \"\\0\" . $candidate), null, null, $queueStream)\n                        === ['result'=>'committed', 'id'=>$id];\n                }"
     source = original.decode("utf-8")
     require(source.count(anchor) == 1 and
             "S13_DISPOSABLE_EXIT_AFTER_CONFIG_SAVE" not in source,
@@ -1894,8 +1894,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                     "pid":pid,"decision":"STOP"})
     print("S13_NATIVE_RUNNING_LIST_DISABLE=PASS", flush=True)
 
-    # Genuine existing original idle root, prepared only after the baseline
-    # matrix (RUNNING structural idle support is still outside this scope).
+    # Genuine existing original idle root, prepared after the baseline
+    # matrix for both STOPPED and RUNNING structural transactions.
     # This disposable fixture uses the installed original storage and P2a
     # primitives under the real FD9. Never manufacture WAL, ACK or history.
     native_root()
@@ -1950,9 +1950,81 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     apply("IDLE_OFF_ON",{"general":{"enabled":"1"},"hostlist":{"mode":"list"}},
           True,"list",stop_after=False)
     assert_idle()
-    service_action("stop")
-    check_process(False)
-    kernel(False)
+    # Exercise original RUNNING physical and PHP paths with the same queue.
+    from shared_apply_operation import _running_idle_producer_digest
+    running_idle_pin = _running_idle_producer_digest(tuple(
+        (row[0], row[1], 0, hashlib.sha256(b"").hexdigest()) for row in idle_before[:2]))
+    for saved_exit in (False, True):
+        prior = previous
+        old_image = running_image()
+        old_config = old_image["config"]
+        wanted = "all"
+        overlay = (render_running_saved_exit(php_original) if saved_exit else
+                   render_running_activated_exit(php_original))
+        require(php_path.read_bytes() == php_original, "S13_RUNNING_IDLE_PHP_CHANGED")
+        _install_disposable_retirement_overlay(php_path, overlay, php_original)
+        try:
+            require(command("/usr/local/bin/php","-l",str(php_path),timeout=20).returncode == 0,
+                    "S13_RUNNING_IDLE_OVERLAY_LINT")
+            interrupted = public_apply({"hostlist":{"mode":wanted}})
+        finally:
+            _install_disposable_retirement_overlay(php_path, php_original, overlay)
+        pending = json.loads(JOURNAL.read_bytes())
+        require(interrupted.returncode != 0 and
+                not any(line.startswith(("apply-decision=","applied-id="))
+                        for line in interrupted.stdout.splitlines()) and
+                pending["phase"] == "activated" and pending["previous"] == prior["detail"] and
+                pending["previous_manifest"] == prior["manifest"] and
+                pending["running_predecessor"]["idle_producer_sha256"] == running_idle_pin and
+                (CONFIG.read_bytes() != old_config[0]) is saved_exit and idle_image() == idle_before,
+                "S13_RUNNING_IDLE_PENDING_NOT_QUALIFIED")
+        pending_pid = int(PID.read_text().strip())
+        require(pending_pid != old_image["pid"], "S13_RUNNING_IDLE_PENDING_PID_REUSED")
+        service_action("start")
+        after = running_image()
+        terminal = json.loads(JOURNAL.read_bytes())
+        expected = {k:v for k,v in pending.items() if k != "running_predecessor"}
+        expected["phase"] = "committed" if saved_exit else "restored"
+        require(terminal == expected and
+                committed_id() == (pending["detail"]["id"] if saved_exit else prior["detail"]["id"]) and
+                (after["pid"] == pending_pid) is saved_exit and
+                (after["config"][0] != old_config[0]) is saved_exit and
+                (saved_exit or (after["release"] == old_image["release"] and
+                                after["rules"] == old_image["rules"])),
+                "S13_RUNNING_IDLE_RECOVERY_NOT_QUALIFIED")
+        assert_idle()
+        label = "RUNNING_IDLE_SAVED_RECOVERY" if saved_exit else "RUNNING_IDLE_ACTIVATED_RESTORE"
+        results.append({"case":label,"generation":committed_id(),"pid":after["pid"],
+                        "decision":"RECOVER_COMMITTED" if saved_exit else "RECOVER_RESTORED"})
+        print("S13_NATIVE_" + label + "=PASS",flush=True)
+        if saved_exit:
+            previous = terminal
+    # Successful structural change, explicit restart, then disable on a
+    # genuinely RUNNING original idle owner, not a STOPPED projection.
+    before = running_image()
+    previous, pid = verify_running_successor(previous,before,
+        public_apply({"hostlist":{"mode":"list"}}),"RESTART","list")
+    assert_idle()
+    results.append({"case":"RUNNING_IDLE_STRUCTURAL_RESTART","generation":committed_id(),
+                    "pid":pid,"decision":"RESTART"})
+    before = running_image()
+    previous, pid = verify_running_successor(previous,before,
+        subprocess.run([str(SERVICE),"restart"],env=owner_service_environment(),
+            capture_output=True,text=True,timeout=420,check=False),
+        "RESTART","list",unchanged=True)
+    assert_idle()
+    results.append({"case":"RUNNING_IDLE_EXPLICIT_RESTART","generation":committed_id(),
+                    "pid":pid,"decision":"RESTART"})
+    before = running_image()
+    previous, pid = verify_running_successor(previous,before,
+        public_apply({"general":{"enabled":"0"}}),"STOP","list")
+    assert_idle()
+    results.append({"case":"RUNNING_IDLE_DISABLE","generation":committed_id(),
+                    "pid":pid,"decision":"STOP"})
+    print("S13_NATIVE_RUNNING_IDLE_PRODUCER_PRESERVED=PASS",flush=True)
+    # Re-establish saved ON, physically STOPPED, for the existing stopped
+    # ON->OFF case without weakening either original proof.
+    apply("IDLE_REENABLE",{"general":{"enabled":"1"}},True,"list")
     assert_idle()
     apply("IDLE_ON_OFF",{"general":{"enabled":"0"}},False,"list")
     assert_idle()
@@ -1964,6 +2036,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     print("S13_NATIVE_STOPPED_IDLE_PRODUCER_PRESERVED=PASS",flush=True)
     return {"status":"PASS_S13_NATIVE_STOPPED_AND_RUNNING_LIST_MATRIX","source_sha":head,
             "stopped_idle_producer_preserved":True, "stopped_idle_rollback":True,
+            "running_idle_producer_preserved":True, "running_idle_recovery":True,
             "cases":results,"first_on":first_on,"first_off":not first_on,
             "early_exit_restored":True,"aborted_generation":aborted,
             "old_generation":old_id,"aborted_pid":fresh,
