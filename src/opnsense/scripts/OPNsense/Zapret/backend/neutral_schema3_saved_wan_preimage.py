@@ -306,11 +306,16 @@ def _qualified_config(receipt: object, detail: dict, enabled: bool) -> tuple:
 
 def _attest_saved_wan(*, generation: str, effective: EffectiveSnapshot,
                       native: NativeParity, enabled: bool,
-                      parent: Path, journal_root: Path, owner_uid: int
+                      parent: Path, journal_root: Path, owner_uid: int,
+                      stopped_candidate_wan: bool = False
                       ) -> SavedWanPreimageReceipt:
-    """Bounded native reader seam; never callable as an activation grant."""
+    """Bounded native reader seam; never callable as an activation grant.
+
+    Only the explicitly qualified ordinary STOPPED changed-WAN route uses
+    the sealed candidate device rather than the saved predecessor device.
+    """
     try:
-        if type(enabled) is not bool:
+        if type(enabled) is not bool or type(stopped_candidate_wan) is not bool:
             raise SavedWanPreimageRefused("ORIGINAL_ENABLED_INVALID")
         store = SharedApplyOperation(journal_root, owner=owner_uid)
         before = store.read()
@@ -331,10 +336,38 @@ def _attest_saved_wan(*, generation: str, effective: EffectiveSnapshot,
                 old.root_sha256 != before["manifest"]["root_sha256"] or
                 old.previous_candidate_sha256 != before["detail"]["base"]):
             raise SavedWanPreimageRefused("ORIGINAL_OLD_RUNTIME_UNQUALIFIED")
+        if stopped_candidate_wan and (
+                owner_uid != 0 or not enabled or native.mode not in ("all", "list") or
+                before["manifest"].get("schema") != 1 or
+                before.get("previous_manifest", {}).get("schema") != 1 or
+                before["detail"]["page"] != "strategies" or
+                before.get("previous", {}).get("page") != "strategies" or
+                before["detail"]["base"] == before["detail"]["candidate"] or
+                "general.waninterface" not in before["detail"]["changed_fields"] or
+                old.observed_previous_state != "stopped" or
+                old.previous_rule_count != 0 or old.previous_table_count != 0):
+            raise SavedWanPreimageRefused("ORIGINAL_STOPPED_CANDIDATE_WAN_SCOPE")
+
+        def observe_wan():
+            if not enabled:
+                return None
+            if stopped_candidate_wan:
+                # The caller already proved the exact PREPARED pin; each
+                # observation reads the candidate capture and independently
+                # resolves its sealed XML and actual IP. No need for the old
+                # interface to be ready when restoring a STOPPED owner.
+                from auto_detect_owner import _secure_bytes
+                from neutral_schema3_quiescent_preimage import _stopped_changed_candidate_wan
+                capture = json.loads(_secure_bytes(parent / generation /
+                    "release/voice-plan.json", 1048576, owner_uid))["capture"]["wan"]
+                return _stopped_changed_candidate_wan(before, parent=parent,
+                    capture=capture, config_fd=None)
+            return _native_wan()
+
         first = _qualified_config(
             _native_preflight(generation, before["detail"]["page"]),
             before["detail"], enabled)
-        first_wan = _native_wan() if enabled else None
+        first_wan = observe_wan()
         if enabled and (type(first_wan) is not str or first_wan in _WAN_STATE_MARKERS or
                         not _DEVICE.fullmatch(first_wan)):
             raise SavedWanPreimageRefused("ORIGINAL_WAN_DEVICE_INVALID")
@@ -344,7 +377,7 @@ def _attest_saved_wan(*, generation: str, effective: EffectiveSnapshot,
         second = _qualified_config(
             _native_preflight(generation, before["detail"]["page"]),
             before["detail"], enabled)
-        second_wan = _native_wan() if enabled else None
+        second_wan = observe_wan()
         if enabled and (type(second_wan) is not str or second_wan in _WAN_STATE_MARKERS or
                         not _DEVICE.fullmatch(second_wan)):
             raise SavedWanPreimageRefused("ORIGINAL_WAN_DEVICE_INVALID")

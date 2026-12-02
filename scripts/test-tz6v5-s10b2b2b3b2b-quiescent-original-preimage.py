@@ -2222,6 +2222,68 @@ class OriginalQuiescentTests(unittest.TestCase):
 
 
 class StoppedBoundPhysicalTests(unittest.TestCase):
+    def test_prepared_stopped_wan_receipt_matches_locked_candidate_not_saved(self):
+        import neutral_schema3_saved_wan_preimage as saved
+        from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
+
+        op, old, base, candidate, root = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
+        detail = {"id":op,"page":"strategies","base":base,"candidate":candidate,
+                  "changed_fields":["general.waninterface"]}
+        record = {"phase":"prepared","detail":detail,
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "manifest":{"schema":1,"root_sha256":root},"previous_manifest":{"schema":1}}
+        prior = PreviousRuntimeReceipt(op, root, old, base, "stopped", 0, 0)
+        config = {"result":"prepared","snapshot":candidate,"enabled":"1",
+                  "changes":1,"base":base,"candidate":candidate,
+                  "fields":detail["changed_fields"]}
+        parent = Path("/var/db/zapret2/shared-work")
+        store = Mock(read=Mock(return_value=record))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(saved,"SharedApplyOperation",return_value=store))
+            old_probe = stack.enter_context(patch.object(saved,"_attest_prepared_previous",return_value=prior))
+            config_probe = stack.enter_context(patch.object(saved,"_native_preflight",return_value=config))
+            old_wan = stack.enter_context(patch.object(saved,"_native_wan",return_value="lo0"))
+            capture = stack.enter_context(patch("auto_detect_owner._secure_bytes",
+                return_value=b'{"capture":{"wan":"tun7"}}'))
+            candidate_wan = stack.enter_context(patch.object(gate,"_stopped_changed_candidate_wan",
+                return_value="tun7"))
+            args = dict(generation=op,effective=Mock(),native=Mock(mode="list"),
+                        enabled=True,parent=parent,journal_root=parent,owner_uid=0)
+            proof = saved._attest_saved_wan(**args,stopped_candidate_wan=True)
+            self.assertEqual(proof.verified_wan_device,"tun7")
+            self.assertEqual(proof.previous_state,"stopped")
+            self.assertEqual(proof.authorization,"NONE")
+            self.assertEqual(candidate_wan.call_count,2)
+            candidate_wan.assert_called_with(record,parent=parent,capture="tun7",config_fd=None)
+            self.assertEqual(old_probe.call_count,2)
+            self.assertEqual(config_probe.call_count,2)
+            self.assertEqual(capture.call_count,2)
+            old_wan.assert_not_called()
+            self.assertEqual(saved._attest_saved_wan(**args).verified_wan_device,"lo0")
+            candidate_wan.side_effect = ("tun7","tun8")
+            with self.assertRaises(saved.SavedWanPreimageRefused):
+                saved._attest_saved_wan(**args,stopped_candidate_wan=True)
+            candidate_wan.side_effect = gate.QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_ADDRESS_UNAVAILABLE")
+            with self.assertRaises(saved.SavedWanPreimageRefused):
+                saved._attest_saved_wan(**args,stopped_candidate_wan=True)
+            candidate_wan.reset_mock(side_effect=True)
+            for wrong in (replace(prior,observed_previous_state="ready"),
+                          replace(prior,previous_rule_count=1)):
+                old_probe.return_value = wrong
+                with self.assertRaises(saved.SavedWanPreimageRefused):
+                    saved._attest_saved_wan(**args,stopped_candidate_wan=True)
+            old_probe.return_value = prior
+            for changes in ({"enabled":False},{"native":Mock(mode="auto")},{"owner_uid":1}):
+                with self.assertRaises(saved.SavedWanPreimageRefused):
+                    saved._attest_saved_wan(**{**args,**changes},stopped_candidate_wan=True)
+            for wrong_record in ({**record,"previous_manifest":{"schema":2}},
+                                 {**record,"detail":{**detail,"changed_fields":["hostlist.mode"]}}):
+                store.read.return_value = wrong_record
+                with self.assertRaises(saved.SavedWanPreimageRefused):
+                    saved._attest_saved_wan(**args,stopped_candidate_wan=True)
+            candidate_wan.assert_not_called()
+            store._persist_record.assert_not_called()
+
     def test_changed_stopped_wan_uses_sealed_candidate_with_original_config_fd(self):
         record = {"detail":{"id":"a"*32,"page":"strategies","base":"b"*64,
                             "candidate":"c"*64,"changed_fields":["general.waninterface"]}}

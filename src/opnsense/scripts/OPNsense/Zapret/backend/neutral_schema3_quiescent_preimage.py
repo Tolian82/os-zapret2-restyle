@@ -447,7 +447,18 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
                 old_hash = None
                 old_state, retirement = "first-install-empty", "no-prior-data"
             else:
-                saved = _attest_saved_wan(**args)
+                # Ordinary changed-WAN START has no live predecessor. The
+                # PREPARED proof must name the same candidate device that
+                # the inherited FD4 guard will later reattest, not the
+                # saved old selection. Other routes keep saved-WAN semantics.
+                changed_stopped_wan = (
+                    enabled and native.mode in ("all", "list") and
+                    before["manifest"].get("schema") == 1 and
+                    before.get("previous_manifest", {}).get("schema") == 1 and
+                    detail["page"] == "strategies" and old["page"] == "strategies" and
+                    detail["base"] != detail["candidate"] and
+                    "general.waninterface" in detail["changed_fields"])
+                saved = _attest_saved_wan(**args, stopped_candidate_wan=True) if changed_stopped_wan else _attest_saved_wan(**args)
                 if (type(saved) is not SavedWanPreimageReceipt or
                         saved.generation != generation or
                         saved.previous_state != "stopped" or
