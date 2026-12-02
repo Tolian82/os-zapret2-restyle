@@ -1,0 +1,51 @@
+name: NCE List isolated source qualification
+on:
+  push:
+    branches: [work/nce-list-integration]
+    paths: ['.github/workflows/nce-list-isolated-source.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: >-
+      github.repository == 'Tolian82/os-zapret2-restyle' &&
+      github.actor_id == '309637356' &&
+      github.event.head_commit.message == 'NCE: qualify combined List source only (#53)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 284066f24bf14b985925ab20da162894869e5355
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          test "$(git rev-parse HEAD)" = "284066f24bf14b985925ab20da162894869e5355"
+          python3 -B scripts/test-nce-auto-lifecycle-source.py -v
+          python3 -B scripts/test-nce-list-lifecycle-source.py -v
+          python3 -B scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+      - name: Verify registry and preserved scope
+        run: |
+          python3 -B - <<'PY'
+          import ast, json, pathlib, subprocess
+          path = pathlib.Path("scripts/native-ci-suites.json")
+          old = json.loads(subprocess.check_output(["git", "show", "23f6f4f3d107fd60406a6ae06b8e9713daa01067:" + str(path)]))
+          new = json.loads(path.read_bytes())
+          entry = new["suites"].pop("s13-list-lifecycle")
+          assert new == old
+          assert entry["runners"] == ["tnas"] and entry["filesystems"] == ["zfs"]
+          assert entry["initial"] == "CLEAN" and entry["final"] == "STOPPED"
+          assert entry["cleanup"] == "purge" and entry["timeout_seconds"] == 1100
+          assert not entry["requires_reboot"] and not entry["requires_disposable"]
+          assert entry["args"] == ["--native-reusable-list"]
+          ev = entry["evidence"]
+          assert len(ev["markers"]) == len(set(ev["markers"])) == 14
+          tree = ast.parse(pathlib.Path(entry["entrypoint"]).read_text())
+          records = [ast.literal_eval(node.value) for node in ast.walk(tree) if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict) and any(isinstance(v, ast.Constant) and v.value == ev["status"] for v in node.value.values) and all(isinstance(v, ast.Constant) for v in node.value.values)]
+          # Dynamic source and generation fields are checked structurally.
+          node, = [node.value for node in ast.walk(tree) if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict) and any(isinstance(v, ast.Constant) and v.value == ev["status"] for v in node.value.values)]
+          fields = {ast.literal_eval(k): v for k,v in zip(node.keys,node.values)}
+          assert set(fields) == {"status",ev["source_field"]} | set(ev["fields"]) | set(ev["hex_fields"])
+          assert all(ast.literal_eval(fields[k]) is v for k,v in ev["fields"].items())
+          print("NCE_LIST_REGISTRY_SOURCE=PASS")
+          PY
