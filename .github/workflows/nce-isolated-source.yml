@@ -7,7 +7,10 @@ permissions:
   contents: read
 jobs:
   source:
-    if: github.repository == 'Tolian82/os-zapret2-restyle' && github.actor_id == '309637356' && github.event.head_commit.message == 'NCE-2B: reconcile ordinary Auto and qualify source (#53)'
+    if: >-
+      github.repository == 'Tolian82/os-zapret2-restyle' &&
+      github.actor_id == '309637356' &&
+      github.event.head_commit.message == 'NCE-2C: repair isolated source qualification (#53)'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
