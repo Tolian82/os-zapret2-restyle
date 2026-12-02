@@ -4,6 +4,14 @@
 
 ---
 
+## Current handoff — 2 December 2026: integrated C3 CLEAN; stopped Auto Apply source fixture repaired
+
+TNAS exact be80d383 C3 [#48](https://github.com/Tolian82/os-zapret2-ci-control/issues/48) PASS STOPPED, [#49 purge](https://github.com/Tolian82/os-zapret2-ci-control/issues/49#issuecomment-7351520576) PASS clean=true / observer 46922345991 SUCCESS, [#50 independent status](https://github.com/Tolian82/os-zapret2-ci-control/issues/50#issuecomment-7351823159) PASS clean=true, package_present=false / observer 46923405351 SUCCESS. All three closed. Protected ci/tnas-approved remains be80d383.
+
+Exact f6155da3 Lifecycle [#46922935078](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46922935078) source job 143609366983 FAILED before native jobs (both SKIPPED). Error scripts/test-shared-apply-run.sh line 308 syntax, caused by accidental duplicated test suffix at grep stage-count assertion. Other four automatic workflows SUCCESS; C3 cloud native skipped. [90e617e4](https://github.com/Tolian82/os-zapret2-restyle/commit/90e617e4edb0ae00318eddc156df07ff122f6d59) corrects only the test fixture, removes duplicate, exact previous fixture tail byte-for-byte identical, one restored assertion. Product code and native test unchanged, no guard relaxation. Full local checkout DNS unavailable, fresh exact-head automatic qualification required. No manual duplicate dispatch, no new infrastructure, no new TNAS admission. S13 OPEN; S14 not admitted; main _241 / internal _242. [#1365](https://github.com/Tolian82/os-zapret2-restyle/issues/1365#issuecomment-7352295708).
+
+---
+
 ## Current handoff — 2 December 2026: integrated C3 native GO; saved STOPPED Auto Apply candidate
 
 Exact [be80d383](https://github.com/Tolian82/os-zapret2-restyle/commit/be80d3831eca74d3f8523afcc19028a84b633f04) also passed the required integrated C3 on actual TNAS/ZFS: [#48](https://github.com/Tolian82/os-zapret2-ci-control/issues/48#issuecomment-7351342494), terminal STOPPED, package 0.6.5_242 SHA256 138cc9848de6ddea8f11a0ae2c0fe878464b6412de8f748cb20112eee27f0fa1, runtime v1.0.7, observer [46921135078](https://github.com/Tolian82/os-zapret2-ci-control/actions/runs/46921135078) SUCCESS. #48 closed. Separate scoped purge [#49](https://github.com/Tolian82/os-zapret2-ci-control/issues/49) in progress at review; independent CLEAN still required. Protected ref stays be80d383. No duplicate cloud C3 or new TNAS/SDR authority.
