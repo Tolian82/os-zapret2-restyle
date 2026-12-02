@@ -187,6 +187,7 @@ jobs:
             OriginalFd9SourceGate.test_running_trace_only_complete_fixed_codes \
             OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file \
             OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
+            OriginalFd9SourceGate.test_s13_changed_wan_detached_gate_preserves_both_capture_pins \
             OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
             OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
             OriginalFd9SourceGate.test_s13_first_inert_public_handoff_only_original_bound_coordinator \

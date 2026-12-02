@@ -847,6 +847,39 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 self.assertEqual(gate.main(["a"*32, "--bound-list-apply"]), 0)
                 self.assertEqual(out.getvalue(), "preflight-rejected=runtime-preflight\n")
 
+    def test_s13_changed_wan_detached_gate_preserves_both_capture_pins(self):
+        from contextlib import ExitStack
+        import neutral_schema3_quiescent_preimage as quiescent
+        import neutral_schema3_saved_wan_preimage as saved
+        old_work = self.root / ("b"*32)
+        work = self.root / ("a"*32)
+        detail = {"id":work.name,"page":"strategies","base":"c"*64,
+                  "candidate":"d"*64,"changed_fields":["general.waninterface"]}
+        with ExitStack() as stack:
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch.object(gate,"_read",side_effect=lambda path,*a:
+                json.dumps({"capture":{"wan":"lo0" if path.parent.parent == old_work else "lo1"}}).encode()))
+            old = stack.enter_context(patch.object(saved,"_native_wan",return_value="lo0"))
+            resolve = stack.enter_context(patch.object(quiescent,"_sealed_candidate_wan",return_value="lo1"))
+            address = stack.enter_context(patch.object(quiescent,"_require_candidate_wan_address"))
+            gate._bound_list_structural_wan(detail,old_work,work)
+            resolve.assert_called_once_with({"detail":detail},parent=work.parent,
+                                           owner_uid=0,config_fd=None,inert=True)
+            address.assert_called_once_with("lo1")
+            with self.assertRaises(gate.BoundListChoiceRefused):
+                gate._bound_list_structural_wan({**detail,"changed_fields":["hostlist.mode"]},old_work,work)
+            old.return_value="lo2"
+            with self.assertRaises(gate.BoundListChoiceRefused):
+                gate._bound_list_structural_wan(detail,old_work,work)
+            old.return_value="lo0"
+            resolve.return_value="lo2"
+            with self.assertRaises(gate.BoundListChoiceRefused):
+                gate._bound_list_structural_wan(detail,old_work,work)
+            resolve.return_value="lo1"
+            address.side_effect=quiescent.QuiescentPreimageRefused("no address")
+            with self.assertRaises(quiescent.QuiescentPreimageRefused):
+                gate._bound_list_structural_wan(detail,old_work,work)
+
     def test_s13_public_structural_choice_uses_only_original_running_writer(self):
         from contextlib import ExitStack
         from unittest.mock import Mock

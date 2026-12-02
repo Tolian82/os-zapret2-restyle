@@ -3134,6 +3134,35 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
     raise BoundListChoiceRefused("S13_LIST_APPLY_SCOPE_REQUIRED")
 
 
+def _bound_list_structural_wan(detail: dict, old_work: Path, work: Path) -> None:
+    """Detached pre-WAL WAN proof; no physical authority.
+
+    Source parity and both exact seals are independently attested by the
+    enclosing repeated observation. The original locked cutover gate will
+    repeat the old/new WAN evidence under FD4 before any physical mutation.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _sealed_candidate_wan, _require_candidate_wan_address)
+    from neutral_schema3_saved_wan_preimage import _native_wan
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    old_wan = json.loads(_read(old_work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+    new_wan = json.loads(_read(work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+    if "general.waninterface" not in detail["changed_fields"]:
+        if old_wan != new_wan:
+            raise BoundListChoiceRefused("S13_LIST_APPLY_WAN_CHANGED")
+        return
+    if (detail["page"] != "strategies" or detail["base"] == detail["candidate"] or
+            work.name != detail["id"] or _native_wan() != old_wan):
+        raise BoundListChoiceRefused("S13_LIST_APPLY_WAN_CHANGED")
+    resolved = _sealed_candidate_wan({"detail": detail}, parent=work.parent,
+                                     owner_uid=0, config_fd=None, inert=True)
+    if resolved != new_wan:
+        raise BoundListChoiceRefused("S13_LIST_APPLY_WAN_CHANGED")
+    _require_candidate_wan_address(resolved)
+    require_lifecycle_lock()
+
+
 def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
                                     explicit_restart: bool = False) -> tuple[str, str]:
     """Select before PREPARED; execute only the existing S10 managed transaction.
@@ -3167,7 +3196,10 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S13_LIST_APPLY_ID_REUSED")
     old_work, work = WORK / prior["id"], WORK / operation
 
+    point = "OWNER"
     def observe():
+        nonlocal point
+        point = "OWNER"
         require_lifecycle_lock()
         if store.read() != before:
             raise OriginalSourceGateRefused("S13_LIST_APPLY_OWNER_CHANGED")
@@ -3183,6 +3215,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             # This is still detached/pre-PREPARED. The real source-change
             # path is not a managed-list-only operation.
             raise BoundListChoiceRefused("S13_LIST_APPLY_FOUND_WRITE_REQUIRED") from exc
+        point = "CONFIG"
         config = _native_preflight(operation, "strategies")
         detail = {"id": operation, "page": "strategies", "base": prior["candidate"],
                   "candidate": config["candidate"], "changed_fields": plan_data["changed_fields"]}
@@ -3192,19 +3225,24 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         _qualified_config(config, detail, enabled)
         if ((detail["base"] == detail["candidate"]) != (not detail["changed_fields"])):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_CONFIG_DELTA_INVALID")
+        point = "ENGINE"
         engine = _s10_native_bound_engine_readback()
+        point = "SOURCE"
         source = native_original_bound_effective_fd9(operation, raw_pipe)
         if source.mode not in ("all", "list") or source.requested_enabled is not enabled:
             raise OriginalSourceGateRefused("S13_LIST_APPLY_SOURCE_REQUIRED")
+        point = "PRIOR"
         old = _read_pinned_effective(detail=prior, binding=pin, parent=WORK,
             sources=Path(__file__).parent, owner_uid=0, engine_version=engine["engine_version"])
         candidate = (source.effective, source.requested_enabled)
+        point = "SEAL"
         old_seal, new_seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
         if (hashlib.sha256(plan_raw).hexdigest() != new_seal["sha256"]["plan.json"] or
                 hashlib.sha256(_read(work / "bundle-seal.json", 0, 1024)).hexdigest() !=
                 source.original_seal_sha256):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_SEAL_CHANGED")
         old_hash, new_hash = old_seal["sha256"]["release"], new_seal["sha256"]["release"]
+        point = "CHOICE"
         decision = _ordinary_effective_decision(old, candidate)
         projected = None
         rows = ()
@@ -3225,32 +3263,41 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             if choice != "NO_CHANGE":
                 raise BoundListChoiceRefused("S13_UNCHANGED_RESTART_NOT_UNCHANGED")
             choice = "RESTART"
+        point = "WAN"
         if choice in ("RESTART", "STOP"):
-            # Preserve the private physical coordinator's intentionally
-            # narrow producer and WAN scope BEFORE creating any WAL.
+            # No WAL or actuator authority until original producer and
+            # independently resolved old/new WAN scope qualify.
             from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
             try:
                 _safe_empty_directory(PRODUCER_ROOT, 0)
                 if enabled:
-                    old_wan = json.loads(_read(old_work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
-                    new_wan = json.loads(_read(work / "release/voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
-                    if old_wan != new_wan:
-                        raise BoundListChoiceRefused("S13_LIST_APPLY_WAN_CHANGED")
+                    _bound_list_structural_wan(detail, old_work, work)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
                 raise BoundListChoiceRefused("S13_LIST_APPLY_STRUCTURAL_PREIMAGE_REQUIRED") from exc
+        point = "PROCESS"
         running = _running_native(old_work / "release", owner_uid=0,
                                   child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
         executable = _running_executable_identity(
             running.pid, engine["engine_sha256"], executable=Path(CHILD_EXEC), runner=subprocess.run)
+        point = "RECHECK"
         if (native_bound_list_running_gate() != before or
                 verify_seal(work, owner=0) != new_seal or
                 store.read() != before or _s10_native_bound_engine_readback() != engine):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PREIMAGE_CHANGED")
         return choice, detail, source, decision, rows, running, executable, engine
 
-    first = observe()
-    if observe() != first:
-        raise OriginalSourceGateRefused("S13_LIST_APPLY_PREIMAGE_RACED")
+    try:
+        first = observe()
+        if observe() != first:
+            raise OriginalSourceGateRefused("S13_LIST_APPLY_PREIMAGE_RACED")
+    except BoundListChoiceRefused:
+        raise
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, IndexError) as exc:
+        # Fixed stage only: no user inputs, paths, argv or raw exception.
+        if (type(exc) is OriginalSourceGateRefused and
+                str(exc) == "ORIGINAL_CONFIG_SOURCE_DRIFT"):
+            point = "SOURCE_DRIFT"
+        raise OriginalSourceGateRefused("S13_LIST_PRECHECK_" + point) from None
     choice, detail, source, decision, _, running, executable, engine = first
     if choice == "NO_CHANGE":
         return choice, prior["id"]
@@ -3556,7 +3603,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as error:
             code = str(error) if type(error) is OriginalSourceGateRefused else ""
-            if not re.fullmatch(r"S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})", code):
+            if not re.fullmatch(r"(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE|SOURCE_DRIFT|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK))", code):
                 code = "S13_LIST_APPLY_REFUSED_OR_UNCERTAIN"
             print("ORIGINAL_SOURCE_GATE_REFUSAL=" + code, file=sys.stderr)
             return 70

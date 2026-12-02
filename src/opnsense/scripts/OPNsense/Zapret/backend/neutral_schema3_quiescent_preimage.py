@@ -346,6 +346,16 @@ def _running_inert_changed_wan_locked(record: dict, *, config_fd: int) -> str:
     attest()
     device = _sealed_candidate_wan(record, parent=WORK, owner_uid=0,
                                   config_fd=config_fd, inert=True)
+    _require_candidate_wan_address(device)
+    attest()
+    return device
+
+
+def _require_candidate_wan_address(device: str) -> None:
+    """Read-only IP presence check; callers supply independently resolved WAN."""
+    if (type(device) is not str or not _DEVICE.fullmatch(device) or
+            device in _WAN_STATE_MARKERS):
+        raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
     # The common resolver proves existence/assignment, not address readiness.
     # This changed ordinary WAN requires an actual IP, including IPv6-only
     # TUN/OPT. Do not query or relock PHP; no descriptor escapes to ifconfig.
@@ -371,8 +381,6 @@ def _running_inert_changed_wan_locked(record: dict, *, config_fd: int) -> str:
             addresses.append(address)
     if not addresses:
         raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
-    attest()
-    return device
 
 
 def _attest_quiescent(*, generation: str, native: NativeParity,

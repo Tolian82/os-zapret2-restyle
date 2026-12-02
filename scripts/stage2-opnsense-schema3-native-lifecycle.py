@@ -1093,7 +1093,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                 "expected":choice, "rc":reply.returncode, "line_count":len(lines),
                 "typed":sorted(set(lines) & fixed),
                 "refusal":sorted({line.split("=", 1)[1] for line in reply.stderr.splitlines()
-                    if re.fullmatch(r"S13_RUNNING_APPLY_REFUSAL=(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_APPLY_REFUSED_OR_UNCERTAIN|UNCLASSIFIED_PARITY_REFUSAL)", line)}),
+                    if re.fullmatch(r"S13_RUNNING_APPLY_REFUSAL=(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE|SOURCE_DRIFT|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK)|S13_LIST_APPLY_REFUSED_OR_UNCERTAIN|UNCLASSIFIED_PARITY_REFUSAL)", line)}),
                 "expected_owner":("applied-id=" + ident) in lines,
                 "phase":phase if phase in ("prepared","activating","activated",
                     "config-saved","committed","restored") else "unknown",
