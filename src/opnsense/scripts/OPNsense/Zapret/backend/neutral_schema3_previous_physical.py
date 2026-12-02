@@ -671,15 +671,35 @@ def native_guard_running_bound_shell_locked(operation: str, candidate: str,
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_MODE")
     if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IPFW_POLICY")
-    if mode == "1":
-        # Changed physical WAN is outside this private route until the
-        # candidate WAN resolver is joined to the original Config lock.
-        capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
-                                          1048576, 0))["capture"]
-        if _native_wan_locked(config_fd) != capture["wan"]:
+    def before():
+        return attest_running_bound_cutover_locked(record, config_fd=config_fd,
+            config_digest=record["detail"]["base"], stage="before")
+
+    if mode == "1" and "general.waninterface" in record["detail"]["changed_fields"]:
+        from neutral_schema3_quiescent_preimage import _running_inert_changed_wan_locked
+        # Preserve rollback eligibility of the exact OLD selected interface.
+        # Independently resolve the sealed NEW Config; no second Config lock
+        # or read of an uncommitted dropdown. Both capture pins must agree.
+        first = before()
+        prior = record["previous"]["id"]
+        old_capture = json.loads(_secure_bytes(WORK / prior / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+        new_capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+        old_wan = _native_wan_locked(config_fd)
+        new_wan = _running_inert_changed_wan_locked(record, config_fd=config_fd)
+        if (old_wan != old_capture["wan"] or new_wan != new_capture["wan"] or
+                _native_wan_locked(config_fd) != old_wan or
+                _running_inert_changed_wan_locked(record, config_fd=config_fd) != new_wan or
+                before() != first):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_WAN_CHANGED")
-    attest_running_bound_cutover_locked(record, config_fd=config_fd,
-        config_digest=record["detail"]["base"], stage="before")
+    else:
+        if mode == "1":
+            capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+            if _native_wan_locked(config_fd) != capture["wan"]:
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_WAN_CHANGED")
+        before()
     if store.read() != record:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_OWNER")
 

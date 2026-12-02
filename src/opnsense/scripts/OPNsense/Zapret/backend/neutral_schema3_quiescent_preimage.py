@@ -245,11 +245,7 @@ def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
     candidate. This only reuses the original physical interface resolver
     against that exact sealed XML, with no second Config lock or save.
     """
-    import hashlib
-    from config_projection_opnsense import xml_snapshot
-    from auto_detect_owner import _secure_bytes
-    from shared_apply_seal import verify_seal, FILES, ID
-    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from shared_apply_seal import ID
 
     if (type(inert) is not bool or type(record) is not dict or
             record.get("phase") not in ("prepared", "activating") or
@@ -258,6 +254,19 @@ def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
             not ID.fullmatch(record["detail"]["id"]) or
             record["detail"]["base"] == record["detail"]["candidate"]):
         raise QuiescentPreimageRefused("FIRST_LEARNING_WAN_SCOPE_REQUIRED")
+    return _sealed_candidate_wan(record, parent=parent, owner_uid=owner_uid,
+                                 config_fd=config_fd, inert=inert)
+
+
+def _sealed_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
+                          config_fd: int | None, inert: bool) -> str:
+    """Shared read-only resolver; admission belongs to the calling gate."""
+    import hashlib
+    from config_projection_opnsense import xml_snapshot
+    from auto_detect_owner import _secure_bytes
+    from shared_apply_seal import verify_seal, FILES
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
     work = parent / record["detail"]["id"]
 
     def observe():
@@ -292,6 +301,52 @@ def _first_learning_candidate_wan(record: dict, *, parent: Path, owner_uid: int,
     if (not _DEVICE.fullmatch(device) or device in _WAN_STATE_MARKERS or
             observe() != first):
         raise QuiescentPreimageRefused("FIRST_LEARNING_WAN_SOURCE_CHANGED")
+    return device
+
+
+def _running_inert_changed_wan_locked(record: dict, *, config_fd: int) -> str:
+    """Resolve the enabled RUNNING schema1 candidate, not the saved predecessor.
+
+    The original FD9/FD4 and durable linked operation must be held. This is
+    read-only, not a physical or Config authority. Reuse the same sealed
+    XML resolver as first install; the complete existing RUNNING cutover
+    attestation remains mandatory on both sides of this observation.
+    """
+    import sys
+    from shared_apply_seal import ID
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_operation import _validate_running_predecessor
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(record) is not dict or record.get("phase") != "activating" or
+            "running_predecessor" not in record or
+            any(key in record for key in ("found", "stopped_predecessor")) or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
+        raise QuiescentPreimageRefused("S13_RUNNING_WAN_CANDIDATE_SCOPE")
+    detail, prior = record["detail"], record["previous"]
+    if (detail["page"] != "strategies" or prior["page"] != "strategies" or
+            not ID.fullmatch(detail["id"]) or not ID.fullmatch(prior["id"]) or
+            detail["id"] == prior["id"] or detail["base"] == detail["candidate"] or
+            prior["candidate"] != detail["base"] or
+            "general.waninterface" not in detail["changed_fields"]):
+        raise QuiescentPreimageRefused("S13_RUNNING_WAN_CANDIDATE_SCOPE")
+    _validate_running_predecessor(record)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise QuiescentPreimageRefused("S13_RUNNING_WAN_CANDIDATE_DRIFT")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+
+    attest()
+    device = _sealed_candidate_wan(record, parent=WORK, owner_uid=0,
+                                  config_fd=config_fd, inert=True)
+    attest()
     return device
 
 

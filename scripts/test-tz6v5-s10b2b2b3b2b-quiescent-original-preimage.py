@@ -179,6 +179,50 @@ class OriginalQuiescentTests(unittest.TestCase):
                 with self.assertRaises(gate.QuiescentPreimageRefused):
                     call(bad)
 
+    def test_running_inert_changed_wan_uses_sealed_candidate_and_original_locks(self):
+        import hashlib
+        import subprocess
+        import neutral_root_stage as roots
+        import shared_apply_operation as operations
+        import auto_detect_original_lock_handoff as handoff
+        op, old, base, candidate = "a"*32, "e"*32, "b"*64, "c"*64
+        record = {"phase":"activating","detail":{"id":op,"page":"strategies",
+                    "base":base,"candidate":candidate,"changed_fields":["general.waninterface"]},
+                  "manifest":{"schema":1},"previous":{"id":old,"page":"strategies","candidate":base},
+                  "previous_manifest":{"schema":1},"running_predecessor":{}}
+        raw = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+               b"<waninterface>opt7</waninterface></general>"
+               b"<hostlist><mode>list</mode></hostlist></Zapret></OPNsense></opnsense>")
+        store = Mock(read=Mock(return_value=record))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys,"platform","freebsd15"))
+            stack.enter_context(patch.object(os,"geteuid",return_value=0))
+            stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+            stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+            lock = stack.enter_context(patch.object(handoff,"assert_inherited_config_fd"))
+            pins = stack.enter_context(patch.object(roots,"verify_original_operation_pins"))
+            stack.enter_context(patch.object(operations,"_validate_running_predecessor"))
+            stack.enter_context(patch("auto_detect_owner._secure_bytes",return_value=raw))
+            stack.enter_context(patch("shared_apply_seal.verify_seal",
+                return_value={"sha256":{"candidate.xml":hashlib.sha256(raw).hexdigest()}}))
+            run = stack.enter_context(patch.object(gate.subprocess,"run",
+                return_value=subprocess.CompletedProcess([],0,b"tun7\n",b"")))
+            self.assertEqual(gate._running_inert_changed_wan_locked(record,config_fd=4),"tun7")
+            self.assertEqual(run.call_args.args[0][-1],"opt7")
+            self.assertEqual(run.call_args.kwargs["pass_fds"],())
+            self.assertEqual(pins.call_count,2)
+            self.assertEqual(lock.call_count,4)
+            for bad in ({**record,"phase":"prepared"},{**record,"manifest":{"schema":2}},
+                        {**record,"detail":{**record["detail"],"changed_fields":["hostlist.mode"]}},
+                        {**record,"previous":{**record["previous"],"candidate":"d"*64}}):
+                run.reset_mock()
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    gate._running_inert_changed_wan_locked(bad,config_fd=4)
+                run.assert_not_called()
+            store.read.side_effect=[record,{**record,"phase":"activated"}]
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._running_inert_changed_wan_locked(record,config_fd=4)
+
     def test_first_learning_handoff_requires_inherited_queue_and_both_pins(self):
         import io
         import json

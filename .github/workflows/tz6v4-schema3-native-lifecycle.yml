@@ -158,6 +158,7 @@ jobs:
           python3.13 scripts/test-voice-live-inspect.py
           python3.13 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests \
             OriginalQuiescentTests.test_first_inert_wan_uses_sealed_candidate_not_disabled_base \
+            OriginalQuiescentTests.test_running_inert_changed_wan_uses_sealed_candidate_and_original_locks \
             OriginalQuiescentTests.test_first_learning_wan_uses_sealed_candidate_before_config_save
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
