@@ -3145,6 +3145,7 @@ shared_apply_run_service()
     _shared_run_bound_no_change=
     _shared_run_bound_list=
     _shared_run_bound_stopped=
+    _shared_run_bound_gui=
     if [ "$_shared_run_page" = strategies ] && shared_apply_has_record_service &&
        [ "$(shared_apply_inspect_service)" = restored ]; then
         _shared_retry_old=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" first-retry-context) || return 69
@@ -3168,7 +3169,9 @@ shared_apply_run_service()
              preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
             _shared_run_bound_stopped=bound-list-stopped
         elif preflight_shared_apply_journal common-bound-stopped-stage >/dev/null 2>&1; then
-            :
+            if [ "$_shared_run_page" = strategies ]; then
+                _shared_run_bound_gui=bound-stopped-gui
+            fi
         elif [ "$_shared_run_page" = strategies ] &&
              preflight_shared_apply_journal common-bound-no-change-stage >/dev/null 2>&1; then
             _shared_run_bound_no_change=bound-no-change
@@ -3182,13 +3185,35 @@ shared_apply_run_service()
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} ${_shared_run_bound_stopped:+bound-list-stopped} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || return $?
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
             # Nothing reached shared_apply_execute_service: no Config save,
             # runtime handoff, IPFW mutation or durable operation was started.
             printf '%s\n' "$_shared_run_receipt"
+            return 0
+            ;;
+        saved-start-id=*)
+            # A detached exact saved ON Auto candidate is not an ordinary
+            # Apply transaction. Use that very candidate in the original
+            # linked saved Start, under this same FD9, without restaging.
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] || return 69
+            _shared_auto_start_id=${_shared_run_receipt#saved-start-id=}
+            case "$_shared_auto_start_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_auto_start_id}" -eq 32 ] || return 69
+            _shared_auto_start_owner=$(shared_apply_inspect_service) || return 69
+            _shared_auto_start_old=$(printf '%s\n' "$_shared_auto_start_owner" | cut -d ' ' -f 2)
+            case "$_shared_auto_start_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_auto_start_old}" -eq 32 ] &&
+                [ "$_shared_auto_start_owner" = "committed $_shared_auto_start_old strategies" ] &&
+                [ "$_shared_auto_start_old" != "$_shared_auto_start_id" ] || return 69
+            extra_resources_block_pending_start_service || return 69
+            wan_first_service require || return $?
+            _shared_auto_start_reply=$(shared_apply_saved_start_public_service \
+                "$_shared_auto_start_old" "$_shared_auto_start_id") || return $?
+            [ "$_shared_auto_start_reply" = "native-common-boot=$_shared_auto_start_id" ] || return 70
+            printf 'apply-decision=START\napplied-id=%s\n' "$_shared_auto_start_id"
             return 0
             ;;
         prepared-id=*) ;;
@@ -3374,18 +3399,25 @@ shared_apply_saved_start_failure_code_service()
 }
 shared_apply_saved_start_public_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
     _s11_public_old="$1"
     case "$_s11_public_old" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_s11_public_old}" -eq 32 ] || return 69
     [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 69
     _s11_public_pre=$(preflight_shared_apply_journal common-bound-start "$_s11_public_old" strategies) || return 69
     [ "$_s11_public_pre" = bound-start=stopped ] || return 69
-    _s11_public_stage=$(shared_apply_saved_start_stage_service) || return 69
-    case "$_s11_public_stage" in
-        prepared-id=*) _s11_public_new=${_s11_public_stage#prepared-id=} ;;
-        *) return 69 ;;
-    esac
+    if [ "$#" -eq 2 ]; then
+        # The GUI has already staged the original candidate and proved
+        # exact unchanged saved Auto. Bind repeats the full original
+        # saved-start build gate; no second PHP stage or new writer.
+        _s11_public_new="$2"
+    else
+        _s11_public_stage=$(shared_apply_saved_start_stage_service) || return 69
+        case "$_s11_public_stage" in
+            prepared-id=*) _s11_public_new=${_s11_public_stage#prepared-id=} ;;
+            *) return 69 ;;
+        esac
+    fi
     case "$_s11_public_new" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_s11_public_new}" -eq 32 ] && [ "$_s11_public_old" != "$_s11_public_new" ] || return 69
     # The existing original prepare/render/source/seal/record path owns
@@ -3607,7 +3639,7 @@ shared_apply_build_service()
 {
     _shared_build_receipt=
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-stopped-gui ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
@@ -3623,6 +3655,9 @@ shared_apply_build_service()
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-stopped-gui ]; then
+        preflight_shared_apply_journal common-bound-stopped-stage >/dev/null || return 69
         _shared_stage_action=stage
     else
         preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
@@ -3645,7 +3680,22 @@ shared_apply_build_service()
         *[!a-f0-9]*|"") return 69 ;;
     esac
     [ "${#_shared_stage_id}" -eq 32 ] || return 69
-    shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || return $?
+    if [ "${2:-}" = bound-stopped-gui ]; then
+        # Preserve the existing disabled Found admission. Only after a
+        # read-only ordinary prepare refusal may the same fresh candidate
+        # qualify as exact unchanged saved Auto. No mutation has happened.
+        if preflight_shared_apply_journal common-bound-prepare "$_shared_stage_id" >/dev/null 2>&1; then
+            shared_apply_prepare_service "$_shared_stage_id" >/dev/null || return $?
+        else
+            _shared_staged_auto=$(preflight_shared_apply_journal common-bound-saved-start-build "$_shared_stage_id") || return 69
+            [ "$_shared_staged_auto" = bound-saved-start-build=qualified ] || return 69
+            _shared_build_receipt="saved-start-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
+            return 0
+        fi
+    else
+        shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || return $?
+    fi
     case "${_shared_prepare_receipt:-}" in
         preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
             _shared_build_receipt="$_shared_prepare_receipt"
