@@ -3508,7 +3508,7 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,
     """
     from shared_apply_operation import (SharedApplyOperation, native_bound_list_stopped_gate,
         native_bound_inert_saved_state, committed_owner, committed_manifest,
-        native_bound_stopped_gui_gate)
+        native_bound_stopped_gui_gate, restored_retired_found_owner)
     from shared_apply_seal import WORK, _release_hash
     from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
     from auto_detect_destination_commit import (
@@ -3526,7 +3526,10 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,
         if not retired_disable:
             return native_bound_list_stopped_gate()
         original = store.read()
-        if native_bound_stopped_gui_gate() != 2 or store.read() != original:
+        if (type(original) is not dict or
+                (original.get("phase") != "committed" and not restored_retired_found_owner(original)) or
+                (committed_manifest(original) or {}).get("schema") != 2 or
+                native_bound_stopped_gui_gate() != 2 or store.read() != original):
             raise BoundListChoiceRefused("S13_STOPPED_RETIRED_OWNER_REQUIRED")
         return original
     before = old_owner()
