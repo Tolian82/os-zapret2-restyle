@@ -63,11 +63,10 @@
         "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
       },
       "runners": [
-        "tnas",
         "github"
       ],
       "filesystems": [
-        "zfs"
+        "ufs"
       ],
       "prerequisites": [
         "native-builder"
@@ -77,8 +76,8 @@
       "runtime": "v1.0.7",
       "timeout_seconds": 1100,
       "requires_reboot": false,
-      "requires_disposable": false,
-      "cleanup": "purge",
+      "requires_disposable": true,
+      "cleanup": "discard-vm",
       "evidence": {
         "prefix": "TZ6V4_SCHEMA3_NATIVE=",
         "status": "PASS_S13_NATIVE_STOPPED_AND_RUNNING_LIST_MATRIX",
@@ -102,7 +101,10 @@
           "S13_NATIVE_RUNNING_LIST_STRUCTURAL_RESTART=PASS",
           "S13_NATIVE_RUNNING_LIST_RELOAD=PASS",
           "S13_NATIVE_RUNNING_LIST_SAVE_ONLY=PASS",
-          "S13_NATIVE_RUNNING_LIST_DISABLE=PASS"
+          "S13_NATIVE_RUNNING_LIST_DISABLE=PASS",
+          "S13_NATIVE_WAN_ASSIGNED_OPT_FIXTURE=PASS",
+          "S13_NATIVE_RUNNING_WAN_CHANGE=PASS",
+          "S13_NATIVE_RUNNING_WAN_RETURN=PASS"
         ]
       }
     }
