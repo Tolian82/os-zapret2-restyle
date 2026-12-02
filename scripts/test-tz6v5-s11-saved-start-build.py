@@ -214,6 +214,7 @@ import json
 from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from shared_apply_operation import _attest_restored_changed_auto_layout
+from neutral_schema3_quiescent_preimage import QuiescentPreimageRefused
 with TemporaryDirectory() as tmp:
     active = Path(tmp) / "runtime-v2"
     active.mkdir()
@@ -247,13 +248,16 @@ with TemporaryDirectory() as tmp:
             stack.enter_context(patch(target, **kwargs))
         expected = (("1" * 64, None, None, "1" * 64), "2" * 64)
         assert _attest_restored_changed_auto_layout(changed) == expected
-        for path in (backup, archive, active):
+        for path, error, code in (
+                (backup, QuiescentPreimageRefused, "BOUND_COLD_RECOVERY_ARTIFACT_CHANGED"),
+                (archive, SharedOperationError, "restored changed Auto Start archived stage changed"),
+                (active, QuiescentPreimageRefused, "BOUND_COLD_RECOVERY_ARTIFACT_CHANGED")):
             old_hash = hashes[path]
             hashes[path] = "3" * 64
             try:
                 _attest_restored_changed_auto_layout(changed)
-            except RuntimeError:
-                pass
+            except error as exc:
+                assert str(exc) == code, (path, str(exc))
             else:
                 raise AssertionError("restored changed Auto accepted changed tree")
             finally:
@@ -263,8 +267,11 @@ with TemporaryDirectory() as tmp:
             path.mkdir()
             try:
                 _attest_restored_changed_auto_layout(changed)
-            except RuntimeError:
-                pass
+            except SharedOperationError as exc:
+                expected_code = ("restored changed Auto Start sealed scope refused"
+                                 if path.parent == epochs else
+                                 "restored changed Auto Start atomic residue")
+                assert str(exc) == expected_code, (path, str(exc))
             else:
                 raise AssertionError("restored changed Auto accepted unfinished residue")
             finally:
