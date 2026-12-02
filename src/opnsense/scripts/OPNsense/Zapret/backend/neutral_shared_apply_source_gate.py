@@ -1806,15 +1806,17 @@ def native_recheck_running_prepared_fd9(
 
 def native_begin_running_bound_promotion_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
-        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str) -> tuple:
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None, idle_pin: str | None = None) -> tuple:
     """Original locked RUNNING checkpoint before a structural RESTART/STOP.
 
     This is a private transaction prerequisite, not a physical executor.
     Until its matching rollback and commit are implemented, no public caller
     may select it. The durable marker fences every older cold restore route.
     """
-    from shared_apply_operation import SharedApplyOperation
-    from neutral_schema3_previous_physical import LockedRunningPredecessor, CompletePriorPreimage
+    from shared_apply_operation import SharedApplyOperation, _running_predecessor_pin
+    from neutral_schema3_previous_physical import (LockedRunningPredecessor, CompletePriorPreimage,
+        _attest_running_cutover_producer_locked)
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1844,26 +1846,36 @@ def native_begin_running_bound_promotion_fd9(
                 semantic.decision) != semantic.lifecycle_proposal):
         raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_OWNER_REQUIRED")
     _attest_unchanged_restart_releases(before)
+    # This projection is read-only. Only the original WAL writer below
+    # can persist the marker after the independent locked observations.
+    marker = {} if idle_pin is None else {"idle_producer_sha256": idle_pin}
+    scope = {**before, "running_predecessor": marker}
+
+    def observe_idle():
+        return _attest_running_cutover_producer_locked(scope, config_fd=config_fd,
+                                                       queue_fd=queue_fd)
 
     def observe():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != before:
             raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_OWNER_CHANGED")
+        idle = observe_idle()
         proof = native_recheck_running_prepared_fd9(
             operation, raw_pipe, source=source, semantic=semantic,
             config_fd=config_fd, config_digest=config_digest)
         if (type(proof) is not LockedRunningPredecessor or proof.epoch_sha256 is not None or
                 proof.managed_preimages is not None or proof.executable_identity is None or
-                store.read() != before):
+                store.read() != before or observe_idle() != idle):
             raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_PREIMAGE_REQUIRED")
-        return proof
+        return proof, idle
 
-    first = observe()
+    first, idle = observe()
     record = store._advance_bound_ordinary("activating", before,
-        lambda: observe() == first, running_predecessor=first)
+        lambda: observe() == (first, idle), running_predecessor=first,
+        **({} if idle is None else {"running_idle_producer": idle}))
     if (store.read() != record or record["phase"] != "activating" or
-            record.get("running_predecessor", {}).get("state") != "running" or
+            record.get("running_predecessor") != _running_predecessor_pin(before, first, idle_producer=idle) or
             {k: v for k, v in record.items() if k != "running_predecessor"} !=
                 {**before, "phase": "activating"}):
         raise OriginalSourceGateRefused("S13_RUNNING_PROMOTION_READBACK_REQUIRED")
@@ -2076,13 +2088,15 @@ def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> 
 
 def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
                           raw_pipe: bytes, *, running: bool = False,
-                          unchanged_restart: bool = False) -> bytes:
+                          unchanged_restart: bool = False, idle_pin: str | None = None) -> bytes:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage
 
     if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or
             type(semantic.previous_physical) is not CompletePriorPreimage or
             type(running) is not bool or
+            (idle_pin is not None and (not running or type(idle_pin) is not str or
+                re.fullmatch(r"[a-f0-9]{64}", idle_pin) is None)) or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
             type(source.requested_enabled) is not bool or source.generation != semantic.generation or
             (unchanged_restart and (not running or source.requested_enabled is not True or
@@ -2093,16 +2107,19 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
                 _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None)) or
             type(raw_pipe) is not bytes or len(raw_pipe) > MAX_PIPE):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PROPOSAL_REQUIRED")
-    header = _managed_handoff_json({"source": _managed_handoff_digest(source),
+    fields = {"source": _managed_handoff_digest(source),
         "semantic": _managed_handoff_digest(semantic),
-        "physical": asdict(semantic.previous_physical)})
+        "physical": asdict(semantic.previous_physical)}
+    if idle_pin is not None:
+        fields["idle_producer_sha256"] = idle_pin
+    header = _managed_handoff_json(fields)
     if len(header) > 8192:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_HEADER_TOO_LARGE")
     return header + b"\n" + raw_pipe
 
 
 def native_write_managed_handoff_locked(operation: str, witness: str, stream, *, config_fd: int,
-                                        running: bool = False) -> dict:
+                                        running: bool = False, queue_fd: int | None = None) -> dict:
     """Private stdin from original FD9 parent, re-attested under native FD4.
 
     The transport carries observations only, never a phase grant. Rebuild
@@ -2131,7 +2148,14 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     if not line.endswith(b"\n") or len(line) > 8193:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_HEADER_INVALID")
     header = json.loads(line)
-    if (type(header) is not dict or set(header) != {"source", "semantic", "physical"} or
+    keys = {"source", "semantic", "physical"}
+    if running and queue_fd is not None:
+        keys.add("idle_producer_sha256")
+    if (type(header) is not dict or set(header) != keys or
+            (queue_fd is not None and not running) or
+            ("idle_producer_sha256" in header and (
+                type(header["idle_producer_sha256"]) is not str or
+                re.fullmatch(r"[a-f0-9]{64}", header["idle_producer_sha256"]) is None)) or
             _managed_handoff_json(header) + b"\n" != line or
             any(type(header[k]) is not str or not re.fullmatch(r"[a-f0-9]{64}", header[k])
                 for k in ("source", "semantic")) or type(header["physical"]) is not dict):
@@ -2167,19 +2191,23 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                             if running else _running_lifecycle_proposal(source.requested_enabled, decision)))
     if running:
         _attest_unchanged_restart_releases(before)
+    idle_pin = header.get("idle_producer_sha256")
+    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
     wire = (_managed_handoff_wire(source, semantic, raw, running=True,
-                unchanged_restart=_unchanged_running_restart(detail)) if running else
+                unchanged_restart=_unchanged_running_restart(detail),
+                **({} if idle_pin is None else {"idle_pin": idle_pin})) if running else
             _managed_handoff_wire(source, semantic, raw))
     if (_managed_handoff_digest(semantic) != header["semantic"] or
             wire != line + raw or store.read() != before):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SEMANTIC_CHANGED")
     if running:
         activated, physical = native_begin_running_bound_promotion_fd9(operation, raw,
-            source=source, semantic=semantic, config_fd=config_fd, config_digest=detail["base"])
+            source=source, semantic=semantic, config_fd=config_fd, config_digest=detail["base"],
+            **({} if idle_pin is None else {"idle_pin": idle_pin, "queue_fd": queue_fd}))
         installed, _ = native_install_running_bound_locked(activated, preimage=physical,
-            config_fd=config_fd, config_digest=detail["base"])
+            config_fd=config_fd, config_digest=detail["base"], **queue_args)
         verified = native_checkpoint_running_bound_config_fd9(operation, witness,
-            config_fd=config_fd, saved=False)
+            config_fd=config_fd, saved=False, **queue_args)
         if verified != installed:
             raise OriginalSourceGateRefused("S13_RUNNING_PRE_SAVE_READBACK_REQUIRED")
         return verified
@@ -2525,10 +2553,13 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
 
 
 def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
-                                       source: SourceGateReceipt, semantic: OriginalSemanticReceipt) -> dict:
+                                       source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
+                                       idle: tuple | None = None) -> dict:
     """Private original FD9 coordinator, one PHP save; public admission fenced."""
-    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
-    from shared_apply_operation import SharedApplyOperation
+    from neutral_schema3_quiescent_preimage import (_run_bound_restore_joined,
+        _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+    from auto_detect_post_drop import _original_epoch_queue
+    from shared_apply_operation import SharedApplyOperation, _running_idle_producer_digest
     from voice_ipfw_adapter import require_lifecycle_lock
 
     require_lifecycle_lock()
@@ -2537,16 +2568,32 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     detail = _managed_handoff_scope(before, operation, running=True)
     unchanged = _unchanged_running_restart(detail)
     _attest_unchanged_restart_releases(before)
+    idle_pin = None if idle is None else _running_idle_producer_digest(idle)
     wire = _managed_handoff_wire(source, semantic, raw_pipe, running=True,
-                                 unchanged_restart=unchanged)
+                                 unchanged_restart=unchanged,
+                                 **({} if idle_pin is None else {"idle_pin": idle_pin}))
     if (source.generation != operation or semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
             semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
             store.read() != before):
         raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_OWNER_CHANGED")
     command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
                "running-bound-apply", operation, "strategies"]
-    reply = _run_bound_restore_joined(command, budget=180, capture_output=True,
-                                      pass_fds=(9,), input_data=wire)
+    if idle is None:
+        reply = _run_bound_restore_joined(command, budget=180, capture_output=True,
+                                          pass_fds=(9,), input_data=wire)
+    else:
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_QUEUE_REQUIRED")
+        # Retain this original P2a across the joined PHP Config transaction.
+        with queue.exclusive(existing_only=True):
+            if _verify_idle_producer(queue, receipts) != idle or store.read() != before:
+                raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_IDLE_CHANGED")
+            fd = queue.locked_fd
+            reply = _run_bound_restore_joined(command + [f"--queue-fd={fd}"],
+                budget=180, capture_output=True, pass_fds=(9, fd), input_data=wire)
+            if _verify_idle_producer(queue, receipts) != idle:
+                raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_IDLE_CHANGED")
     expected = {**before, "phase": "committed"}
     receipt = {"result": "unchanged" if unchanged else "saved", "saved": not unchanged, "applied": False,
                "snapshot": detail["candidate"], "change_count": len(detail["changed_fields"])}
