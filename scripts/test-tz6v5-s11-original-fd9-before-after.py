@@ -169,6 +169,21 @@ shared_apply_status_observe_service() {{
                 if fault in ("before", "stage", "bind"):
                     require("execute" not in calls, "PUBLIC_BOUND_START_EARLY_EXECUTE_" + fault)
                 require(calls.count("execute") <= 1, "PUBLIC_BOUND_START_RETRIED")
+        # Reuse the exact same original physical owner for an already
+        # staged GUI candidate. No restage even if stage would fail.
+        for fault in ("stage", "before", "bind", "execute", "reply", "after", "status"):
+            log.write_text("")
+            selected = harness.replace("FAULT=status;", "FAULT=" + fault + ";")
+            rc, stdout, stderr = run_shell(public + "\n" + selected +
+                '\nshared_apply_saved_start_public_service "$OLD" "$NEW"\n')
+            calls = log.read_text().splitlines()
+            require("stage" not in calls and calls.count("execute") <= 1,
+                    "STAGED_AUTO_RESTAGED_OR_RETRIED_" + fault)
+            if fault == "stage":
+                require(rc == 0 and stdout == "native-common-boot=" + new + "\n" and
+                        calls == ["bind", "execute"], "STAGED_AUTO_START_SUCCESS")
+            else:
+                require(rc != 0 and not stdout, "STAGED_AUTO_FALSE_SUCCESS_" + fault)
     print('S11C_PUBLIC_BOUND_START_ROUTE=PASS')
 
     restart = extract(source, 'shared_apply_restart_bound_service()\n{',
