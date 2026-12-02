@@ -2315,6 +2315,8 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
 
     def test_stopped_bound_install_joins_one_original_actuator_and_pins_backup(self):
         import subprocess
+        import hashlib
+        from shared_apply_operation import _stopped_idle_producer_digest
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
         record = {"schema":1,"phase":"activating",
             "previous":{"id":old,"page":"strategies","candidate":base},
@@ -2322,13 +2324,19 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                       "changed_fields":["general.enabled"]},
             "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":digest}}
         for enabled in (False, True):
-            for fault in ("ok", "preimage", "actuator", "bad-receipt", "backup", "running", "readback"):
+            for fault in ("ok", "preimage", "actuator", "bad-receipt", "backup", "running", "readback",
+                          "idle-ok", "idle-changed"):
                 with self.subTest(enabled=enabled, fault=fault), ExitStack() as stack:
                     proof = gate.QuiescentPreimage(op,digest,old,digest,base,candidate,
                         "tun0" if enabled else None,"committed-stopped",
                         "native-managed-kernel-empty","inert-no-producer-data")
-                    current = {**record,"stopped_predecessor":{"enabled":enabled}}
+                    idle = ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                            (7,12,0,hashlib.sha256(b"").hexdigest())) if fault.startswith("idle-") else None
                     marker = {"enabled":enabled}
+                    if idle is not None:
+                        marker["idle_producer_sha256"] = _stopped_idle_producer_digest(idle)
+                        proof = replace(proof, retirement_state="inert-idle-producer", idle_producer=idle)
+                    current = {**record,"stopped_predecessor":dict(marker)}
                     if enabled:
                         marker["running_sha256"] = digest
                     result = {**current,"phase":"activated","stopped_predecessor":marker}
@@ -2336,7 +2344,7 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         "f"*64 if fault=="backup" else digest,
                         object() if enabled != (fault=="running") else None,
                         "native-managed-kernel-staged" if enabled else proof.kernel_state,
-                        base)
+                        base, idle_producer=None if fault=="idle-changed" else idle)
                     store = Mock(read=Mock(return_value=current))
                     def activate(*a, **kw):
                         if fault != "readback":
@@ -2356,8 +2364,9 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                             b"wrong\n" if fault=="bad-receipt" else b"stopped-bound-physical=activated\n",b"")))
                     def call():
                         return gate.native_install_stopped_bound_locked(current,
-                            preimage=proof,config_fd=4,config_digest=base)
-                    if fault == "ok":
+                            preimage=proof,config_fd=4,config_digest=base,
+                            **({"queue_fd":3} if idle is not None else {}))
+                    if fault in ("ok","idle-ok"):
                         self.assertEqual(call(),(result,receipt))
                     else:
                         with self.assertRaises(gate.QuiescentPreimageRefused):
@@ -2366,9 +2375,11 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         joined.assert_not_called()
                     else:
                         joined.assert_called_once()
-                        self.assertEqual(joined.call_args.args[0][-4:],
-                            ("shared-apply-stopped-bound-physical",op,candidate,"1" if enabled else "0"))
-                        self.assertEqual(joined.call_args.kwargs["pass_fds"],(9,4))
+                        suffix = ("shared-apply-stopped-bound-physical",op,candidate,"1" if enabled else "0")
+                        if idle is not None:
+                            suffix += ("--inherited-queue",)
+                        self.assertEqual(joined.call_args.args[0][-len(suffix):],suffix)
+                        self.assertEqual(joined.call_args.kwargs["pass_fds"],(9,4,3) if idle is not None else (9,4))
                     if fault in ("preimage","actuator","bad-receipt"):
                         store._record_native_bound_activated.assert_not_called()
 

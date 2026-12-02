@@ -5237,14 +5237,14 @@ service_dispatch()
             printf '%s\n' saved-start-physical=activated
             ;;
         shared-apply-stopped-bound-restore-physical)
-            [ "$#" -eq 3 ] || return 64
+            [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#3}" -eq 64 ] || return 64
             [ -x "$PYTHON_RUNTIME" ] || return 69
             _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-stopped-bound-restore-shell "$2" "$3") || return 69
+                guard-stopped-bound-restore-shell "$2" "$3" ${4:+--inherited-queue}) || return 69
             [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
             apply_runtime_clear
             APPLY_PHASE=activated
@@ -5255,7 +5255,7 @@ service_dispatch()
             APPLY_NEW_RUNNING=1
             APPLY_NEW="$ACTIVE_DIR"
             APPLY_IPFW_INSTALLED=1
-            apply_runtime_restore >/dev/null 4<&- || return 70
+            apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
             [ "$APPLY_PHASE" = idle ] || return 70
             printf '%s\n' stopped-bound-physical=restored
             ;;
@@ -5323,7 +5323,7 @@ service_dispatch()
             ;;
         shared-apply-stopped-bound-physical)
             # Same original FD9/FD4 physical actuator, not public Start.
-            [ "$#" -eq 4 ] || return 64
+            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -5332,7 +5332,7 @@ service_dispatch()
             [ -x "$PYTHON_RUNTIME" ] || return 69
             printf '%s\n' S13_STOPPED_TRACE=SH01 >&2
             _stopped_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-stopped-bound-shell "$2" "$3" "$4") || {
+                guard-stopped-bound-shell "$2" "$3" "$4" ${5:+--inherited-queue}) || {
                     printf '%s\n' S13_STOPPED_TRACE=SX01 >&2
                     return 69
                 }
@@ -5345,7 +5345,7 @@ service_dispatch()
             _stopped_bound_save=
             [ "$4" != 0 ] || _stopped_bound_save=1
             APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
-                apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || {
+                apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- || {
                     _stopped_activation_rc=$?
                     # These are finite observations from the original
                     # actuator, not engine exit codes or recovery authority.

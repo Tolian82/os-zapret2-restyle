@@ -548,7 +548,9 @@ final class SharedApplyConfigWorker
                     'confirm-found-save-locked',
                     'finish-ordinary-restore-locked', 'recover-managed-config-locked',
                     'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked', 'write-first-enabled-handoff-locked',
-                    'attest-saved-start-locked', 'execute-saved-start-locked'], true))) ||
+                    'attest-saved-start-locked', 'execute-saved-start-locked',
+                    'write-stopped-bound-handoff-locked', 'confirm-stopped-bound-config-locked',
+                    'recover-stopped-bound-config-locked'], true))) ||
             ($savedStartExecute && !is_resource($queueStream))) {
             throw new \RuntimeException('Unqualified original cold native mode');
         }
@@ -1197,7 +1199,8 @@ final class SharedApplyConfigWorker
         $queueOther = (in_array($action, ['found-recover', 'found-bound-finish', 'found-bound-recover',
                 'ordinary-restore-finish', 'managed-save-recover',
                 'ordinary-first-recover', 'ordinary-first-archive', 'first-enabled-apply',
-                'saved-start-locked-preflight', 'saved-start-locked-execute'], true) &&
+                'saved-start-locked-preflight', 'saved-start-locked-execute',
+                'stopped-bound-apply', 'stopped-bound-recover'], true) &&
             count($argv) === 5 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[4], $matches) === 1);
@@ -1399,7 +1402,8 @@ final class SharedApplyConfigWorker
                     $digest = self::configSaveWitness($plan, $planSha, $image['base'], $image['candidate']);
                     $reply = self::originalLockedFileEvidence($config, $argv[2],
                         $stoppedRecovery ? 'recover-stopped-bound-config-locked' : 'recover-running-bound-config-locked',
-                        hash('sha256', $digest . "\0" . $image['snapshot']));
+                        hash('sha256', $digest . "\0" . $image['snapshot']),
+                        null, null, $stoppedRecovery ? $queueStream : null);
                     $expected = $image['image'] === 'candidate-image' ? 'committed' : 'restored';
                     if (($unchanged
                             ? !in_array($reply, [['result'=>'committed', 'id'=>$argv[2]],
@@ -1567,13 +1571,13 @@ final class SharedApplyConfigWorker
                 $digest = self::configSaveWitness($plan, $planSha, $base, $candidate);
                 if ($stoppedBound && $mode === 'begin-managed-config-save-locked') {
                     return self::originalLockedFileEvidence(
-                        $config, $id, 'write-stopped-bound-handoff-locked', $digest)
+                        $config, $id, 'write-stopped-bound-handoff-locked', $digest, null, null, $queueStream)
                         === ['result'=>'activated', 'id'=>$id];
                 }
                 if ($stoppedBound && $mode === 'confirm-managed-config-save-locked') {
                     return self::originalLockedFileEvidence(
                         $config, $id, 'confirm-stopped-bound-config-locked',
-                        hash('sha256', $digest . "\0" . $candidate))
+                        hash('sha256', $digest . "\0" . $candidate), null, null, $queueStream)
                         === ['result'=>'committed', 'id'=>$id];
                 }
                 if ($runningBound && $mode === 'begin-managed-config-save-locked') {

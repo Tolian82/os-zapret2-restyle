@@ -1238,7 +1238,8 @@ def _restore_bound_installed_cold_locked(record: dict, *, config_fd: int,
 
 
 def _retire_running_rollback_residue_locked(record: dict, *, config_fd: int,
-                                           config_digest: str, stopped: bool = False) -> None:
+                                           config_digest: str, stopped: bool = False,
+                                           queue_fd: int | None = None) -> None:
     """Finish only a proved cold RUNNING rollback before closing its WAL.
 
     Parked old tree goes to its original deterministic backup. The complete
@@ -1252,7 +1253,8 @@ def _retire_running_rollback_residue_locked(record: dict, *, config_fd: int,
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     if (record.get("phase") not in ("activating", "activated") or
             ("stopped_predecessor" in record) != stopped or
-            ("running_predecessor" in record) == stopped or config_digest != record["detail"]["base"]):
+            ("running_predecessor" in record) == stopped or config_digest != record["detail"]["base"] or
+            (queue_fd is not None and not stopped)):
         raise QuiescentPreimageRefused("RUNNING_ROLLBACK_RESIDUE_SCOPE")
     generation = record["detail"]["id"]
     active = COMMON_ACTIVE
@@ -1266,7 +1268,7 @@ def _retire_running_rollback_residue_locked(record: dict, *, config_fd: int,
 
     def observe():
         attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd,
-            config_digest=config_digest, running_cold=not stopped)
+            config_digest=config_digest, running_cold=not stopped, queue_fd=queue_fd)
         _stat(active.parent, 0, directory=True)
         if _present(backups):
             _stat(backups, 0, directory=True)
@@ -2110,7 +2112,8 @@ def native_install_first_enabled_bound_locked(record: dict, *, preimage: Quiesce
 
 
 def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
-                                            enabled: str, *, config_fd: int = 4) -> QuiescentPreimage:
+                                            enabled: str, *, config_fd: int = 4,
+                                            queue_fd: int | None = None) -> QuiescentPreimage:
     """Re-observe the exact STOPPED inert predecessor under the original FD9/FD4.
 
     Private physical prerequisite only. The original PHP Config coordinator
@@ -2122,7 +2125,7 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from neutral_root_stage import _verify_original_pinned_root
     from neutral_schema3_saved_wan_preimage import _native_wan_locked, _DEVICE
-    from shared_apply_operation import OP_ID, DIGEST
+    from shared_apply_operation import OP_ID, DIGEST, _validate_stopped_predecessor
     from shared_apply_seal import verify_seal
     from auto_detect_owner import _secure_bytes
     from auto_detect_destination_commit import (
@@ -2142,9 +2145,10 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
     if (type(record) is not dict or set(record) != {
             "schema", "phase", "detail", "previous", "manifest", "previous_manifest", "stopped_predecessor"} or
             record["phase"] != "activating" or
-            record["stopped_predecessor"] != {"enabled": enabled == "1"} or
+            record["stopped_predecessor"].get("enabled") is not (enabled == "1") or
             record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_REQUIRED")
+    _validate_stopped_predecessor(record)
     detail, prior = record["detail"], record["previous"]
     if (detail["id"] != operation or detail["candidate"] != candidate or
             detail["base"] == candidate or not detail["changed_fields"] or
@@ -2161,7 +2165,7 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
         # Existing complete cold proof: both pins, actual old tree, empty
         # kernel/census, original Config lock and no unowned producer bytes.
         attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd,
-            config_digest=detail["base"])
+            config_digest=detail["base"], queue_fd=queue_fd)
         roots = [json.loads(_verify_original_pinned_root(detail=d, binding=p,
                     parent=WORK, owner_uid=0))
                  for d, p in ((prior, record["previous_manifest"]),
@@ -2204,13 +2208,14 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                 if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
                         capture["wan"] != wan):
                     raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
-        _safe_empty_directory(PRODUCER_ROOT, 0)
+        _, idle = _cold_locked_producer(record, queue_fd)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         if store.read() != record:
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
         return QuiescentPreimage(operation, record["manifest"]["root_sha256"],
             prior["id"], old_hash, detail["base"], candidate, wan, "committed-stopped",
-            kernel, "inert-no-producer-data")
+            kernel, "inert-idle-producer" if idle is not None else "inert-no-producer-data",
+            idle_producer=idle)
 
     first = observe()
     if observe() != first or store.read() != record:
@@ -2219,7 +2224,8 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
 
 
 def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPreimage,
-                                        config_fd: int, config_digest: str) -> tuple:
+                                        config_fd: int, config_digest: str,
+                                        queue_fd: int | None = None) -> tuple:
     """Join the existing physical actuator once, retaining the old sealed owner.
 
     No Config save or terminal success here. The original coordinator must
@@ -2239,13 +2245,17 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     detail = record["detail"]
     enabled = "1" if preimage.verified_wan_device is not None else "0"
+    queue_options = {} if queue_fd is None else {"queue_fd": queue_fd}
     if (store.read() != record or native_guard_stopped_bound_shell_locked(
-            detail["id"], detail["candidate"], enabled, config_fd=config_fd) != preimage or
+            detail["id"], detail["candidate"], enabled, config_fd=config_fd, **queue_options) != preimage or
             store.read() != record):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_PREIMAGE_REQUIRED")
     command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
                "shared-apply-stopped-bound-physical", detail["id"], detail["candidate"], enabled)
-    reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+    if queue_fd is not None:
+        command += ("--inherited-queue",)
+    inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+    reply = _run_bound_restore_joined(command, pass_fds=inherited,
                                       budget=120, capture_output=True)
     if reply.returncode != 0 or reply.stdout != b"stopped-bound-physical=activated\n":
         import re
@@ -2264,10 +2274,10 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
         print(marker.decode("ascii"), file=sys.stderr)
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OUTCOME_UNCERTAIN")
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
-        config_fd=config_fd, config_digest=config_digest)
+        config_fd=config_fd, config_digest=config_digest, **queue_options)
     if type(receipt) is not StagedBoundRuntimeReceipt or (receipt.running is not None) != (enabled == "1"):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_RECEIPT_REQUIRED")
-    expected_marker = {"enabled": enabled == "1"}
+    expected_marker = dict(record["stopped_predecessor"])
     if enabled == "1":
         expected_marker["running_sha256"] = _first_running_digest(
             WORK / detail["id"] / "release", receipt.running, config_fd=config_fd)
@@ -2275,6 +2285,7 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
             store.read() != result or
             receipt.backup_sha256 != preimage.previous_release_sha256 or
             receipt.pretraffic_sha256 is not None or
+            receipt.idle_producer != preimage.idle_producer or
             (enabled == "1" and receipt.kernel_state != "native-managed-kernel-staged") or
             (enabled == "0" and receipt.kernel_state != preimage.kernel_state)):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_READBACK_REQUIRED")
@@ -2282,7 +2293,7 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
 
 
 def native_write_stopped_bound_handoff_locked(operation: str, witness: str, stream, *,
-                                              config_fd: int) -> dict:
+                                              config_fd: int, queue_fd: int | None = None) -> dict:
     """Consume only the original FD9 parent's exact canonical preimage."""
     import json
     from dataclasses import asdict, fields
@@ -2306,13 +2317,22 @@ def native_write_stopped_bound_handoff_locked(operation: str, witness: str, stre
     data = json.loads(raw)
     if type(data) is not dict or set(data) != {field.name for field in fields(QuiescentPreimage)}:
         raise QuiescentPreimageRefused("S13_STOPPED_HANDOFF_WIRE_INVALID")
+    if data["idle_producer"] is not None:
+        from shared_apply_operation import _stopped_idle_producer_digest
+        rows = data["idle_producer"]
+        if type(rows) is not list or any(type(row) is not list for row in rows):
+            raise QuiescentPreimageRefused("S13_STOPPED_HANDOFF_IDLE_WIRE_INVALID")
+        data["idle_producer"] = tuple(tuple(row) for row in rows)
+        if _stopped_idle_producer_digest(data["idle_producer"]) != record["stopped_predecessor"].get("idle_producer_sha256"):
+            raise QuiescentPreimageRefused("S13_STOPPED_HANDOFF_IDLE_PIN_CHANGED")
     preimage = QuiescentPreimage(**data)
     if ((json.dumps(asdict(preimage), sort_keys=True, separators=(",", ":"),
                    ensure_ascii=True, allow_nan=False) + "\n").encode("ascii") != raw or
             store.read() != record):
         raise QuiescentPreimageRefused("S13_STOPPED_HANDOFF_WIRE_CHANGED")
     result, _ = native_install_stopped_bound_locked(record, preimage=preimage,
-        config_fd=config_fd, config_digest=detail["base"])
+        config_fd=config_fd, config_digest=detail["base"],
+        **({} if queue_fd is None else {"queue_fd": queue_fd}))
     return result
 
 
@@ -2343,7 +2363,7 @@ def _stopped_bound_config_scope(operation: str, witness: str, *, config_fd: int)
     return store, record, images[0]
 
 
-def _stopped_bound_pins(record: dict, *, config_fd: int) -> tuple:
+def _stopped_bound_pins(record: dict, *, config_fd: int, queue_fd: int | None = None) -> tuple:
     """Read both exact sealed releases, producer, unchanged Found and rename layout."""
     import json
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
@@ -2371,7 +2391,7 @@ def _stopped_bound_pins(record: dict, *, config_fd: int) -> tuple:
     old_seal, seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
     with exclusive_destination_lock(AUTO_LOCK, 0):
         _attest_managed_unchanged_found_locked(work, seal, 0)
-    _safe_empty_directory(PRODUCER_ROOT, 0)
+    _cold_locked_producer(record, queue_fd)
     name = COMMON_ACTIVE.name
     allowed = {f".{name}.stage.{new['id']}", f".{name}.old.{new['id']}"}
     if any(item.name.startswith((f".{name}.stage.", f".{name}.old.", f"{name}.rollback-old."))
@@ -2392,12 +2412,14 @@ def _stopped_bound_pins(record: dict, *, config_fd: int) -> tuple:
     return old_hash, new_hash, trees
 
 
-def _stopped_bound_installed(record: dict, *, config_fd: int, cold_allowed: bool) -> tuple:
+def _stopped_bound_installed(record: dict, *, config_fd: int, cold_allowed: bool,
+                             queue_fd: int | None = None) -> tuple:
     """Qualify the installed candidate, exact backup and pinned running process."""
     from neutral_schema3_previous_physical import _running_native
     from voice_firewall_transaction import plan_postcommit_cleanup
 
-    old_hash, new_hash, trees = _stopped_bound_pins(record, config_fd=config_fd)
+    old_hash, new_hash, trees = _stopped_bound_pins(record, config_fd=config_fd,
+        **({} if queue_fd is None else {"queue_fd": queue_fd}))
     if trees != (new_hash, None, None, old_hash):
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_INSTALLED_TREE_REQUIRED")
     name = COMMON_ACTIVE.name
@@ -2436,7 +2458,8 @@ def _stopped_bound_installed(record: dict, *, config_fd: int, cold_allowed: bool
 
 
 def native_finish_stopped_bound_config_locked(operation: str, witness: str, *,
-                                              config_fd: int, recovery: bool = False) -> dict:
+                                              config_fd: int, recovery: bool = False,
+                                              queue_fd: int | None = None) -> dict:
     """Original PHP relock/actual image, no replay of Config::save.
 
     The saved candidate may finish cold only in recovery, not during the
@@ -2445,15 +2468,16 @@ def native_finish_stopped_bound_config_locked(operation: str, witness: str, *,
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_firewall_transaction import cleanup_committed
     store, record, image = _stopped_bound_config_scope(operation, witness, config_fd=config_fd)
+    queue_options = {} if queue_fd is None else {"queue_fd": queue_fd}
     detail = record["detail"]
     if image == detail["base"]:
         if not recovery or record["phase"] not in ("activating", "activated"):
             raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_BASE_REFUSED")
-        return _finish_stopped_bound_base_locked(store, record, witness, config_fd=config_fd)
+        return _finish_stopped_bound_base_locked(store, record, witness, config_fd=config_fd, **queue_options)
     if record["phase"] not in ("activated", "config-saved"):
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_SAVED_PHASE_REQUIRED")
     def observe(current):
-        return _stopped_bound_installed(current, config_fd=config_fd, cold_allowed=recovery)
+        return _stopped_bound_installed(current, config_fd=config_fd, cold_allowed=recovery, **queue_options)
     first = observe(record)
     if observe(record) != first:
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_PREIMAGE_CHANGED")
@@ -2481,7 +2505,8 @@ def native_finish_stopped_bound_config_locked(operation: str, witness: str, *,
     return result
 
 
-def native_guard_stopped_bound_restore_shell_locked(operation: str, witness: str, *, config_fd: int = 4) -> None:
+def native_guard_stopped_bound_restore_shell_locked(operation: str, witness: str, *, config_fd: int = 4,
+                                                   queue_fd: int | None = None) -> None:
     """Only the pinned live candidate of an ACTIVATED unsaved transaction may stop."""
     from voice_firewall_transaction import verify_staged_state
     store, record, image = _stopped_bound_config_scope(operation, witness, config_fd=config_fd)
@@ -2489,7 +2514,8 @@ def native_guard_stopped_bound_restore_shell_locked(operation: str, witness: str
             not record["stopped_predecessor"]["enabled"]):
         raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_SCOPE")
     def observe():
-        proof = _stopped_bound_installed(record, config_fd=config_fd, cold_allowed=False)
+        proof = _stopped_bound_installed(record, config_fd=config_fd, cold_allowed=False,
+            **({} if queue_fd is None else {"queue_fd": queue_fd}))
         if proof[1][0] != "running":
             raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_RUNNING_REQUIRED")
         empty, desired = _first_inert_staged_manifests(record, WORK / operation / "release")
@@ -2500,21 +2526,26 @@ def native_guard_stopped_bound_restore_shell_locked(operation: str, witness: str
         raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_PREIMAGE_CHANGED")
 
 
-def _finish_stopped_bound_base_locked(store, record: dict, witness: str, *, config_fd: int) -> dict:
+def _finish_stopped_bound_base_locked(store, record: dict, witness: str, *, config_fd: int,
+                                      queue_fd: int | None = None) -> dict:
     """Restore the old STOPPED tree and empty physical kernel, never launch it."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_firewall_transaction import verify_staged_state, rollback_uncommitted
 
+    queue_options = {} if queue_fd is None else {"queue_fd": queue_fd}
     detail = record["detail"]
     base, operation = detail["base"], detail["id"]
-    old_hash, new_hash, trees = _stopped_bound_pins(record, config_fd=config_fd)
+    old_hash, new_hash, trees = _stopped_bound_pins(record, config_fd=config_fd, **queue_options)
     try:
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
     except QuiescentPreimageRefused:
-        native_guard_stopped_bound_restore_shell_locked(operation, witness, config_fd=config_fd)
+        native_guard_stopped_bound_restore_shell_locked(operation, witness, config_fd=config_fd, **queue_options)
         command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
                    "shared-apply-stopped-bound-restore-physical", operation, witness)
-        reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+        if queue_fd is not None:
+            command += ("--inherited-queue",)
+        inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+        reply = _run_bound_restore_joined(command, pass_fds=inherited,
                                           budget=120, capture_output=True)
         if reply.returncode != 0 or reply.stdout != b"stopped-bound-physical=restored\n":
             raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_OUTCOME_UNCERTAIN")
@@ -2528,18 +2559,18 @@ def _finish_stopped_bound_base_locked(store, record: dict, witness: str, *, conf
         except VoiceFirewallError:
             empty, desired = _first_inert_staged_manifests(record, release)
             verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
-            if _stopped_bound_pins(record, config_fd=config_fd) != (old_hash,new_hash,trees):
+            if _stopped_bound_pins(record, config_fd=config_fd, **queue_options) != (old_hash,new_hash,trees):
                 raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_TREE_CHANGED")
             _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
             rollback_uncommitted(FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True), empty, desired)
-    attest_inert_bound_cold_recovery(record, restored=False, config_fd=config_fd, config_digest=base)
-    if not _restore_bound_parked_cold_locked(record, config_fd=config_fd, config_digest=base, queue_fd=None):
-        _restore_bound_installed_cold_locked(record, config_fd=config_fd, config_digest=base, queue_fd=None)
-    attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd, config_digest=base)
-    _retire_running_rollback_residue_locked(record, config_fd=config_fd, config_digest=base, stopped=True)
+    attest_inert_bound_cold_recovery(record, restored=False, config_fd=config_fd, config_digest=base, **queue_options)
+    if not _restore_bound_parked_cold_locked(record, config_fd=config_fd, config_digest=base, queue_fd=queue_fd):
+        _restore_bound_installed_cold_locked(record, config_fd=config_fd, config_digest=base, queue_fd=queue_fd)
+    attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd, config_digest=base, **queue_options)
+    _retire_running_rollback_residue_locked(record, config_fd=config_fd, config_digest=base, stopped=True, **queue_options)
     def exact():
-        attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd, config_digest=base)
-        _, _, final = _stopped_bound_pins(record, config_fd=config_fd)
+        attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd, config_digest=base, **queue_options)
+        _, _, final = _stopped_bound_pins(record, config_fd=config_fd, **queue_options)
         if final[0] != old_hash or final[1:3] != (None,None):
             raise QuiescentPreimageRefused("S13_STOPPED_ROLLBACK_RESIDUE")
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)

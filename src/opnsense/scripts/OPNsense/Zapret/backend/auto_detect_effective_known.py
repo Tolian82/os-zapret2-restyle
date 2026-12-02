@@ -2261,32 +2261,36 @@ def main(argv: list[str] | None = None) -> int:
             return 69
     if argv and argv[0] in ("write-stopped-bound-handoff-locked", "confirm-stopped-bound-config-locked",
                             "recover-stopped-bound-config-locked", "guard-stopped-bound-restore-shell"):
-        if len(argv) != 3:
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
             return 64
         try:
             from neutral_schema3_quiescent_preimage import (
                 native_write_stopped_bound_handoff_locked, native_finish_stopped_bound_config_locked,
                 native_guard_stopped_bound_restore_shell_locked)
             if argv[0] == "guard-stopped-bound-restore-shell":
-                native_guard_stopped_bound_restore_shell_locked(argv[1], argv[2], config_fd=4)
+                native_guard_stopped_bound_restore_shell_locked(argv[1], argv[2], config_fd=4,
+                    queue_fd=3 if len(argv) == 4 else None)
                 print("stopped-bound-restore-shell=qualified")
                 return 0
             if argv[0] == "write-stopped-bound-handoff-locked":
-                record = native_write_stopped_bound_handoff_locked(argv[1], argv[2], sys.stdin.buffer, config_fd=4)
+                record = native_write_stopped_bound_handoff_locked(argv[1], argv[2], sys.stdin.buffer, config_fd=4,
+                    queue_fd=3 if len(argv) == 4 else None)
             else:
                 record = native_finish_stopped_bound_config_locked(argv[1], argv[2], config_fd=4,
-                    recovery=argv[0] == "recover-stopped-bound-config-locked")
+                    recovery=argv[0] == "recover-stopped-bound-config-locked",
+                    queue_fd=3 if len(argv) == 4 else None)
             print(json.dumps({"result":record["phase"], "id":record["detail"]["id"]}, separators=(",", ":")))
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
             _stopped_trace_refusal(error)
             return 69
     if argv and argv[0] == "guard-stopped-bound-shell":
-        if len(argv) != 4:
+        if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
             return 64
         try:
             from neutral_schema3_quiescent_preimage import native_guard_stopped_bound_shell_locked
-            native_guard_stopped_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4)
+            native_guard_stopped_bound_shell_locked(argv[1], argv[2], argv[3], config_fd=4,
+                    queue_fd=3 if len(argv) == 5 else None)
             print("stopped-bound-shell=qualified")
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
