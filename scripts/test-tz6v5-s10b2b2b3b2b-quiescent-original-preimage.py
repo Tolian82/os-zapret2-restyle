@@ -2438,6 +2438,57 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                 gate._cold_locked_producer(record,3)
             self.assertEqual(original.call_count,3)
 
+    def test_stopped_retired_pin_preserves_exact_ack_and_idle_preimage(self):
+        import hashlib
+        from contextlib import nullcontext
+        from shared_apply_operation import _stopped_idle_producer_digest, _validate_stopped_predecessor
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((7, 11, 0, empty), (7, 12, 0, empty))
+        ready = "f"*64
+        old, op, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
+        marker = {"enabled":False, "idle_producer_sha256":_stopped_idle_producer_digest(rows),
+                  "retired_ready_sha256":ready}
+        record = {"schema":1,"phase":"activating",
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "detail":{"id":op,"page":"strategies","base":base,"candidate":candidate,
+                      "changed_fields":["general.enabled","hostlist.mode"]},
+            "previous_manifest":{"schema":2}, "manifest":{"schema":1,"root_sha256":"e"*64},
+            "stopped_predecessor":marker}
+        for phase in ("activating","activated","config-saved"):
+            _validate_stopped_predecessor({**record,"phase":phase})
+        for bad in (
+                {**record,"stopped_predecessor":{k:v for k,v in marker.items() if k!="retired_ready_sha256"}},
+                {**record,"stopped_predecessor":{k:v for k,v in marker.items() if k!="idle_producer_sha256"}},
+                {**record,"stopped_predecessor":{**marker,"enabled":True}},
+                {**record,"stopped_predecessor":{**marker,"retired_ready_sha256":"not-a-digest"}},
+                {**record,"previous_manifest":{"schema":1}},
+                {**record,"detail":{**record["detail"],"changed_fields":["hostlist.mode"]}}):
+            with self.assertRaises(SharedOperationError):
+                _validate_stopped_predecessor(bad)
+        queue, receipts = Mock(root=gate.PRODUCER_ROOT,uid=0), Mock(root=gate.EPOCH_ROOT)
+        queue.inherited_exclusive.side_effect = lambda fd: nullcontext()
+        with patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)), \
+                patch.object(gate,"_retired_ready_digest",return_value=ready) as read_ready, \
+                patch.object(gate,"_verify_retired_history") as history, \
+                patch.object(gate,"_verify_idle_producer",return_value=rows) as observe:
+            self.assertEqual(gate._cold_locked_producer(record,3),(ready,rows))
+            queue.inherited_exclusive.assert_called_once_with(3)
+            history.assert_called_once_with(record,queue,receipts,ready)
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,None)
+            read_ready.return_value = "e"*64
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,3)
+            self.assertEqual(history.call_count,1)
+            read_ready.side_effect = [ready,"e"*64]
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,3)
+            read_ready.side_effect = None
+            read_ready.return_value = ready
+            observe.return_value = rows[::-1]
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate._cold_locked_producer(record,3)
+
     def test_stopped_recovery_parent_retains_original_idle_queue_until_php_returns(self):
         import hashlib
         import json
