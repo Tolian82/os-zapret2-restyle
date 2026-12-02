@@ -851,8 +851,10 @@ class OriginalFd9SourceGate(unittest.TestCase):
         from contextlib import ExitStack
         import neutral_schema3_quiescent_preimage as quiescent
         import neutral_schema3_saved_wan_preimage as saved
-        old_work = self.root / ("b"*32)
-        work = self.root / ("a"*32)
+        # Pure mocked reads, no filesystem access to these production paths.
+        parent = Path("/var/db/zapret2/shared-work")
+        old_work = parent / ("b"*32)
+        work = parent / ("a"*32)
         detail = {"id":work.name,"page":"strategies","base":"c"*64,
                   "candidate":"d"*64,"changed_fields":["general.waninterface"]}
         with ExitStack() as stack:
