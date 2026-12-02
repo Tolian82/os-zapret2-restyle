@@ -823,10 +823,20 @@ def _cold_rollback_config_image(record: dict, saved: dict) -> tuple:
     return image, digest, enabled
 
 
-def _cold_locked_producer(record: dict, queue_fd: int | None) -> tuple:
+def _cold_locked_producer(record: dict, queue_fd: int | None, *,
+                          config_fd: int | None = None) -> tuple:
     """Observe the original producer without acquiring P2a after Config."""
     from auto_detect_post_drop import _original_epoch_queue
 
+    # A RUNNING pin must never be treated as a legacy empty directory
+    # after reboot, even if the original producer was lost.
+    if "running_predecessor" in record and (
+            "idle_producer_sha256" in record["running_predecessor"] or queue_fd is not None):
+        from neutral_schema3_previous_physical import _attest_running_cutover_producer_locked
+        if config_fd is None:
+            raise QuiescentPreimageRefused("RUNNING_COLD_IDLE_CONFIG_SCOPE")
+        return None, _attest_running_cutover_producer_locked(
+            record, config_fd=config_fd, queue_fd=queue_fd)
     retired = record.get("previous_manifest", {}).get("schema") == 2
     stopped = "stopped_predecessor" in record
     pinned_idle = None
@@ -899,7 +909,7 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
         raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_LOCK_SCOPE_INVALID")
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     if (type(running_cold) is not bool or
-            (running_cold and (not locked or queue_fd is not None)) or
+            (running_cold and not locked) or
             type(restored) is not bool or type(record) is not dict or
             store.read() != record or record.get("phase") not in (
                 ("activating", "activated", "config-saved") if running_cold else
@@ -915,6 +925,8 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
     if running_cold:
         from shared_apply_operation import _validate_running_predecessor
         _validate_running_predecessor(record)
+        if ("idle_producer_sha256" in record["running_predecessor"]) != (queue_fd is not None):
+            raise QuiescentPreimageRefused("RUNNING_COLD_IDLE_QUEUE_SCOPE")
 
     def check_config_lock():
         if locked:
@@ -1002,7 +1014,10 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                 raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_CONFIG_CHANGED")
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         if locked:
-            retired_receipt, idle = _cold_locked_producer(record, queue_fd)
+            if running_cold and queue_fd is not None:
+                retired_receipt, idle = _cold_locked_producer(record, queue_fd, config_fd=config_fd)
+            else:
+                retired_receipt, idle = _cold_locked_producer(record, queue_fd)
         else:
             retired_receipt = _observe_cold_retired_predecessor(record) if retired else None
             idle = (retired_receipt[1] if retired else
@@ -1254,7 +1269,8 @@ def _retire_running_rollback_residue_locked(record: dict, *, config_fd: int,
     if (record.get("phase") not in ("activating", "activated") or
             ("stopped_predecessor" in record) != stopped or
             ("running_predecessor" in record) == stopped or config_digest != record["detail"]["base"] or
-            (queue_fd is not None and not stopped)):
+            (not stopped and ("idle_producer_sha256" in record.get("running_predecessor", {})) !=
+             (queue_fd is not None))):
         raise QuiescentPreimageRefused("RUNNING_ROLLBACK_RESIDUE_SCOPE")
     generation = record["detail"]["id"]
     active = COMMON_ACTIVE
