@@ -1,0 +1,23 @@
+name: NCE isolated source qualification
+on:
+  push:
+    branches: [work/nce-auto-lifecycle]
+    paths: ['.github/workflows/nce-isolated-source.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: >-
+      github.repository == 'Tolian82/os-zapret2-restyle' &&
+      github.actor_id == '309637356' &&
+      github.event.head_commit.message == 'NCE: qualify combined Auto source only (#53)'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B scripts/test-nce-auto-lifecycle-source.py -v
+          python3 -B scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
