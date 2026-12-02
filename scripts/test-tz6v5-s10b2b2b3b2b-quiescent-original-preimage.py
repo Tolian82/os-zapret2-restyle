@@ -2471,7 +2471,7 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                 patch.object(gate,"_retired_ready_digest",return_value=ready) as read_ready, \
                 patch.object(gate,"_verify_retired_history") as history, \
                 patch.object(gate,"_verify_idle_producer",return_value=rows) as observe:
-            self.assertEqual(gate._cold_locked_producer(record,3),(ready,rows))
+            self.assertEqual(gate._cold_locked_producer(record,3),((ready,rows),rows))
             queue.inherited_exclusive.assert_called_once_with(3)
             history.assert_called_once_with(record,queue,receipts,ready)
             with self.assertRaises(gate.QuiescentPreimageRefused):
@@ -2488,6 +2488,46 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
             observe.return_value = rows[::-1]
             with self.assertRaises(gate.QuiescentPreimageRefused):
                 gate._cold_locked_producer(record,3)
+
+            # Exercise the actual new consumer with the original nested
+            # cold receipt, not a mock returning a scalar in its place.
+            import json
+            from tempfile import TemporaryDirectory
+            observe.return_value = rows
+            old_hash, new_hash = "1"*64, "2"*64
+            with TemporaryDirectory() as tmp, ExitStack() as stack:
+                stack.enter_context(patch("sys.platform","freebsd15"))
+                stack.enter_context(patch("os.geteuid",return_value=0))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch.object(gate,"SharedApplyOperation",
+                    return_value=Mock(read=Mock(return_value=record))))
+                stack.enter_context(patch.object(gate,"COMMON_ACTIVE",Path(tmp)/"runtime-v2"))
+                stack.enter_context(patch.object(gate,"attest_inert_bound_cold_recovery"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    side_effect=lambda detail, **kw: json.dumps({"service":{
+                        "enabled":detail["id"] == old,
+                        "target_mode":"auto" if detail["id"] == old else "list"}}).encode()))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",
+                    side_effect=lambda work, **kw: {"sha256":{
+                        "release":old_hash if work.name == old else new_hash}}))
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                    side_effect=lambda *a, **kw: nullcontext()))
+                stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+                stack.enter_context(patch.object(gate,"_cold_recovery_trees",
+                    return_value=(old_hash,None,None,None)))
+                stack.enter_context(patch.object(gate,"shared_release_manifest",
+                    return_value={"rule_base":19000,"rule_max":19099}))
+                stack.enter_context(patch.object(gate,"_empty_kernel",
+                    return_value="native-managed-kernel-empty"))
+                stack.enter_context(patch.object(gate,"_zero_processes"))
+                proof = gate.native_guard_stopped_bound_shell_locked(op,candidate,"0",queue_fd=3)
+                self.assertEqual(proof.retired_ready_sha256,ready)
+                self.assertEqual(proof.idle_producer,rows)
+                self.assertEqual(proof.retirement_state,"original-epoch-ack-retired")
+                self.assertEqual(proof.authorization,"NONE")
+                self.assertFalse(proof.promotion_allowed)
+                self.assertFalse(proof.physical_transition_allowed)
 
     def test_stopped_recovery_parent_retains_original_idle_queue_until_php_returns(self):
         import hashlib

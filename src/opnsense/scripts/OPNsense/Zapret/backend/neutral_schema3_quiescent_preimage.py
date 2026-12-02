@@ -2232,7 +2232,12 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                 if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
                         capture["wan"] != wan):
                     raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
-        ready, idle = _cold_locked_producer(record, queue_fd)
+        retired_receipt, idle = _cold_locked_producer(record, queue_fd)
+        # Keep the existing cold recovery receipt (digest, idle rows)
+        # separate from the scalar digest in the stopped preimage.
+        ready = record["stopped_predecessor"]["retired_ready_sha256"] if retired else None
+        if retired_receipt != ((ready, idle) if retired else None):
+            raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_RETIRED_RECEIPT_CHANGED")
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         if store.read() != record:
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
