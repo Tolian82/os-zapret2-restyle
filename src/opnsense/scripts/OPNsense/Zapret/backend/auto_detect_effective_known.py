@@ -1648,8 +1648,8 @@ def native_found_recover_original_fd9(operation: str) -> int:
     return invoke()
 
 
-def native_stopped_recover_original_fd9(operation: str) -> dict:
-    """Original STOPPED recovery: borrow existing P2a BEFORE PHP Config.
+def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict:
+    """Original inert recovery: borrow existing P2a BEFORE PHP Config.
 
     The durable marker selects the exact idle scope, never just presence
     of a producer directory. No recreation, replay of save or second FD9.
@@ -1658,60 +1658,73 @@ def native_stopped_recover_original_fd9(operation: str) -> dict:
         _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
     from auto_detect_post_drop import _original_epoch_queue
     from shared_apply_operation import (
-        SharedApplyOperation, _validate_stopped_predecessor, _stopped_idle_producer_digest, OP_ID)
+        SharedApplyOperation, _validate_stopped_predecessor, _stopped_idle_producer_digest,
+        _validate_running_predecessor, _running_idle_producer_digest, OP_ID)
     from voice_ipfw_adapter import require_lifecycle_lock
+    scope = "RUNNING" if running else "STOPPED"
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation)):
-        raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_NATIVE_REQUIRED")
+        raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_NATIVE_REQUIRED")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    if (type(record) is not dict or "stopped_predecessor" not in record or
+    key = "running_predecessor" if running else "stopped_predecessor"
+    if (type(record) is not dict or key not in record or
             record["detail"]["id"] != operation):
-        raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_OWNER_REQUIRED")
-    _validate_stopped_predecessor(record)
-    marker = record["stopped_predecessor"]
+        raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_OWNER_REQUIRED")
+    validate = _validate_running_predecessor if running else _validate_stopped_predecessor
+    digest = _running_idle_producer_digest if running else _stopped_idle_producer_digest
+    validate(record)
+    marker = record[key]
     pin = marker.get("idle_producer_sha256")
     command = ["/usr/local/bin/php",
                "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
-               "stopped-bound-recover", operation, "strategies"]
+               "running-bound-recover" if running else "stopped-bound-recover", operation, "strategies"]
 
     def invoke(fd=None):
         require_lifecycle_lock()
         if store.read() != record:
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_OWNER_CHANGED")
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_OWNER_CHANGED")
         args = command if fd is None else command + [f"--queue-fd={fd}"]
         result = _run_bound_restore_joined(args, budget=180,
             pass_fds=(9,) if fd is None else (9, fd), capture_output=True)
         if result.returncode != 0 or not 0 < len(result.stdout) <= 4096:
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_OUTCOME_UNCERTAIN")
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_OUTCOME_UNCERTAIN")
         reply = json.loads(result.stdout)
         phase = reply.get("result") if type(reply) is dict else None
         if (phase not in ("committed", "restored") or
                 reply != {"result": phase, "id": operation} or
                 (phase == "committed" and record["phase"] == "activating") or
                 (phase == "restored" and record["phase"] == "config-saved")):
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_RECEIPT_REQUIRED")
-        expected = {k:v for k,v in record.items() if k != "stopped_predecessor"}
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_RECEIPT_REQUIRED")
+        expected = {k:v for k,v in record.items() if k != key}
         expected["phase"] = phase
         require_lifecycle_lock()
         if store.read() != expected:
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_READBACK_REQUIRED")
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_READBACK_REQUIRED")
         return reply
 
     if pin is None:
         return invoke()
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
-        raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_QUEUE_REQUIRED")
+        raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_QUEUE_REQUIRED")
     with queue.exclusive(existing_only=True):
         before = _verify_idle_producer(queue, receipts)
-        if _stopped_idle_producer_digest(before) != pin:
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_IDLE_CHANGED")
+        if digest(before) != pin:
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_IDLE_CHANGED")
         result = invoke(queue.locked_fd)
         if _verify_idle_producer(queue, receipts) != before:
-            raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_IDLE_CHANGED")
+            raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_IDLE_CHANGED")
         return result
+
+
+def native_stopped_recover_original_fd9(operation: str) -> dict:
+    return _native_inert_recover_original_fd9(operation, running=False)
+
+
+def native_running_recover_original_fd9(operation: str) -> dict:
+    return _native_inert_recover_original_fd9(operation, running=True)
 
 
 def _managed_refusal_trace(error: BaseException) -> None:
@@ -2196,6 +2209,14 @@ def main(argv: list[str] | None = None) -> int:
                 TypeError, AttributeError):
             print("ERROR: original bound retired Found save scope refused",
                   file=sys.stderr)
+            return 69
+    if len(argv) == 2 and argv[0] == "recover-running-original":
+        try:
+            print(json.dumps(native_running_recover_original_fd9(argv[1]),
+                             separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original RUNNING recovery parent refused", file=sys.stderr)
             return 69
     if len(argv) == 2 and argv[0] == "recover-stopped-original":
         try:
