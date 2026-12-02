@@ -208,6 +208,69 @@ for operation, force in ((oldgen, True), (gen, False)):
             pass
         else:
             raise AssertionError("restored changed Auto granted invalid Start")
+# Terminal rollback layout: retain only the original sealed backup and
+# exact abandoned stage; refuse changed bytes, rename gaps and epochs.
+import json
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
+from shared_apply_operation import _attest_restored_changed_auto_layout
+with TemporaryDirectory() as tmp:
+    active = Path(tmp) / "runtime-v2"
+    active.mkdir()
+    backups = active.with_name("runtime-v2-backups")
+    backups.mkdir()
+    epochs = Path(tmp) / "epochs"
+    epochs.mkdir()
+    work = Path(tmp) / "work"
+    backup = backups / (active.name + "-" + gen)
+    archive = backups / (active.name + "-" + gen + "-aborted-stage")
+    backup.mkdir()
+    archive.mkdir()
+    hashes = {active: "1" * 64, backup: "1" * 64, archive: "2" * 64}
+    def read_root(*, detail, **kwargs):
+        return json.dumps({"service": {"target_mode": "auto" if detail["id"] == oldgen else "list",
+                                       "enabled": detail["id"] == oldgen}}).encode()
+    def read_seal(path, *, owner):
+        return {"sha256": {"release": "1" * 64 if path.name == oldgen else "2" * 64}}
+    with ExitStack() as stack:
+        for target, kwargs in (
+            ("voice_ipfw_adapter.require_lifecycle_lock", {}),
+            ("voice_live_inspect.COMMON_ACTIVE", {"new": active}),
+            ("neutral_schema3_quiescent_preimage.EPOCH_ROOT", {"new": epochs}),
+            ("shared_apply_seal.WORK", {"new": work}),
+            ("neutral_root_stage._verify_original_pinned_root", {"side_effect": read_root}),
+            ("shared_apply_seal.verify_seal", {"side_effect": read_seal}),
+            ("shared_apply_seal._stat", {}),
+            ("shared_apply_seal._release_hash", {"side_effect": lambda path, owner: hashes[path]}),
+            ("auto_detect_minute.inspect_inert_release", {"return_value": "inactive"}),
+        ):
+            stack.enter_context(patch(target, **kwargs))
+        expected = (("1" * 64, None, None, "1" * 64), "2" * 64)
+        assert _attest_restored_changed_auto_layout(changed) == expected
+        for path in (backup, archive, active):
+            old_hash = hashes[path]
+            hashes[path] = "3" * 64
+            try:
+                _attest_restored_changed_auto_layout(changed)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("restored changed Auto accepted changed tree")
+            finally:
+                hashes[path] = old_hash
+        for path in (epochs / gen, active.parent / (".runtime-v2.stage." + gen),
+                     active.parent / (".runtime-v2.old." + oldgen)):
+            path.mkdir()
+            try:
+                _attest_restored_changed_auto_layout(changed)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("restored changed Auto accepted unfinished residue")
+            finally:
+                path.rmdir()
+        assert _attest_restored_changed_auto_layout(changed) == expected
+print("S13_RESTORED_CHANGED_AUTO_START_LAYOUT_SOURCE=PASS")
 print("S13_RESTORED_CHANGED_AUTO_START_SCOPE_SOURCE=PASS")
 print("S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS")
 print("S11_SAVED_START_BUILD_READONLY_SOURCE=PASS")
