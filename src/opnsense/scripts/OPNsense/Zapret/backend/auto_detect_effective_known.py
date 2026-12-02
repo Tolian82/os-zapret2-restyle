@@ -2255,15 +2255,15 @@ def main(argv: list[str] | None = None) -> int:
             print("ERROR: original ordinary locked Config save refused", file=sys.stderr)
             return 69
     if argv and argv[0] in ("write-running-bound-handoff-locked", "confirm-running-bound-config-locked"):
-        if (len(argv) != 3 and not (len(argv) == 4 and
-                argv[0] == "confirm-running-bound-config-locked" and argv[3] == "--inherited-queue")):
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
             return 64
         try:
             from neutral_shared_apply_source_gate import (
                 native_write_managed_handoff_locked, native_checkpoint_running_bound_config_fd9)
             if argv[0] == "write-running-bound-handoff-locked":
                 record = native_write_managed_handoff_locked(
-                    argv[1], argv[2], sys.stdin.buffer, config_fd=4, running=True)
+                    argv[1], argv[2], sys.stdin.buffer, config_fd=4, running=True,
+                    **({"queue_fd": 3} if len(argv) == 4 else {}))
             else:
                 record = native_checkpoint_running_bound_config_fd9(
                     argv[1], argv[2], config_fd=4, saved=True,
