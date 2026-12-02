@@ -1038,11 +1038,11 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     elif restored_start_record is not None:
         # Separate historical schema3 read-only Start witness. Never widen
         # the Found admission or public stopped/retire/Stop observers.
-        from shared_apply_operation import restored_linked_start_owner
+        from shared_apply_operation import restored_auto_start_owner
         from neutral_root_stage import verify_original_operation_pins
         if (allow_transition or not learning_schema3 or
                 restored_record is not None or record != restored_start_record or
-                not restored_linked_start_owner(record)):
+                not restored_auto_start_owner(record)):
             raise GenerationRefused("stopped_restored_linked_start_refused")
         verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
         owner = committed_owner(record)

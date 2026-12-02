@@ -161,5 +161,123 @@ for requested, runtime, race, allowed in (
             check.assert_called_once_with(oldgen, "strategies")
         else:
             check.assert_not_called()
+# A distinct changed disabled successor is admissible only as a historical
+# Start shape; do not broaden the existing linked-GUI or Found predicates.
+from shared_apply_operation import (
+    restored_changed_auto_start_owner, restored_auto_start_owner)
+changed = copy.deepcopy(restored)
+changed["detail"]["candidate"] = "f" * 64
+changed["detail"]["changed_fields"] = ["general.enabled", "hostlist.mode"]
+changed["manifest"]["schema"] = 1
+changed["manifest"]["candidate_sha256"] = changed["detail"]["candidate"]
+assert restored_changed_auto_start_owner(changed)
+assert restored_auto_start_owner(changed)
+assert not restored_linked_start_owner(changed)
+assert restored_auto_start_owner(restored)
+assert not restored_changed_auto_start_owner(restored)
+for key, value in (("phase", "activated"), ("phase", "committed"),
+                   ("phase", "restore-failed"), ("found", {}),
+                   ("failure", {}), ("stop_force", {}), ("stopped_predecessor", {})):
+    bad = {**changed, key: value}
+    assert not restored_auto_start_owner(bad), key
+for key, value in (("base", "a" * 64), ("page", "voice"),
+                   ("changed_fields", ["hostlist.mode"]),
+                   ("changed_fields", ["general.enabled", "hostlist.mode", "general.waninterface"]),
+                   ("id", oldgen)):
+    bad = copy.deepcopy(changed)
+    bad["detail"][key] = value
+    assert not restored_auto_start_owner(bad), key
+for key, value in (("schema", 1), ("candidate_sha256", "a" * 64)):
+    bad = copy.deepcopy(changed)
+    bad["previous_manifest"][key] = value
+    assert not restored_auto_start_owner(bad), key
+bad = copy.deepcopy(changed)
+bad["detail"]["candidate"] = digest
+bad["manifest"]["candidate_sha256"] = digest
+assert not restored_auto_start_owner(bad)
+# A valid historical shape alone cannot grant Force Start or accept a
+# different operation ID. Exercise the actual early native preflight gate.
+from shared_apply_operation import native_bound_start_preflight
+for operation, force in ((oldgen, True), (gen, False)):
+    with patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+         patch("shared_apply_operation.SharedApplyOperation") as store:
+        store.return_value.read.return_value = changed
+        try:
+            native_bound_start_preflight(operation, "strategies", force=force)
+        except SharedOperationError:
+            pass
+        else:
+            raise AssertionError("restored changed Auto granted invalid Start")
+# Terminal rollback layout: retain only the original sealed backup and
+# exact abandoned stage; refuse changed bytes, rename gaps and epochs.
+import json
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
+from shared_apply_operation import _attest_restored_changed_auto_layout
+from neutral_schema3_quiescent_preimage import QuiescentPreimageRefused
+with TemporaryDirectory() as tmp:
+    active = Path(tmp) / "runtime-v2"
+    active.mkdir()
+    backups = active.with_name("runtime-v2-backups")
+    backups.mkdir()
+    epochs = Path(tmp) / "epochs"
+    epochs.mkdir()
+    work = Path(tmp) / "work"
+    backup = backups / (active.name + "-" + gen)
+    archive = backups / (active.name + "-" + gen + "-aborted-stage")
+    backup.mkdir()
+    archive.mkdir()
+    hashes = {active: "1" * 64, backup: "1" * 64, archive: "2" * 64}
+    def read_root(*, detail, **kwargs):
+        return json.dumps({"service": {"target_mode": "auto" if detail["id"] == oldgen else "list",
+                                       "enabled": detail["id"] == oldgen}}).encode()
+    def read_seal(path, *, owner):
+        return {"sha256": {"release": "1" * 64 if path.name == oldgen else "2" * 64}}
+    with ExitStack() as stack:
+        for target, kwargs in (
+            ("voice_ipfw_adapter.require_lifecycle_lock", {}),
+            ("voice_live_inspect.COMMON_ACTIVE", {"new": active}),
+            ("neutral_schema3_quiescent_preimage.EPOCH_ROOT", {"new": epochs}),
+            ("shared_apply_seal.WORK", {"new": work}),
+            ("neutral_root_stage._verify_original_pinned_root", {"side_effect": read_root}),
+            ("shared_apply_seal.verify_seal", {"side_effect": read_seal}),
+            ("shared_apply_seal._stat", {}),
+            ("shared_apply_seal._release_hash", {"side_effect": lambda path, owner: hashes[path]}),
+            ("auto_detect_minute.inspect_inert_release", {"return_value": "inactive"}),
+        ):
+            stack.enter_context(patch(target, **kwargs))
+        expected = (("1" * 64, None, None, "1" * 64), "2" * 64)
+        assert _attest_restored_changed_auto_layout(changed) == expected
+        for path, error, code in (
+                (backup, QuiescentPreimageRefused, "BOUND_COLD_RECOVERY_ARTIFACT_CHANGED"),
+                (archive, SharedOperationError, "restored changed Auto Start archived stage changed"),
+                (active, QuiescentPreimageRefused, "BOUND_COLD_RECOVERY_ARTIFACT_CHANGED")):
+            old_hash = hashes[path]
+            hashes[path] = "3" * 64
+            try:
+                _attest_restored_changed_auto_layout(changed)
+            except error as exc:
+                assert str(exc) == code, (path, str(exc))
+            else:
+                raise AssertionError("restored changed Auto accepted changed tree")
+            finally:
+                hashes[path] = old_hash
+        for path in (epochs / gen, active.parent / (".runtime-v2.stage." + gen),
+                     active.parent / (".runtime-v2.old." + oldgen)):
+            path.mkdir()
+            try:
+                _attest_restored_changed_auto_layout(changed)
+            except SharedOperationError as exc:
+                expected_code = ("restored changed Auto Start sealed scope refused"
+                                 if path.parent == epochs else
+                                 "restored changed Auto Start atomic residue")
+                assert str(exc) == expected_code, (path, str(exc))
+            else:
+                raise AssertionError("restored changed Auto accepted unfinished residue")
+            finally:
+                path.rmdir()
+        assert _attest_restored_changed_auto_layout(changed) == expected
+print("S13_RESTORED_CHANGED_AUTO_START_LAYOUT_SOURCE=PASS")
+print("S13_RESTORED_CHANGED_AUTO_START_SCOPE_SOURCE=PASS")
 print("S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS")
 print("S11_SAVED_START_BUILD_READONLY_SOURCE=PASS")
