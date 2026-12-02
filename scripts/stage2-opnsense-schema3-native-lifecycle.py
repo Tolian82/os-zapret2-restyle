@@ -4027,6 +4027,34 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                     json.loads(JOURNAL.read_bytes()) == disable_wal,
                     "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_READBACK_DRIFT")
             print("S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE_COMMIT=PASS", flush=True)
+            # Re-submit the same public request, now against saved OFF/List.
+            # Recovery adopted the candidate: this must not perform a second
+            # Config save, generate an owner, or launch a process.
+            committed_wal_bytes = JOURNAL.read_bytes()
+            committed_wal_meta = config_identity(JOURNAL.lstat())
+            repeated_disable = subprocess.run(
+                [str(SERVICE), "shared-apply-run", "strategies",
+                 envelope({"general":{"enabled":"0"},"hostlist":{"mode":"list"}}, saved)],
+                env=owner_service_environment(), capture_output=True, text=True,
+                timeout=420, check=False)
+            require(repeated_disable.returncode == 0 and
+                    repeated_disable.stdout.splitlines() ==
+                    ["apply-decision=SAVE_ONLY", "applied-id=" + disable_id],
+                    "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_RETRY_REFUSED:rc=" +
+                    str(repeated_disable.returncode))
+            check_process(False)
+            require(CONFIG.read_bytes() == saved_disable_bytes and
+                    config_identity(CONFIG.lstat()) == saved_disable_meta and
+                    JOURNAL.read_bytes() == committed_wal_bytes and
+                    config_identity(JOURNAL.lstat()) == committed_wal_meta and
+                    _release_hash(ACTIVE, 0) == disable_seal["sha256"]["release"] and
+                    completed_history_snapshot() == disable_history and
+                    set(p.name for p in EPOCHS.iterdir()) == disable_epochs and
+                    {name: ((PRODUCERS / name).stat().st_ino, (PRODUCERS / name).read_bytes())
+                     for name in disable_idle} == disable_idle and
+                    not g04_runtime.owned_rules() and foreign_rules() == foreign_before,
+                    "S13_NATIVE_RETIRED_AUTO_DISABLE_SAVED_RETRY_MUTATED_OWNER")
+            print("S13_NATIVE_RETIRED_AUTO_DISABLE_POST_SAVE_RETRY=PASS", flush=True)
             return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
@@ -4064,6 +4092,7 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                     "restored_auto_apply_generation": retry_id,
                     "restored_auto_apply_pid": retry_pid,
                     "retired_auto_disable_post_save_commit": True,
+                    "retired_auto_disable_post_save_retry": True,
                     "retired_auto_disable_activated_restore": True,
                     "retired_auto_disable_generation": disable_id}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
