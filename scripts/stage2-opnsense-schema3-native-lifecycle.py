@@ -3808,9 +3808,10 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             # or run a second guest. The user's unchanged Apply is the only
             # action allowed to create the next linked Auto generation.
             retry_history = completed_history_snapshot()
-            retry = command(str(SERVICE), "shared-apply-run", "strategies",
-                            envelope({}, saved), timeout=420,
-                            env=owner_service_environment())
+            retry = subprocess.run(
+                [str(SERVICE), "shared-apply-run", "strategies", envelope({}, saved)],
+                env=owner_service_environment(), capture_output=True, text=True,
+                timeout=420, check=False)
             require(retry.returncode == 0,
                     "S13_NATIVE_RESTORED_AUTO_APPLY_REFUSED:rc=" + str(retry.returncode))
             retry_id, retry_pid = committed_id(), check_process(True)
