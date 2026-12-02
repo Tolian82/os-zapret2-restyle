@@ -1332,7 +1332,7 @@ class SharedApplyOperation:
         return result
 
     def _record_running_bound_activated(self, record: dict, *, config_fd: int,
-                                        config_digest: str, receipt) -> dict:
+                                        config_digest: str, receipt, queue_fd: int | None = None) -> dict:
         """Same WAL: reversible staged RUNNING cutover, not Config authority."""
         from dataclasses import asdict
         from neutral_schema3_previous_physical import (
@@ -1347,7 +1347,8 @@ class SharedApplyOperation:
                 type(receipt) is not RunningBoundCutoverReceipt or
                 config_digest != record["detail"]["base"] or
                 attest_running_bound_cutover_locked(record, config_fd=config_fd,
-                    config_digest=config_digest, stage="staged") != receipt or
+                    config_digest=config_digest, stage="staged",
+                    **({} if queue_fd is None else {"queue_fd": queue_fd})) != receipt or
                 self.read() != record):
             raise SharedOperationError("bound RUNNING activated proof refused")
         digest = hashlib.sha256(json.dumps(asdict(receipt), sort_keys=True,
