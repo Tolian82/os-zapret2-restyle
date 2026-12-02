@@ -1883,7 +1883,7 @@ def _running_trace_codes(raw: bytes) -> list[str]:
 
 
 def native_install_running_bound_locked(record: dict, *, preimage, config_fd: int,
-                                        config_digest: str) -> tuple:
+                                        config_digest: str, queue_fd: int | None = None) -> tuple:
     """Private joined original actuator; no public Config/commit route yet."""
     from neutral_schema3_previous_physical import (
         LockedRunningPredecessor, attest_running_bound_cutover_locked,
@@ -1898,12 +1898,13 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
+    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
     print("S13_RUNNING_TRACE=PY01", file=sys.stderr)
     if (type(record) is not dict or record.get("phase") != "activating" or
             "running_predecessor" not in record or store.read() != record or
             type(preimage) is not LockedRunningPredecessor or
             attest_running_bound_cutover_locked(record, config_fd=config_fd,
-                config_digest=config_digest, stage="before") != preimage):
+                config_digest=config_digest, stage="before", **queue_args) != preimage):
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_PREIMAGE_REQUIRED")
     detail = record["detail"]
     root = json.loads(_verify_original_pinned_root(detail=detail,
@@ -1914,14 +1915,17 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
     command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
                "shared-apply-running-bound-physical", detail["id"],
                detail["candidate"], "1" if enabled else "0")
-    reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+    if queue_fd is not None:
+        command += ("--inherited-queue",)
+    inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+    reply = _run_bound_restore_joined(command, pass_fds=inherited,
                                       budget=120, capture_output=True)
     if reply.returncode != 0 or reply.stdout != b"running-bound-physical=activated\n":
         for code in _running_trace_codes(reply.stderr):
             print("S13_RUNNING_TRACE=" + code, file=sys.stderr)
         try:
             restored = attest_running_bound_cutover_locked(record, config_fd=config_fd,
-                config_digest=config_digest, stage="restored")
+                config_digest=config_digest, stage="restored", **queue_args)
         except (OSError, ValueError, RuntimeError, TypeError, KeyError):
             raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN") from None
         if type(restored) is not LockedRunningPredecessor or store.read() != record:
@@ -1930,7 +1934,7 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OLD_RUNTIME_ATTESTED")
     print("S13_RUNNING_TRACE=PY02", file=sys.stderr)
     receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
-        config_digest=config_digest, stage="staged")
+        config_digest=config_digest, stage="staged", **queue_args)
     if (type(receipt) is not RunningBoundCutoverReceipt or receipt.enabled is not enabled or
             (enabled and (receipt.running is None or
                           receipt.running.pid == preimage.running.pid or
@@ -1939,7 +1943,7 @@ def native_install_running_bound_locked(record: dict, *, preimage, config_fd: in
         raise OriginalSourceGateRefused("S13_RUNNING_INSTALL_OUTCOME_UNCERTAIN")
     print("S13_RUNNING_TRACE=PY03", file=sys.stderr)
     result = store._record_running_bound_activated(record, config_fd=config_fd,
-        config_digest=config_digest, receipt=receipt)
+        config_digest=config_digest, receipt=receipt, **queue_args)
     expected = {**record, "phase": "activated", "running_predecessor": {
         **record["running_predecessor"], "activated_sha256": _managed_handoff_digest(receipt)}}
     if store.read() != result or result != expected:
@@ -2219,7 +2223,7 @@ def native_run_managed_apply_fd9(operation: str, raw_pipe: bytes, *,
 
 
 def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: str, *,
-                                                 config_fd: int, saved: bool) -> dict:
+                                                 config_fd: int, saved: bool, queue_fd: int | None = None) -> dict:
     """Original PHP Config owner before save and after exact candidate relock.
 
     CONFIG-SAVED is durable before IPFW cleanup. No engine action or second
@@ -2267,7 +2271,8 @@ def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: s
         if store.read() != current or verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"] != plan:
             raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_OWNER_CHANGED")
         receipt = attest_running_bound_cutover_locked(current, config_fd=config_fd,
-            config_digest=candidate if saved else base, stage=stage)
+            config_digest=candidate if saved else base, stage=stage,
+            **({} if queue_fd is None else {"queue_fd": queue_fd}))
         if (type(receipt) is not RunningBoundCutoverReceipt or
                 _managed_handoff_digest(replace(receipt, kernel_state="native-managed-kernel-staged")) != pinned or
                 store.read() != current):
@@ -2340,7 +2345,8 @@ def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: in
     return store, record, images[0]
 
 
-def _running_bound_rollback_staged_locked(record: dict, *, config_fd: int):
+def _running_bound_rollback_staged_locked(record: dict, *, config_fd: int,
+                                           queue_fd: int | None = None):
     """Only a durably attested staged candidate may be physically rolled back."""
     from neutral_schema3_previous_physical import (
         RunningBoundCutoverReceipt, attest_running_bound_cutover_locked)
@@ -2351,7 +2357,8 @@ def _running_bound_rollback_staged_locked(record: dict, *, config_fd: int):
         raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_STAGED_OWNER")
     detail = record["detail"]
     receipt = attest_running_bound_cutover_locked(record, config_fd=config_fd,
-        config_digest=detail["base"], stage="staged")
+        config_digest=detail["base"], stage="staged",
+        **({} if queue_fd is None else {"queue_fd": queue_fd}))
     if (type(receipt) is not RunningBoundCutoverReceipt or
             _managed_handoff_digest(receipt) != record["running_predecessor"]["activated_sha256"]):
         raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_STAGED_CHANGED")
@@ -2363,18 +2370,20 @@ def _running_bound_rollback_staged_locked(record: dict, *, config_fd: int):
 
 
 def native_guard_running_bound_restore_shell_locked(operation: str, witness: str, *,
-                                                     config_fd: int = 4) -> str:
+                                                     config_fd: int = 4, queue_fd: int | None = None) -> str:
     """Repeat exact Config and staged process/kernel proof at original actuator."""
     store, record, image = _running_bound_recovery_scope(operation, witness, config_fd=config_fd)
     if image != record["detail"]["base"]:
         raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_BASE_REQUIRED")
-    receipt = _running_bound_rollback_staged_locked(record, config_fd=config_fd)
+    receipt = _running_bound_rollback_staged_locked(record, config_fd=config_fd,
+        **({} if queue_fd is None else {"queue_fd": queue_fd}))
     if store.read() != record:
         raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_OWNER_CHANGED")
     return "1" if receipt.enabled else "0"
 
 
-def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config_fd: int) -> dict:
+def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config_fd: int,
+                                      queue_fd: int | None = None) -> dict:
     """Resume exact inert old/new trees under the SAME FD9, FD4 and WAL."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from neutral_schema3_quiescent_preimage import (
@@ -2382,13 +2391,15 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
         _restore_bound_installed_cold_locked, _retire_running_rollback_residue_locked)
     from voice_ipfw_adapter import require_lifecycle_lock
 
+    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
+
     def observe(current, *, restored=False):
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != current:
             raise OriginalSourceGateRefused("S13_RUNNING_COLD_OWNER_CHANGED")
         attest_inert_bound_cold_recovery(current, restored=restored,
-            config_fd=config_fd, config_digest=image, running_cold=True)
+            config_fd=config_fd, config_digest=image, running_cold=True, **queue_args)
         if store.read() != current:
             raise OriginalSourceGateRefused("S13_RUNNING_COLD_OWNER_CHANGED")
 
@@ -2397,11 +2408,11 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
     if (image == record["detail"]["base"] and
             (not _unchanged_running_restart(record["detail"]) or record["phase"] == "activating")):
         if not _restore_bound_parked_cold_locked(record, config_fd=config_fd,
-                config_digest=image, queue_fd=None, running_cold=True):
+                config_digest=image, queue_fd=queue_fd, running_cold=True):
             _restore_bound_installed_cold_locked(record, config_fd=config_fd,
-                config_digest=image, queue_fd=None, running_cold=True)
+                config_digest=image, queue_fd=queue_fd, running_cold=True)
         observe(record, restored=True)
-        _retire_running_rollback_residue_locked(record, config_fd=config_fd, config_digest=image)
+        _retire_running_rollback_residue_locked(record, config_fd=config_fd, config_digest=image, **queue_args)
         observe(record, restored=True)
         terminal = "restored"
     else:
@@ -2427,7 +2438,7 @@ def _finish_running_bound_cold_locked(store, record: dict, image: str, *, config
 
 
 def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
-                                                config_fd: int) -> dict:
+                                                config_fd: int, queue_fd: int | None = None) -> dict:
     """Recover exact original Config: never replay its save.
 
     Select the cold route only on independent EMPTY physical evidence;
@@ -2443,21 +2454,24 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
 
     store, record, image = _running_bound_recovery_scope(operation, witness, config_fd=config_fd)
     detail = record["detail"]
+    queue_args = {} if queue_fd is None else {"queue_fd": queue_fd}
+    if ("idle_producer_sha256" in record["running_predecessor"]) != (queue_fd is not None):
+        raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_IDLE_QUEUE_SCOPE")
     try:
         attest_inert_bound_cold_recovery(record, restored=False, config_fd=config_fd,
-                                        config_digest=image, running_cold=True)
+                                        config_digest=image, running_cold=True, **queue_args)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         # Read-only cold refusal grants no authority. The warm route must
         # independently prove its exact process/tree/kernel receipt.
         pass
     else:
-        return _finish_running_bound_cold_locked(store, record, image, config_fd=config_fd)
+        return _finish_running_bound_cold_locked(store, record, image, config_fd=config_fd, **queue_args)
     if image == detail["candidate"] and (
             not _unchanged_running_restart(detail) or record["phase"] != "activating"):
         if record["phase"] not in ("activated", "config-saved"):
             raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_UNPROVEN_SAVE")
         return native_checkpoint_running_bound_config_fd9(operation, witness,
-            config_fd=config_fd, saved=True)
+            config_fd=config_fd, saved=True, **queue_args)
     if record["phase"] not in ("activating", "activated"):
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_SAVED_WAL_BASE")
 
@@ -2467,7 +2481,7 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
         if store.read() != record:
             raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER_CHANGED")
         proof = attest_running_bound_cutover_locked(record, config_fd=config_fd,
-            config_digest=image, stage="restored")
+            config_digest=image, stage="restored", **queue_args)
         if (type(proof) is not LockedRunningPredecessor or
                 proof.generation != operation or
                 proof.previous_generation != record["previous"]["id"] or
@@ -2482,14 +2496,17 @@ def native_finish_running_bound_recovery_locked(operation: str, witness: str, *,
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         # A failed old-image observation does not authorize mutation. The
         # independent staged proof must exactly match the durable receipt.
-        staged = _running_bound_rollback_staged_locked(record, config_fd=config_fd)
+        staged = _running_bound_rollback_staged_locked(record, config_fd=config_fd, **queue_args)
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != record:
             raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER_CHANGED")
         command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
                    "shared-apply-running-bound-restore-physical", operation, witness)
-        reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd),
+        if queue_fd is not None:
+            command += ("--inherited-queue",)
+        inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+        reply = _run_bound_restore_joined(command, pass_fds=inherited,
                                           budget=120, capture_output=True)
         if reply.returncode != 0 or reply.stdout != b"running-bound-physical=restored\n":
             raise OriginalSourceGateRefused("S13_RUNNING_ROLLBACK_OUTCOME_UNCERTAIN")
