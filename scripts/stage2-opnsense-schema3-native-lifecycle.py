@@ -2338,6 +2338,42 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         learning, debug_inode = schema3_receipts(ident, first_pid)
         print("S13_NATIVE_OPERATOR_START_AFTER_SCHEDULED_STOPPED=PASS", flush=True)
 
+        # Explicit Apply, not the scheduler, may start a genuinely STOPPED
+        # saved ON Auto owner. Reuse the same native user request and require
+        # a single linked successor without rewriting Config or old history.
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+        old_id = ident
+        prior = json.loads(JOURNAL.read_bytes())
+        cfg_stat = CONFIG.stat()
+        cfg_bytes = CONFIG.read_bytes()
+        def cfg_image(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        reply = subprocess.run(
+            [str(SERVICE), "shared-apply-run", "strategies", envelope(
+                {"general":{"enabled":"1","waninterface":"lo0"},
+                 "hostlist":{"mode":"auto"}}, saved)],
+            env=owner_service_environment(), capture_output=True, text=True,
+            timeout=420, check=False)
+        require(reply.returncode == 0,
+                "S13_NATIVE_STOPPED_AUTO_APPLY_REFUSED:rc=" + str(reply.returncode))
+        ident, first_pid = committed_id(), check_process(True)
+        terminal = json.loads(JOURNAL.read_bytes())
+        require(reply.stdout.splitlines() == ["apply-decision=START","applied-id="+ident] and
+                ident != old_id and first_pid is not None and
+                terminal["previous"] == prior["detail"] and
+                terminal["previous_manifest"] == prior["manifest"] and
+                terminal["detail"]["base"] == terminal["detail"]["candidate"] ==
+                    prior["detail"]["candidate"] and
+                terminal["detail"]["changed_fields"] == [] and
+                CONFIG.read_bytes() == cfg_bytes and cfg_image(CONFIG.stat()) == cfg_image(cfg_stat) and
+                g04_runtime.owned_rules() == original_daily_rules,
+                "S13_NATIVE_STOPPED_AUTO_APPLY_NOT_LINKED_OR_CONFIG_CHANGED")
+        stopped_receipts(old_id, learning, debug_inode)
+        learning, debug_inode = schema3_receipts(ident, first_pid)
+        print("S13_NATIVE_STOPPED_AUTO_UNCHANGED_APPLY_START=PASS",flush=True)
+
     if crash:
         result = interrupted_original_retirement(
             ident, learning, debug_inode, CONFIG.read_bytes(), g04_runtime)
