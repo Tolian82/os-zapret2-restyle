@@ -590,6 +590,8 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             if pinned_idle != (None if prior_idle is None else
                                _stopped_idle_producer_digest(prior_idle)):
                 raise QuiescentPreimageRefused("S13_STOPPED_STAGED_IDLE_PIN_CHANGED")
+            if record["stopped_predecessor"].get("retired_ready_sha256") != preimage.retired_ready_sha256:
+                raise QuiescentPreimageRefused("S13_STOPPED_STAGED_RETIRED_PIN_CHANGED")
         needs_queue = learning or retired or prior_idle is not None
         if ((needs_queue and (type(queue_fd) is not int or queue_fd < 3 or
                               queue_fd in (9, config_fd))) or
@@ -858,6 +860,8 @@ def _cold_locked_producer(record: dict, queue_fd: int | None, *,
         ready = None
         if retired:
             ready = _retired_ready_digest(EPOCH_ROOT, record["previous"]["id"], 0)
+            if stopped and ready != record["stopped_predecessor"]["retired_ready_sha256"]:
+                raise QuiescentPreimageRefused("S13_STOPPED_RETIRED_READY_PIN_CHANGED")
             _verify_retired_history(record, queue, receipts, ready)
         idle = _verify_idle_producer(queue, receipts)
         if stopped:
@@ -2162,10 +2166,11 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
             "schema", "phase", "detail", "previous", "manifest", "previous_manifest", "stopped_predecessor"} or
             record["phase"] != "activating" or
             record["stopped_predecessor"].get("enabled") is not (enabled == "1") or
-            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1):
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] not in (1, 2)):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_REQUIRED")
     _validate_stopped_predecessor(record)
     detail, prior = record["detail"], record["previous"]
+    retired = record["previous_manifest"]["schema"] == 2
     if (detail["id"] != operation or detail["candidate"] != candidate or
             detail["base"] == candidate or not detail["changed_fields"] or
             prior["id"] == operation or prior["candidate"] != detail["base"] or
@@ -2186,8 +2191,11 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                     parent=WORK, owner_uid=0))
                  for d, p in ((prior, record["previous_manifest"]),
                               (detail, record["manifest"]))]
-        if (any(root["service"]["target_mode"] not in ("all", "list") or
-                type(root["service"]["enabled"]) is not bool for root in roots) or
+        if (type(roots[0]["service"]["enabled"]) is not bool or
+                (retired and (roots[0]["service"]["target_mode"] != "auto" or
+                              roots[0]["service"]["enabled"] is not True or enabled != "0")) or
+                (not retired and roots[0]["service"]["target_mode"] not in ("all", "list")) or
+                roots[1]["service"]["target_mode"] not in ("all", "list") or
                 roots[1]["service"]["enabled"] is not (enabled == "1")):
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_MODE_CHANGED")
         old_seal, seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
@@ -2224,14 +2232,15 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                 if (not _DEVICE.fullmatch(wan) or wan in _WAN_STATE_MARKERS or
                         capture["wan"] != wan):
                     raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_WAN_CHANGED")
-        _, idle = _cold_locked_producer(record, queue_fd)
+        ready, idle = _cold_locked_producer(record, queue_fd)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         if store.read() != record:
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
         return QuiescentPreimage(operation, record["manifest"]["root_sha256"],
             prior["id"], old_hash, detail["base"], candidate, wan, "committed-stopped",
-            kernel, "inert-idle-producer" if idle is not None else "inert-no-producer-data",
-            idle_producer=idle)
+            kernel, "original-epoch-ack-retired" if retired else
+            ("inert-idle-producer" if idle is not None else "inert-no-producer-data"),
+            retired_ready_sha256=ready, idle_producer=idle)
 
     first = observe()
     if observe() != first or store.read() != record:
@@ -2398,11 +2407,16 @@ def _stopped_bound_pins(record: dict, *, config_fd: int, queue_fd: int | None = 
     old_work, work = WORK / old["id"], WORK / new["id"]
     roots = [json.loads(_verify_original_pinned_root(detail=d, binding=p, parent=WORK, owner_uid=0))
              for d, p in ((old, record["previous_manifest"]), (new, record["manifest"]))]
-    if (any(root["service"]["target_mode"] not in ("all", "list") or
-            type(root["service"]["enabled"]) is not bool for root in roots) or
+    retired = record["previous_manifest"]["schema"] == 2
+    if (type(roots[0]["service"]["enabled"]) is not bool or
+            (retired and (roots[0]["service"]["target_mode"] != "auto" or
+                          roots[0]["service"]["enabled"] is not True or
+                          record["stopped_predecessor"]["enabled"] is not False)) or
+            (not retired and (roots[0]["service"]["target_mode"] not in ("all", "list") or
+                              inspect_inert_release(old_work / "release", owner_uid=0) != "inactive")) or
+            roots[1]["service"]["target_mode"] not in ("all", "list") or
             roots[1]["service"]["enabled"] is not record["stopped_predecessor"]["enabled"] or
-            any(inspect_inert_release(w / "release", owner_uid=0) != "inactive"
-                for w in (old_work, work))):
+            inspect_inert_release(work / "release", owner_uid=0) != "inactive"):
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_MODE_CHANGED")
     old_seal, seal = verify_seal(old_work, owner=0), verify_seal(work, owner=0)
     with exclusive_destination_lock(AUTO_LOCK, 0):
