@@ -1,0 +1,43 @@
+name: Cloud CI dispatch
+run-name: "Cloud CI issue #${{ github.event.issue.number || 0 }}"
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    paths:
+      - .github/workflows/cloud-ci-dispatch.yml
+      - .github/scripts/cloud-ci-dispatch.py
+      - .github/scripts/test-cloud-ci-dispatch.py
+permissions: {}
+jobs:
+  source:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B .github/scripts/test-cloud-ci-dispatch.py
+  dispatch:
+    if: github.event_name == 'issues' && github.event.issue.title == 'CI-CLOUD-v1' && github.event.issue.user.id == 309637356 && github.event.sender.id == 309637356
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: write
+      contents: read
+      issues: read
+    concurrency:
+      group: cloud-ci-dispatch-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Dispatch reviewed test workflow at exact source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/cloud-ci-dispatch.py
