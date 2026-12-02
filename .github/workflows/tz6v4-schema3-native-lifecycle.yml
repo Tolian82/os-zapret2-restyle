@@ -24,6 +24,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
       - scripts/test-extra-resources-upstream-guard.py
       - scripts/test-shared-apply-stop.sh
+      - scripts/test-shared-apply-run.sh
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
       - scripts/test-tz6v5-s11-linked-zero-reown.py
       - scripts/test-auto-detect-owner.py
@@ -84,6 +85,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
       - scripts/test-extra-resources-upstream-guard.py
       - scripts/test-shared-apply-stop.sh
+      - scripts/test-shared-apply-run.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
       - scripts/test-tz6v5-s13-bound-lab-start.py
       - scripts/test-tz6v5-s13-bound-lab-gate.py
@@ -141,6 +143,7 @@ jobs:
           python3.13 scripts/test-native-curl-ci-route.py
           # Parse the complete Stop/Start fixture before expensive source probes.
           sh -n scripts/test-shared-apply-stop.sh
+          sh -n scripts/test-shared-apply-run.sh
           # Match the native packaging boundary before provisioning FreeBSD.
           for executable in src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh; do
             test "$(git ls-files --stage -- "$executable" | cut -d' ' -f1)" = 100755 || {
