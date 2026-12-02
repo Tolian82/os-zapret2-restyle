@@ -1950,15 +1950,22 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     apply("IDLE_OFF_ON",{"general":{"enabled":"1"},"hostlist":{"mode":"list"}},
           True,"list",stop_after=False)
     assert_idle()
+    service_action("stop")
+    check_process(False)
+    kernel(False)
+    assert_idle()
+    apply("IDLE_ON_OFF",{"general":{"enabled":"0"}},False,"list")
+    assert_idle()
+    stopped_early_exit_then_retry(idle_pin=idle_pin,assert_idle=assert_idle)
     # Exercise original RUNNING physical and PHP paths with the same queue.
-    from shared_apply_operation import _running_idle_producer_digest
+    from shared_apply_operation import _running_idle_producer_digest, committed_owner
     running_idle_pin = _running_idle_producer_digest(tuple(
         (row[0], row[1], 0, hashlib.sha256(b"").hexdigest()) for row in idle_before[:2]))
     for saved_exit in (False, True):
         prior = previous
         old_image = running_image()
         old_config = old_image["config"]
-        wanted = "all"
+        wanted = "list"
         overlay = (render_running_saved_exit(php_original) if saved_exit else
                    render_running_activated_exit(php_original))
         require(php_path.read_bytes() == php_original, "S13_RUNNING_IDLE_PHP_CHANGED")
@@ -1986,7 +1993,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         expected = {k:v for k,v in pending.items() if k != "running_predecessor"}
         expected["phase"] = "committed" if saved_exit else "restored"
         require(terminal == expected and
-                committed_id() == (pending["detail"]["id"] if saved_exit else prior["detail"]["id"]) and
+                committed_owner(terminal)["id"] == (pending["detail"]["id"] if saved_exit else prior["detail"]["id"]) and
                 (after["pid"] == pending_pid) is saved_exit and
                 (after["config"][0] != old_config[0]) is saved_exit and
                 (saved_exit or (after["release"] == old_image["release"] and
@@ -1994,7 +2001,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                 "S13_RUNNING_IDLE_RECOVERY_NOT_QUALIFIED")
         assert_idle()
         label = "RUNNING_IDLE_SAVED_RECOVERY" if saved_exit else "RUNNING_IDLE_ACTIVATED_RESTORE"
-        results.append({"case":label,"generation":committed_id(),"pid":after["pid"],
+        results.append({"case":label,"generation":committed_owner(terminal)["id"],"pid":after["pid"],
                         "decision":"RECOVER_COMMITTED" if saved_exit else "RECOVER_RESTORED"})
         print("S13_NATIVE_" + label + "=PASS",flush=True)
         if saved_exit:
@@ -2003,7 +2010,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     # genuinely RUNNING original idle owner, not a STOPPED projection.
     before = running_image()
     previous, pid = verify_running_successor(previous,before,
-        public_apply({"hostlist":{"mode":"list"}}),"RESTART","list")
+        public_apply({"hostlist":{"mode":"all"}}),"RESTART","all")
     assert_idle()
     results.append({"case":"RUNNING_IDLE_STRUCTURAL_RESTART","generation":committed_id(),
                     "pid":pid,"decision":"RESTART"})
@@ -2011,24 +2018,17 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
     previous, pid = verify_running_successor(previous,before,
         subprocess.run([str(SERVICE),"restart"],env=owner_service_environment(),
             capture_output=True,text=True,timeout=420,check=False),
-        "RESTART","list",unchanged=True)
+        "RESTART","all",unchanged=True)
     assert_idle()
     results.append({"case":"RUNNING_IDLE_EXPLICIT_RESTART","generation":committed_id(),
                     "pid":pid,"decision":"RESTART"})
     before = running_image()
     previous, pid = verify_running_successor(previous,before,
-        public_apply({"general":{"enabled":"0"}}),"STOP","list")
+        public_apply({"general":{"enabled":"0"}}),"STOP","all")
     assert_idle()
     results.append({"case":"RUNNING_IDLE_DISABLE","generation":committed_id(),
                     "pid":pid,"decision":"STOP"})
     print("S13_NATIVE_RUNNING_IDLE_PRODUCER_PRESERVED=PASS",flush=True)
-    # Re-establish saved ON, physically STOPPED, for the existing stopped
-    # ON->OFF case without weakening either original proof.
-    apply("IDLE_REENABLE",{"general":{"enabled":"1"}},True,"list")
-    assert_idle()
-    apply("IDLE_ON_OFF",{"general":{"enabled":"0"}},False,"list")
-    assert_idle()
-    stopped_early_exit_then_retry(idle_pin=idle_pin,assert_idle=assert_idle)
     service_action("stop")
     check_process(False)
     kernel(False)
