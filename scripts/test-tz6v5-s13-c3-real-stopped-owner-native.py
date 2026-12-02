@@ -219,6 +219,90 @@ def original_ufs_private_ctime_probe() -> dict:
     return outcome
 
 
+def private_fstat_process_churn_probe() -> dict:
+    """Bounded, post-acceptance experiment on a private inode only.
+
+    Compare quiet and process-churn global fstat scans. A warning category
+    is evidence of this experiment, not proof of the historical cause or
+    permission to commit a real P1/ACK. Never publish raw native output.
+    """
+    native_root()
+    import threading
+    import time
+    from collections import Counter
+    sys.path.insert(0, "/usr/local/opnsense/scripts/OPNsense/Zapret/backend")
+    from auto_detect_fd import _census_stderr_category, _all_rows, FDState
+    outcomes = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix="s13-c3-fstat-churn-") as name:
+            path = Path(name) / "private.txt"
+            path.write_bytes(b"private diagnostic only\n")
+            path.chmod(0o600)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                initial = os.fstat(fd)
+                for mode, count in (("quiet", 8), ("churn", 48)):
+                    stop = threading.Event()
+                    errors = []
+                    spawned = [0]
+                    def churn():
+                        try:
+                            # Single short-lived child at a time; finite
+                            # budget and no long-lived guest workload.
+                            deadline = time.monotonic() + 30
+                            while (not stop.is_set() and spawned[0] < 1024 and
+                                   time.monotonic() < deadline):
+                                reply = subprocess.run(["/usr/bin/true"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=2, check=False)
+                                if reply.returncode != 0:
+                                    errors.append("child_rc")
+                                    return
+                                spawned[0] += 1
+                        except (OSError, subprocess.SubprocessError):
+                            errors.append("child_error")
+                    worker = None
+                    counts = Counter()
+                    try:
+                        if mode == "churn":
+                            worker = threading.Thread(target=churn)
+                            worker.start()
+                        for _ in range(count):
+                            if mode == "churn" and not worker.is_alive():
+                                break
+                            reply = subprocess.run(
+                                ["/usr/bin/fstat", "-n", "-v", "-m", str(path)],
+                                capture_output=True, text=True, timeout=5, check=False)
+                            if reply.returncode != 0:
+                                counts["rc"] += 1
+                            elif reply.stderr:
+                                counts[_census_stderr_category(reply.stderr)] += 1
+                            elif not reply.stdout or len(reply.stdout) > 131072:
+                                counts["invalid_output"] += 1
+                            else:
+                                state = _all_rows(reply.stdout, initial.st_dev, initial.st_ino,
+                                                  inspector_pid=os.getpid(), inspector_fd=fd)
+                                counts[state.value] += 1
+                    finally:
+                        stop.set()
+                        if worker is not None:
+                            worker.join(timeout=5)
+                            if worker.is_alive():
+                                raise RuntimeError("private churn worker not joined")
+                    outcomes[mode] = {"samples": sum(counts.values()), "classes": dict(counts),
+                                      "children": spawned[0], "worker_error": bool(errors)}
+                after = os.fstat(fd)
+                if (initial.st_dev, initial.st_ino, initial.st_size, initial.st_mtime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                    return {"status": "private_inode_changed"}
+            finally:
+                os.close(fd)
+        return {"status": "sampled", **outcomes}
+    except (OSError, ValueError, RuntimeError, TypeError, UnicodeError,
+            subprocess.SubprocessError):
+        return {"status": "unavailable", **outcomes}
+
+
 def native_root() -> None:
     require(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
             os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -690,6 +774,8 @@ def prove_real_stopped_owner(*, generation: str, engine_pid: int,
                 if name != "return_code"),
             "S13_C3_REPEATED_STOP_NOT_IDEMPOTENT")
     print("S13_C3_NATIVE_REAL_STOPPED_SECOND_STOP_NOOP=PASS", flush=True)
+    print("S13_C3_NATIVE_PRIVATE_FSTAT_CHURN=" +
+          json.dumps(private_fstat_process_churn_probe(), sort_keys=True), flush=True)
 
 
 
@@ -1017,6 +1103,12 @@ def main() -> int:
             "ZAPRET2_S13_C3_TYPED_DIAGNOSTIC": "2"}
         try:
             original_ufs_private_ctime_probe()
+        except RuntimeError as exc:
+            assert str(exc) == "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE"
+        else:
+            return 1
+        try:
+            private_fstat_process_churn_probe()
         except RuntimeError as exc:
             assert str(exc) == "S13_C3_NOT_DISPOSABLE_NATIVE_OPNSENSE"
         else:
