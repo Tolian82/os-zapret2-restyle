@@ -111,6 +111,66 @@
           "S13_NATIVE_STOPPED_LIST_ON_WAN_RETURN=PASS"
         ]
       }
+    },
+    "s13-auto-lifecycle": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-reusable-auto"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_NCE_AUTO_ORDINARY_LIFECYCLE",
+        "source_field": "source_sha",
+        "fields": {
+          "first_apply": true,
+          "running_no_change": true,
+          "public_stop_start": true,
+          "stopped_apply_start": true,
+          "public_restart": true,
+          "final_stopped": true,
+          "foreign_config_preserved": true,
+          "foreign_ipfw_preserved": true,
+          "actual_power_reboot": false,
+          "disposable_fault_injection": false
+        },
+        "hex_fields": {
+          "initial_generation": 32,
+          "start_generation": 32,
+          "apply_generation": 32,
+          "restart_generation": 32
+        },
+        "markers": [
+          "S11_NATIVE_FIRST_BOUND_AUTO_NO_REGRESSION=PASS",
+          "S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS",
+          "NCE_NATIVE_AUTO_PUBLIC_STOP_START=PASS",
+          "S13_NATIVE_STOPPED_AUTO_UNCHANGED_APPLY_START=PASS",
+          "NCE_NATIVE_AUTO_PUBLIC_RESTART=PASS",
+          "NCE_NATIVE_AUTO_FINAL_STOPPED=PASS"
+        ]
+      }
     }
   }
 }
