@@ -3802,6 +3802,36 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             print("S12_NATIVE_PUBLIC_RESTART_FAILED_START_RESTORED=PASS", flush=True)
             print("S12_NATIVE_PUBLIC_RESTART_NO_FALSE_SUCCESS=PASS", flush=True)
             print("S11C_NATIVE_RESTART_TYPED_PHYSICAL_FAILURE=PASS", flush=True)
+
+            # Reuse the actual RESTORED result of the original negative
+            # Restart above. Do not repair, re-stage a saved Start manually
+            # or run a second guest. The user's unchanged Apply is the only
+            # action allowed to create the next linked Auto generation.
+            retry_history = completed_history_snapshot()
+            retry = command(str(SERVICE), "shared-apply-run", "strategies",
+                            envelope({}, saved), timeout=420,
+                            env=owner_service_environment())
+            require(retry.returncode == 0,
+                    "S13_NATIVE_RESTORED_AUTO_APPLY_REFUSED:rc=" + str(retry.returncode))
+            retry_id, retry_pid = committed_id(), check_process(True)
+            retry_wal = json.loads(JOURNAL.read_bytes())
+            require(retry.stdout.splitlines() ==
+                    ["apply-decision=START", "applied-id=" + retry_id] and
+                    retry_id not in (restart_id, aborted) and retry_pid is not None and
+                    retry_pid not in (restart_pid, terminated_test_pid[0]) and
+                    retry_wal["previous"] == restart_wal["detail"] and
+                    retry_wal["previous_manifest"] == restart_wal["manifest"] and
+                    retry_wal["detail"]["base"] == retry_wal["detail"]["candidate"] ==
+                        restart_wal["detail"]["candidate"] and
+                    retry_wal["detail"]["changed_fields"] == [] and
+                    CONFIG.read_bytes() == saved_image and
+                    config_identity(CONFIG.lstat()) == saved_meta and
+                    g04_runtime.owned_rules() == active_rules and
+                    foreign_rules() == foreign_before and not (EPOCHS / aborted).exists(),
+                    "S13_NATIVE_RESTORED_AUTO_APPLY_WRONG_SUCCESSOR")
+            schema3_receipts(retry_id, retry_pid)
+            verify_completed_history(retry_history, restart_id)
+            print("S13_NATIVE_RESTORED_AUTO_UNCHANGED_APPLY_START=PASS", flush=True)
             return {"status": "PASS_S12_PUBLIC_BOUND_RESTART_ROLLBACK", "source_sha": head,
                     "previous_generation": ident, "generation": candidate_id,
                     "previous_pid": first_pid, "new_pid": new_pid,
@@ -3834,7 +3864,10 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                     "public_restart_typed_physical_failure": True,
                     "public_restart_failed_start_restored": True,
                     "public_restart_aborted_generation": aborted,
-                    "public_restart_failed_pid": terminated_test_pid[0]}
+                    "public_restart_failed_pid": terminated_test_pid[0],
+                    "restored_auto_apply_start": True,
+                    "restored_auto_apply_generation": retry_id,
+                    "restored_auto_apply_pid": retry_pid}
         return {"status": "PASS_S11_START_PREFLIGHT", "source_sha": head,
                 "generation": ident, "verified_running_noop": True,
                 "verified_stopped_preimage": True, "verified_detached_projection": True,
