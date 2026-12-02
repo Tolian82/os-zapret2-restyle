@@ -2521,6 +2521,19 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
+    # A previous linked saved Start may have failed and restored the
+    # original STOPPED owner. Admit only a detached GUI stage here;
+    # neither Found preparation nor sealed Found execution may borrow
+    # this scope. The original Start gate reattests the aborted release,
+    # retired learning history, idle queue, Config, WAN and empty kernel.
+    if restored_linked_start_owner(record):
+        if operation is not None:
+            raise SharedOperationError("restored linked Start is not Found execution")
+        prior = committed_owner(record)
+        if (native_bound_start_preflight(prior["id"], "strategies") != "stopped" or
+                store.read() != record):
+            raise SharedOperationError("restored linked Start GUI stage refused")
+        return 2
     restored = restored_retired_found_owner(record)
     if (type(record) is not dict or
             (record["phase"] != "committed" and not restored) or
