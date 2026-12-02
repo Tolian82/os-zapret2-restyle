@@ -2900,8 +2900,10 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
                                         semantic: OriginalSemanticReceipt) -> dict:
     """Private changed STOPPED transaction through the sole original PHP writer."""
     from dataclasses import asdict
-    from neutral_schema3_quiescent_preimage import QuiescentPreimage, _run_bound_restore_joined
-    from shared_apply_operation import SharedApplyOperation
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+    from shared_apply_operation import SharedApplyOperation, _stopped_idle_producer_digest
+    from auto_detect_post_drop import _original_epoch_queue
     from voice_ipfw_adapter import require_lifecycle_lock
 
     require_lifecycle_lock()
@@ -2931,8 +2933,11 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
             store.read() != before):
         raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_SCOPE_REQUIRED")
     activating, physical = native_begin_quiescent_bound_promotion_fd9(operation, raw_pipe, stopped=True)
+    marker = {"enabled": source.requested_enabled}
+    if physical.idle_producer is not None:
+        marker["idle_producer_sha256"] = _stopped_idle_producer_digest(physical.idle_producer)
     if (physical != semantic.previous_physical or activating != {
-            **before, "phase":"activating", "stopped_predecessor":{"enabled":source.requested_enabled}} or
+            **before, "phase":"activating", "stopped_predecessor":marker} or
             store.read() != activating):
         raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_PREIMAGE_CHANGED")
     wire = (json.dumps(asdict(physical), sort_keys=True, separators=(",", ":"),
@@ -2941,8 +2946,24 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_WIRE_TOO_LARGE")
     command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
                "stopped-bound-apply", operation, "strategies"]
-    reply = _run_bound_restore_joined(command, pass_fds=(9,), budget=180,
-                                      capture_output=True, input_data=wire)
+    if physical.idle_producer is None:
+        reply = _run_bound_restore_joined(command, pass_fds=(9,), budget=180,
+                                          capture_output=True, input_data=wire)
+    else:
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_QUEUE_REQUIRED")
+        # No Config lock yet. Acquire the original existing P2a after the
+        # exact durable preimage pin and refuse any mismatch before PHP.
+        with queue.exclusive(existing_only=True):
+            if (_verify_idle_producer(queue, receipts) != physical.idle_producer or
+                    store.read() != activating):
+                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
+            fd = queue.locked_fd
+            reply = _run_bound_restore_joined(command + [f"--queue-fd={fd}"],
+                pass_fds=(9, fd), budget=180, capture_output=True, input_data=wire)
+            if _verify_idle_producer(queue, receipts) != physical.idle_producer:
+                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
     expected = {**before, "phase":"committed"}
     receipt = {"result":"saved", "saved":True, "applied":False,
                "snapshot":before["detail"]["candidate"],
