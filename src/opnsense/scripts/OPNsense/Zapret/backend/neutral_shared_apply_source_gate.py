@@ -3062,6 +3062,7 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
 
 def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                                             running_choice: str | None = None,
+                                            running_idle: tuple | None = None,
                                             stopped_choice: str | None = None,
                                             stopped_idle: tuple | None = None) -> tuple:
     """One original PREPARED selection; only the qualified managed route acts.
@@ -3109,6 +3110,8 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
             semantic.promotion_allowed or not semantic.final_original_fd9_reattest_required or
             store.read() != bound):
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
+    if running_idle is not None and running_choice is None:
+        raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
     if stopped_idle is not None and stopped_choice is None:
         raise OriginalSourceGateRefused("S13_STOPPED_PUBLIC_CHOICE_CHANGED")
     if stopped_choice is not None:
@@ -3152,7 +3155,11 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                 bound["detail"]["page"] != "strategies" or
                 unchanged != _unchanged_running_restart(bound["detail"])):
             raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
-        result = native_run_running_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic)
+        from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer
+        if _observe_idle_producer(PRODUCER_ROOT, 0) != running_idle or store.read() != bound:
+            raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_IDLE_CHANGED")
+        result = native_run_running_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic,
+            **({} if running_idle is None else {"idle": running_idle}))
         require_lifecycle_lock()
         if result != {**bound, "phase": "committed"} or store.read() != result:
             raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_OUTCOME_UNCERTAIN")
@@ -3379,12 +3386,16 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
                 raise BoundListChoiceRefused("S13_UNCHANGED_RESTART_NOT_UNCHANGED")
             choice = "RESTART"
         point = "WAN"
+        idle = None
         if choice in ("RESTART", "STOP"):
             # No WAL or actuator authority until original producer and
             # independently resolved old/new WAN scope qualify.
-            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer
+            from shared_apply_operation import _running_idle_producer_digest
             try:
-                _safe_empty_directory(PRODUCER_ROOT, 0)
+                idle = _observe_idle_producer(PRODUCER_ROOT, 0)
+                if idle is not None:
+                    _running_idle_producer_digest(idle)
                 if enabled:
                     _bound_list_structural_wan(detail, old_work, work)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
@@ -3399,7 +3410,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
                 verify_seal(work, owner=0) != new_seal or
                 store.read() != before or _s10_native_bound_engine_readback() != engine):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PREIMAGE_CHANGED")
-        return choice, detail, source, decision, rows, running, executable, engine
+        return choice, detail, source, decision, rows, running, executable, engine, idle
 
     try:
         first = observe()
@@ -3413,7 +3424,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
                 str(exc) == "ORIGINAL_CONFIG_SOURCE_DRIFT"):
             point = "SOURCE_DRIFT"
         raise OriginalSourceGateRefused("S13_LIST_PRECHECK_" + point) from None
-    choice, detail, source, decision, _, running, executable, engine = first
+    choice, detail, source, decision, _, running, executable, engine, idle = first
     if choice == "NO_CHANGE":
         return choice, prior["id"]
     # All actual writes remain in the original S10 owner. A failure from
@@ -3422,7 +3433,8 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     structural = choice in ("RESTART", "STOP")
     if structural:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(
-            operation, raw_pipe, running_choice="RESTART_UNCHANGED" if explicit_restart else choice)
+            operation, raw_pipe, running_choice="RESTART_UNCHANGED" if explicit_restart else choice,
+            **({} if idle is None else {"running_idle": idle}))
     else:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
     require_lifecycle_lock()
@@ -3449,6 +3461,10 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PROCESS_CHANGED")
     if store.read() != result or _s10_native_bound_engine_readback() != engine:
         raise OriginalSourceGateRefused("S13_LIST_APPLY_OUTCOME_UNCERTAIN")
+    if structural:
+        from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer
+        if _observe_idle_producer(PRODUCER_ROOT, 0) != idle or store.read() != result:
+            raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_IDLE_CHANGED")
     return choice, operation
 
 
