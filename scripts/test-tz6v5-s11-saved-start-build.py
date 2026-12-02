@@ -133,4 +133,33 @@ with patch("auto_detect_effective_known.sys.platform", "linux"):
         pass
     else:
         raise AssertionError("S11 non-FreeBSD inherited lock gate accepted")
+# A verified terminal RESTORED linked Auto Start is a detached GUI stage
+# only. The original Start preflight, not a phase label, authorizes staging.
+from shared_apply_operation import (
+    native_bound_stopped_gui_gate, restored_linked_start_owner)
+restored = {**bound, "phase": "restored"}
+assert restored_linked_start_owner(restored)
+for requested, runtime, race, allowed in (
+    (None, "stopped", False, True),
+    (None, "running", False, False),
+    (None, "stopped", True, False),
+    ("f" * 32, "stopped", False, False),
+):
+    with patch("shared_apply_operation.sys.platform", "freebsd13"), \
+         patch("shared_apply_operation.os.geteuid", return_value=0), \
+         patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+         patch("shared_apply_operation.SharedApplyOperation") as store, \
+         patch("shared_apply_operation.native_bound_start_preflight", return_value=runtime) as check:
+        store.return_value.read.side_effect = [restored, None if race else restored]
+        try:
+            result = native_bound_stopped_gui_gate(requested)
+        except SharedOperationError:
+            assert not allowed
+        else:
+            assert allowed and result == 2
+        if requested is None:
+            check.assert_called_once_with(oldgen, "strategies")
+        else:
+            check.assert_not_called()
+print("S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS")
 print("S11_SAVED_START_BUILD_READONLY_SOURCE=PASS")
