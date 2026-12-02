@@ -930,6 +930,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
         nonlocal previous
         require(not PID.exists(), "S13_STOPPED_LIST_PREDECESSOR_NOT_STOPPED")
         check_process(False)
+        config_before = CONFIG.read_bytes()
         reply = subprocess.run([str(SERVICE), "shared-apply-run", "strategies",
                                 envelope(fields, baseline)],
             env=owner_service_environment(), capture_output=True, text=True, timeout=420, check=False)
@@ -946,12 +947,23 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False) -> 
                 actual = saved.findtext("general/enabled") if saved is not None else None
                 if actual not in ("0","1"):
                     actual = "unknown"
+                census = stopped_list_kernel_census()
                 print("S13_NATIVE_STOPPED_LIST_REFUSAL_STATE=" + json.dumps({
                     "phase":phase,"old_owner_selected":former is not None and selected==former,
                     "bound_candidate":after.get("manifest", {}).get("schema")==1,
                     "stopped_checkpoint":"stopped_predecessor" in after,
-                    "enabled":actual,"child_pidfile":PID.is_file()},sort_keys=True),flush=True)
-            except (OSError,ValueError,TypeError,KeyError,AttributeError,ET.ParseError):
+                    "enabled":actual,"child_pidfile":PID.is_file(),
+                    "monitor_pidfile":Path("/var/run/zapret2-supervisor-monitor.pid").is_file(),
+                    "config_unchanged":CONFIG.read_bytes()==config_before,
+                    "old_pin_exact":previous is not None and after.get("previous_manifest")==previous["manifest"],
+                    "old_release_exact":previous is not None and _release_hash(ACTIVE, 0)==
+                        verify_seal(WORK / former, owner=0)["sha256"]["release"],
+                    "owned_ipfw_count":len(census[0]) if census is not None else None,
+                    "foreign_ipfw_same":census is not None and census[1]==foreign,
+                    "refusal_codes":sorted({line for line in reply.stderr.splitlines()
+                        if re.fullmatch(r"S13_STOPPED_APPLY_REFUSAL=[A-Z0-9_]{1,64}",line)})[:8]
+                },sort_keys=True),flush=True)
+            except (OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError,ET.ParseError):
                 print("S13_NATIVE_STOPPED_LIST_REFUSAL_STATE=unavailable",flush=True)
         ident = committed_id() if reply.returncode == 0 else None
         choice = "START" if enabled else "SAVE_ONLY"

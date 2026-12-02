@@ -2881,8 +2881,16 @@ def _stopped_php_refusal_code(raw: bytes, record) -> str:
     label = phase.upper().replace("-", "_") if phase in (
         "activating", "activated", "config-saved", "committed") else "UNKNOWN"
     if type(raw) is bytes and len(raw) <= 8192:
-        for line in reversed(raw.split(b"\n")[:-1][:64]):
-            if re.fullmatch(rb"S13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})", line):
+        lines = raw.split(b"\n")[:-1][:64]
+        explicit = [line for line in lines if re.fullmatch(
+            rb"S13_STOPPED_TRACE=SX(?:0[0-5]|1[4-9]|2[0-3])", line)]
+        if len(explicit) == 1:
+            return "S13_STOPPED_" + label + "_" + explicit[0].split(b"=", 1)[1].decode("ascii")
+        if len(explicit) > 1:
+            return "S13_STOPPED_" + label + "_SX00"
+        for line in reversed(lines):
+            if (not line.startswith(b"S13_STOPPED_TRACE=SX") and
+                    re.fullmatch(rb"S13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})", line)):
                 return "S13_STOPPED_" + label + "_" + line.split(b"=", 1)[1].decode("ascii")
     return "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_" + label
 

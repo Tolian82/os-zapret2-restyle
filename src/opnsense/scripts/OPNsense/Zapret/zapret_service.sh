@@ -5332,17 +5332,36 @@ service_dispatch()
             [ -x "$PYTHON_RUNTIME" ] || return 69
             printf '%s\n' S13_STOPPED_TRACE=SH01 >&2
             _stopped_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-stopped-bound-shell "$2" "$3" "$4") || return 69
-            [ "$_stopped_bound_guard" = stopped-bound-shell=qualified ] || return 69
+                guard-stopped-bound-shell "$2" "$3" "$4") || {
+                    printf '%s\n' S13_STOPPED_TRACE=SX01 >&2
+                    return 69
+                }
+            [ "$_stopped_bound_guard" = stopped-bound-shell=qualified ] || {
+                printf '%s\n' S13_STOPPED_TRACE=SX02 >&2
+                return 69
+            }
             printf '%s\n' S13_STOPPED_TRACE=SH02 >&2
             _stopped_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             _stopped_bound_save=
             [ "$4" != 0 ] || _stopped_bound_save=1
             APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
                 apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 4<&- || {
-                    case "$APPLY_ACTIVATION_STEP" in
-                        D14|D15|D16|D17|D18|D19|D20)
-                            printf '%s\n' "S13_STOPPED_TRACE=SH${APPLY_ACTIVATION_STEP#D}" >&2 ;;
+                    _stopped_activation_rc=$?
+                    # These are finite observations from the original
+                    # actuator, not engine exit codes or recovery authority.
+                    case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                        D16:1:no-live-pid:|D16:70:no-live-pid:)
+                            printf '%s\n' S13_STOPPED_TRACE=SX21 >&2 ;;
+                        D16:1:stability-unverified:|D16:70:stability-unverified:)
+                            printf '%s\n' S13_STOPPED_TRACE=SX22 >&2 ;;
+                        D17:1::rule-add-rejected)
+                            printf '%s\n' S13_STOPPED_TRACE=SX23 >&2 ;;
+                        *)
+                            case "$APPLY_ACTIVATION_STEP" in
+                                D14|D15|D16|D17|D18|D19|D20)
+                                    printf '%s\n' "S13_STOPPED_TRACE=SX${APPLY_ACTIVATION_STEP#D}" >&2 ;;
+                                *) printf '%s\n' S13_STOPPED_TRACE=SX00 >&2 ;;
+                            esac ;;
                     esac
                     return 70
                 }
@@ -5351,10 +5370,13 @@ service_dispatch()
             [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
             [ "$APPLY_IPFW_INSTALLED" = "$4" ] &&
             [ "$APPLY_BACKUP" = "$_stopped_bound_backup" ] &&
-            [ "$APPLY_OLD" = - ] || return 70
+            [ "$APPLY_OLD" = - ] || {
+                printf '%s\n' S13_STOPPED_TRACE=SX03 >&2
+                return 70
+            }
             case "$4:$APPLY_NEW" in
                 "1:$ACTIVE_DIR"|0:-) ;;
-                *) return 70 ;;
+                *) printf '%s\n' S13_STOPPED_TRACE=SX04 >&2; return 70 ;;
             esac
             printf '%s\n' stopped-bound-physical=activated
             ;;
