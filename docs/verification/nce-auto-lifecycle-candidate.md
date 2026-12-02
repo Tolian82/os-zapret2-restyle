@@ -33,3 +33,24 @@ blocks. Do not register until source tests, common bootstrap side
 effect review (including cron/cache), guard/refusal and timeout review
 are complete. Need actual FreeBSD TNAS qualification only after NCE-3.
 Future changed Apply preference/scheduler and All/List not covered.
+
+## NCE-2B — refreshed source and focused execution
+
+Preserve active product 215d31324681f7f1a3d2257f5452ad1de030dbec
+seal-import correction exactly; merge into isolated branch only. New
+ordinary scope uses full Normal IPFW range 19000–19099 for independent
+census, preserves other rules, verifies initial first Apply receipt and
+scheduler remains off. Add executable synthetic binding refusals and
+host refusal checks. The existing G04 foreign rule helper's narrower
+range is retained in original oracles, not used as the new independent
+census. The comparison starts after shared install/setup; the original
+G04 registration oracle protects foreign Config across installation.
+Shared bootstrap uses original package hooks, original public configd
+setup, scoped release cache under /var/db/zapret2-restyle; this is the
+already exercised C3 bootstrap, not new host installation logic.
+Review of exact cleanup scope and actual guest run remain pending.
+
+Local checkout blocked by DNS. The branch-only one-shot source workflow
+runs existing harness self-test and focused tests, no guest or native
+job, no registry changes. Workflow is qualification-only; exclude it
+from product promotion. Synthetic test metadata is not host attestation.

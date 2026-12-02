@@ -2243,34 +2243,53 @@ def reusable_config_projection():
     return ET.tostring(root, encoding="utf-8")
 
 
+def reusable_firewall_image():
+    reply = command("/sbin/ipfw", "-q", "list", timeout=20)
+    require(reply.returncode == 0 and bool(reply.stdout.strip()),
+            "NCE_AUTO_FIREWALL_UNREADABLE")
+    owned, foreign = [], []
+    for line in reply.stdout.splitlines():
+        fields = line.split()
+        require(bool(fields) and fields[0].isdigit(), "NCE_AUTO_FIREWALL_INVALID")
+        (owned if 19000 <= int(fields[0]) <= 19099 else foreign).append(line)
+    return owned, foreign
+
+
 def ordinary_auto_lifecycle(head, ident, first_pid, learning, debug_inode, saved,
                             g04_runtime, foreign_config, foreign_rules):
     initial = ident
     saved_config = CONFIG.read_bytes()
     owned = g04_runtime.owned_rules()
+    full_owned, current_foreign = reusable_firewall_image()
+    require(bool(full_owned) and current_foreign == foreign_rules,
+            "NCE_AUTO_FIRST_APPLY_FIREWALL_DRIFT")
     require(bool(owned), "NCE_AUTO_OWNED_RULES_MISSING")
     service_action("stop")
     check_process(False)
     stopped_receipts(ident, learning, debug_inode)
     require(committed_id() == ident and CONFIG.read_bytes() == saved_config
-            and not g04_runtime.owned_rules(), "NCE_AUTO_STOP_REFUSED")
+            and not g04_runtime.owned_rules()
+            and reusable_firewall_image() == ([], foreign_rules), "NCE_AUTO_STOP_REFUSED")
     service_action("start")
     start_id, start_pid = committed_id(), check_process(True)
     require(start_id != ident and start_pid is not None and start_pid != first_pid
             and CONFIG.read_bytes() == saved_config
-            and g04_runtime.owned_rules() == owned, "NCE_AUTO_START_REFUSED")
+            and g04_runtime.owned_rules() == owned
+            and reusable_firewall_image() == (full_owned, foreign_rules), "NCE_AUTO_START_REFUSED")
     learning, debug_inode = schema3_receipts(start_id, start_pid)
     print("NCE_NATIVE_AUTO_PUBLIC_STOP_START=PASS", flush=True)
     ident, first_pid, learning, debug_inode = verify_stopped_auto_apply(
         start_id, learning, debug_inode, saved, g04_runtime, owned)
-    require(ident not in (initial, start_id) and first_pid != start_pid,
+    require(ident not in (initial, start_id) and first_pid != start_pid
+            and reusable_firewall_image() == (full_owned, foreign_rules),
             "NCE_AUTO_APPLY_SUCCESSOR_REFUSED")
     service_action("restart")
     restart_id, restart_pid = committed_id(), check_process(True)
     require(restart_id not in (initial, start_id, ident)
             and restart_pid is not None and restart_pid != first_pid
             and CONFIG.read_bytes() == saved_config
-            and g04_runtime.owned_rules() == owned,
+            and g04_runtime.owned_rules() == owned
+            and reusable_firewall_image() == (full_owned, foreign_rules),
             "NCE_AUTO_RESTART_REFUSED")
     stopped_receipts(ident, learning, debug_inode)
     learning, debug_inode = schema3_receipts(restart_id, restart_pid)
@@ -2281,7 +2300,7 @@ def ordinary_auto_lifecycle(head, ident, first_pid, learning, debug_inode, saved
     require(committed_id() == restart_id and CONFIG.read_bytes() == saved_config
             and not g04_runtime.owned_rules()
             and reusable_config_projection() == foreign_config
-            and g04_runtime.foreign_rules() == foreign_rules,
+            and reusable_firewall_image() == ([], foreign_rules),
             "NCE_AUTO_FINAL_STOP_OR_FOREIGN_DRIFT")
     print("NCE_NATIVE_AUTO_FINAL_STOPPED=PASS", flush=True)
     return {"status": "PASS_NCE_AUTO_ORDINARY_LIFECYCLE", "source_sha": head,
@@ -2353,13 +2372,24 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
+    if start_physical:
+        # The installed backend is not on the canary script's import path.
+        # Resolve the original read-only seal helper before starting the
+        # expensive physical lifecycle, just as stopped_list_matrix does.
+        installed_backend = SERVICE.parent / "backend"
+        sys.path.insert(0, str(installed_backend))
+        import shared_apply_seal as native_seal
+        require(Path(native_seal.__file__).resolve() ==
+                (installed_backend / "shared_apply_seal.py").resolve(),
+                "CANARY_INSTALLED_SEAL_IMPORT_SCOPE")
+        _release_hash = native_seal._release_hash
     if reusable_auto:
         # Keep scheduled restart off for this first ordinary scope.
         require(before.findtext("general/autorestart", "off") == "off",
                 "NCE_AUTO_SCHEDULER_NOT_OFF")
         foreign_config = reusable_config_projection()
-        foreign_rules = g04_runtime.foreign_rules()
-        require(foreign_rules is not None and not g04_runtime.owned_rules(),
+        initial_owned, foreign_rules = reusable_firewall_image()
+        require(not initial_owned and not g04_runtime.owned_rules(),
                 "NCE_AUTO_INITIAL_IPFW_REFUSED")
     initial_fields = {"general": {"waninterface": "lo0", "enabled": "1"},
                       "hostlist": {"mode": "auto"}}
@@ -2419,6 +2449,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         verify_auto_no_change(ident, first_pid, saved)
 
     if reusable_auto:
+        require(run.stdout.splitlines().count("applied-id=" + ident) == 1
+                and saved_root.findtext("general/autorestart", "off") == "off"
+                and reusable_config_projection() == foreign_config,
+                "NCE_AUTO_FIRST_APPLY_RECEIPT_OR_CONFIG_DRIFT")
         return ordinary_auto_lifecycle(head, ident, first_pid, learning, debug_inode,
                                        saved, g04_runtime, foreign_config, foreign_rules)
 
@@ -4024,7 +4058,6 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
             # Real original PHP exit before the only Config save. The
             # original outer FD9 must restore the retired owner and return
             # failure, not replay the request. Retry via the same GUI route.
-            from shared_apply_seal import _release_hash
             disable_base = CONFIG.read_bytes()
             disable_meta = config_identity(CONFIG.lstat())
             disable_old_release = _release_hash(ACTIVE, 0)
