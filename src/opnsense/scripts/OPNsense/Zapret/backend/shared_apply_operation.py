@@ -535,18 +535,25 @@ def _validate_stopped_predecessor(record: dict) -> None:
     marker = record["stopped_predecessor"]
     phase = record["phase"]
     detail, prior = record["detail"], record.get("previous", {})
+    retired = record.get("previous_manifest", {}).get("schema") == 2
     if (type(marker) is not dict or type(marker.get("enabled")) is not bool or
             phase not in ("activating", "activated", "config-saved") or
-            set(marker) - {"idle_producer_sha256"} != ({"enabled", "running_sha256"} if
+            set(marker) - {"idle_producer_sha256", "retired_ready_sha256"} != ({"enabled", "running_sha256"} if
                 marker["enabled"] and phase != "activating" else {"enabled"}) or
             ("idle_producer_sha256" in marker and
              (type(marker["idle_producer_sha256"]) is not str or
               not DIGEST.fullmatch(marker["idle_producer_sha256"]))) or
+            (retired != ("retired_ready_sha256" in marker)) or
+            (retired and (marker["enabled"] is not False or
+                          "idle_producer_sha256" not in marker or
+                          type(marker["retired_ready_sha256"]) is not str or
+                          not DIGEST.fullmatch(marker["retired_ready_sha256"]) or
+                          not {"general.enabled", "hostlist.mode"} <= set(detail["changed_fields"]))) or
             ("running_sha256" in marker and (type(marker["running_sha256"]) is not str or
                                             not DIGEST.fullmatch(marker["running_sha256"]))) or
             set(record) != {"schema", "phase", "detail", "previous", "manifest",
                             "previous_manifest", "stopped_predecessor"} or
-            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] not in (1, 2) or
             detail["page"] != "strategies" or prior.get("page") != "strategies" or
             prior.get("candidate") != detail["base"] or
             detail["base"] == detail["candidate"] or not detail["changed_fields"]):
@@ -1236,7 +1243,8 @@ class SharedApplyOperation:
                                 running_idle_producer: tuple | None = None,
                                 stopped_enabled: bool | None = None,
                                 stopped_running_sha256: str | None = None,
-                                stopped_idle_producer: tuple | None = None) -> dict:
+                                stopped_idle_producer: tuple | None = None,
+                                stopped_retired_ready_sha256: str | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1275,6 +1283,9 @@ class SharedApplyOperation:
             _validate_running_predecessor(next_record)
         if stopped_idle_producer is not None and stopped_enabled is None:
             raise SharedOperationError("unscoped STOPPED idle producer pin")
+        if stopped_retired_ready_sha256 is not None and (
+                stopped_enabled is not False or stopped_idle_producer is None):
+            raise SharedOperationError("unscoped STOPPED retired history pin")
         if stopped_enabled is not None:
             if (type(stopped_enabled) is not bool or phase != "activating" or
                     before["phase"] != "prepared" or running_predecessor is not None or
@@ -1284,6 +1295,8 @@ class SharedApplyOperation:
             if stopped_idle_producer is not None:
                 next_record["stopped_predecessor"]["idle_producer_sha256"] = (
                     _stopped_idle_producer_digest(stopped_idle_producer))
+            if stopped_retired_ready_sha256 is not None:
+                next_record["stopped_predecessor"]["retired_ready_sha256"] = stopped_retired_ready_sha256
         elif "stopped_predecessor" in before:
             if phase == "activated" and before["phase"] == "activating":
                 if before["stopped_predecessor"]["enabled"]:
@@ -3510,7 +3523,8 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
 
 
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
-                              stopped_inert: bool = False) -> None:
+                              stopped_inert: bool = False,
+                              retired_disable: bool = False) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -3533,6 +3547,8 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
     retired = committed_manifest(record)["schema"] == 2
+    if retired_disable and (not retired or running_off or stopped_inert):
+        raise SharedOperationError("retired disable build scope refused")
     if retired and native_bound_stopped_gui_gate() != 2:
         raise SharedOperationError("bound prepare retired predecessor refused")
     if stopped_inert:
@@ -3590,9 +3606,14 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
         # Disabled ordinary candidates still require the later lifecycle
         # executor. A disabled Found plan is only a detached P1 after-image.
         # Native STOPPED owner/CAS/Config evidence is required before writes.
-        if retired and (general["enabled"] != "0" or not found_plan):
+        if retired_disable:
+            if (general["enabled"] != "0" or found_plan or
+                    type(plan.get("changed_fields")) is not list or
+                    not {"general.enabled", "hostlist.mode"} <= set(plan["changed_fields"])):
+                raise SharedOperationError("retired disable detached plan refused")
+        elif retired and (general["enabled"] != "0" or not found_plan):
             raise SharedOperationError("bound prepare retired successor must be disabled Found")
-        if general["enabled"] == "0" and not found_plan:
+        if general["enabled"] == "0" and not found_plan and not retired_disable:
             # Only the independently attested running All/List builder can
             # prepare a structural OFF successor. Still detached, no permit.
             if (retired or (not stopped_inert and
@@ -4307,6 +4328,9 @@ def main(argv: list[str]) -> int:
                             bool(OP_ID.fullmatch(argv[3])))
     bound_prepare_request = (len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-prepare"] and
                              bool(OP_ID.fullmatch(argv[3])))
+    bound_retired_disable_build = (len(argv) == 4 and
+        argv[1:3] == ["native-gate", "common-bound-retired-disable-build"] and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_saved_start_build_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-saved-start-build"] and
         bool(OP_ID.fullmatch(argv[3])))
@@ -4408,7 +4432,7 @@ def main(argv: list[str]) -> int:
     cold_restore = (len(argv) == 4 or cold_bound_only) and argv[1] in (
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
-    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
+    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
             bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
@@ -4502,6 +4526,9 @@ def main(argv: list[str]) -> int:
             print("bound-no-change-owner=" + old_id)
         elif bound_prepare_request:
             native_bound_prepare_gate(argv[3])
+        elif bound_retired_disable_build:
+            native_bound_prepare_gate(argv[3], retired_disable=True)
+            print("bound-retired-disable-build=qualified")
         elif bound_saved_start_build_request:
             native_bound_saved_start_build_gate(argv[3])
             print("bound-saved-start-build=qualified")

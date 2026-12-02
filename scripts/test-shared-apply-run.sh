@@ -47,6 +47,11 @@ shared_apply_build_service() {
         echo "$_shared_build_receipt"
         return 0
     fi
+    if [ "${RETIRED_DISABLE:-0}" = 1 ]; then
+        _shared_build_receipt="retired-disable-id=$ID"
+        _shared_prepare_receipt="prepared-id=$ID"
+        return 0
+    fi
     if [ "${AUTO_SAVED:-0}" = 1 ]; then
         _shared_build_receipt="saved-start-id=${AUTO_ID:-$ID}"
         return 0
@@ -200,6 +205,27 @@ BOUND_LIST=0; LIST_REFUSED=0
     AUTO_OWNER=
     check 69 voice c2FmZQ
     ! grep -q '^saved-start:' "$LOG" || fail "Voice saved Auto route accepted"
+    # Retired disable must select only original STOPPED transaction.
+    AUTO_SAVED=0; RETIRED_DISABLE=1
+    shared_apply_original_source_gate() {
+        echo "source:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$ID" ] &&
+            [ "$2" = --bound-retired-disable-apply ] || return 69
+        [ "${DISABLE_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' "$ID"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$ID")" ] ||
+        fail "retired disable receipt"
+    grep -Fqx "source:$ID:--bound-retired-disable-apply" "$LOG" || fail "retired disable dispatcher"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired disable fallback"
+    DISABLE_FAIL=1
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "retired disable false success"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired disable failure fallback"
+    check 69 voice c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired disable Voice admission"
+    RETIRED_DISABLE=0
     # Existing disabled Found path retains its ordinary prepared receipt.
     AUTO_SAVED=0
     check 0 strategies c2FmZQ
@@ -229,6 +255,13 @@ STAGE
             common-bound-stopped-stage) return 0 ;;
             common-bound-prepare)
                 [ "$2" = "$ID" ] && [ "$CHOICE" = found ] ;;
+            common-bound-retired-disable-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    disable) echo bound-retired-disable-build=qualified ;;
+                    disable-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
             common-bound-saved-start-build)
                 [ "$2" = "$ID" ] || return 69
                 case "$CHOICE" in
@@ -241,10 +274,17 @@ STAGE
     }
     shared_apply_prepare_service() {
         echo "prepare:$1" >> "$LOG"
-        [ "$#" -eq 1 ] && [ "$1" = "$ID" ] && [ "$CHOICE" = found ] || return 69
+        [ "$1" = "$ID" ] || return 69
+        if [ "$CHOICE" = found ]; then
+            [ "$#" -eq 1 ] || return 69
+        elif [ "$CHOICE" = disable ]; then
+            [ "$#" -eq 2 ] && [ "$2" = bound-retired-disable ] || return 69
+        else
+            return 69
+        fi
         _shared_prepare_receipt="prepared-id=$1"
     }
-    for CHOICE in auto found changed malformed; do
+    for CHOICE in auto found disable changed malformed disable-malformed; do
         : > "$LOG"
         set +e
         shared_apply_build_service c2FmZQ bound-stopped-gui > "$TMP/build-reply"
@@ -262,6 +302,12 @@ STAGE
                     fail "disabled Found prepare not preserved"
                 ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
                     fail "Found attempted saved Start" ;;
+            disable)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "retired-disable-id=$ID" ] &&
+                    grep -Fqx "prepare:$ID" "$LOG" ||
+                    fail "retired disabled build not selected"
+                ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
+                    fail "retired disable attempted saved Start" ;;
             *)
                 [ "$code" = 69 ] && [ ! -s "$TMP/build-reply" ] ||
                     fail "changed or malformed Auto accepted"

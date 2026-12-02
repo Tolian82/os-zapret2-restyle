@@ -3194,6 +3194,15 @@ shared_apply_run_service()
             printf '%s\n' "$_shared_run_receipt"
             return 0
             ;;
+        retired-disable-id=*)
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
+            _shared_retired_id=${_shared_run_receipt#retired-disable-id=}
+            case "$_shared_retired_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_retired_id}" -eq 32 ] &&
+                [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_retired_id" ] || return 69
+            shared_apply_original_source_gate "$_shared_retired_id" --bound-retired-disable-apply
+            return $?
+            ;;
         saved-start-id=*)
             # A detached exact saved ON Auto candidate is not an ordinary
             # Apply transaction. Use that very candidate in the original
@@ -3638,6 +3647,7 @@ shared_apply_restart_bound_service()
 shared_apply_build_service()
 {
     _shared_build_receipt=
+    _shared_retired_disable_build=0
     _shared_prepare_receipt=
     [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-stopped-gui ]; }; } || return 64
     case "$1" in
@@ -3686,6 +3696,10 @@ shared_apply_build_service()
         # qualify as exact unchanged saved Auto. No mutation has happened.
         if preflight_shared_apply_journal common-bound-prepare "$_shared_stage_id" >/dev/null 2>&1; then
             shared_apply_prepare_service "$_shared_stage_id" >/dev/null || return $?
+        elif _shared_retired_gate=$(preflight_shared_apply_journal common-bound-retired-disable-build "$_shared_stage_id" 2>/dev/null); then
+            [ "$_shared_retired_gate" = bound-retired-disable-build=qualified ] || return 69
+            _shared_retired_disable_build=1
+            shared_apply_prepare_service "$_shared_stage_id" bound-retired-disable >/dev/null || return $?
         else
             _shared_staged_auto=$(preflight_shared_apply_journal common-bound-saved-start-build "$_shared_stage_id") || return 69
             [ "$_shared_staged_auto" = bound-saved-start-build=qualified ] || return 69
@@ -3700,7 +3714,13 @@ shared_apply_build_service()
         preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
             _shared_build_receipt="$_shared_prepare_receipt"
             ;;
-        "prepared-id=$_shared_stage_id") _shared_build_receipt="$_shared_prepare_receipt" ;;
+        "prepared-id=$_shared_stage_id")
+            if [ "$_shared_retired_disable_build" = 1 ]; then
+                _shared_build_receipt="retired-disable-id=$_shared_stage_id"
+            else
+                _shared_build_receipt="$_shared_prepare_receipt"
+            fi
+            ;;
         *) return 69 ;;
     esac
     printf '%s\n' "$_shared_build_receipt"
@@ -3778,7 +3798,7 @@ shared_apply_original_source_gate()
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
         } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
-               [ "${2:-}" = --bound-list-stopped-apply ] ||
+               [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
                [ "${3:-}" = --first-inert-apply ]; then
             "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
         else
@@ -3787,7 +3807,13 @@ shared_apply_original_source_gate()
     )
     _shared_original_gate_rc=$?
     if [ "$_shared_original_gate_rc" -eq 0 ]; then
-        if [ "${2:-}" = --bound-list-stopped-apply ] ||
+        if [ "${2:-}" = --bound-retired-disable-apply ]; then
+            case "$_shared_original_gate_output" in
+                "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
+                    printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
+                *) return 70 ;;
+            esac
+        elif [ "${2:-}" = --bound-list-stopped-apply ] ||
            [ "${3:-}" = --first-inert-apply ]; then
             if [ "${3:-}" = --first-inert-apply ]; then
                 case "$_shared_original_gate_output" in
@@ -3834,7 +3860,7 @@ shared_apply_original_source_gate()
     if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ]; then
         printf '%s\n' "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
     fi
-    if [ "${2:-}" = --bound-list-stopped-apply ]; then
+    if [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ]; then
         # Only the already-filtered finite refusal token reaches stderr.
         # This is not a second journal and cannot authorize recovery.
         printf '%s\n' "S13_STOPPED_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
@@ -3860,7 +3886,7 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-retired-disable ]; }; } || return 64
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -3878,6 +3904,8 @@ shared_apply_prepare_service()
         preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-retired-disable ]; then
+        preflight_shared_apply_journal common-bound-retired-disable-build "$1" >/dev/null || return 69
     elif preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         :
     elif preflight_shared_apply_journal common-bound-prepare "$1" >/dev/null 2>&1; then
@@ -5402,9 +5430,23 @@ service_dispatch()
             _stopped_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             _stopped_bound_save=
             [ "$4" != 0 ] || _stopped_bound_save=1
-            APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
-                apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- || {
+            # The preceding native guard proves exact retired history
+            # while borrowing the parent's P2a. Carry that SAME FD into
+            # the original preflight when the active tree is retired Auto.
+            # The inert idle-queue path keeps its original closed-FD call.
+            _stopped_activation_rc=0
+            if [ "$#" -eq 5 ] && [ "$4" = 0 ] &&
+               [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+               [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ]; then
+                APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 \
+                    apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" --inherited-queue >/dev/null 4<&- ||
                     _stopped_activation_rc=$?
+            else
+                APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
+                    apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- ||
+                    _stopped_activation_rc=$?
+            fi
+            if [ "$_stopped_activation_rc" -ne 0 ]; then
                     # These are finite observations from the original
                     # actuator, not engine exit codes or recovery authority.
                     case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
@@ -5422,7 +5464,7 @@ service_dispatch()
                             esac ;;
                     esac
                     return 70
-                }
+            fi
             printf '%s\n' S13_STOPPED_TRACE=SH03 >&2
             [ "$APPLY_PHASE" = activated ] &&
             [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&

@@ -270,6 +270,46 @@ apply_runtime_commit || fail "SAVE_ONLY commit"
     [ "$APPLY_SAVE_ONLY:$APPLY_PHASE" = 0:idle ] || fail "SAVE_ONLY physical state drift"
 STOP_SUPERVISOR_FAIL=0; STOP_LAUNCHER_FAIL=0
 echo 'S13_SAVE_ONLY_ORIGINAL_RUNTIME=PASS'
+# A retired Auto predecessor's P2a belongs to the original parent.
+# Exercise the exact shell preflight: no independent queue acquisition.
+(
+    ACTIVE_DIR="$ROOT/retired-active"; BACKUP_ROOT="$ROOT/retired-backup"
+    cp -R "$ROOT/one" "$ACTIVE_DIR"
+    printf '{}\n' > "$ACTIVE_DIR/auto-detect-generation.json"
+    PYTHON_RUNTIME="$ROOT/retired-ready"
+    BACKEND_DIR="$BASE"
+    cat > "$PYTHON_RUNTIME" <<'STUB'
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$2" = --retired-ready ] && [ "$3" = --inherited-queue ] &&
+    ( : <&3 ) 2>/dev/null || exit 69
+printf '%s\n' auto-detect-retire=ready
+STUB
+    chmod 700 "$PYTHON_RUNTIME"
+    # This is just an inherited descriptor witness for source tests;
+    # the real native proof uses the existing locked original P2a inode.
+    : > "$ROOT/retired-fd"
+    exec 3< "$ROOT/retired-fd"
+    STOP_SUPERVISOR_FAIL=1; STOP_LAUNCHER_FAIL=1; FW_PREPARE=0
+    before_launches="$LAUNCH_CALLS"
+    if APPLY_EXPECT_STOPPED=1 apply_runtime_activate "$ROOT/off" 0 \
+        cccccccccccccccccccccccccccccccc \
+        cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc --inherited-queue; then
+        fail "inherited disabled activation without SAVE_ONLY"
+    fi
+    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired preimage changed"
+    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/off" 0 \
+        dddddddddddddddddddddddddddddddd \
+        dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd --inherited-queue ||
+        fail "retired SAVE_ONLY lost original queue"
+    [ "$APPLY_SAVE_ONLY:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 1:0:0:0 ] &&
+        [ "$LAUNCH_CALLS:$FW_PREPARE" = "$before_launches:0" ] &&
+        [ ! -e "$ACTIVE_DIR/auto-detect-generation.json" ] ||
+        fail "retired SAVE_ONLY physical mutation"
+    apply_runtime_restore || fail "retired SAVE_ONLY rollback"
+    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired map not restored"
+    exec 3<&-
+)
+echo 'S13_RETIRED_SAVE_ONLY_INHERITED_P2A_SOURCE=PASS'
 apply_runtime_activate "$ROOT/two" 1 || fail "OFF to ON"
 apply_runtime_commit || fail "OFF to ON commit"
 MONITOR=0

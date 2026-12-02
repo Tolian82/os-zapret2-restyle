@@ -2657,16 +2657,21 @@ def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
                                                 shared_work_parent=WORK)
 
 
-def _stopped_idle_scope(physical, expected_idle: tuple | None) -> bool:
-    """Only original inert STOPPED preimages; no retired/learning shortcut."""
+def _stopped_idle_scope(physical, expected_idle: tuple | None, *,
+                        retired_ready: str | None = None) -> bool:
+    """Original inert or explicitly pinned retired STOPPED preimage only."""
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     from shared_apply_operation import _stopped_idle_producer_digest
+    if (retired_ready is not None and
+            (type(retired_ready) is not str or not re.fullmatch(r"[a-f0-9]{64}", retired_ready) or
+             expected_idle is None)):
+        return False
     if (type(physical) is not QuiescentPreimage or
             physical.old_state != "committed-stopped" or
-            physical.retired_ready_sha256 is not None or
+            physical.retired_ready_sha256 != retired_ready or
             physical.idle_producer != expected_idle or
-            physical.retirement_state != ("inert-no-producer-data" if expected_idle is None
-                                          else "inert-idle-producer")):
+            physical.retirement_state != ("original-epoch-ack-retired" if retired_ready is not None else
+                ("inert-no-producer-data" if expected_idle is None else "inert-idle-producer"))):
         return False
     if expected_idle is not None:
         _stopped_idle_producer_digest(expected_idle)
@@ -2675,7 +2680,8 @@ def _stopped_idle_scope(physical, expected_idle: tuple | None) -> bool:
 
 def native_begin_quiescent_bound_promotion_fd9(
         operation: str, raw_pipe: bytes, *, stopped: bool = False,
-        stopped_idle: tuple | None = None) -> tuple[dict, "QuiescentPreimage"]:
+        stopped_idle: tuple | None = None,
+        stopped_retired_ready: str | None = None) -> tuple[dict, "QuiescentPreimage"]:
     """Durable first ordinary bound checkpoint, under the existing FD9.
 
     Internal coordinator only: no new command or lifecycle action. A
@@ -2730,8 +2736,10 @@ def native_begin_quiescent_bound_promotion_fd9(
         if stopped:
             source, semantic = first
             physical = semantic.previous_physical
-            if (not _stopped_idle_scope(physical, stopped_idle) or
-                    before.get("previous_manifest", {}).get("schema") != 1 or
+            if (not _stopped_idle_scope(physical, stopped_idle,
+                                        retired_ready=stopped_retired_ready) or
+                    before.get("previous_manifest", {}).get("schema") != (2 if stopped_retired_ready is not None else 1) or
+                    (stopped_retired_ready is not None and source.requested_enabled is not False) or
                     before["manifest"]["schema"] != 1 or before["detail"]["page"] != "strategies" or
                     before["previous"]["page"] != "strategies" or
                     before["detail"]["base"] == before["detail"]["candidate"] or
@@ -2741,7 +2749,9 @@ def native_begin_quiescent_bound_promotion_fd9(
             options["stopped_enabled"] = source.requested_enabled
             if stopped_idle is not None:
                 options["stopped_idle_producer"] = stopped_idle
-        elif stopped_idle is not None:
+            if stopped_retired_ready is not None:
+                options["stopped_retired_ready_sha256"] = stopped_retired_ready
+        elif stopped_idle is not None or stopped_retired_ready is not None:
             raise OriginalSourceGateRefused("S13_STOPPED_PROMOTION_SCOPE_REQUIRED")
         record = store._advance_bound_ordinary(
             "activating", before, lambda: observe() == first, **options)
@@ -2980,11 +2990,13 @@ def _stopped_php_refusal_code(raw: bytes, record) -> str:
 
 def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
                                         source: SourceGateReceipt,
-                                        semantic: OriginalSemanticReceipt) -> dict:
+                                        semantic: OriginalSemanticReceipt,
+                                        retired_ready: str | None = None) -> dict:
     """Private changed STOPPED transaction through the sole original PHP writer."""
     from dataclasses import asdict
     from neutral_schema3_quiescent_preimage import (
-        QuiescentPreimage, _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+        QuiescentPreimage, _run_bound_restore_joined, _verify_idle_producer,
+        _retired_ready_digest, _verify_retired_history, PRODUCER_ROOT, EPOCH_ROOT)
     from shared_apply_operation import SharedApplyOperation, _stopped_idle_producer_digest
     from auto_detect_post_drop import _original_epoch_queue
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -2995,7 +3007,7 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     if (type(before) is not dict or before.get("phase") != "prepared" or
             before["detail"]["id"] != operation or "found" in before or
             before.get("manifest", {}).get("schema") != 1 or
-            before.get("previous_manifest", {}).get("schema") != 1 or
+            before.get("previous_manifest", {}).get("schema") != (2 if retired_ready is not None else 1) or
             before["detail"]["page"] != "strategies" or before["previous"]["page"] != "strategies" or
             before["detail"]["base"] == before["detail"]["candidate"] or
             not before["detail"]["changed_fields"] or
@@ -3005,7 +3017,9 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
             source.original_seal_sha256 != before["manifest"]["seal_sha256"] or
             type(semantic) is not OriginalSemanticReceipt or semantic.generation != operation or
             type(semantic.previous_physical) is not QuiescentPreimage or
-            not _stopped_idle_scope(semantic.previous_physical, semantic.previous_physical.idle_producer) or
+            not _stopped_idle_scope(semantic.previous_physical, semantic.previous_physical.idle_producer,
+                                    retired_ready=retired_ready) or
+            (retired_ready is not None and source.requested_enabled is not False) or
             semantic.previous_generation != before["previous"]["id"] or
             semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
             semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
@@ -3016,10 +3030,13 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_SCOPE_REQUIRED")
     idle = semantic.previous_physical.idle_producer
     activating, physical = native_begin_quiescent_bound_promotion_fd9(operation, raw_pipe, stopped=True,
-        **({} if idle is None else {"stopped_idle": idle}))
+        **({} if idle is None else {"stopped_idle": idle}),
+        **({} if retired_ready is None else {"stopped_retired_ready": retired_ready}))
     marker = {"enabled": source.requested_enabled}
     if physical.idle_producer is not None:
         marker["idle_producer_sha256"] = _stopped_idle_producer_digest(physical.idle_producer)
+    if retired_ready is not None:
+        marker["retired_ready_sha256"] = retired_ready
     if (physical != semantic.previous_physical or activating != {
             **before, "phase":"activating", "stopped_predecessor":marker} or
             store.read() != activating):
@@ -3040,12 +3057,21 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
         # No Config lock yet. Acquire the original existing P2a after the
         # exact durable preimage pin and refuse any mismatch before PHP.
         with queue.exclusive(existing_only=True):
+            def retired_history():
+                if retired_ready is not None:
+                    if _retired_ready_digest(EPOCH_ROOT, before["previous"]["id"], 0) != retired_ready:
+                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
+                    _verify_retired_history(activating, queue, receipts, retired_ready)
+                    if _retired_ready_digest(EPOCH_ROOT, before["previous"]["id"], 0) != retired_ready:
+                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
+            retired_history()
             if (_verify_idle_producer(queue, receipts) != physical.idle_producer or
                     store.read() != activating):
                 raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
             fd = queue.locked_fd
             reply = _run_bound_restore_joined(command + [f"--queue-fd={fd}"],
                 pass_fds=(9, fd), budget=180, capture_output=True, input_data=wire)
+            retired_history()
             if _verify_idle_producer(queue, receipts) != physical.idle_producer:
                 raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
     expected = {**before, "phase":"committed"}
@@ -3064,7 +3090,8 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                                             running_choice: str | None = None,
                                             running_idle: tuple | None = None,
                                             stopped_choice: str | None = None,
-                                            stopped_idle: tuple | None = None) -> tuple:
+                                            stopped_idle: tuple | None = None,
+                                            stopped_retired_ready: str | None = None) -> tuple:
     """One original PREPARED selection; only the qualified managed route acts.
 
     Retain the actual source and semantic witnesses for the in-flight caller.
@@ -3112,22 +3139,26 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
     if running_idle is not None and running_choice is None:
         raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
-    if stopped_idle is not None and stopped_choice is None:
+    if (stopped_idle is not None or stopped_retired_ready is not None) and stopped_choice is None:
         raise OriginalSourceGateRefused("S13_STOPPED_PUBLIC_CHOICE_CHANGED")
     if stopped_choice is not None:
         if (running_choice is not None or stopped_choice not in ("START", "SAVE_ONLY") or
                 semantic.lifecycle_proposal != stopped_choice or
                 type(semantic.previous_physical) is not QuiescentPreimage or
-                not _stopped_idle_scope(semantic.previous_physical, stopped_idle) or
+                not _stopped_idle_scope(semantic.previous_physical, stopped_idle,
+                                        retired_ready=stopped_retired_ready) or
+                (stopped_retired_ready is not None and stopped_choice != "SAVE_ONLY") or
                 type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
                 source.requested_enabled is not (stopped_choice == "START") or
                 inputs["mode"] not in (b"all", b"list") or
-                bound["manifest"]["schema"] != 1 or bound.get("previous_manifest", {}).get("schema") != 1 or
+                bound["manifest"]["schema"] != 1 or
+                bound.get("previous_manifest", {}).get("schema") != (2 if stopped_retired_ready is not None else 1) or
                 bound["detail"]["page"] != "strategies" or
                 bound["detail"]["base"] == bound["detail"]["candidate"] or
                 not bound["detail"]["changed_fields"]):
             raise OriginalSourceGateRefused("S13_STOPPED_PUBLIC_CHOICE_CHANGED")
-        result = native_run_stopped_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic)
+        result = native_run_stopped_bound_apply_fd9(operation, raw_pipe, source=source, semantic=semantic,
+            **({} if stopped_retired_ready is None else {"retired_ready": stopped_retired_ready}))
         require_lifecycle_lock()
         if result != {**bound, "phase":"committed"} or store.read() != result:
             raise OriginalSourceGateRefused("S13_STOPPED_PUBLIC_OUTCOME_UNCERTAIN")
@@ -3468,14 +3499,16 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     return choice, operation
 
 
-def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[str, str]:
+def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,
+                                      retired_disable: bool = False) -> tuple[str, str]:
     """Original STOPPED Apply: unchanged owner or a real quiescent transaction.
 
     An unchanged START is only a private selection. A changed START is
     already physically running and committed: never dispatch saved Start again.
     """
     from shared_apply_operation import (SharedApplyOperation, native_bound_list_stopped_gate,
-        native_bound_inert_saved_state, committed_owner, committed_manifest)
+        native_bound_inert_saved_state, committed_owner, committed_manifest,
+        native_bound_stopped_gui_gate, restored_retired_found_owner)
     from shared_apply_seal import WORK, _release_hash
     from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
     from auto_detect_destination_commit import (
@@ -3489,7 +3522,17 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
             decode_pipe(raw_pipe)["mode"] not in (b"all", b"list")):
         raise OriginalSourceGateRefused("S13_STOPPED_APPLY_NATIVE_REQUIRED")
     store = SharedApplyOperation(owner=0)
-    before = native_bound_list_stopped_gate()
+    def old_owner():
+        if not retired_disable:
+            return native_bound_list_stopped_gate()
+        original = store.read()
+        if (type(original) is not dict or
+                (original.get("phase") != "committed" and not restored_retired_found_owner(original)) or
+                (committed_manifest(original) or {}).get("schema") != 2 or
+                native_bound_stopped_gui_gate() != 2 or store.read() != original):
+            raise BoundListChoiceRefused("S13_STOPPED_RETIRED_OWNER_REQUIRED")
+        return original
+    before = old_owner()
     prior, pin = committed_owner(before), committed_manifest(before)
     if operation in (before["detail"]["id"], prior["id"], (before.get("previous") or {}).get("id")):
         raise OriginalSourceGateRefused("S13_STOPPED_APPLY_ID_REUSED")
@@ -3508,6 +3551,10 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
         if config["enabled"] not in ("0", "1"):
             raise OriginalSourceGateRefused("S13_STOPPED_APPLY_CONFIG_REQUIRED")
         enabled = config["enabled"] == "1"
+        if retired_disable and (enabled or "found_intent" in plan or "found_batch" in plan or
+                type(plan.get("changed_fields")) is not list or
+                not {"general.enabled", "hostlist.mode"} <= set(plan["changed_fields"])):
+            raise BoundListChoiceRefused("S13_STOPPED_RETIRED_DISABLED_PLAN_REQUIRED")
         detail = {"id":operation,"page":"strategies","base":prior["candidate"],
                   "candidate":config["candidate"],"changed_fields":plan["changed_fields"]}
         _qualified_config(config, detail, enabled)
@@ -3528,7 +3575,7 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                 _attest_managed_unchanged_found_locked(work, seal, 0)
         except DestinationRefused as exc:
             raise BoundListChoiceRefused("S13_STOPPED_APPLY_FOUND_WRITE_REQUIRED") from exc
-        state = native_bound_inert_saved_state(prior["id"], "strategies")
+        state = "on-stopped" if retired_disable else native_bound_inert_saved_state(prior["id"], "strategies")
         if (state not in ("on-stopped","off-stopped") or
                 (state == "on-stopped") is not old[1]):
             raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREDECESSOR_CHANGED")
@@ -3538,7 +3585,9 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
         decision = _ordinary_effective_decision(old, (source.effective, enabled))
         if _release_hash(old_work / "release", 0) != old_seal["sha256"]["release"]:
             raise OriginalSourceGateRefused("S13_STOPPED_APPLY_OLD_RELEASE_CHANGED")
-        idle = None
+        idle = retired_ready = None
+        if retired_disable and not changed:
+            raise BoundListChoiceRefused("S13_STOPPED_RETIRED_DELTA_REQUIRED")
         if not changed:
             if (old[1] is not enabled or decision.kind != "NO_CHANGE" or
                     seal["sha256"]["release"] != old_seal["sha256"]["release"]):
@@ -3555,6 +3604,11 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                 idle = _observe_idle_producer(PRODUCER_ROOT, 0)
                 if idle is not None:
                     _stopped_idle_producer_digest(idle)
+                if retired_disable:
+                    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _retired_ready_digest
+                    if idle is None:
+                        raise BoundListChoiceRefused("S13_STOPPED_RETIRED_IDLE_REQUIRED")
+                    retired_ready = _retired_ready_digest(EPOCH_ROOT, prior["id"], 0)
                 if old[0].external_ref_count or any(
                         (m["rule_base"], m["rule_max"]) != (19000, 19099)
                         for m in (shared_release_manifest(old_work / "release"),
@@ -3571,15 +3625,15 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
                         raise BoundListChoiceRefused("S13_STOPPED_APPLY_WAN_CHANGED")
             except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
                 raise BoundListChoiceRefused("S13_STOPPED_APPLY_PHYSICAL_SCOPE") from exc
-        if (native_bound_list_stopped_gate() != before or verify_seal(work, owner=0) != seal or
+        if (old_owner() != before or verify_seal(work, owner=0) != seal or
                 store.read() != before or _s10_native_bound_engine_readback() != engine):
             raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_CHANGED")
-        return detail, source, state, seal, old_seal, engine, decision, idle
+        return detail, source, state, seal, old_seal, engine, decision, idle, retired_ready
 
     first = observe()
     if observe() != first:
         raise OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_RACED")
-    detail, source, state, _, _, engine, decision, idle = first
+    detail, source, state, _, _, engine, decision, idle, retired_ready = first
     if detail["base"] == detail["candidate"]:
         return ("START" if state == "on-stopped" else "SAVE_ONLY"), prior["id"]
     choice = "START" if source.requested_enabled else "SAVE_ONLY"
@@ -3588,7 +3642,8 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
     try:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(
             operation, raw_pipe, stopped_choice=choice,
-            **({} if idle is None else {"stopped_idle": idle}))
+            **({} if idle is None else {"stopped_idle": idle}),
+            **({} if retired_ready is None else {"stopped_retired_ready": retired_ready}))
     except BoundListChoiceRefused as exc:
         raise OriginalSourceGateRefused("S13_STOPPED_APPLY_OUTCOME_UNCERTAIN") from exc
     require_lifecycle_lock()
@@ -3605,6 +3660,10 @@ def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes) -> tuple[
     from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer
     if _observe_idle_producer(PRODUCER_ROOT, 0) != idle or store.read() != result:
         raise OriginalSourceGateRefused("S13_STOPPED_APPLY_IDLE_CHANGED")
+    if retired_ready is not None:
+        from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _retired_ready_digest
+        if _retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != retired_ready or store.read() != result:
+            raise OriginalSourceGateRefused("S13_STOPPED_RETIRED_HISTORY_CHANGED")
     return choice, operation
 
 
@@ -3715,12 +3774,16 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if "--bound-list-stopped-apply" in args:
-        if len(args) != 2 or args[-1] != "--bound-list-stopped-apply":
+    if "--bound-list-stopped-apply" in args or "--bound-retired-disable-apply" in args:
+        if len(args) != 2 or args[-1] not in ("--bound-list-stopped-apply", "--bound-retired-disable-apply"):
             return 64
         try:
+            retired = args[-1] == "--bound-retired-disable-apply"
             choice, applied = native_bound_list_stopped_gui_fd9(
-                args[0], sys.stdin.buffer.read(MAX_PIPE + 1))
+                args[0], sys.stdin.buffer.read(MAX_PIPE + 1),
+                **({"retired_disable": True} if retired else {}))
+            if retired and (choice != "SAVE_ONLY" or applied != args[0]):
+                raise OriginalSourceGateRefused("S13_STOPPED_RETIRED_OUTCOME_UNCERTAIN")
             if choice == "START" and applied != args[0]:
                 print("start-required=" + applied)
             else:

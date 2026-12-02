@@ -506,7 +506,20 @@ apply_runtime_activate()
     APPLY_IPFW_ATTACH_FAILURE=
     [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 64
     if [ "$#" -eq 5 ]; then
-        [ "$5" = --inherited-queue ] && [ "$2" = 1 ] || return 64
+        [ "$5" = --inherited-queue ] || return 64
+        case "$2" in
+            1) ;;
+            0)
+                # Private disabled successor of a fully retired Auto owner.
+                # Only the stopped SAVE_ONLY actuator may borrow this
+                # descriptor; the read-only original retirement gate below
+                # proves the actual prior map and historical owner.
+                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] &&
+                    [ "${APPLY_EXPECT_SAVE_ONLY:-0}" = 1 ] &&
+                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] || return 69 ;;
+            *) return 64 ;;
+        esac
         ( : <&3 ) 2>/dev/null || return 69
     fi
     # The optional third argument is already recorded in the durable shared
@@ -522,9 +535,18 @@ apply_runtime_activate()
     fi
     apply_runtime_preflight "$1" "$2" ${5:+"$5"} || return $?
     if [ "$#" -eq 5 ]; then
-        [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_NEW_RUNNING" = 1 ] &&
-            /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
-            return 69
+        [ "$APPLY_OLD_RUNNING" = 0 ] || return 69
+        if [ "$2" = 1 ]; then
+            [ "$APPLY_NEW_RUNNING" = 1 ] &&
+                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
+                return 69
+        else
+            [ "$APPLY_NEW_RUNNING" = 0 ] && [ "$APPLY_SAVE_ONLY" = 1 ] &&
+                [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
+                return 69
+        fi
     fi
     APPLY_ACTIVATION_STEP=D15
     if [ "$#" -ge 3 ]; then

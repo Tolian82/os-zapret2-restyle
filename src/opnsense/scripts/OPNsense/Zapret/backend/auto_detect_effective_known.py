@@ -1655,7 +1655,8 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
     of a producer directory. No recreation, replay of save or second FD9.
     """
     from neutral_schema3_quiescent_preimage import (
-        _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+        _run_bound_restore_joined, _verify_idle_producer, _retired_ready_digest,
+        _verify_retired_history, PRODUCER_ROOT, EPOCH_ROOT)
     from auto_detect_post_drop import _original_epoch_queue
     from shared_apply_operation import (
         SharedApplyOperation, _validate_stopped_predecessor, _stopped_idle_producer_digest,
@@ -1677,6 +1678,7 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
     validate(record)
     marker = record[key]
     pin = marker.get("idle_producer_sha256")
+    retired_ready = marker.get("retired_ready_sha256") if not running else None
     command = ["/usr/local/bin/php",
                "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
                "running-bound-recover" if running else "stopped-bound-recover", operation, "strategies"]
@@ -1710,10 +1712,19 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
         raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_QUEUE_REQUIRED")
     with queue.exclusive(existing_only=True):
+        def retired_history():
+            if retired_ready is not None:
+                if _retired_ready_digest(EPOCH_ROOT, record["previous"]["id"], 0) != retired_ready:
+                    raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_RETIRED_CHANGED")
+                _verify_retired_history(record, queue, receipts, retired_ready)
+                if _retired_ready_digest(EPOCH_ROOT, record["previous"]["id"], 0) != retired_ready:
+                    raise EffectiveKnownRefused("S13_STOPPED_RECOVERY_RETIRED_CHANGED")
+        retired_history()
         before = _verify_idle_producer(queue, receipts)
         if digest(before) != pin:
             raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_IDLE_CHANGED")
         result = invoke(queue.locked_fd)
+        retired_history()
         if _verify_idle_producer(queue, receipts) != before:
             raise EffectiveKnownRefused(f"S13_{scope}_RECOVERY_IDLE_CHANGED")
         return result
