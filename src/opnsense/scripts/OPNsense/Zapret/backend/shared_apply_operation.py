@@ -44,6 +44,7 @@ FOUND_ROLLBACK_FROM = frozenset((*FOUND_FILE_PHASES, "found-config-saving"))
 FOUND_RESTORING = "found-restoring"
 MANAGED_WRITING = "managed-writing"
 MANAGED_CONFIG_SAVING = "managed-config-saving"
+RUNNING_AUTO_RETIRING = "running-auto-retiring"
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
     "activating": {"activated"},
@@ -65,7 +66,7 @@ PHASES = frozenset((
     "epoch-finalizing", "committed", "restored", "restore-failed", "requires-review",
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
-    MANAGED_CONFIG_SAVING,
+    MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -643,6 +644,45 @@ def _linked_learning_pins_match(record: dict, running, config_fd: int, *,
         WORK / record["detail"]["id"] / "release", running, config_fd=config_fd)
 
 
+def _validate_running_auto_retirement(record: dict) -> None:
+    """A nonterminal original WAL checkpoint, never physical authorization.
+
+    Retain the complete previous terminal record, including first-owner
+    pins or predecessor linkage, without treating it as a live owner.
+    The new candidate is sealed but not yet bound to an immutable root.
+    """
+    marker = record["running_auto_retirement"]
+    if (set(record) != {"schema", "phase", "detail", "previous",
+                        "previous_manifest", "running_auto_retirement"} or
+            record["phase"] != RUNNING_AUTO_RETIRING or
+            type(marker) is not dict or set(marker) != {
+                "schema", "previous_record", "candidate_seal_sha256",
+                "running_proof_sha256"} or
+            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
+                for key in ("candidate_seal_sha256", "running_proof_sha256"))):
+        raise SharedOperationError("untrusted RUNNING Auto retirement checkpoint")
+    old = marker["previous_record"]
+    # Fixed terminal shape before recursive validation; never permit nested
+    # pending intents or an unbounded chain of archived transactions.
+    required = {"schema", "phase", "detail", "manifest"}
+    optional = {"previous", "previous_manifest", "first_running_sha256",
+                "first_pretraffic_sha256", "first_retry_archive"}
+    if (type(old) is not dict or not required <= set(old) or
+            set(old) - required - optional or old["phase"] != "committed" or
+            ("previous" in old) != ("previous_manifest" in old)):
+        raise SharedOperationError("RUNNING Auto retirement predecessor shape refused")
+    _validate_record(old)
+    detail, previous = record["detail"], record["previous"]
+    if (old["detail"] != previous or old["manifest"] != record["previous_manifest"] or
+            old["manifest"]["schema"] != 2 or
+            detail["page"] != "strategies" or previous["page"] != "strategies" or
+            detail["base"] != previous["candidate"] or detail["candidate"] == detail["base"] or
+            detail["changed_fields"] != ["general.autorestart"] or
+            detail["id"] in (previous["id"], (old.get("previous") or {}).get("id"))):
+        raise SharedOperationError("RUNNING Auto retirement predecessor or delta refused")
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -659,7 +699,8 @@ def _validate_record(record: object) -> dict:
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
-                     "running_predecessor", "stopped_predecessor", "linked_learning"}) not in allowed or
+                     "running_predecessor", "stopped_predecessor", "linked_learning",
+                     "running_auto_retirement"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -667,6 +708,10 @@ def _validate_record(record: object) -> dict:
             record["phase"] not in PHASES):
         raise SharedOperationError("invalid common Apply record")
     _validate_detail(record["detail"])
+    if (record["phase"] == RUNNING_AUTO_RETIRING) != ("running_auto_retirement" in record):
+        raise SharedOperationError("RUNNING Auto retirement phase lacks exact intent")
+    if "running_auto_retirement" in record:
+        _validate_running_auto_retirement(record)
     if "manifest" in record:
         _validate_manifest_binding(record["manifest"], record["detail"])
     if "first_retry_archive" in record:
@@ -702,7 +747,7 @@ def _validate_record(record: object) -> dict:
                 (record["phase"] != "prepared" and "manifest" not in record)):
             raise SharedOperationError("pinned found cannot mutate before candidate binding")
         if ("manifest" not in record and
-                record["phase"] not in ("prepared", "restored")):
+                record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING)):
             raise SharedOperationError("unbound successor of immutable root")
     if "found" in record and "manifest" in record:
         if record["phase"] in FOUND_RUNTIME_PHASES:
@@ -4264,6 +4309,68 @@ def native_bound_running_changed_auto_gate(operation: str, *, sealed: bool = Fal
     return prior_id, before[4]["candidate"]
 
 
+def native_bound_running_changed_auto_record_intent(operation: str) -> dict:
+    """Persist the exact pre-Stop RUNNING Auto intent using the original WAL.
+
+    No CLI, Stop, root binding, or physical transition is exposed by this
+    primitive. Future recovery must consume this exact nonterminal record;
+    generic Apply/Start/Stop cannot interpret it as a terminal owner.
+    """
+    from dataclasses import asdict
+    from auto_detect_owner import LearningGenerationProof, attest_learning_running_generation
+    from auto_detect_origin_map import _capture_file
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("RUNNING Auto retirement requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    old = store.read()
+    if type(old) is not dict or old.get("phase") != "committed":
+        raise SharedOperationError("RUNNING Auto retirement requires terminal predecessor")
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != old:
+            raise SharedOperationError("RUNNING Auto retirement journal changed")
+        owner, candidate = native_bound_running_changed_auto_gate(operation, sealed=True)
+        proof = attest_learning_running_generation()
+        if (type(proof) is not LearningGenerationProof or
+                owner != old["detail"]["id"] or proof.operation_id != owner or
+                proof.generation != owner or proof.owner_candidate_sha256 != old["detail"]["candidate"]):
+            raise SharedOperationError("RUNNING Auto retirement running proof refused")
+        work = WORK / operation
+        before = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != before or verify_seal(work, owner=0) != before or
+                attest_learning_running_generation() != proof or store.read() != old):
+            raise SharedOperationError("RUNNING Auto retirement source raced")
+        proof_sha = hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
+            separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+        return owner, candidate, hashlib.sha256(raw).hexdigest(), proof_sha
+
+    first = observe()
+    if observe() != first or store.read() != old:
+        raise SharedOperationError("RUNNING Auto retirement witness raced")
+    owner, candidate, seal_sha, running_sha = first
+    detail = {"id": operation, "page": "strategies", "base": old["detail"]["candidate"],
+              "candidate": candidate, "changed_fields": ["general.autorestart"]}
+    result = {"schema": SCHEMA, "phase": RUNNING_AUTO_RETIRING, "detail": detail,
+              "previous": old["detail"], "previous_manifest": old["manifest"],
+              "running_auto_retirement": {"schema": 1, "previous_record": old,
+                  "candidate_seal_sha256": seal_sha, "running_proof_sha256": running_sha}}
+    _validate_record(result)
+    require_lifecycle_lock()
+    if store.read() != old:
+        raise SharedOperationError("RUNNING Auto retirement pre-fsync owner changed")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto retirement durable readback refused")
+    return result
+
+
 def native_bound_saved_start_build_gate(operation: str) -> None:
     """Preserve the exact saved-unchanged public Start build admission."""
     _native_bound_auto_successor_build_gate(operation, changed=False)
@@ -4707,6 +4814,9 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
+    if phase == RUNNING_AUTO_RETIRING:
+        return {"state": "blocked", "reason": "bound-running-auto-retirement-required",
+                "phase": phase, "safe_to_mutate": False}
     if "running_predecessor" in record:
         # A previous RUNNING owner must not be reconciled by the existing
         # STOPPED-only cold restore, even when both processes are now absent.
@@ -5125,6 +5235,11 @@ def main(argv: list[str]) -> int:
                     # Returning 'restored' here would send the ordinary
                     # service to LEGACY boot over the preceding common owner.
                     print("committed " + prior["id"] + " " + prior["page"])
+            elif record["phase"] == RUNNING_AUTO_RETIRING:
+                # The intent does not expose a Stop/Start route; ordinary
+                # callers must refuse rather than treat the old owner as
+                # committed. The future original recovery route owns it.
+                raise SharedOperationError("RUNNING Auto retirement requires dedicated recovery")
             elif "linked_learning" in record:
                 # Not an inert or first-install recovery record. Until its
                 # dedicated original Config recovery is selected, fail closed.

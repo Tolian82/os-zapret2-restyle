@@ -269,6 +269,69 @@ class Coordinator(unittest.TestCase):
             self.assertEqual((new / "candidate.xml").read_bytes(), changed_xml)
 
 
+    def test_running_auto_retirement_intent_durable_and_fenced(self):
+        import hashlib
+        import json
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        import auto_detect_owner as owner
+
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1" * 64, "first_pretraffic_sha256": "2" * 64}
+        self.store._persist_record(previous)
+        proof = LearningGenerationProof(OwnerToken(123, "Mon Dec  1 01:00:00 2025",
+            "/usr/local/bin/dvtws2"), OLD, OLD, DIG, "3"*64, "4"*64, ((1,"n","p"),))
+        seal_raw = b'{"sha256":{"release":"abc"}}'
+        with patch.object(op, "native_bound_running_changed_auto_gate", return_value=(OLD, "9"*64)) as gate, \
+             patch.object(owner, "attest_learning_running_generation", return_value=proof) as running, \
+             patch.object(origin, "_capture_file", return_value=seal_raw), \
+             patch.object(seal, "verify_seal", return_value=json.loads(seal_raw)):
+            record_intent = op.native_bound_running_changed_auto_record_intent
+            original_config = self.config.read_bytes()
+            # Exact owner witness is mandatory, failure before fsync preserves the old record.
+            running.return_value = types.SimpleNamespace()
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            self.assertEqual(self.store.read(), previous)
+            running.return_value = proof
+            gate.side_effect = [(OLD, "9"*64), (OLD, "8"*64)]
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            self.assertEqual(self.store.read(), previous)
+            gate.side_effect = None
+            result = record_intent(NEW)
+            self.assertEqual(result["phase"], op.RUNNING_AUTO_RETIRING)
+            self.assertEqual(result["previous"], previous["detail"])
+            self.assertEqual(result["previous_manifest"], previous["manifest"])
+            self.assertEqual(result["running_auto_retirement"]["previous_record"], previous)
+            self.assertEqual(result["running_auto_retirement"]["candidate_seal_sha256"],
+                             hashlib.sha256(seal_raw).hexdigest())
+            self.assertEqual(self.store.read(), result)
+            self.assertEqual(self.config.read_bytes(), original_config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+            self.assertIsNone(op.committed_owner(result))
+            self.assertIsNone(op.committed_manifest(result))
+            for action in (None, "common-apply", "strategy-lab-native", "common-recover-activating"):
+                self.assertFalse(op.native_lifecycle_gate(action, root=self.store.root)["safe_to_mutate"])
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("prepared", detail(RETRY))
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("restored", result["detail"])
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            for bad in (
+                    {**result, "phase": "prepared"},
+                    {k:v for k,v in result.items() if k != "running_auto_retirement"},
+                    {**result, "detail": {**result["detail"], "candidate": DIG}},
+                    {**result, "previous_manifest": pin(OLD, NEW_ROOT)},
+                    {**result, "running_auto_retirement": {
+                        **result["running_auto_retirement"], "previous_record": result}},
+                    {**result, "running_auto_retirement": {
+                        **result["running_auto_retirement"], "candidate_seal_sha256": "bad"}}):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record(bad)
+            self.assertEqual(self.store.read(), result)
+
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
         record = {"detail":{"base":DIG,"candidate":image}}
