@@ -893,6 +893,54 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.store.read(),resumed)
                 with self.assertRaises(source.OriginalSourceGateRefused):
                     source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+            # The exact native Config canonicalizer, not a doubled digest.
+            # Stock metadata alone may change; every actual setting and
+            # foreign leaf remains pinned, and races still fence the bind.
+            schema = (Path(__file__).resolve().parents[1] /
+                "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml").read_bytes()
+            schema_path = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+            xml = (b'<opnsense><revision><time>1760000000</time></revision>'
+                   b'<system><hostname>fixture</hostname></system>'
+                   b'<OPNsense><Zapret version="2.0.0" persisted_at="1760000000.00">'
+                   b'<general><enabled>1</enabled></general></Zapret></OPNsense></opnsense>')
+            metadata = xml.replace(b"1760000000", b"1760000001")
+            with contextlib.ExitStack() as boot_stack:
+                self.store._persist_record(successor)
+                boot_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_gate",return_value=("retired",)))
+                live_reads = [metadata]
+                def captured(path, *args):
+                    if path == locks.CONFIG_PATH:
+                        return live_reads.pop(0) if len(live_reads) > 1 else live_reads[0]
+                    self.assertEqual(path.name, "candidate.xml")
+                    return xml
+                boot_stack.enter_context(patch.object(origin,"_capture_file",side_effect=captured))
+                def read_schema(path, uid, limit):
+                    self.assertEqual((path,uid,limit),(schema_path,0,65536))
+                    return schema
+                boot_stack.enter_context(patch.object(source,"_read",side_effect=read_schema))
+                boot_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                render = boot_stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=frame))
+                binder = boot_stack.enter_context(patch.object(source,"native_bind_saved_start_prepared_fd9",side_effect=bind_resume))
+                for drift in (metadata.replace(b"<enabled>1",b"<enabled>0"),
+                              metadata.replace(b"fixture",b"foreign"),
+                              metadata.replace(b'version="2.0.0"',b'version="0.0.0"')):
+                    live_reads[:] = [drift]
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                    self.assertEqual(self.store.read(),successor)
+                    binder.assert_not_called()
+                    render.assert_not_called()
+                live_reads[:] = [metadata, metadata, xml, xml]
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_not_called()
+                self.assertEqual(self.store.read(),successor)
+                render.reset_mock()
+                live_reads[:] = [metadata]
+                source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                render.assert_called_once_with(xml)
+                binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                self.assertEqual(self.store.read(),resumed)
             # Real saved Start coordinator with the recovery marker, same
             # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
             from dataclasses import replace
