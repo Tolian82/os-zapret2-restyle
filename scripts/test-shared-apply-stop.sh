@@ -891,30 +891,20 @@ PY
         else
             [ "$FAULT" != none ] && [ ! -s "$ROOT/receipt" ] || fail "cold recovery false success"
             [ "$(cat "$STATE")" = "$SELECTED" ] || fail "cold refusal changed WAL"
-            ! grep -q '^launch)
-
- "$LOG" || fail "cold refusal launched"
+            ! grep -q '^launch$' "$LOG" || fail "cold refusal launched"
             case "$FAULT" in
                 wan|cold-preflight)
-                    ! grep -Eq '^(prepare-cold|resume-bind))
-
- "$LOG" || fail "cold proof refusal mutated kernel" ;;
+                    ! grep -Eq '^(prepare-cold|resume-bind)$' "$LOG" || fail "cold proof refusal mutated kernel" ;;
                 cold-prepare)
-                    ! grep -q '^resume-bind)
-
- "$LOG" || fail "cold preparation failure bound" ;;
+                    ! grep -q '^resume-bind$' "$LOG" || fail "cold preparation failure bound" ;;
             esac
         fi
     done
-    # The same unbound pending record through reconfigure gets no cold
-    # preparation authority, and loaded public Start keeps the warm path.
     COLD=1; FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
         fail "cold reconfigure launched"
     fi
-    ! grep -Eq '^(common-running-auto-recovery-cold-preflight|prepare-cold|launch))
-
- "$LOG" || fail "cold reconfigure gained authority"
+    ! grep -Eq '^(common-running-auto-recovery-cold-preflight|prepare-cold|launch)$' "$LOG" || fail "cold reconfigure gained authority"
     [ "$(cat "$STATE")" = "$SELECTED" ] && [ ! -s "$ROOT/receipt" ] || fail "cold reconfigure changed state"
     COLD=0; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt" || fail "loaded recovery refused"

@@ -1138,11 +1138,25 @@ def native_resume_running_auto_recovery_bind_fd9(operation: str) -> None:
         verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
         history = native_bound_running_auto_recovery_gate(operation, transferred=True)
         xml = _capture_file(work / "candidate.xml", MAX_XML, 0)
-        if (xml != _capture_file(CONFIG_PATH, MAX_XML) or
-                verify_seal(work, owner=0)["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest() or
-                store.read() != before):
+        saved = _capture_file(CONFIG_PATH, MAX_XML)
+        schema = None
+        if xml != saved:
+            # OPNsense can update stock metadata at Boot. Reuse the
+            # strict full-Config identity from the original C4 native
+            # owner; no pristine/zero-version exception for this owner.
+            # The sealed XML stays immutable and is the renderer input.
+            # The native PHP preflight has already rechecked the actual
+            # saved model, and both exact byte images are re-read below.
+            from config_projection_opnsense import cold_saved_config_identity
+            schema = _read(Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml"),
+                           0, 65536)
+            if cold_saved_config_identity(xml, schema) != cold_saved_config_identity(saved, schema):
+                raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_SAVED_CONFIG_CHANGED")
+        if (verify_seal(work, owner=0)["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest() or
+                store.read() != before or
+                _capture_file(CONFIG_PATH, MAX_XML) != saved):
             raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_SAVED_CONFIG_CHANGED")
-        return history, xml
+        return history, xml, saved, schema
 
     first = observe()
     raw = _resume_saved_start_frame(first[1])
