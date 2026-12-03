@@ -1109,6 +1109,42 @@ class OwnerGenerationTests(unittest.TestCase):
         self.assertEqual((self.journal / "operation.json").read_bytes(), original)
         self.assertEqual(store.read(), pending)
 
+        # Original P1/P2 may use the stopped identity only after the durable
+        # exact old-owner cleanup checkpoint. No generic terminal projection.
+        self.child.unlink()
+        self.ps.stopped = True
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, pending_auto_learning=True)
+        cleanup = {key: getattr(result, key) for key in (
+            "operation_id", "candidate_sha256", "pid", "started",
+            "argv_sha256", "epoch_sha256")}
+        cleanup.update(schema=1, stage="cleanup", seal_sha256=previous["manifest"]["seal_sha256"],
+                       observed_at="2026-12-03T07:20:00Z")
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        store._persist_record(checkpoint)
+        def learning(record):
+            return final(pending_auto_retirement_record=record, pending_auto_learning=True)
+        self.assertEqual(learning(checkpoint), proof)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_learning=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning)
+        for key, value in (("pid", PID + 1), ("argv_sha256", "0"*64),
+                           ("epoch_sha256", "0"*64)):
+            wrong = {**checkpoint, "stop_cleanup": {**cleanup, key: value}}
+            store._persist_record(wrong)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                learning(wrong)
+        store._persist_record(checkpoint)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(checkpoint)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(learning(checkpoint), proof)
+        self.assertEqual(store.read(), checkpoint)
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")
