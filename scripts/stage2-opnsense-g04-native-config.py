@@ -139,7 +139,40 @@ try {
     require(result.returncode == 0, "G04_NATIVE_USER_CLEAR_SAVE_FAILED")
 
 
+def require_pristine_dependent_owner():
+    """Only before the first ordinary owner; never erase a sealed journal."""
+    for name in ("/var/db/zapret2/shared-apply/operation.json",
+                 "/var/run/dvtws2.pid",
+                 "/var/run/zapret2-supervisor-monitor.pid"):
+        path = Path(name)
+        require(not path.exists() and not path.is_symlink(),
+                "G04_DEPENDENT_PRISTINE_OWNER_PRESENT")
+    state = run(["/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh",
+                 "status"])
+    require(state.returncode == 1, "G04_DEPENDENT_PRISTINE_NOT_STOPPED")
+
+
+def setup_pristine_dependent():
+    require_pristine_dependent_owner()
+    source = ROOT / "scripts/stage2-opnsense-g04-native-runtime.py"
+    spec = importlib.util.spec_from_file_location("g04_dependent_setup", source)
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    before = CONFIG.read_bytes()
+    runtime.setup_upstream()
+    require(CONFIG.read_bytes() == before,
+            "G04_DEPENDENT_UPSTREAM_CHANGED_CONFIG")
+    require_pristine_dependent_owner()
+
+
 def main():
+    args = sys.argv[1:]
+    require(args in ([], ["--pristine-dependent"]), "G04_INVALID_MODE")
+    pristine = bool(args)
+    if pristine:
+        require(os.environ.get("ZAPRET2_G06_SHARED_NATIVE") == "1" or
+                os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1",
+                "G04_PRISTINE_DEPENDENT_OPTIN_REQUIRED")
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
             os.environ.get("ZAPRET2_G04_DISPOSABLE_NATIVE") == "1",
@@ -170,16 +203,22 @@ def main():
     # and scoped lo0 Start/Stop before the saved-empty reinstall case.
     # A failed A06 witness MUST fail this candidate rather than disappear
     # behind a source-only configuration PASS.
-    protocol = run(
-        ["/usr/local/bin/python3",
-         str(ROOT / "scripts/stage2-opnsense-g04-native-runtime.py")],
-        timeout=570)
-    require(protocol.returncode == 0 and
-            "PASS_G04_REAL_TCP_QUIC_DVTWS_DRYRUN_AND_LO0_START_STOP" in
-            protocol.stdout,
-            "G04_NATIVE_PROTOCOL_ACCEPTANCE_REFUSED:rc=" +
-            str(protocol.returncode) + ":" +
-            (protocol.stdout + protocol.stderr)[-650:])
+    if pristine:
+        # G06/G07 start with NO previous ordinary owner. The standalone
+        # protocol test is not a suitable prerequisite: its terminal
+        # Config-only restoration intentionally leaves historical WAL bytes.
+        setup_pristine_dependent()
+    else:
+        protocol = run(
+            ["/usr/local/bin/python3",
+             str(ROOT / "scripts/stage2-opnsense-g04-native-runtime.py")],
+            timeout=570)
+        require(protocol.returncode == 0 and
+                "PASS_G04_REAL_TCP_QUIC_DVTWS_DRYRUN_AND_LO0_START_STOP" in
+                protocol.stdout,
+                "G04_NATIVE_PROTOCOL_ACCEPTANCE_REFUSED:rc=" +
+                str(protocol.returncode) + ":" +
+                (protocol.stdout + protocol.stderr)[-650:])
 
     clear_as_user_save()
     edited = get_saved_model()
@@ -198,8 +237,11 @@ def main():
             "G04_PHYSICAL_ARCHIVE_CHANGED")
     require(subtree() == empty_config and get_saved_model() == edited,
             "G04_SAVED_EMPTY_USER_CONFIG_CHANGED_ON_REINSTALL")
+    if pristine:
+        require_pristine_dependent_owner()
     print("G04_NATIVE=" + json.dumps({
-        "status": "PASS_G04_INITIAL_NATIVE_CONFIG_AND_EMPTY_REINSTALL",
+        "status": ("PASS_G04_PRISTINE_DEPENDENT_SETUP_AND_EMPTY_REINSTALL" if pristine
+                   else "PASS_G04_INITIAL_NATIVE_CONFIG_AND_EMPTY_REINSTALL"),
         "first_installed_config_readable_from_fresh_model": True,
         "user_empty_save_persisted": True,
         "same_physical_archive_reinstalled": True,

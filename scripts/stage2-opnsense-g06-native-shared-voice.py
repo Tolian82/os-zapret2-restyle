@@ -71,6 +71,41 @@ def rule_sets():
             [row for row in listing if not OWNED.match(row)])
 
 
+def prestart_rule_sets():
+    """Read-only cold observation: an absent kernel is not an empty loaded one."""
+    listing = run("/usr/bin/env", "LC_ALL=C", "/sbin/ipfw", "-q", "list", timeout=15)
+    fw = run("/sbin/kldstat", "-q", "-m", "ipfw").returncode
+    divert = run("/sbin/kldstat", "-q", "-m", "ipdivert").returncode
+    return classify_prestart_rules(listing.returncode, listing.stdout, listing.stderr,
+                                   fw, divert)
+
+
+def classify_prestart_rules(rc, stdout, stderr, fw, divert):
+    if (rc, fw, divert) == (71, 1, 1) and "Protocol not available" in stderr:
+        return None
+    need((rc, fw, divert) == (0, 0, 0), "G06_PRESTART_IPFW_UNQUALIFIED")
+    rows = stdout.splitlines()
+    for row in rows:
+        number = row.split(None, 1)[0] if row.strip() else ""
+        need(number.isdecimal() and not 19000 <= int(number) <= 19131,
+             "G06_PRESTART_OWNED_OR_UNKNOWN_RULE")
+    return ([], rows)
+
+
+def first_foreign_rules(before):
+    current, foreign = rule_sets()
+    need(not current and not any(LAB.match(row) for row in foreign),
+         "G06_FIRST_EMPTY_APPLY_HAS_OWNED_RULE")
+    if before is None:
+        # The real Apply, not the test, may initialize a previously absent
+        # kernel. No extra foreign rules may appear on that cold transition.
+        need(len(foreign) == 1 and foreign[0].startswith("65535 ") and
+             " allow " in foreign[0], "G06_COLD_IPFW_FOREIGN_RULE_CHANGED")
+    else:
+        need((current, foreign) == before, "G06_FIRST_FOREIGN_RULE_CHANGED")
+    return foreign
+
+
 def check_rules(rows, voice, ordinary):
     need(len(rows) == int(voice) + int(ordinary), "G06_OWNED_RULE_COUNT_MISMATCH")
     if voice:
@@ -105,6 +140,19 @@ def fast():
         except Refusal:
             continue
         raise AssertionError("G06_SCOPED_IPFW_NEGATIVE_ACCEPTED")
+    need(classify_prestart_rules(71, "", "Protocol not available", 1, 1) is None,
+         "G06_COLD_ABSENT_KERNEL_NOT_RECOGNIZED")
+    need(classify_prestart_rules(0, "65535 allow ip from any to any", "", 0, 0) ==
+         ([], ["65535 allow ip from any to any"]), "G06_LOADED_BASELINE_NOT_RECOGNIZED")
+    for args in ((71, "", "Protocol not available", 0, 1),
+                 (71, "", "other", 1, 1),
+                 (0, "19099 allow ip from any to any", "", 0, 0),
+                 (0, "19131 allow ip from any to any", "", 0, 0)):
+        try:
+            classify_prestart_rules(*args)
+        except Refusal:
+            continue
+        raise AssertionError("G06_PRESTART_NEGATIVE_ACCEPTED")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
 
@@ -196,9 +244,17 @@ def strategies(web, text, first=False):
         form.extend([("zapret[general][enabled]", "1"),
                      ("zapret[general][waninterface]", "lo0")])
     reply = web.api("POST", "/api/zapret/settings/apply", form)
-    need(reply.get("result") == "saved" and reply.get("status") == "ok" and
-         reply.get("applied") is True,
-         "G06_STRATEGIES_HTTPS_APPLY_NOT_COMMITTED")
+    if not (reply.get("result") == "saved" and reply.get("status") == "ok" and
+            reply.get("applied") is True):
+        reason = reply.get("reason")
+        print("G06_STRATEGIES_APPLY_REFUSAL=" + json.dumps({
+            "result": reply.get("result") if reply.get("result") in ("saved", "failed") else "unknown",
+            "reason": reason if isinstance(reason, str) and
+                      re.fullmatch(r"[a-z0-9-]{1,100}", reason) else "unspecified",
+            "requires_review": reply.get("requires_review") is True,
+            "applied": reply.get("applied") is True,
+        }), flush=True)
+        raise Refusal("G06_STRATEGIES_HTTPS_APPLY_NOT_COMMITTED")
 
 
 def voice_form(document, enabled):
@@ -480,9 +536,10 @@ def execute():
          not (cfg.findtext("hostlist/youtubedomains") or "") and
          cfg.findtext("voice/telegram/enabled") == "0",
          "G06_G04_EMPTY_SAVED_CONFIG_NOT_PRESENT")
-    before, foreign_before = rule_sets()
-    need(not before and not any(LAB.match(x) for x in foreign_before) and
-         not PID.exists(), "G06_G04_LEFT_ACTIVE_OWNER")
+    before = prestart_rule_sets()
+    need(not PID.exists() and not PID.is_symlink() and
+         not JOURNAL.exists() and not JOURNAL.is_symlink(),
+         "G06_G04_LEFT_ACTIVE_OR_SEALED_OWNER")
     http_mod = module("stage2-opnsense-real-native-voice-http.py")
     boot = module("stage2-opnsense-real-native-boot-syshook.py")
     preserved = boot.config_except_model(initial)
@@ -490,6 +547,7 @@ def execute():
     http_mod.login(web)
 
     strategies(web, "", first=True)
+    foreign_before = first_foreign_rules(before)
     empty_initial = running(binary_sha, foreign_before, 0, 0, "strategies")
     lab_empty = lab_running_no_action(web, binary_sha, foreign_before, empty_initial)
     voice(web, True)

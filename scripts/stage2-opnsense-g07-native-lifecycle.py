@@ -139,13 +139,10 @@ def apply_wan_only(web, g05):
     old, baseline = g05.gui_wan(web)
     need(old in ("", None), "G07_G04_WAN_ALREADY_CONFIGURED")
     reply = g05.request(web, "lo0", baseline)
-    # G04 already committed an original-FD9 shared journal during its
-    # genuine first HTTPS Apply and subsequently stopped the process.
-    # WAN Save with a PREVIOUS committed owner routes through full atomic
-    # Apply/rollback, legitimately responding applied=true even while
-    # Enabled=OFF. The real test gate is persisted WAN + zero PID/IPFW.
+    # A genuinely pristine stopped owner saves only WAN, without a runtime
+    # transaction or new shared journal. A prior sealed owner is not this fixture.
     need(reply.get("result") == "saved" and
-         reply.get("status") == "ok" and type(reply.get("applied")) is bool,
+         reply.get("status") == "ok" and reply.get("applied") is False,
          "G07_DISABLED_WAN_SAVE_NOT_COMMITTED:" +
          str(reply.get("message", "no native receipt"))[:120])
     after, _ = g05.gui_wan(web)
@@ -207,24 +204,29 @@ def execute():
          not (node.findtext("strategy/trafficargs") or "") and
          not (node.findtext("hostlist/youtubedomains") or ""),
          "G07_G04_COLD_EMPTY_USER_CONFIG_NOT_QUALIFIED")
-    current, foreign = g06.rule_sets()
-    need(not current and not g06.PID.exists(), "G07_G04_LEFT_ACTIVE_SERVICE")
+    before = g06.prestart_rule_sets()
+    need(not g06.PID.exists() and not g06.PID.is_symlink() and
+         not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
+         "G07_G04_LEFT_ACTIVE_OR_SEALED_OWNER")
     foreign_config = boot.config_except_model(original)
     web = core.GuestHttps()
     core.login(web)
     status(web, "stopped")
     refused_first_start(web, core)
     need(g06.CONFIG.read_bytes() == original and
-         g06.rule_sets() == ([], foreign) and not g06.PID.exists(),
+         g06.prestart_rule_sets() == before and not g06.PID.exists() and
+         not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
          "G07_MISSING_WAN_REFUSAL_MUTATED_NATIVE_OWNER")
 
     apply_wan_only(web, g05)
     status(web, "stopped")
-    need(g06.rule_sets() == ([], foreign) and not g06.PID.exists(),
+    need(g06.prestart_rule_sets() == before and not g06.PID.exists() and
+         not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
          "G07_WAN_ONLY_SAVE_STARTED_SERVICE")
 
     # First real lower GUI Apply with valid saved WAN and enabled=1.
     g06.strategies(web, "", first=True)
+    foreign = g06.first_foreign_rules(before)
     first = g06.running(engine_sha, foreign, voice=0, ordinary=0,
                         page="strategies")
     status(web, "started")
@@ -283,14 +285,15 @@ def execute():
     restart = g06.running(engine_sha, foreign, voice=0, ordinary=0,
                           page="strategies")
     status(web, "started")
-    need(restart["id"] == first["id"] and restart["pid"] != again["pid"],
+    # S13 explicit Restart creates a new committed generation, unlike Start.
+    need(restart["id"] != again["id"] and restart["pid"] != again["pid"],
          "G07_GUI_RESTART_DID_NOT_ROTATE_ONE_ENGINE")
 
     # Lower Apply adds one actual scoped ordinary rule to the same owner.
     g06.strategies(web, g06.ORDINARY)
     combined = g06.running(engine_sha, foreign, voice=0, ordinary=1,
                            page="strategies")
-    need(combined["id"] != first["id"] and combined["pid"] != restart["pid"],
+    need(combined["id"] != restart["id"] and combined["pid"] != restart["pid"],
          "G07_LOWER_APPLY_DID_NOT_COMMIT_ORDINARY")
     status(web, "started")
 
