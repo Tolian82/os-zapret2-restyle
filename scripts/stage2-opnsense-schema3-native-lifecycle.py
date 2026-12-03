@@ -279,7 +279,7 @@ def self_test() -> None:
     else:
         raise Refused("S13_RUNNING_AUTO_PREPARED_DOUBLE_OVERLAY_ACCEPTED")
     late_source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_effective_known.py"
-    for phase in ("activated", "epoch-finalizing"):
+    for phase in ("activating", "activated", "activated-reconciled", "epoch-finalizing"):
         late = render_running_auto_late_interruption(late_source.read_bytes(), phase)
         marker = ("S13_DISPOSABLE_LATE_RECOVERY_" + phase.upper().replace("-", "_")).encode("ascii")
         require(late.count(marker) == 2, "S13_LATE_RECOVERY_OVERLAY_PROJECTION")
@@ -2582,18 +2582,29 @@ def running_auto_prepared_fault_request(request):
 
 def render_running_auto_late_interruption(original: bytes, phase: str) -> bytes:
     """Controlled refusal immediately after a genuine durable checkpoint."""
+    activating = (b'    if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\\n":\n'
+                  b'        raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")\n'
+                  b'    store = SharedApplyOperation(owner=0)')
     activated = b'    return _native_finish_saved_start_locked(result, config_fd=config_fd,'
+    resumed = (b'        record = active\n        if observe() != first:\n'
+               b'            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_EVIDENCE_CHANGED")')
     finalizing = (b'        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_READBACK_CHANGED")\n'
                   b'    work, old = WORK / detail["id"], WORK / record["previous"]["id"]')
-    require(type(original) is bytes and phase in ("activated", "epoch-finalizing") and
-            original.count(activated) == original.count(finalizing) == 1 and
+    require(type(original) is bytes and phase in ("activating", "activated", "activated-reconciled", "epoch-finalizing") and
+            all(original.count(anchor) == 1 for anchor in (activating, activated, resumed, finalizing)) and
             b"S13_DISPOSABLE_LATE_RECOVERY_" not in original,
             "S13_LATE_RECOVERY_OVERLAY_ANCHOR")
     marker = b"S13_DISPOSABLE_LATE_RECOVERY_" + phase.upper().replace("-", "_").encode("ascii")
     refusal = (b'    print("' + marker + b'", file=sys.stderr, flush=True)\n'
                b'    raise EffectiveKnownRefused("' + marker + b'")\n')
-    if phase == "activated":
+    if phase == "activating":
+        first, last = activating.rsplit(b"\n", 1)
+        result = original.replace(activating, first + b"\n" + refusal + last)
+    elif phase == "activated":
         result = original.replace(activated, refusal + activated)
+    elif phase == "activated-reconciled":
+        result = original.replace(resumed, resumed + b"\n" +
+            b"".join(b"    " + line for line in refusal.splitlines(keepends=True)).rstrip(b"\n"))
     else:
         first, rest = finalizing.split(b"\n", 1)
         result = original.replace(finalizing, first + b"\n" + refusal + rest)
@@ -2808,18 +2819,43 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         # never issue another changed Apply or manually edit the WAL.
         running_image = None
         if recovery_late:
-            # First Start really launches, then refuses after durable
-            # ACTIVATED. Second Start advances the existing record to
-            # epoch-finalizing, then refuses before cleanup/epoch writes.
-            # Third Start completes that same generation without a launch.
-            running_auto_late_fault_start("activated")
-            activated = json.loads(JOURNAL.read_bytes())
-            _validate_record(activated)
+            # One physical launch, lose the reply before ACTIVATED, then
+            # interrupt the two durable late checkpoints. All subsequent
+            # calls must observe, never launch a new process or generation.
+            running_auto_late_fault_start("activating")
+            activating = json.loads(JOURNAL.read_bytes())
+            _validate_record(activating)
             running_image = pending_running_identity()
             seed = EPOCHS / resume_id / "pretraffic.json"
             require(seed.is_file() and not seed.is_symlink(),
                     "S13_LATE_RECOVERY_SEED_MISSING")
             seed_image = seed.read_bytes(), config_identity(seed.lstat())
+            require(activating["phase"] == "activating" and
+                    activating["detail"] == pending["detail"] and
+                    activating["running_auto_origin"] == marker and
+                    activating["previous"] == pending["previous"] and
+                    activating["previous_manifest"] == pending["previous_manifest"] and
+                    activating["manifest"]["seal_sha256"] == transfer["candidate_seal_sha256"] and
+                    "running_sha256" not in activating["linked_learning"] and
+                    "pretraffic_sha256" not in activating["linked_learning"] and
+                    running_image[0][0] != prior_pid and
+                    not os.path.lexists(EPOCHS / resume_id / "epoch.json") and
+                    (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config and
+                    completed_history_snapshot() == archived and foreign_rules() == foreign and
+                    reusable_config_projection() == initial_config,
+                    "S13_LATE_RECOVERY_ACTIVATING_CHECKPOINT")
+            verify_p1()
+            print("S13_NATIVE_RUNNING_AUTO_RECOVERY_ACTIVATING=PASS", flush=True)
+            running_auto_late_fault_start("activated-reconciled")
+            activated = json.loads(JOURNAL.read_bytes())
+            _validate_record(activated)
+            require({k:v for k,v in activated.items() if k not in ("phase","linked_learning")} ==
+                    {k:v for k,v in activating.items() if k not in ("phase","linked_learning")} and
+                    {k:v for k,v in activated["linked_learning"].items()
+                     if k not in ("running_sha256","pretraffic_sha256")} == activating["linked_learning"] and
+                    pending_running_identity() == running_image and
+                    (seed.read_bytes(), config_identity(seed.lstat())) == seed_image,
+                    "S13_LATE_RECOVERY_ACTIVATING_REPLAY")
             require(activated["phase"] == "activated" and
                     activated["detail"] == pending["detail"] and
                     activated["running_auto_origin"] == marker and
@@ -2886,6 +2922,7 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         print("S13_NATIVE_RUNNING_AUTO_RECOVERY_FINAL_STOPPED=PASS", flush=True)
         return {"status": ("PASS_S13_NATIVE_RUNNING_AUTO_RECOVERY_LATE" if recovery_late else
                            "PASS_S13_NATIVE_RUNNING_AUTO_RECOVERY_PREPARED"),
+                "activating_reconciled_without_relaunch": recovery_late,
                 "late_activated_and_finalizing": recovery_late,
                 "same_pid_no_relaunch": recovery_late,
                 "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
