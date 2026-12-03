@@ -751,15 +751,15 @@ def _validate_running_auto_origin(record: dict) -> None:
             raise SharedOperationError("RUNNING Auto recovery successor identity refused")
     failed_detail = original_detail
     if rebuilt:
-        transfer = marker["rebuilt"]
-        if (type(transfer) is not dict or set(transfer) != {
+        rebuild_transfer = marker["rebuilt"]
+        if (type(rebuild_transfer) is not dict or set(rebuild_transfer) != {
                 "schema", "original_detail", "prepared_wal_sha256",
                 "candidate_seal_sha256"} or
-                type(transfer["schema"]) is not int or transfer["schema"] != 1 or
-                any(type(transfer[key]) is not str or not DIGEST.fullmatch(transfer[key])
+                type(rebuild_transfer["schema"]) is not int or rebuild_transfer["schema"] != 1 or
+                any(type(rebuild_transfer[key]) is not str or not DIGEST.fullmatch(rebuild_transfer[key])
                     for key in ("prepared_wal_sha256", "candidate_seal_sha256"))):
             raise SharedOperationError("RUNNING Auto rebuilt transfer scope refused")
-        original_detail = _validate_detail(transfer["original_detail"])
+        original_detail = _validate_detail(rebuild_transfer["original_detail"])
         if (failed_detail["id"] in (original_detail["id"], record["previous"]["id"],
                 (marker["retirement"]["previous_record"].get("previous") or {}).get("id")) or
                 {k:v for k,v in failed_detail.items() if k != "id"} !=
@@ -772,7 +772,7 @@ def _validate_running_auto_origin(record: dict) -> None:
                     "running_auto_origin": {key:value for key,value in marker.items()
                                             if key not in ("rebuilt", "recovery")}}
         _validate_record(prepared)
-        if PendingAutoLearningScope._digest(prepared) != transfer["prepared_wal_sha256"]:
+        if PendingAutoLearningScope._digest(prepared) != rebuild_transfer["prepared_wal_sha256"]:
             raise SharedOperationError("RUNNING Auto rebuilt original WAL changed")
     pending = {"schema": SCHEMA, "phase": RUNNING_AUTO_RETIRING,
                "detail": original_detail, "previous": record["previous"],
