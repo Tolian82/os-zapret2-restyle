@@ -573,6 +573,76 @@ def _validate_stopped_predecessor(record: dict) -> None:
         raise SharedOperationError("invalid original STOPPED predecessor checkpoint")
 
 
+def _linked_learning_delta(record: dict) -> bool:
+    """Narrow changed linked Auto shape; not an authority or a new journal."""
+    if type(record) is not dict:
+        return False
+    detail, prior = record.get("detail"), record.get("previous")
+    pin, old_pin = record.get("manifest"), record.get("previous_manifest")
+    return (all(type(v) is dict for v in (detail, prior, pin, old_pin)) and
+            detail.get("page") == prior.get("page") == "strategies" and
+            pin.get("schema") == old_pin.get("schema") == 2 and
+            type(detail.get("id")) is str and OP_ID.fullmatch(detail["id"]) is not None and
+            type(prior.get("id")) is str and OP_ID.fullmatch(prior["id"]) is not None and
+            detail["id"] != prior["id"] and
+            type(detail.get("base")) is str and DIGEST.fullmatch(detail["base"]) is not None and
+            type(detail.get("candidate")) is str and DIGEST.fullmatch(detail["candidate"]) is not None and
+            prior.get("candidate") == detail["base"] != detail["candidate"] and
+            detail.get("changed_fields") == ["general.autorestart"])
+
+
+def _validate_linked_learning(record: dict) -> None:
+    marker = record["linked_learning"]
+    phase = record["phase"]
+    activated = phase in ("activated", "epoch-finalizing")
+    fields = {"previous_release_sha256", "retired_ready_sha256", "idle_producer",
+              "wan", "kernel"}
+    if activated:
+        fields |= {"running_sha256", "pretraffic_sha256"}
+    if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
+                        "previous_manifest", "linked_learning"} or
+            not _linked_learning_delta(record) or
+            phase not in ("activating", "activated", "epoch-finalizing") or
+            type(marker) is not dict or set(marker) != fields or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
+                for key in fields - {"idle_producer", "wan", "kernel"}) or
+            type(marker["wan"]) is not str or
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", marker["wan"]) or
+            marker["kernel"] not in ("native-kernel-absent", "native-managed-kernel-empty") or
+            type(marker["idle_producer"]) is not list or
+            any(type(row) is not list for row in marker["idle_producer"])):
+        raise SharedOperationError("invalid original changed linked learning checkpoint")
+    _stopped_idle_producer_digest(tuple(tuple(row) for row in marker["idle_producer"]))
+
+
+def _linked_learning_preimage(record: dict):
+    """Reconstruct only the bounded retired preimage durably pinned in WAL."""
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    _validate_linked_learning(record)
+    marker, detail = record["linked_learning"], record["detail"]
+    return QuiescentPreimage(detail["id"], record["manifest"]["root_sha256"],
+        record["previous"]["id"], marker["previous_release_sha256"],
+        detail["base"], detail["candidate"], marker["wan"], "committed-stopped",
+        marker["kernel"], "original-epoch-ack-retired",
+        retired_ready_sha256=marker["retired_ready_sha256"],
+        idle_producer=tuple(tuple(row) for row in marker["idle_producer"]))
+
+
+def _linked_learning_pins_match(record: dict, running, config_fd: int, *,
+                                pretraffic_sha256: str | None) -> bool:
+    if "linked_learning" not in record:
+        return True
+    _validate_linked_learning(record)
+    marker = record["linked_learning"]
+    if (record["phase"] not in ("activated", "epoch-finalizing") or running is None or
+            pretraffic_sha256 != marker["pretraffic_sha256"]):
+        return False
+    from neutral_schema3_quiescent_preimage import _first_running_digest
+    from shared_apply_seal import WORK
+    return marker["running_sha256"] == _first_running_digest(
+        WORK / record["detail"]["id"] / "release", running, config_fd=config_fd)
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -589,7 +659,7 @@ def _validate_record(record: object) -> dict:
     if (type(record) is not dict or
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
-                     "running_predecessor", "stopped_predecessor"}) not in allowed or
+                     "running_predecessor", "stopped_predecessor", "linked_learning"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -650,6 +720,8 @@ def _validate_record(record: object) -> dict:
         _validate_running_predecessor(record)
     if "stopped_predecessor" in record:
         _validate_stopped_predecessor(record)
+    if "linked_learning" in record:
+        _validate_linked_learning(record)
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
     if "stop_cleanup" in record:
@@ -1257,7 +1329,9 @@ class SharedApplyOperation:
                                 stopped_enabled: bool | None = None,
                                 stopped_running_sha256: str | None = None,
                                 stopped_idle_producer: tuple | None = None,
-                                stopped_retired_ready_sha256: str | None = None) -> dict:
+                                stopped_retired_ready_sha256: str | None = None,
+                                linked_learning_preimage=None,
+                                linked_learning_activation: tuple | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1285,6 +1359,43 @@ class SharedApplyOperation:
             raise SharedOperationError("bound ordinary predecessor Config mismatch")
 
         next_record = {**before, "phase": phase}
+        if linked_learning_preimage is not None:
+            from neutral_schema3_quiescent_preimage import QuiescentPreimage
+            preimage = linked_learning_preimage
+            if (before["phase"] != "prepared" or phase != "activating" or
+                    not _linked_learning_delta(before) or type(preimage) is not QuiescentPreimage or
+                    any(v is not None for v in (first_running_sha256, first_pretraffic_sha256,
+                        running_predecessor, running_idle_producer, stopped_enabled,
+                        stopped_running_sha256, stopped_idle_producer, stopped_retired_ready_sha256,
+                        linked_learning_activation)) or type(preimage.idle_producer) is not tuple):
+                raise SharedOperationError("changed linked learning preimage scope refused")
+            next_record["linked_learning"] = {
+                "previous_release_sha256": preimage.previous_release_sha256,
+                "retired_ready_sha256": preimage.retired_ready_sha256,
+                "idle_producer": [list(row) for row in preimage.idle_producer],
+                "wan": preimage.verified_wan_device, "kernel": preimage.kernel_state}
+            if _linked_learning_preimage(next_record) != preimage:
+                raise SharedOperationError("changed linked learning preimage changed")
+        elif "linked_learning" in before:
+            _validate_linked_learning(before)
+            if any(v is not None for v in (first_running_sha256, first_pretraffic_sha256,
+                    running_predecessor, running_idle_producer, stopped_enabled,
+                    stopped_running_sha256, stopped_idle_producer, stopped_retired_ready_sha256)):
+                raise SharedOperationError("changed linked learning cannot use inert or first pins")
+            if phase == "activated" and before["phase"] == "activating":
+                if type(linked_learning_activation) is not tuple or len(linked_learning_activation) != 2:
+                    raise SharedOperationError("changed linked learning activated pins required")
+                next_record["linked_learning"] = {**before["linked_learning"],
+                    "running_sha256": linked_learning_activation[0],
+                    "pretraffic_sha256": linked_learning_activation[1]}
+            elif phase in ("restored", "committed") and linked_learning_activation is None:
+                next_record.pop("linked_learning")
+            elif phase != "epoch-finalizing" or linked_learning_activation is not None:
+                raise SharedOperationError("changed linked learning phase refused")
+        elif linked_learning_activation is not None:
+            raise SharedOperationError("unscoped changed linked learning activation pins")
+        if "linked_learning" in next_record:
+            _validate_linked_learning(next_record)
         if running_idle_producer is not None and running_predecessor is None:
             raise SharedOperationError("unscoped RUNNING idle producer pin")
         if running_predecessor is not None:
@@ -1424,7 +1535,27 @@ class SharedApplyOperation:
                     receipt.observed_config_sha256 == config_digest and
                     (receipt.pretraffic_sha256 is not None) == (record["manifest"]["schema"] == 2))
 
-        if "stopped_predecessor" in record:
+        if "linked_learning" in record:
+            if _linked_learning_preimage(record) != preimage or not attest():
+                raise SharedOperationError("changed linked learning activated preimage refused")
+            initial = receipt
+            if (initial.running is None or initial.pretraffic_sha256 is None or
+                    initial.retired_ready_sha256 != preimage.retired_ready_sha256 or
+                    initial.backup_sha256 != preimage.previous_release_sha256 or
+                    initial.idle_producer is not None):
+                raise SharedOperationError("changed linked learning activated proof refused")
+            from neutral_schema3_quiescent_preimage import _first_running_digest
+            from shared_apply_seal import WORK
+            release = WORK / record["detail"]["id"] / "release"
+            digest = _first_running_digest(release, initial.running, config_fd=config_fd)
+
+            def attest_linked():
+                return (attest() and receipt == initial and
+                        _first_running_digest(release, receipt.running, config_fd=config_fd) == digest)
+
+            result = self._advance_bound_ordinary("activated", record, attest_linked,
+                linked_learning_activation=(digest, initial.pretraffic_sha256))
+        elif "stopped_predecessor" in record:
             if not attest():
                 raise SharedOperationError("STOPPED activated physical witness refused")
             initial = receipt
@@ -1520,6 +1651,8 @@ class SharedApplyOperation:
                     receipt == replace(activated_receipt, observed_config_sha256=config_digest) and
                     _first_running_pin_matches(record, receipt.running, config_fd,
                                                pretraffic_sha256=receipt.pretraffic_sha256) and
+                    _linked_learning_pins_match(record, receipt.running, config_fd,
+                                                pretraffic_sha256=receipt.pretraffic_sha256) and
                     (receipt.pretraffic_sha256 is not None) == learning)
 
         return self._advance_bound_ordinary(
@@ -1574,6 +1707,8 @@ class SharedApplyOperation:
                     receipt.running == activated_receipt.running and
                     _first_running_pin_matches(record, receipt.running, config_fd,
                                                pretraffic_sha256=receipt.pretraffic_sha256) and
+                    _linked_learning_pins_match(record, receipt.running, config_fd,
+                                                pretraffic_sha256=receipt.pretraffic_sha256) and
                     receipt.pretraffic_sha256 == activated_receipt.pretraffic_sha256 and
                     receipt.retired_ready_sha256 == activated_receipt.retired_ready_sha256 and
                     receipt.idle_producer == activated_receipt.idle_producer and
@@ -4843,6 +4978,12 @@ def main(argv: list[str]) -> int:
                     # Returning 'restored' here would send the ordinary
                     # service to LEGACY boot over the preceding common owner.
                     print("committed " + prior["id"] + " " + prior["page"])
+            elif "linked_learning" in record:
+                # Not an inert or first-install recovery record. Until its
+                # dedicated original Config recovery is selected, fail closed.
+                detail, previous = record["detail"], record["previous"]
+                print("linked-learning-" + record["phase"] + " " + detail["id"] + " " + detail["page"] +
+                      " " + previous["id"] + " " + previous["page"])
             elif "stopped_predecessor" in record:
                 detail, previous = record["detail"], record["previous"]
                 print("stopped-" + record["phase"] + " " + detail["id"] + " " + detail["page"] +
