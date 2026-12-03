@@ -191,6 +191,16 @@ def render_changed_auto_exit(original: bytes, *, after_save: bool) -> bytes:
 
 
 def self_test() -> None:
+    # Reusable TNAS and the disposable reboot mode must never coexist.
+    for scope in ({"running_auto_reusable": True}, {"running_auto_diagnostic": True}):
+        try:
+            execute(running_auto_change=True, running_auto_recovery_fault=True,
+                    running_auto_recovery_reboot=True, **scope)
+        except Refused as error:
+            require(str(error) == "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT",
+                    "S13_REBOOT_MODE_CONFLICT_WRONG_REASON")
+        else:
+            raise Refused("S13_REBOOT_MODE_CONFLICT_ACCEPTED")
     require(reboot_firewall_parts("19000 allow ip from any to any\n65535 allow ip from any to any") ==
             (["19000 allow ip from any to any"], ["65535 allow ip from any to any"]),
             "S13_REBOOT_IPFW_PARTITION_SELFTEST")
@@ -2821,7 +2831,7 @@ def reboot_preflight():
     return head
 
 
-def prepare_running_auto_reboot(pending, work, managed, found, p2c, owned):
+def capture_running_auto_boot_checkpoint(pending, work, managed, found, p2c, owned):
     head = reboot_preflight()
     boot = module("stage0-opnsense-real-boot-pkg-recovery.py")
     generation = pending["detail"]["id"]
@@ -3118,7 +3128,7 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         verify_p1()
         print("S13_NATIVE_RUNNING_AUTO_RECOVERY_UNBOUND_PREPARED=PASS", flush=True)
         if recovery_reboot:
-            return prepare_running_auto_reboot(pending, work, managed, found, p2c, owned)
+            return capture_running_auto_boot_checkpoint(pending, work, managed, found, p2c, owned)
         # Exact restored product bytes, normal public Start/Boot route;
         # never issue another changed Apply or manually edit the WAL.
         running_image = None
