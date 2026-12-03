@@ -424,6 +424,117 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), config)
             self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
 
+    def test_pending_auto_retirement_coordinator_resumes_only_original_effects(self):
+        import hashlib
+        import json
+        import auto_detect_owner as owner
+        import auto_detect_minute as minute
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        raw = b'{"sha256":{"release":"abc"}}'
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": hashlib.sha256(raw).hexdigest(),
+                "running_proof_sha256": "7"*64}}
+        cleanup = {"operation_id": OLD, "candidate_sha256": DIG, "pid": 123,
+            "started": "Mon Dec  1 01:00:00 2025", "argv_sha256": "3"*64,
+            "epoch_sha256": "4"*64, "schema":1, "stage":"cleanup",
+            "seal_sha256": previous["manifest"]["seal_sha256"],
+            "observed_at":"2026-12-03T08:30:00Z"}
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        proof = owner.LearningGenerationProof(
+            owner.OwnerToken(123, cleanup["started"], "/usr/local/bin/dvtws2"),
+            OLD, OLD, DIG, "3"*64, "4"*64, ((1,"n","p"),))
+        scope = owner.PendingAutoLearningScope(OLD, "f"*64)
+        config = self.config.read_bytes()
+        manifest = {"rule_base":19000, "rule_max":19099, "rules":{19000:"rule"}, "tables":{}}
+        empty = {**manifest, "rules":{}}
+        native = {"result":"prepared", "snapshot":candidate["candidate"],
+            "enabled":"1", "changes":1, "base":DIG,
+            "candidate":candidate["candidate"], "fields":["general.autorestart"]}
+        with patch.object(owner.PendingAutoLearningScope, "from_record", return_value=scope), \
+             patch.object(owner.PendingAutoLearningScope, "read_record", return_value=checkpoint), \
+             patch.object(owner.PendingAutoLearningScope, "__call__", return_value=proof), \
+             patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
+             patch.object(origin, "_capture_file", return_value=raw) as capture, \
+             patch.object(origin, "verify_learning_changed_successor"), \
+             patch.object(seal, "verify_seal", return_value=json.loads(raw)), \
+             patch.object(wan, "_native_preflight", return_value=native) as preflight, \
+             patch.object(q, "_reject_cold_recovery_residue"), \
+             patch.object(ipfw, "shared_release_manifest", return_value=manifest), \
+             patch.object(fw, "plan_original_stop_cleanup", return_value=(empty, ())) as plan, \
+             patch.object(op, "native_bound_stop_cleanup") as actuator, \
+             patch.object(minute, "native_retire_once") as retire, \
+             patch.object(minute, "native_retired_ready") as ready:
+            run = op.native_bound_pending_auto_retire
+            self.store._persist_record(pending)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            retire.assert_not_called()
+            self.store._persist_record(checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                run(RETRY)
+            with patch.object(origin, "_capture_file", return_value=b'{"bad":1}'):
+                with self.assertRaises(op.SharedOperationError):
+                    run(NEW)
+            preflight.return_value = {**native, "base":"0"*64}
+            with self.assertRaises(RuntimeError):
+                run(NEW)
+            preflight.return_value = native
+            retire.assert_not_called()
+            actuator.assert_not_called()
+            # Empty kernel: resume original P1, then terminal retirement,
+            # without requiring old managed-tree equality for physical Stop.
+            responses = iter(("processed","idle"))
+            def cycle(**kwargs):
+                self.assertIs(kwargs["_pending_auto_scope"], scope)
+                self.assertEqual(self.store.read(), checkpoint)
+                print("auto-detect-retire="+next(responses))
+                return 0
+            def ready_ok(**kwargs):
+                self.assertIs(kwargs["_pending_auto_scope"], scope)
+                print("auto-detect-retire=ready")
+                return 0
+            retire.side_effect = cycle
+            ready.side_effect = ready_ok
+            self.assertEqual(run(NEW), checkpoint)
+            self.assertEqual(retire.call_count, 2)
+            ready.assert_called_once_with(_pending_auto_scope=scope)
+            actuator.assert_not_called()
+            # Only exact ordered remaining original rules/tables invoke
+            # existing physical cleanup; old WAL remains pending throughout.
+            for remaining in ((manifest,()), (empty,(("retired","table",()),))):
+                plan.return_value = remaining
+                retire.side_effect = lambda **kw: (print("auto-detect-retire=idle"),0)[1]
+                actuator.reset_mock()
+                self.assertEqual(run(NEW), checkpoint)
+                actuator.assert_called_once_with(OLD,"resume",_pending_auto_retirement=checkpoint)
+            plan.return_value = (empty,())
+            actuator.reset_mock()
+            ready.side_effect = lambda **kw: 69
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            retire.side_effect = lambda **kw: 69
+            ready.reset_mock()
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            ready.assert_not_called()
+            retire.side_effect = lambda **kw: (print("auto-detect-retire=processed"),0)[1]
+            retire.reset_mock()
+            with self.assertRaisesRegex(op.SharedOperationError, "budget exhausted"):
+                run(NEW)
+            self.assertEqual(retire.call_count,16)
+            actuator.assert_not_called()
+            ready.assert_not_called()
+            self.assertEqual(self.store.read(), checkpoint)
+            self.assertIsNone(op.committed_owner(checkpoint))
+            self.assertEqual(self.config.read_bytes(),config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
         record = {"detail":{"base":DIG,"candidate":image}}

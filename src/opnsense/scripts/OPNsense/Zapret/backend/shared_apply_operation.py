@@ -3886,6 +3886,117 @@ def native_bound_stop_cleanup(operation: str, action: str, *,
     store._persist_record({key: val for key, val in before.items() if key != "stop_cleanup"})
 
 
+def native_bound_pending_auto_retire(operation: str) -> dict:
+    """Finish the exact RUNNING Auto predecessor after durable exited Stop.
+
+    Original FD9 remains held. A partial owned IPFW suffix may resume only
+    through the existing Stop cleanup actuator and its full prior-tree gate.
+    Once IPFW is empty, do not replay physical cleanup against a post-P1
+    managed tree: use original P1/ACK and retirement recovery. This returns
+    the SAME still-pending WAL, never a terminal owner or activation grant.
+    """
+    import contextlib
+    import io
+    from auto_detect_owner import PendingAutoLearningScope
+    from auto_detect_minute import native_retire_once, native_retired_ready
+    from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _present, _reject_cold_recovery_residue)
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import plan_original_stop_cleanup
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("pending Auto retirement requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+            record.get("detail", {}).get("id") != operation or "stop_cleanup" not in record):
+        raise SharedOperationError("pending Auto retirement requires exact exited cleanup")
+    _validate_record(record)
+    scope = PendingAutoLearningScope.from_record(record)
+    previous = record["previous"]
+    candidate = record["detail"]
+    marker = record["running_auto_retirement"]
+    work = WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        if scope.read_record() != record or store.read() != record:
+            raise SharedOperationError("pending Auto retirement journal changed")
+        proof = scope()
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        name = COMMON_ACTIVE.name
+        if any(_present(item) for item in (
+                EPOCH_ROOT / operation,
+                COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+                COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}")):
+            raise SharedOperationError("pending Auto candidate physical transition residue")
+        sealed = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != sealed or
+                hashlib.sha256(raw).hexdigest() != marker["candidate_seal_sha256"]):
+            raise SharedOperationError("pending Auto retirement candidate seal changed")
+        verify_learning_changed_successor(
+            WORK / previous["id"], work, previous["candidate"], candidate["candidate"])
+        config = _native_preflight(operation, "strategies")
+        _qualified_config(config, candidate, True)
+        if (verify_seal(work, owner=0) != sealed or
+                _native_preflight(operation, "strategies") != config or
+                scope() != proof or store.read() != record):
+            raise SharedOperationError("pending Auto retirement preimage raced")
+        return proof, raw, config
+
+    initial = observe()
+    if observe() != initial:
+        raise SharedOperationError("pending Auto retirement preimage changed")
+    manifest = shared_release_manifest(WORK / scope.generation / "release")
+    if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+        raise SharedOperationError("pending Auto original IPFW range changed")
+    # Read-only ordered suffix census. Foreign state raises; no catch-and-
+    # retry fallback. A fully empty original range skips the actuator even
+    # after legitimate managed HOSTLIST postimages replace the old seal.
+    remaining, tables = plan_original_stop_cleanup(
+        FreeBSDIPFWAdapter(19000, 19099), manifest)
+    if remaining["rules"] or tables:
+        native_bound_stop_cleanup(scope.generation, "resume",
+                                  _pending_auto_retirement=record)
+    if scope.require_empty_ipfw() != initial[0] or observe() != initial:
+        raise SharedOperationError("pending Auto retirement cleanup raced")
+
+    # Same existing Stop budget. Only exact bounded original receipts are
+    # accepted, never a failed command or a caller-provided idle marker.
+    for _ in range(16):
+        if scope.require_empty_ipfw() != initial[0]:
+            raise SharedOperationError("pending Auto retirement owner changed")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = native_retire_once(_pending_auto_scope=scope)
+        if rc != 0:
+            raise SharedOperationError("pending Auto original retirement refused")
+        receipt = output.getvalue().splitlines()
+        if receipt == ["auto-detect-retire=processed"]:
+            continue
+        if receipt != ["auto-detect-retire=idle"]:
+            raise SharedOperationError("pending Auto retirement receipt refused")
+        ready = io.StringIO()
+        with contextlib.redirect_stdout(ready):
+            rc = native_retired_ready(_pending_auto_scope=scope)
+        if rc != 0 or ready.getvalue().splitlines() != ["auto-detect-retire=ready"]:
+            raise SharedOperationError("pending Auto terminal retirement incomplete")
+        if scope.require_empty_ipfw() != initial[0] or observe() != initial:
+            raise SharedOperationError("pending Auto terminal retirement owner raced")
+        return record
+    raise SharedOperationError("pending Auto original retirement budget exhausted")
+
+
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                               stopped_inert: bool = False,
                               retired_disable: bool = False,
