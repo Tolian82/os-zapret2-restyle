@@ -92,6 +92,16 @@ def classify_prestart_rules(rc, stdout, stderr, fw, divert):
     return ([], rows)
 
 
+def cold_default_rules(rows):
+    # Match the existing production firewall_cold_load_ipfw grammar:
+    # exactly one default allow and only the FreeBSD orphan-state counters.
+    # No extra default-deny, 65534 or arbitrary foreign rule is accepted.
+    return (rows.count("65535 allow ip from any to any") == 1 and
+            all(row == "65535 allow ip from any to any" or
+                re.match(r"^65535 count ip from any to any not(?: |$)", row)
+                for row in rows))
+
+
 def first_foreign_rules(before):
     current, foreign = rule_sets()
     need(not current and not any(LAB.match(row) for row in foreign),
@@ -99,8 +109,16 @@ def first_foreign_rules(before):
     if before is None:
         # The real Apply, not the test, may initialize a previously absent
         # kernel. No extra foreign rules may appear on that cold transition.
-        need(len(foreign) == 1 and foreign[0].startswith("65535 ") and
-             " allow " in foreign[0], "G06_COLD_IPFW_FOREIGN_RULE_CHANGED")
+        accept = run("/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept")
+        print("G06_COLD_IPFW_BASELINE=" + json.dumps({
+            "rule_count": len(foreign),
+            "default_allow_count": foreign.count("65535 allow ip from any to any"),
+            "orphan_counter_count": sum(bool(re.match(
+                r"^65535 count ip from any to any not(?: |$)", row)) for row in foreign),
+            "default_accept": accept.returncode == 0 and accept.stdout.strip() == "1",
+        }), flush=True)
+        need(accept.returncode == 0 and accept.stdout.strip() == "1" and
+             cold_default_rules(foreign), "G06_COLD_IPFW_FOREIGN_RULE_CHANGED")
     else:
         need((current, foreign) == before, "G06_FIRST_FOREIGN_RULE_CHANGED")
     return foreign
@@ -153,6 +171,14 @@ def fast():
         except Refusal:
             continue
         raise AssertionError("G06_PRESTART_NEGATIVE_ACCEPTED")
+    default = "65535 allow ip from any to any"
+    counter = "65535 count ip from any to any not orphaned"
+    for rows in ([default], [counter, default], [default, counter]):
+        need(cold_default_rules(rows), "G06_VALID_COLD_DEFAULT_REFUSED")
+    for rows in ([], [counter], [default, default], [default, "65535 deny ip from any to any"],
+                 [default, "65534 allow ip from any to any"], [default, "100 allow ip from any to any"],
+                 [default, "65535 count ip from any to any nothing"]):
+        need(not cold_default_rules(rows), "G06_UNSAFE_COLD_DEFAULT_ACCEPTED")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
 
