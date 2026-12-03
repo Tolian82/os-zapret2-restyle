@@ -3798,9 +3798,15 @@ EOF_AUTO_RECOVERY
            shared_apply_ipfw_kernel_absent_service; then
             [ "$(preflight_shared_apply_journal common-running-auto-recovery-cold-preflight "$_running_resume_new")" = \
                 running-auto-recovery-cold=qualified ] || return 70
-            prepare_firewall_prerequisites || return 70
+            prepare_firewall_prerequisites || {
+                /usr/bin/logger -p daemon.err -t zapret2-s13-boot 'S13_BOOT_REFUSAL=cold-prepare' 2>/dev/null || true
+                return 70
+            }
         fi
-        shared_apply_running_auto_resume_bind_service "$_running_resume_new" || return 70
+        shared_apply_running_auto_resume_bind_service "$_running_resume_new" || {
+            /usr/bin/logger -p daemon.err -t zapret2-s13-boot 'S13_BOOT_REFUSAL=resume-bind' 2>/dev/null || true
+            return 70
+        }
     elif [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
         # PREPARED cannot itself authorize a replay. The joined executor
         # reattests both original locks, immutable roots and absence of

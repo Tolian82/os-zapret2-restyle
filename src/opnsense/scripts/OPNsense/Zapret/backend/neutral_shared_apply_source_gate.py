@@ -4016,7 +4016,35 @@ def main(argv: list[str] | None = None) -> int:
         try:
             native_resume_running_auto_recovery_bind_fd9(args[0])
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as error:
+            # Fixed code locations only: no exception strings, arguments,
+            # Config, paths, domains or user data. Best-effort system log
+            # never affects the original refusal or recovery authority.
+            try:
+                import syslog
+                allowed = {
+                    "neutral_shared_apply_source_gate.py", "shared_apply_operation.py",
+                    "auto_detect_owner.py", "neutral_root_stage.py",
+                    "neutral_root_bound_preflight.py", "shared_apply_seal.py",
+                    "config_projection_opnsense.py", "shared_apply_render.py",
+                    "auto_detect_origin_map.py", "voice_ipfw_adapter.py",
+                    "neutral_schema3_saved_wan_preimage.py",
+                    "neutral_schema3_quiescent_preimage.py",
+                    "auto_detect_epoch_receipts.py", "auto_detect_learning_retirement.py",
+                    "auto_detect_owned_sources.py", "neutral_native_parity.py",
+                }
+                frames = []
+                tb = error.__traceback__
+                while tb is not None:
+                    name = Path(tb.tb_frame.f_code.co_filename).name
+                    if name in allowed:
+                        frames.append(name[:-3] + ":" + str(tb.tb_lineno))
+                    tb = tb.tb_next
+                marker = "S13_BOOT_REFUSAL=source:" + (",".join(frames[-6:]) or "unclassified")
+                syslog.openlog("zapret2-s13-boot", facility=syslog.LOG_DAEMON)
+                syslog.syslog(syslog.LOG_ERR, marker)
+            except Exception:
+                pass
             print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_RUNNING_AUTO_RESUME_BIND_REFUSED", file=sys.stderr)
             return 70
     if "--saved-start-bind" in args:

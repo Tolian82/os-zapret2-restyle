@@ -2899,6 +2899,28 @@ def reboot_observer_diagnostic(witness, boot, current):
         report["durable_readback"] = "unavailable"
     status = command(str(SERVICE), "status", timeout=60)
     report["runtime"] = _running_status_failure_diagnostic(status)
+    # Only bounded, fixed refusal codes from the existing system logs.
+    # Never publish log lines, runtime arguments or exception strings.
+    codes = set()
+    log_reads = 0
+    for path in (Path("/var/log/system/latest.log"), Path("/var/log/configd/latest.log"),
+                 Path("/var/log/system.log"), Path("/var/log/configd.log")):
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                continue
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+                    continue
+                stream.seek(max(0, info.st_size - 524288))
+                data = stream.read(524288)
+            log_reads += 1
+            for match in re.finditer(rb"S13_BOOT_REFUSAL=(cold-prepare|resume-bind|source:(?:[a-z_]+:[0-9]+(?:,[a-z_]+:[0-9]+){0,5}|unclassified))(?![a-zA-Z0-9_:,])", data):
+                codes.add(match.group(1).decode("ascii"))
+        except OSError:
+            continue
+    report["refusal_log_reads"] = log_reads
+    report["refusal_codes"] = sorted(codes)[:16]
     print("S13_NATIVE_RUNNING_AUTO_REBOOT_DIAGNOSTIC=" +
           json.dumps(report, sort_keys=True), flush=True)
 
