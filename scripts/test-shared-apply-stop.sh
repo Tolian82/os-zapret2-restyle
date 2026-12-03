@@ -712,6 +712,11 @@ PY
                 [ "$2" = "$FAILED" ] && [ "$FAULT" != abort ] || return 69
                 printf 'running-auto-restore-required %s strategies\n' "$FAILED" > "$STATE"
                 echo running-auto-recovery-abort=restore-required ;;
+            common-running-auto-recovery-rearm)
+                [ "$2" = "$FRESH" ] && [ "$FAULT" != rearm ] &&
+                    [ "$(cat "$STATE")" = "running-auto-recovery-restored $FRESH strategies" ] || return 69
+                printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-recovery-rearm=prepared ;;
             common-running-auto-recovery-record)
                 [ "$2:$3" = "$FAILED:$FRESH" ] && [ "$FAULT" != record ] || return 69
                 printf 'unbound %s strategies\n' "$FRESH" > "$STATE"
@@ -783,6 +788,27 @@ PY
             [ "$(grep -c '^reconcile$' "$LOG")" = 1 ] || fail "late recovery duplicate reconciliation"
             ! grep -Eq '^(launch|retire|build|bind|resume-bind|common-running-auto-recovery-record)$' "$LOG" || fail "late recovery replayed launch"
         done
+    done
+    SELECTED="running-auto-recovery-restored $FRESH strategies"
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "restored retry accepted without new Start"
+    fi
+    [ ! -s "$LOG" ] && [ ! -s "$ROOT/receipt" ] || fail "restored retry changed state"
+    for FAULT in none wan rearm launch reply running status; do
+        : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        if shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt"; then
+            [ "$FAULT" = none ] || fail "restored retry accepted $FAULT"
+            [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "restored retry receipt"
+        else
+            [ "$FAULT" != none ] || fail "restored retry refused"
+            [ ! -s "$ROOT/receipt" ] || fail "restored retry false receipt"
+        fi
+        case "$FAULT" in
+            wan|rearm) ! grep -q '^launch$' "$LOG" || fail "restored retry launched without proof" ;;
+            *) [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "restored retry duplicate launch" ;;
+        esac
+        ! grep -Eq '^(build|bind|retire|resume-bind|common-running-auto-recovery-record)$' "$LOG" || fail "restored retry rebuilt"
     done
     STOP_PHASE=cleanup
     for PHASE in retiring prepared restore-required recovery-unbound-prepared recovery-bound-prepared; do

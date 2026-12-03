@@ -3253,7 +3253,7 @@ shared_apply_run_service()
         fi
         _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
         case "$_shared_existing_pending" in
-            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-restored\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                 # Reconcile the original obligation only. Do not execute
                 # a second candidate or report the new Apply as successful.
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
@@ -3696,7 +3696,8 @@ shared_apply_running_auto_resume_bind_service()
 }
 shared_apply_running_auto_resume_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = start ]; } || return 64
+    _running_resume_context="${2:-}"
     IFS=' ' read -r _running_resume_phase _running_resume_failed _running_resume_page _running_resume_prior <<EOF_AUTO_RECOVERY
 $1
 EOF_AUTO_RECOVERY
@@ -3709,7 +3710,7 @@ EOF_AUTO_RECOVERY
             [ "${#_running_resume_prior}" -eq 32 ] &&
                 [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
                 [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
-        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-recovery-activating|running-auto-recovery-activated|running-auto-recovery-epoch-finalizing|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-recovery-restored|running-auto-recovery-activating|running-auto-recovery-activated|running-auto-recovery-epoch-finalizing|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
             [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
         *) return 69 ;;
     esac
@@ -3776,8 +3777,17 @@ EOF_AUTO_RECOVERY
             running-auto-recovery-abort=restore-required ] || return 70
         _running_resume_phase=running-auto-restore-required
     fi
+    if [ "$_running_resume_phase" = running-auto-recovery-restored ]; then
+        # A new Start invocation only. Never rearm inside the failed Apply
+        # or reconfigure, nor loop on another failed joined Start.
+        [ "$_running_resume_context" = start ] || return 70
+    fi
     wan_first_service require || return $?
-    if [ "$_running_resume_phase" = running-auto-recovery-unbound-prepared ]; then
+    if [ "$_running_resume_phase" = running-auto-recovery-restored ]; then
+        _running_resume_new="$_running_resume_failed"
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-rearm "$_running_resume_new")" = \
+            running-auto-recovery-rearm=prepared ] || return 70
+    elif [ "$_running_resume_phase" = running-auto-recovery-unbound-prepared ]; then
         # The transferred seal already exists. Bind the SAME ID.
         _running_resume_new="$_running_resume_failed"
         shared_apply_running_auto_resume_bind_service "$_running_resume_new" || return 70
@@ -6639,8 +6649,12 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
-                            shared_apply_running_auto_resume_service "$_shared_owner"
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-restored\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+                            if [ "$1" = start ]; then
+                                shared_apply_running_auto_resume_service "$_shared_owner" start
+                            else
+                                shared_apply_running_auto_resume_service "$_shared_owner"
+                            fi
                             service_api_complete "$?"
                             return $?
                             ;;

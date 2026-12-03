@@ -900,8 +900,8 @@ class Coordinator(unittest.TestCase):
                 "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
             self.assertEqual(op._running_auto_recovery_selection(recovered),
                              "running-auto-recovery-bound-prepared " + RETRY + " strategies")
-            with self.assertRaises(op.SharedOperationError):
-                op._running_auto_recovery_selection({**recovered, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED})
+            self.assertEqual(op._running_auto_recovery_selection({**recovered, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}),
+                             "running-auto-recovery-restored " + RETRY + " strategies")
             pre = replace(self.preimage,generation=RETRY,idle_producer=idle)
             staged = replace(self.staged,generation=RETRY)
             final = replace(self.final,generation=RETRY)
@@ -944,6 +944,22 @@ class Coordinator(unittest.TestCase):
                     ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
                 self.assertEqual(self.store.read(),{**recovered,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
                 self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(launches,[RETRY])
+                restored = self.store.read()
+                with patch.object(op,"native_bound_running_auto_recovery_gate") as gate:
+                    gate.side_effect = [("restored",),("changed",)]
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(RETRY)
+                    self.assertEqual(self.store.read(),restored)
+                    gate.side_effect = None
+                    gate.return_value = ("restored",)
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(NEW)
+                    self.assertEqual(op.native_bound_running_auto_rearm_restored(RETRY),recovered)
+                    self.assertEqual(self.store.read(),recovered)
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(RETRY)
+                    self.assertEqual(self.store.read(),recovered)
                 self.assertEqual(launches,[RETRY])
                 # Lost late receipt: resume only an already activated or
                 # epoch-finalizing exact owner, with no second launch.

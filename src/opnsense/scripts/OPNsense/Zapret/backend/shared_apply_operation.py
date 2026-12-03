@@ -4311,7 +4311,8 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
 
 
 
-def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool = False) -> tuple:
+def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool = False,
+                                             retry_restored: bool = False) -> tuple:
     """Original old Config + retired full tree and physical archive proof.
 
     Only an exact preactivation abort or already restored old image may
@@ -4339,11 +4340,14 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    if (type(transferred) is not bool or type(record) is not dict or
+    if (type(transferred) is not bool or type(retry_restored) is not bool or
+            (transferred and retry_restored) or type(record) is not dict or
             record["detail"]["id"] != operation or "running_auto_origin" not in record or
-            _running_auto_recovery_attempt(record) != transferred or
+            _running_auto_recovery_attempt(record) != (transferred or retry_restored) or
             (transferred and (record["phase"] != "prepared" or "manifest" in record)) or
-            (not transferred and record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED))):
+            (retry_restored and (record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or "manifest" not in record)) or
+            (not transferred and not retry_restored and
+             record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED))):
         raise SharedOperationError("RUNNING Auto recovery exact stopped obligation required")
     _validate_record(record)
     scope = RetiredRunningAutoScope.from_record(record)
@@ -4421,6 +4425,48 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
     if observe() != first or store.read() != record:
         raise SharedOperationError("RUNNING Auto recovery evidence changed")
     return first
+
+
+def native_bound_running_auto_rearm_restored(operation: str) -> dict:
+    """One new Start may rearm only a proven pristine restored saved attempt.
+
+    The failed changed Apply and immutable saved recovery pins remain in
+    the original WAL. No fresh ID, recursive history or root mutation.
+    The restore-required phase is written by the joined explicit failure
+    path only after physical rollback and zero-cut/pristine attestation.
+    This gate independently repeats all native stopped evidence. Rearming
+    is NOT launch authorization: the original joined Start must reattest
+    FD9/FD3/FD4 and persist ACTIVATING before its single physical actuator.
+    """
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("RUNNING Auto restored rearm requires root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (not _running_auto_recovery_attempt(before) or
+            before["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or
+            before["detail"]["id"] != operation or "manifest" not in before):
+        raise SharedOperationError("RUNNING Auto restored rearm requires exact bound obligation")
+    _validate_record(before)
+    first = native_bound_running_auto_recovery_gate(operation, retry_restored=True)
+    if (native_bound_running_auto_recovery_gate(operation, retry_restored=True) != first or
+            store.read() != before):
+        raise SharedOperationError("RUNNING Auto restored rearm evidence changed")
+    result = {**before, "phase":"prepared"}
+    _validate_record(result)
+    verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
+    require_lifecycle_lock()
+    if store.read() != before:
+        raise SharedOperationError("RUNNING Auto restored rearm owner changed")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto restored rearm readback refused")
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    return result
 
 
 def native_bound_running_auto_abort_prepared(operation: str) -> dict:
@@ -5974,7 +6020,8 @@ def _running_auto_recovery_selection(record: dict) -> str:
     The ordinary inspection stays fenced. Only explicit Start/Boot recovery
     may select exact original retirement, preactivation abort or a bound
     saved successor. Unknown outcomes and a second failed recovery remain
-    pending rather than silently selecting a new launch.
+    pending rather than silently selecting a new launch. A confirmed
+    restored attempt selects a separate rearm gate, not a physical permit.
     """
     _validate_record(record)
     phase, detail = record["phase"], record["detail"]
@@ -5987,6 +6034,8 @@ def _running_auto_recovery_selection(record: dict) -> str:
         if phase == "prepared":
             return ("running-auto-recovery-bound-prepared " if "manifest" in record else
                     "running-auto-recovery-unbound-prepared ") + operation + " strategies"
+        if phase == RUNNING_AUTO_RESTORE_REQUIRED and "manifest" in record:
+            return "running-auto-recovery-restored " + operation + " strategies"
         if phase in ("activating", "activated", "epoch-finalizing") and _linked_learning_delta(record):
             return "running-auto-recovery-" + phase + " " + operation + " strategies"
         raise SharedOperationError("RUNNING Auto recovery attempt requires exact reconciliation")
@@ -6037,7 +6086,8 @@ def main(argv: list[str]) -> int:
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
     running_auto_recovery_abort = (len(argv) == 4 and
         argv[1] == "native-gate" and argv[2] in (
-            "common-running-auto-recovery-abort", "common-running-auto-recovery-cancel") and
+            "common-running-auto-recovery-abort", "common-running-auto-recovery-cancel",
+            "common-running-auto-recovery-rearm") and
         bool(OP_ID.fullmatch(argv[3])))
     pending_auto_stop_request = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-pending-auto-stop-intent", "common-pending-auto-stop-classify",
@@ -6202,7 +6252,12 @@ def main(argv: list[str]) -> int:
             native_archive_first_restored(argv[2])
             print("first-restored-archived=" + argv[2])
         elif running_auto_recovery_abort:
-            if argv[2] == "common-running-auto-recovery-cancel":
+            if argv[2] == "common-running-auto-recovery-rearm":
+                record = native_bound_running_auto_rearm_restored(argv[3])
+                if record["phase"] != "prepared" or record["detail"]["id"] != argv[3]:
+                    raise SharedOperationError("RUNNING Auto restored rearm receipt refused")
+                print("running-auto-recovery-rearm=prepared")
+            elif argv[2] == "common-running-auto-recovery-cancel":
                 record = native_bound_running_auto_cancel_intent(argv[3])
                 if (record["phase"] != "committed" or record["detail"]["id"] == argv[3] or
                         record["detail"]["page"] != "strategies"):
