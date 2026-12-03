@@ -419,6 +419,68 @@ class MinuteIngressContract(unittest.TestCase):
                     if terminal.called:
                         self.assertIs(terminal.call_args.kwargs['repair'], True)
 
+    def test_retired_running_auto_activation_uses_original_pinned_projection(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from auto_detect_owner import RetiredRunningAutoScope
+        from shared_apply_operation import _running_auto_retired_projection
+        generation = 'a' * 32
+        ready, tree = 'b' * 64, 'c' * 64
+        idle = ((1, 2, 0, 'd' * 64), (1, 3, 0, 'd' * 64))
+        record = {"phase": "activating", "running_auto_origin": {
+            "rebuilt": {}, "retired_ready_sha256": ready,
+            "retired_tree_sha256": tree, "idle_producer": [list(row) for row in idle]}}
+        scope = RetiredRunningAutoScope(generation, 'f' * 64, True)
+        proof = SimpleNamespace(generation=generation, owner=object())
+        self.assertTrue(_running_auto_retired_projection(record))
+        for case in ("ok", "tree", "idle", "ready", "terminal", "scope"):
+            with self.subTest(case=case), ExitStack() as stack:
+                for target, kwargs in (
+                    ("auto_detect_minute.sys.platform", {"new": "freebsd15"}),
+                    ("auto_detect_minute.os.geteuid", {"return_value": 0}),
+                    ("auto_detect_minute.require_lifecycle_lock", {}),
+                    ("auto_detect_minute._entry_present", {"return_value": True}),
+                    ("auto_detect_minute._secure_bytes", {"return_value": b'{"schema":3}'}),
+                    ("pwd.getpwnam", {"return_value": SimpleNamespace(pw_gid=65534)}),
+                    ("shared_apply_operation.SharedApplyOperation", {}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.from_record", {"return_value": scope}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.require_empty_ipfw", {"return_value": proof}),
+                    ("auto_detect_owner.RetiredRunningAutoScope.read_record", {"return_value": record}),
+                    ("auto_detect_owner.attest_retiring_learning_predecessor", {"side_effect": AssertionError("ordinary owner")}),
+                    ("neutral_schema3_previous_physical._full_prior_tree", {"side_effect": AssertionError("ordinary tree")}),
+                    ("neutral_schema3_previous_physical._recovery_prior_tree", {"return_value": tree}),
+                    ("neutral_schema3_quiescent_preimage._retired_ready_digest", {"return_value": ready if case != "ready" else '0' * 64}),
+                    ("neutral_schema3_quiescent_preimage._verify_retired_history", {}),
+                    ("neutral_schema3_quiescent_preimage._verify_idle_producer", {"return_value": idle if case != "idle" else ()}),
+                    ("auto_detect_minute.DurableInbox", {}),
+                    ("auto_detect_minute.EpochReceipts", {}),
+                    ("auto_detect_learning_retirement.retired_learning_stopped", {"return_value": case != "terminal"}),
+                ):
+                    mock = stack.enter_context(patch(target, **kwargs))
+                    if target.endswith("SharedApplyOperation"):
+                        mock.return_value.read.return_value = record
+                    elif target.endswith("from_record") and case == "scope":
+                        mock.side_effect = RuntimeError("scope")
+                    elif target.endswith("_recovery_prior_tree") and case == "tree":
+                        mock.side_effect = RuntimeError("tree")
+                    elif target.endswith("DurableInbox"):
+                        queue = mock
+                    elif target.endswith("retired_learning_stopped"):
+                        terminal = mock
+                    elif target.endswith("from_record"):
+                        admit = mock
+                output = stack.enter_context(redirect_stdout(io.StringIO()))
+                stack.enter_context(redirect_stderr(io.StringIO()))
+                self.assertEqual(minute.native_retired_ready(queue_fd=3), 0 if case == "ok" else 69)
+                self.assertEqual(output.getvalue(), "auto-detect-retire=ready\n" if case == "ok" else "")
+                if case != "scope":
+                    queue.return_value.inherited_exclusive.assert_called_once_with(3)
+                    queue.return_value.exclusive.assert_not_called()
+                if case == "ok":
+                    terminal.assert_called_once()
+                    self.assertIs(terminal.call_args.kwargs["repair"], False)
+                    admit.assert_called_once_with(record, activating=True)
+
     def test_pending_auto_retirement_reuses_p1_then_terminal_archive_and_ready(self):
         from types import SimpleNamespace
         from auto_detect_owner import LearningGenerationProof, PendingAutoLearningScope

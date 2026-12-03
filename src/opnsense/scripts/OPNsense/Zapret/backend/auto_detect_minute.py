@@ -515,7 +515,19 @@ def native_retired_ready(*, queue_fd: int | None = None,
                 gid = pwd.getpwnam(ENGINE_USER).pw_gid
                 if gid <= 0:
                     raise MinuteRefused("retired_ready_learning_gid_unqualified")
-                attest = (attest_retiring_learning_predecessor if _pending_auto_scope is None
+                retired_scope = None
+                retired_record = None
+                if queue_fd is not None:
+                    from shared_apply_operation import SharedApplyOperation
+                    current = SharedApplyOperation(owner=0).read()
+                    if type(current) is dict and "running_auto_origin" in current:
+                        from auto_detect_owner import RetiredRunningAutoScope
+                        if queue_fd != 3:
+                            raise MinuteRefused("retired_running_auto_original_queue_required")
+                        retired_scope = RetiredRunningAutoScope.from_record(current, activating=True)
+                        retired_record = current
+                attest = (retired_scope.require_empty_ipfw if retired_scope is not None else
+                          attest_retiring_learning_predecessor if _pending_auto_scope is None
                           else _pending_auto_scope.require_empty_ipfw)
                 proof = attest()
                 workspace = WORK / proof.generation
@@ -525,9 +537,18 @@ def native_retired_ready(*, queue_fd: int | None = None,
                         queue.exclusive() if queue_fd is None else queue.inherited_exclusive(queue_fd))
                 with lock:
                     if queue_fd is not None:
-                        from neutral_schema3_previous_physical import _full_prior_tree
-                        tree = _full_prior_tree(workspace, COMMON_ACTIVE, 0)
+                        from neutral_schema3_previous_physical import _full_prior_tree, _recovery_prior_tree
+                        def prior_tree():
+                            if retired_record is not None:
+                                return _recovery_prior_tree(retired_record, workspace, COMMON_ACTIVE, 0)
+                            return _full_prior_tree(workspace, COMMON_ACTIVE, 0)
+                        tree = prior_tree()
                     def inspect_retired(*args, **kwargs):
+                        if retired_scope is not None:
+                            from auto_detect_fd import _probe_original_inode
+                            return _probe_original_inode(*args, **kwargs,
+                                attest_owner=lambda: attest().owner == proof.owner,
+                                refusal=fd_refusals.add)
                         if _pending_auto_scope is not None:
                             from auto_detect_fd import probe_stopped_learning_pending_fd
                             return probe_stopped_learning_pending_fd(
@@ -539,7 +560,19 @@ def native_retired_ready(*, queue_fd: int | None = None,
                             attest=attest, inspect=inspect_retired,
                             repair=False) or attest() != proof):
                         raise MinuteRefused("retired_ready_learning_not_terminal")
-                    if queue_fd is not None and _full_prior_tree(workspace, COMMON_ACTIVE, 0) != tree:
+                    if retired_record is not None:
+                        from neutral_schema3_quiescent_preimage import (
+                            EPOCH_ROOT, _retired_ready_digest, _verify_retired_history,
+                            _verify_idle_producer)
+                        marker = retired_record["running_auto_origin"]
+                        ready = _retired_ready_digest(EPOCH_ROOT, proof.generation, 0)
+                        _verify_retired_history(retired_record, queue, receipts, ready)
+                        if (ready != marker["retired_ready_sha256"] or
+                                _verify_idle_producer(queue, receipts) != tuple(tuple(row) for row in marker["idle_producer"]) or
+                                _retired_ready_digest(EPOCH_ROOT, proof.generation, 0) != ready or
+                                retired_scope.read_record() != retired_record or attest() != proof):
+                            raise MinuteRefused("retired_running_auto_pretraffic_changed")
+                    if queue_fd is not None and prior_tree() != tree:
                         raise MinuteRefused("retired_ready_learning_tree_changed")
                 if _pending_auto_scope is not None:
                     # Do not nest the original P2a lock. Reuse the full
