@@ -1850,6 +1850,7 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         if store.read() != before:
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_WAL_RACED")
         verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
+        recovery_config = None
         if changed:
             from auto_detect_owner import _secure_bytes
             if _running_auto_retired_projection(before):
@@ -1872,10 +1873,8 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             from auto_detect_owner import _secure_bytes
             verify_learning_recovery_successor(before, WORK)
             xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
-            if (os.fstat(config_fd).st_size != len(xml) or
-                    os.pread(config_fd, len(xml) + 1, 0) != xml or
-                    os.fstat(config_fd).st_size != len(xml)):
-                raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED")
+            from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+            recovery_config = transferred_saved_config_fd4(xml, config_fd)
         else:
             verify_learning_start_successor(old, new, config_digest)
         print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
@@ -1908,12 +1907,14 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != before:
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_RACED")
-        return retired_receipt, idle, original, kernel, wan
+        if recovery and not changed and transferred_saved_config_fd4(xml, config_fd) != recovery_config:
+            raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED")
+        return retired_receipt, idle, original, kernel, wan, recovery_config
 
     state = observe()
     if observe() != state:
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_PROOF_CHANGED")
-    retired_receipt, idle, original, kernel, wan = state
+    retired_receipt, idle, original, kernel, wan, _ = state
     preimage = QuiescentPreimage(
         operation, before["manifest"]["root_sha256"], before["previous"]["id"],
         original, config_digest, before["detail"]["candidate"], wan, "committed-stopped", kernel,
@@ -2569,16 +2570,12 @@ def native_reconcile_saved_auto_running_locked(operation: str, config_digest: st
         plan = _secure_bytes(work / "plan.json", 65536, 0)
         _saved_start_plan_scope(json.loads(plan), config_digest)
         xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
-        info = os.fstat(config_fd)
-        def pin(st):
-            return (st.st_dev, st.st_ino, st.st_size, st.st_mode, st.st_uid,
-                    st.st_gid, st.st_nlink, st.st_mtime_ns, st.st_ctime_ns)
-        if (not 0 < len(xml) <= 16777216 or info.st_size != len(xml) or
-                os.pread(config_fd, len(xml) + 1, 0) != xml or
-                pin(os.fstat(config_fd)) != pin(info) or store.read() != record):
+        from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+        evidence = transferred_saved_config_fd4(xml, config_fd)
+        if store.read() != record:
             raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_CONFIG_CHANGED")
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        return plan, xml, pin(info)
+        return plan, xml, evidence
 
     first = observe()
     if observe() != first:

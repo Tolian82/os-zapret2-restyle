@@ -1021,6 +1021,38 @@ class Coordinator(unittest.TestCase):
                 ):
                     recovery_stack.enter_context(patch.object(module,name,**kwargs))
                 self.store._persist_record(recovered)
+                # Same real FD4, exact original recovery PREPARED WAL and
+                # native Config comparator; only schema/file witness inputs
+                # are doubled. Metadata drift must not block physical Start.
+                schema = (Path(__file__).resolve().parents[1] /
+                    "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml").read_bytes()
+                sealed_xml = (b'<opnsense><revision><time>1760000000</time></revision>'
+                    b'<system><hostname>fixture</hostname></system><OPNsense>'
+                    b'<Zapret version="0.0.0"><general><enabled>1</enabled></general>'
+                    b'</Zapret></OPNsense></opnsense>')
+                boot_xml = sealed_xml.replace(b"1760000000", b"1760000001").replace(
+                    b'version="0.0.0"', b'version="2.0.0"')
+                migration_guard = q._safe_empty_directory
+                with patch.object(owner,"_secure_bytes",return_value=sealed_xml), \
+                     patch.object(source,"_read",return_value=schema), \
+                     patch.object(q,"_safe_empty_directory",side_effect=lambda path,uid:
+                         migration_guard(self.t / "empty-migrations", self.t.lstat().st_uid)):
+                    try:
+                        for live in (boot_xml.replace(b"fixture",b"foreign"),
+                                     boot_xml.replace(b"<enabled>1",b"<enabled>0")):
+                            self.config.write_bytes(live)
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                ek._native_saved_start_preimage_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                            self.assertEqual(self.store.read(),recovered)
+                            self.assertEqual(launches,[])
+                        self.config.write_bytes(boot_xml)
+                        selected, observed = ek._native_saved_start_preimage_locked(
+                            RETRY,DIG,config_fd=4,queue_fd=3)
+                        self.assertEqual((selected,observed),(recovered,pre))
+                        self.assertEqual(self.config.read_bytes(),boot_xml)
+                        self.assertEqual(launches,[])
+                    finally:
+                        self.config.write_bytes(config)
                 with patch.object(physical,"_recovery_prior_tree",return_value=NEW_TREE):
                     with self.assertRaises(op.SharedOperationError):
                         ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)

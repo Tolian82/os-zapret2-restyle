@@ -926,11 +926,13 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         else:
             if recovery:
                 verify_learning_recovery_successor(record, WORK)
+                from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+                transferred_saved_config_fd4(xml, config_fd)
             else:
                 verify_learning_start_successor(old, work, candidate)
-            if (os.pread(config_fd, len(xml) + 1, 0) != xml or
-                    os.fstat(config_fd).st_size != len(xml)):
-                raise PostDropRefused("linked_zero_cleanup_config_changed")
+                if (os.pread(config_fd, len(xml) + 1, 0) != xml or
+                        os.fstat(config_fd).st_size != len(xml)):
+                    raise PostDropRefused("linked_zero_cleanup_config_changed")
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         if (any(_present(path) for path in artifacts) or
                 (_recovery_prior_tree(record, old, COMMON_ACTIVE, 0) if _running_auto_retired_projection(record)

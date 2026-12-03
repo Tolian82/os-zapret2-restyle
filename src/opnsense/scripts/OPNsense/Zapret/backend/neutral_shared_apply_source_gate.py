@@ -1134,6 +1134,44 @@ def _transferred_saved_config_identity(xml: bytes, saved: bytes, schema: bytes,
     return sealed_identity == live_identity
 
 
+def transferred_saved_config_fd4(xml: bytes, config_fd: int) -> tuple:
+    """Read-only identity of an already authenticated saved recovery image.
+
+    The caller owns the original recovery WAL, seal and FD9/FD4.
+    Compare the held Config, never a new Config reader or writer.
+    Return exact observed bytes, inode identity and schema for race checks.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(config_fd) is not int or config_fd != 4 or not 0 < len(xml) <= MAX_XML:
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RECOVERY_CONFIG_FD4_SCOPE")
+    def pin(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid,
+                info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+    def read_image():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        info = os.fstat(config_fd)
+        if not 0 < info.st_size <= MAX_XML:
+            raise OriginalSourceGateRefused("RUNNING_AUTO_RECOVERY_CONFIG_FD4_SIZE")
+        raw = os.pread(config_fd, info.st_size + 1, 0)
+        if len(raw) != info.st_size or pin(os.fstat(config_fd)) != pin(info):
+            raise OriginalSourceGateRefused("RUNNING_AUTO_RECOVERY_CONFIG_FD4_CHANGED")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        return raw, pin(info)
+    first = read_image()
+    schema = None
+    if xml != first[0]:
+        path = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+        schema = _read(path, 0, 65536)
+        if (not _transferred_saved_config_identity(xml, first[0], schema, path) or
+                _read(path, 0, 65536) != schema):
+            raise OriginalSourceGateRefused("RUNNING_AUTO_RECOVERY_CONFIG_FD4_CHANGED")
+    if read_image() != first:
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RECOVERY_CONFIG_FD4_CHANGED")
+    return first + (schema,)
+
+
 def native_resume_running_auto_recovery_bind_fd9(operation: str) -> None:
     """Resume the SAME saved recovery PREPARED, never build/launch a new ID."""
     from auto_detect_original_lock_handoff import CONFIG_PATH
