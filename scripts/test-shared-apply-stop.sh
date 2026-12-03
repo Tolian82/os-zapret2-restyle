@@ -803,3 +803,107 @@ PY
     [ ! -s "$LOG" ] || fail "stale recovery performed action"
     printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
 )
+
+# RUNNING changed Auto public route: real shell coordinator, exact native
+# evidence doubles. The original source fields must survive both builds.
+(
+    sed -n '/^shared_apply_running_changed_auto_service()$/,/^}$/p' "$SOURCE" > "$ROOT/changed-running.sh"
+    sed -n '/^shared_apply_changed_auto_commit_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/changed-running.sh"
+    sh -n "$ROOT/changed-running.sh" || fail "running changed syntax"
+    . "$ROOT/changed-running.sh"
+    INITIAL=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    FRESH=cccccccccccccccccccccccccccccccc
+    DIGEST=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    STATE="$ROOT/changed-state"
+    LOG="$ROOT/changed-events"
+    extra_resources_block_pending_start_service() { [ "$FAULT" != resource ]; }
+    wan_first_service() { [ "$1" = require ] && [ "$FAULT" != wan ]; }
+    shared_apply_prepare_service() {
+        echo prepare >> "$LOG"
+        [ "$1:$2" = "$INITIAL:bound-running-changed-auto" ] && [ "$FAULT" != build ] || return 69
+        _shared_prepare_receipt="prepared-id=$INITIAL"
+        _shared_running_changed_owner="$OLD"
+    }
+    preflight_shared_apply_journal() {
+        echo "$1" >> "$LOG"
+        case "$1" in
+            common-pending-auto-stop-intent)
+                [ "$2:$3" = "$INITIAL:$OLD" ] && [ "$FAULT" != intent ] || return 69
+                printf 'running-auto-retiring %s strategies %s\n' "$INITIAL" "$OLD" > "$STATE"
+                echo pending-auto-stop=intent ;;
+            common-running-auto-rebuild-record)
+                [ "$2:$3" = "$INITIAL:$FRESH" ] && [ "$FAULT" != record ] || return 69
+                printf 'running-auto-prepared %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-rebuild-record=prepared ;;
+            common-bound-start)
+                [ "$2:$3" = "$FRESH:strategies" ] && [ "$FAULT" != running ] || return 69
+                echo bound-start=running ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_running_auto_retire_service() {
+        echo retire >> "$LOG"
+        [ "$1:$2" = "$INITIAL:$OLD" ] && [ "$FAULT" != retire ] || return 69
+        printf 'running-auto-prepared %s strategies\n' "$INITIAL" > "$STATE"
+        printf 'running-auto-prepared=%s\n' "$INITIAL"
+    }
+    shared_apply_running_auto_rebuild_service() {
+        echo rebuild >> "$LOG"
+        [ "$1:$2" = "$INITIAL:encoded" ] && [ "$FAULT" != rebuild ] || return 69
+        _running_rebuild_id="$FRESH"
+        _shared_prepare_receipt="prepared-id=$FRESH"
+        _test_original_source="$FRESH"
+        [ "$FAULT" != rebuild-receipt ] || _shared_prepare_receipt=invalid
+    }
+    shared_apply_original_source_gate() {
+        echo bind >> "$LOG"
+        [ "$1:$2:${_test_original_source:-}" = "$FRESH:--changed-auto-bind:$FRESH" ] &&
+        [ "$(cat "$STATE")" = "running-auto-prepared $FRESH strategies" ] && [ "$FAULT" != bind ]
+    }
+    shared_apply_native_config() {
+        case "$1:$2:$3" in
+            "changed-auto-apply:$FRESH:strategies")
+                echo activate >> "$LOG"
+                printf 'running-auto-linked-activating %s strategies\n' "$FRESH" > "$STATE"
+                [ "$FAULT" != activate ] || return 70
+                printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+                printf '{"result":"saved","snapshot":"%s","saved":true,"applied":false,"change_count":1}\n' "$DIGEST" ;;
+            "saved:$FRESH:strategies")
+                [ "$FAULT" != saved ] || return 69
+                printf '{"result":"committed","snapshot":"%s","enabled":"1"}\n' "$DIGEST" ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_json_field() { cat >/dev/null; [ "$FAULT" != receipt ] && echo "$DIGEST"; }
+    shared_apply_inspect_service() { cat "$STATE"; }
+    shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    shared_apply_running_auto_resume_service() {
+        echo "recover:$1" >> "$LOG"
+        [ "$1" = "$(cat "$STATE")" ] || return 69
+        echo "native-common-boot=$OLD"
+    }
+    FAULT=none; : > "$LOG"; printf 'committed %s strategies\n' "$OLD" > "$STATE"
+    shared_apply_running_changed_auto_service "$INITIAL" encoded > "$ROOT/receipt" || fail "running changed success"
+    [ "$(cat "$ROOT/receipt")" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$FRESH")" ] || fail "running changed receipt"
+    [ "$(tr '\n' ' ' < "$LOG")" = "prepare common-pending-auto-stop-intent retire rebuild common-running-auto-rebuild-record bind activate common-bound-start " ] || fail "running changed ordering"
+    for FAULT in resource wan build intent retire rebuild rebuild-receipt record bind activate receipt saved running status; do
+        : > "$LOG"; printf 'committed %s strategies\n' "$OLD" > "$STATE"
+        _test_original_source=
+        if shared_apply_running_changed_auto_service "$INITIAL" encoded > "$ROOT/receipt"; then
+            fail "running changed accepted $FAULT"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "running changed false success $FAULT"
+        case "$FAULT" in
+            activate|receipt|saved|running|status)
+                [ "$(grep -c '^activate$' "$LOG")" = 1 ] || fail "running changed duplicate activation" ;;
+            *) ! grep -q '^activate$' "$LOG" || fail "running changed launch before proof $FAULT" ;;
+        esac
+        case "$FAULT" in
+            retire|rebuild|rebuild-receipt|record|bind|activate)
+                [ "$(grep -c '^recover:' "$LOG")" = 1 ] || fail "running changed missing reconciliation $FAULT" ;;
+            *) ! grep -q '^recover:' "$LOG" || fail "running changed unnecessary recovery $FAULT" ;;
+        esac
+    done
+    printf 'S13_RUNNING_AUTO_CHANGED_APPLY_JOIN=PASS\n'
+)

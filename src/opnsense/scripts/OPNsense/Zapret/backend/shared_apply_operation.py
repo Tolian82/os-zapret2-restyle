@@ -5990,6 +5990,8 @@ def _running_auto_recovery_selection(record: dict) -> str:
         return "running-auto-prepared " + operation + " strategies"
     if phase == RUNNING_AUTO_RESTORE_REQUIRED:
         return "running-auto-restore-required " + operation + " strategies"
+    if phase in ("activating", "activated", "epoch-finalizing") and _linked_learning_delta(record):
+        return "running-auto-linked-" + phase + " " + operation + " strategies"
     raise SharedOperationError("RUNNING Auto in-flight recovery requires exact reconciliation")
 
 
@@ -6018,6 +6020,13 @@ def main(argv: list[str]) -> int:
         argv[1] == "native-gate" and argv[2] in (
             "common-bound-retired-disable-build", "common-bound-retired-enable-build") and
         bool(OP_ID.fullmatch(argv[3])))
+    running_auto_changed_build = (len(argv) == 4 and argv[1] == "native-gate" and
+        argv[2] in ("common-running-auto-changed-build", "common-running-auto-changed-sealed") and
+        bool(OP_ID.fullmatch(argv[3])))
+    running_auto_rebuild = (len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-running-auto-rebuild-build", "common-running-auto-rebuild-sealed",
+                    "common-running-auto-rebuild-record") and
+        all(OP_ID.fullmatch(value) for value in argv[3:5]))
     running_auto_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-running-auto-recovery-build", "common-running-auto-recovery-sealed",
                     "common-running-auto-recovery-record") and
@@ -6138,7 +6147,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -6200,6 +6209,20 @@ def main(argv: list[str]) -> int:
                 if record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or record["detail"]["id"] != argv[3]:
                     raise SharedOperationError("RUNNING Auto abort readback refused")
                 print("running-auto-recovery-abort=restore-required")
+        elif running_auto_changed_build:
+            old, _ = native_bound_running_changed_auto_gate(argv[3],
+                sealed=argv[2] == "common-running-auto-changed-sealed")
+            print("running-auto-changed-owner=" + old)
+        elif running_auto_rebuild:
+            if argv[2] == "common-running-auto-rebuild-record":
+                record = native_bound_running_auto_rebuild_record_prepared(argv[3], argv[4])
+                if record["phase"] != "prepared" or record["detail"]["id"] != argv[4]:
+                    raise SharedOperationError("RUNNING Auto rebuilt record readback refused")
+                print("running-auto-rebuild-record=prepared")
+            else:
+                native_bound_running_auto_rebuild_gate(argv[3], argv[4],
+                    sealed=argv[2] == "common-running-auto-rebuild-sealed")
+                print("running-auto-rebuild-candidate=qualified")
         elif running_auto_recovery_build:
             if argv[2] == "common-running-auto-recovery-record":
                 record = native_bound_running_auto_recovery_record_prepared(argv[3], argv[4])

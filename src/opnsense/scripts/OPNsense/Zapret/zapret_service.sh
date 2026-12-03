@@ -3253,7 +3253,7 @@ shared_apply_run_service()
         fi
         _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
         case "$_shared_existing_pending" in
-            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *)
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                 # Reconcile the original obligation only. Do not execute
                 # a second candidate or report the new Apply as successful.
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
@@ -3340,6 +3340,10 @@ shared_apply_run_service()
             shared_apply_original_source_gate "$_shared_retired_id" --bound-retired-disable-apply
             return $?
             ;;
+        running-changed-auto-id=*)
+            [ "$_shared_run_bound_no_change" = bound-no-change ] && [ "$_shared_run_page" = strategies ] || return 69
+            shared_apply_running_changed_auto_service "${_shared_run_receipt#running-changed-auto-id=}" "$_shared_run_encoded"
+            return $? ;;
         changed-auto-id=*)
             [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
             shared_apply_changed_auto_service "${_shared_run_receipt#changed-auto-id=}"
@@ -3432,6 +3436,108 @@ shared_apply_run_service()
 # cannot supply this original producer's NUL frame.
 # Exact STOPPED changed Auto transaction; no saved-Start fallback, no
 # second Config save or physical attempt on a lost receipt.
+# RUNNING Auto schedule edit: same saved Config writer and physical
+# actuator as STOPPED changed Auto, but a durable retirement obligation
+# precedes the fresh immutable P1-preserving successor.
+shared_apply_running_changed_auto_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in ""|*[!A-Za-z0-9_-]*) return 69 ;; esac
+    [ "${#2}" -le 65536 ] || return 69
+    _running_apply_initial="$1"
+    _running_apply_encoded="$2"
+    _running_apply_new=
+    extra_resources_block_pending_start_service || return 69
+    wan_first_service require || return $?
+    shared_apply_prepare_service "$_running_apply_initial" bound-running-changed-auto >/dev/null || return $?
+    case "${_shared_prepare_receipt:-}" in
+        "prepared-id=$_running_apply_initial") ;;
+        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0 ;;
+        *) return 69 ;;
+    esac
+    _running_apply_old="${_shared_running_changed_owner:-}"
+    case "$_running_apply_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_apply_old}" -eq 32 ] &&
+        [ "$_running_apply_old" != "$_running_apply_initial" ] || return 69
+    # From the first durable intent onward failures are not preflight
+    # rejections. Never report success for a recovered failed Apply.
+    if [ "$(preflight_shared_apply_journal common-pending-auto-stop-intent \
+            "$_running_apply_initial" "$_running_apply_old")" = pending-auto-stop=intent ] &&
+       [ "$(shared_apply_running_auto_retire_service "$_running_apply_initial" "$_running_apply_old")" = \
+            "running-auto-prepared=$_running_apply_initial" ] &&
+       shared_apply_running_auto_rebuild_service "$_running_apply_initial" "$_running_apply_encoded" >/dev/null; then
+        _running_apply_new="${_running_rebuild_id:-}"
+        case "$_running_apply_new" in ""|*[!a-f0-9]*) return 70 ;; esac
+        if [ "${#_running_apply_new}" -eq 32 ] &&
+           [ "$_running_apply_new" != "$_running_apply_initial" ] &&
+           [ "$_running_apply_new" != "$_running_apply_old" ] &&
+           [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_apply_new" ] &&
+           [ "$(preflight_shared_apply_journal common-running-auto-rebuild-record \
+                "$_running_apply_initial" "$_running_apply_new")" = running-auto-rebuild-record=prepared ] &&
+           shared_apply_original_source_gate "$_running_apply_new" --changed-auto-bind &&
+           shared_apply_changed_auto_commit_service "$_running_apply_new" RESTART; then
+            return 0
+        fi
+    fi
+    # Read the actual durable state after the joined child returned.
+    # Recovery uses the old intent or the fresh transferred ID only.
+    _running_apply_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 70
+    case "$_running_apply_pending" in
+        "running-auto-retiring $_running_apply_initial strategies $_running_apply_old"|"running-auto-prepared $_running_apply_initial strategies"|"running-auto-restore-required $_running_apply_initial strategies")
+            shared_apply_running_auto_resume_service "$_running_apply_pending" >/dev/null || return 70 ;;
+        "running-auto-prepared ${_running_apply_new:-} strategies"|"running-auto-restore-required ${_running_apply_new:-} strategies"|"running-auto-linked-activating ${_running_apply_new:-} strategies"|"running-auto-linked-activated ${_running_apply_new:-} strategies"|"running-auto-linked-epoch-finalizing ${_running_apply_new:-} strategies")
+            shared_apply_running_auto_resume_service "$_running_apply_pending" >/dev/null || return 70 ;;
+        # A lost terminal receipt still does not authorize another Apply.
+        "committed $_running_apply_old strategies"|"committed ${_running_apply_new:-} strategies") ;;
+        *) return 70 ;;
+    esac
+    return 70
+}
+
+# One original PHP stage and renderer, retaining source fields in this
+# same shell. The native rebuild gate proves exact original plan/XML.
+shared_apply_running_auto_rebuild_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    _running_rebuild_id=
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in ""|*[!A-Za-z0-9_-]*) return 69 ;; esac
+    [ "${#2}" -le 65536 ] || return 69
+    _running_rebuild_stage=$(/usr/local/bin/php "$SCRIPT_DIR/shared_apply_request.php" stage "$2") || return 69
+    case "$_running_rebuild_stage" in
+        prepared-id=*) _running_rebuild_id="${_running_rebuild_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_running_rebuild_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_rebuild_id}" -eq 32 ] && [ "$_running_rebuild_id" != "$1" ] || return 69
+    shared_apply_prepare_service "$_running_rebuild_id" "bound-running-auto-rebuild:$1" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_rebuild_id" ] || return 69
+}
+
+# Same original PHP commit, shared by STOPPED START and RUNNING RESTART.
+shared_apply_changed_auto_commit_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in START|RESTART) ;; *) return 69 ;; esac
+    _changed_reply=$(shared_apply_native_config changed-auto-apply "$1" strategies) || return 70
+    _changed_snapshot=$(printf '%s\n' "$_changed_reply" | shared_apply_json_field '
+        select(keys==["applied","change_count","result","saved","snapshot"] and
+        .result=="saved" and .saved==true and .applied==false and .change_count==1) |
+        .snapshot | select(test("^[a-f0-9]{64}$"))') || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $1 strategies" ] &&
+    [ "$(shared_apply_native_config saved "$1" strategies)" = "{\"result\":\"committed\",\"snapshot\":\"$_changed_snapshot\",\"enabled\":\"1\"}" ] &&
+    [ "$(preflight_shared_apply_journal common-bound-start "$1" strategies)" = bound-start=running ] &&
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'apply-decision=%s\napplied-id=%s\n' "$2" "$1"
+}
+
 shared_apply_changed_auto_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -3451,19 +3557,9 @@ shared_apply_changed_auto_service()
     # The original FD9 persists PREPARED and the same original source NUL
     # frame binds the genuine candidate; keep both in this caller.
     if [ "$(preflight_shared_apply_journal common-bound-changed-auto-record "$_changed_id")" = bound-changed-auto-record=prepared ] &&
-       shared_apply_original_source_gate "$_changed_id" --changed-auto-bind; then
-        _changed_reply=$(shared_apply_native_config changed-auto-apply "$_changed_id" strategies) || _changed_reply=
-        if [ -n "$_changed_reply" ]; then
-            _changed_snapshot=$(printf '%s\n' "$_changed_reply" | shared_apply_json_field '
-                select(keys==["applied","change_count","result","saved","snapshot"] and
-                .result=="saved" and .saved==true and .applied==false and .change_count==1) |
-                .snapshot | select(test("^[a-f0-9]{64}$"))') || return 70
-            [ "$(shared_apply_inspect_service)" = "committed $_changed_id strategies" ] &&
-            [ "$(shared_apply_native_config saved "$_changed_id" strategies)" = "{\"result\":\"committed\",\"snapshot\":\"$_changed_snapshot\",\"enabled\":\"1\"}" ] &&
-            [ "$(preflight_shared_apply_journal common-bound-start "$_changed_id" strategies)" = bound-start=running ] || return 70
-            printf 'apply-decision=START\napplied-id=%s\n' "$_changed_id"
-            return 0
-        fi
+       shared_apply_original_source_gate "$_changed_id" --changed-auto-bind &&
+       shared_apply_changed_auto_commit_service "$_changed_id" START; then
+        return 0
     fi
     # Original Config classification decides rollback/commit. Even an
     # exact recovered result never turns a failed public request into PASS.
@@ -3606,11 +3702,31 @@ EOF_AUTO_RECOVERY
             [ "${#_running_resume_prior}" -eq 32 ] &&
                 [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
                 [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
-        running-auto-prepared|running-auto-restore-required|running-auto-recovery-bound-prepared)
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-bound-prepared|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
             [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
         *) return 69 ;;
     esac
     [ "$(shared_apply_inspect_service --running-auto-recovery)" = "$1" ] || return 69
+    case "$_running_resume_phase" in
+        running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+            # Original PHP classifies the saved image under FD3/FD4.
+            # Only exact restored-base or committed-candidate receipts
+            # select further action; no reactivation of the changed ID.
+            _running_resume_outcome=$(shared_apply_native_config changed-auto-recover "$_running_resume_failed" strategies) || return 70
+            case "$_running_resume_outcome" in
+                "{\"result\":\"committed\",\"id\":\"$_running_resume_failed\"}")
+                    [ "$(shared_apply_inspect_service)" = "committed $_running_resume_failed strategies" ] &&
+                    [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_failed" strategies)" = bound-start=running ] &&
+                    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+                    printf 'native-common-boot=%s\n' "$_running_resume_failed"
+                    return 0 ;;
+                "{\"result\":\"restored\",\"id\":\"$_running_resume_failed\"}")
+                    [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+                        "running-auto-restore-required $_running_resume_failed strategies" ] || return 70
+                    _running_resume_phase=running-auto-restore-required ;;
+                *) return 70 ;;
+            esac ;;
+    esac
     if [ "$_running_resume_phase" = running-auto-retiring ]; then
         # A still-exact RUNNING predecessor can cancel the abandoned
         # intent without any signal or new generation. Select exactly one
@@ -3989,7 +4105,19 @@ shared_apply_build_service()
         *[!a-f0-9]*|"") return 69 ;;
     esac
     [ "${#_shared_stage_id}" -eq 32 ] || return 69
-    if [ "${2:-}" = bound-stopped-gui ]; then
+    if [ "${2:-}" = bound-no-change ]; then
+        # Only exact detached unchanged or the narrow schedule delta.
+        # Neither read-only gate grants physical authority.
+        if preflight_shared_apply_journal common-bound-no-change-build "$_shared_stage_id" >/dev/null 2>&1; then
+            shared_apply_prepare_service "$_shared_stage_id" bound-no-change >/dev/null || return $?
+        else
+            _shared_running_stage=$(preflight_shared_apply_journal common-running-auto-changed-build "$_shared_stage_id") || return 69
+            case "$_shared_running_stage" in running-auto-changed-owner=*) ;; *) return 69 ;; esac
+            _shared_build_receipt="running-changed-auto-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
+            return 0
+        fi
+    elif [ "${2:-}" = bound-stopped-gui ]; then
         # Preserve the existing disabled Found admission. Only after a
         # read-only ordinary prepare refusal may the same fresh candidate
         # qualify as exact unchanged saved Auto. No mutation has happened.
@@ -4206,9 +4334,15 @@ shared_apply_prepare_service()
     _shared_prepare_receipt=
     [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
     _shared_running_auto_recovery=
+    _shared_running_auto_rebuild=
+    _shared_running_changed_owner=
     case "${2:-}" in
         "") [ "$#" -eq 1 ] || return 64 ;;
-        first-retry|bound-no-change|bound-list|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto) ;;
+        first-retry|bound-no-change|bound-list|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto|bound-running-changed-auto) ;;
+        bound-running-auto-rebuild:*)
+            _shared_running_auto_rebuild="${2#bound-running-auto-rebuild:}"
+            case "$_shared_running_auto_rebuild" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_running_auto_rebuild}" -eq 32 ] || return 64 ;;
         bound-running-auto-recovery:*)
             _shared_running_auto_recovery="${2#bound-running-auto-recovery:}"
             case "$_shared_running_auto_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -4224,7 +4358,15 @@ shared_apply_prepare_service()
     # sealed STOPPED Auto successor. The last is only an inert build; public
     # Start, generic record and runtime activation remain fenced.
     _shared_saved_start_build=0
-    if [ -n "$_shared_running_auto_recovery" ]; then
+    if [ -n "$_shared_running_auto_rebuild" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-rebuild-build \
+            "$_shared_running_auto_rebuild" "$1")" = running-auto-rebuild-candidate=qualified ] || return 69
+    elif [ "${2:-}" = bound-running-changed-auto ]; then
+        _shared_running_build=$(preflight_shared_apply_journal common-running-auto-changed-build "$1") || return 69
+        _shared_running_changed_owner="${_shared_running_build#running-auto-changed-owner=}"
+        case "$_shared_running_changed_owner" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_running_changed_owner}" -eq 32 ] || return 69
+    elif [ -n "$_shared_running_auto_recovery" ]; then
         [ "$(preflight_shared_apply_journal common-running-auto-recovery-build \
             "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || return 69
     elif [ "${2:-}" = bound-changed-auto ]; then
@@ -4423,7 +4565,21 @@ shared_apply_prepare_service()
             return 0
         }
     fi
-    if [ -n "$_shared_running_auto_recovery" ]; then
+    if [ -n "$_shared_running_auto_rebuild" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-rebuild-sealed \
+            "$_shared_running_auto_rebuild" "$1")" = running-auto-rebuild-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "${2:-}" = bound-running-changed-auto ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-changed-sealed "$1")" = \
+            "running-auto-changed-owner=$_shared_running_changed_owner" ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_running_auto_recovery" ]; then
         [ "$(preflight_shared_apply_journal common-running-auto-recovery-sealed \
             "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || {
             _shared_prepare_receipt=preflight-rejected=seal
@@ -6462,7 +6618,7 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *)
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                             shared_apply_running_auto_resume_service "$_shared_owner"
                             service_api_complete "$?"
                             return $?
