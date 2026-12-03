@@ -1005,6 +1005,7 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          stop_continuation_operation: str | None = None,
                          stop_finalization_operation: str | None = None,
                          force_finalization: bool = False,
+                         pending_auto_retirement_record: dict | None = None,
                          daemon_pidfile: Path = Path("/var/run/zapret2-supervisor-daemon.pid"),
                          argv_reader=None,
                          ) -> GenerationProof | LearningGenerationProof | StopContinuationProof | StopFinalizationProof:
@@ -1028,6 +1029,20 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
         raise GenerationRefused("conflicting_original_stop_scope")
     stop_operation = (stop_continuation_operation if stop_continuation_operation is not None
                       else stop_finalization_operation)
+    pending_auto = pending_auto_retirement_record is not None
+    stop_record = record
+    if pending_auto:
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        if (not learning_schema3 or allow_transition or force_finalization or
+                any(v is not None for v in (pending_found_record, restored_record,
+                    restored_start_record)) or
+                type(pending_auto_retirement_record) is not dict or
+                record != pending_auto_retirement_record or
+                record.get("phase") != RUNNING_AUTO_RETIRING or
+                stop_operation is None):
+            raise GenerationRefused("unqualified_pending_auto_stop_scope")
+        _validate_record(record)
+        stop_record = record["running_auto_retirement"]["previous_record"]
     if stop_operation is not None:
         # Only the explicit bound schema3 Stop, never historical
         # Found/Start, pending transaction, ordinary retirement or worker.
@@ -1035,15 +1050,17 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                 restored_record is not None or restored_start_record is not None or
                 type(stop_operation) is not str or
                 not HEX32.fullmatch(stop_operation) or
-                record["phase"] != "committed" or "found" in record or "failure" in record or
-                record.get("manifest", {}).get("schema") != 2 or
-                record["detail"]["id"] != stop_operation or
+                stop_record["phase"] != "committed" or "found" in stop_record or "failure" in stop_record or
+                stop_record.get("manifest", {}).get("schema") != 2 or
+                stop_record["detail"]["id"] != stop_operation or
                 (stop_finalization_operation is not None and
-                 ("stop_force" in record) != force_finalization)):
+                 ("stop_force" in stop_record) != force_finalization)):
             raise GenerationRefused("stop_continuation_bound_committed_owner_required")
     if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
         raise GenerationRefused("conflicting_stopped_historical_context")
-    if pending_found_record is not None:
+    if pending_auto:
+        owner = record["previous"]
+    elif pending_found_record is not None:
         # Private original Found scope only. The public stopped/retirement
         # attesters do not supply this parameter and gain no authority.
         from shared_apply_operation import FOUND_FILE_PHASES, FOUND_CONFIG_PHASES, FOUND_RESTORING
@@ -1137,6 +1154,11 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
             hashlib.sha256(mapping_raw).hexdigest(), learning)
         # Original immutable receipts only; never open mutable old N.
         epoch = receipts.verify_learning_stopped_epoch(proof, workspace=work)
+        if pending_auto:
+            from shared_apply_operation import _running_auto_retirement_digest
+            if (_running_auto_retirement_digest(proof, epoch) !=
+                    record["running_auto_retirement"]["running_proof_sha256"]):
+                raise GenerationRefused("pending_auto_stop_original_epoch_changed")
     else:
         proof = GenerationProof(
             OwnerToken(saved["owner_pid"], saved["owner_start"], CHILD_EXEC),
@@ -1230,7 +1252,8 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     return proof
 
 
-def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
+def attest_learning_stop_continuation(operation: str, *,
+        _pending_auto_retirement: dict | None = None) -> StopContinuationProof:
     """Read-only partial Stop witness under the original FD9, no new owner."""
     from voice_ipfw_adapter import require_lifecycle_lock
     require_lifecycle_lock()
@@ -1239,13 +1262,15 @@ def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
         epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
         runner=subprocess.run, owner_uid=0, learning_schema3=True,
-        stop_continuation_operation=operation)
+        stop_continuation_operation=operation,
+        pending_auto_retirement_record=_pending_auto_retirement)
     if type(proof) is not StopContinuationProof:
         raise GenerationRefused("stop_continuation_wrong_proof")
     return proof
 
 
-def attest_learning_stop_finalization(operation: str, *, force: bool = False) -> StopFinalizationProof:
+def attest_learning_stop_finalization(operation: str, *, force: bool = False,
+        _pending_auto_retirement: dict | None = None) -> StopFinalizationProof:
     """Read-only exited original owner for explicit Stop, under original FD9."""
     from voice_ipfw_adapter import require_lifecycle_lock
     if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
@@ -1256,7 +1281,8 @@ def attest_learning_stop_finalization(operation: str, *, force: bool = False) ->
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
         epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
         runner=subprocess.run, owner_uid=0, learning_schema3=True,
-        stop_finalization_operation=operation, force_finalization=force)
+        stop_finalization_operation=operation, force_finalization=force,
+        pending_auto_retirement_record=_pending_auto_retirement)
     if type(proof) is not StopFinalizationProof:
         raise GenerationRefused("stop_finalization_wrong_proof")
     return proof

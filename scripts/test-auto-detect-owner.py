@@ -1028,6 +1028,59 @@ class OwnerGenerationTests(unittest.TestCase):
                 finalization(stop_continuation_operation=OP_ID)
             self.assertEqual(finalization(), result)
 
+    def test_pending_auto_stop_reuses_exact_prior_epoch_without_terminal_projection(self):
+        from shared_apply_operation import (
+            RUNNING_AUTO_RETIRING, _running_auto_retirement_digest, SharedApplyOperation)
+        proof, producer, folder = self._stopped_learning_fixture()
+        daemon = self.run / "daemon.pid"
+        previous = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        epoch = json.loads((folder / "epoch.json").read_bytes())
+        pending = {"schema": 1, "phase": RUNNING_AUTO_RETIRING,
+            "detail": {"id": "f" * 32, "page": "strategies",
+                       "base": CANDIDATE, "candidate": "9" * 64,
+                       "changed_fields": ["general.autorestart"]},
+            "previous": previous["detail"], "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8" * 64,
+                "running_proof_sha256": _running_auto_retirement_digest(proof, epoch)}}
+        store = SharedApplyOperation(self.journal, owner=UID)
+        store._persist_record(pending)
+        original = (self.journal / "operation.json").read_bytes()
+        def final(**scope):
+            return self._stopped_learning_witness(producer, proof.learning,
+                daemon_pidfile=daemon, stop_finalization_operation=OP_ID, **scope)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final()
+        result = final(pending_auto_retirement_record=pending)
+        self.assertIs(type(result), owner_mod.StopFinalizationProof)
+        self.assertEqual((result.pid, result.started, result.operation_id), (PID, START, OP_ID))
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning,
+                pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, force_finalization=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=previous)
+        bad = {**pending, "running_auto_retirement": {
+            **pending["running_auto_retirement"], "running_proof_sha256": "0"*64}}
+        store._persist_record(bad)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=bad)
+        store._persist_record(pending)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(final(pending_auto_retirement_record=pending), result)
+        self.assertEqual((self.journal / "operation.json").read_bytes(),
+                         (json.dumps(pending, sort_keys=True, separators=(",", ":"))+"\n").encode())
+        self.assertEqual(store.read(), pending)
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")

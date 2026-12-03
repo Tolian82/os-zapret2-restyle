@@ -3490,7 +3490,8 @@ def native_bound_terminal_stop_noop(operation: str) -> None:
 def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                                finalization: bool = False,
                                cleanup: bool = False,
-                               allow_force_intent: bool = False) -> object | None:
+                               allow_force_intent: bool = False,
+                               _pending_auto_retirement: dict | None = None) -> object | None:
     """Only the existing FD9 explicit Stop may retire a genuine schema2 owner.
 
     This is read-only admission, not a second Stop, ACK writer, or command.
@@ -3518,7 +3519,18 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         raise SharedOperationError("original schema2 FD9 Stop required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
-    record = store.read()
+    actual = store.read()
+    record = actual
+    pending = _pending_auto_retirement is not None
+    if pending:
+        # Private admission only: never convert the actual WAL into a
+        # globally committed record, never enable force/cleanup here.
+        if (type(actual) is not dict or actual != _pending_auto_retirement or
+                actual.get("phase") != RUNNING_AUTO_RETIRING or
+                allow_force_intent or cleanup):
+            raise SharedOperationError("RUNNING Auto pending Stop scope refused")
+        _validate_record(actual)
+        record = actual["running_auto_retirement"]["previous_record"]
     if (type(record) is not dict or record.get("phase") != "committed" or
             "found" in record or "failure" in record or
             type(record.get("manifest")) is not dict or
@@ -3532,12 +3544,15 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         raise SharedOperationError("original Stop cleanup requires protected recovery")
     detail, pin = record["detail"], record["manifest"]
     old_work = WORK / operation
+    scope = {"_pending_auto_retirement": actual} if pending else {}
 
     def observe():
         require_lifecycle_lock()
-        if store.read() != record:
+        if store.read() != actual:
             raise SharedOperationError("original schema2 Stop journal changed")
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        if pending:
+            verify_original_operation_pins(record=actual, parent=WORK, owner_uid=0)
         root = json.loads(_verify_original_pinned_root(
             detail=detail, binding=pin, parent=WORK, owner_uid=0))
         if (root["service"]["enabled"] is not True or
@@ -3570,7 +3585,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                 adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
                 verify_prior_state(adapter, empty, empty)
                 exited = attest_learning_stop_finalization(operation)
-                if (store.read() != record or
+                if (store.read() != actual or
                         any(record["stop_cleanup"][key] != getattr(exited, key)
                             for key in ("operation_id", "candidate_sha256", "pid",
                                         "started", "argv_sha256", "epoch_sha256"))):
@@ -3578,7 +3593,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                 from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
                 physical = preview_native_stopped_learning_cleanup(operation)
                 verify_prior_state(adapter, empty, empty)
-                if attest_learning_stop_finalization(operation) != exited or store.read() != record:
+                if attest_learning_stop_finalization(operation) != exited or store.read() != actual:
                     raise SharedOperationError("original Stop preview owner raced")
         if finalization:
             # No journaled cleanup checkpoint yet: only the COMPLETE
@@ -3595,9 +3610,9 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                 verify_prior_state(adapter, manifest, manifest)
                 kernel = None
             proof = (attest_learning_stop_finalization(operation, force=True)
-                     if allow_force_intent else attest_learning_stop_finalization(operation))
+                     if allow_force_intent else attest_learning_stop_finalization(operation, **scope))
             if (proof.operation_id != operation or
-                    proof.candidate_sha256 != detail["candidate"] or store.read() != record):
+                    proof.candidate_sha256 != detail["candidate"] or store.read() != actual):
                 raise SharedOperationError("original exited Stop owner changed")
             intent_key = "stop_cleanup" if cleanup else "stop_force" if allow_force_intent else None
             if intent_key and any(record[intent_key][key] != getattr(proof, key)
@@ -3611,9 +3626,9 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             manifest = shared_release_manifest(old_work / "release")
             adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
             verify_prior_state(adapter, manifest, manifest)
-            proof = attest_learning_stop_continuation(operation)
+            proof = attest_learning_stop_continuation(operation, **scope)
             if (proof.operation_id != operation or
-                    proof.candidate_sha256 != detail["candidate"] or store.read() != record):
+                    proof.candidate_sha256 != detail["candidate"] or store.read() != actual):
                 raise SharedOperationError("original partial Stop owner changed")
             if "stop_force" in record:
                 intent = record["stop_force"]
@@ -3622,6 +3637,13 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                         "argv_sha256", "epoch_sha256")):
                     raise SharedOperationError("original Stop force intent owner changed")
             return physical, "partial-stop", proof
+        if pending:
+            # The original full warm preflight independently verifies saved
+            # Config, engine, WAN, exact live process and epoch hash.
+            if native_bound_start_preflight(operation, "strategies",
+                    _running_auto_retirement=actual) != "running-auto-retirement-warm":
+                raise SharedOperationError("RUNNING Auto pending Stop warm witness refused")
+            return physical, "ready", actual["running_auto_retirement"]["running_proof_sha256"]
         state = examine_shared(record)
         if (type(state) is not dict or state.get("source") != "native-common" or
                 state.get("state") not in ("ready", "stopped") or
@@ -3631,7 +3653,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
                  else attest_learning_stopped_generation())
         if (proof.operation_id != operation or proof.generation != operation or
                 proof.owner_candidate_sha256 != detail["candidate"] or
-                store.read() != record):
+                store.read() != actual):
             raise SharedOperationError("original schema2 Stop owner changed")
         return physical, state["state"], proof
     first = observe()
@@ -4334,14 +4356,20 @@ def native_bound_running_changed_auto_gate(operation: str, *, sealed: bool = Fal
 
 def _running_auto_retirement_proof_sha256(proof) -> str:
     """Bind the live process proof AND immutable original epoch, without P1."""
-    from dataclasses import asdict
-    from auto_detect_owner import LearningGenerationProof
-    from auto_detect_epoch_receipts import EpochReceipts, _canonical
+    from auto_detect_epoch_receipts import EpochReceipts
     from shared_apply_seal import WORK
-    if type(proof) is not LearningGenerationProof:
-        raise SharedOperationError("RUNNING Auto retirement proof type refused")
     epoch = EpochReceipts(owner_uid=0).verify_learning_stopped_epoch(
         proof, workspace=WORK / proof.operation_id)
+    return _running_auto_retirement_digest(proof, epoch)
+
+
+def _running_auto_retirement_digest(proof, epoch: dict) -> str:
+    """One canonical binding shared by running and exited native witnesses."""
+    from dataclasses import asdict
+    from auto_detect_owner import LearningGenerationProof
+    from auto_detect_epoch_receipts import _canonical
+    if type(proof) is not LearningGenerationProof or type(epoch) is not dict:
+        raise SharedOperationError("RUNNING Auto retirement proof type refused")
     return hashlib.sha256(json.dumps({
         "running": asdict(proof), "epoch_sha256": hashlib.sha256(_canonical(epoch)).hexdigest()},
         sort_keys=True, separators=(",", ":"), ensure_ascii=True,
