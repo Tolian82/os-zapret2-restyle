@@ -1077,8 +1077,36 @@ class OwnerGenerationTests(unittest.TestCase):
             final(pending_auto_retirement_record=pending)
         self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
         self.assertEqual(final(pending_auto_retirement_record=pending), result)
-        self.assertEqual((self.journal / "operation.json").read_bytes(),
-                         (json.dumps(pending, sort_keys=True, separators=(",", ":"))+"\n").encode())
+        # Existing continuation proof must bind the same original child
+        # and epoch even after the monitor has exited.
+        self._write(self.child, str(PID) + "\n")
+        self.ps.stopped = False
+        vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
+        def runner(argv, **kwargs):
+            if argv[0] == "/usr/bin/procstat":
+                return subprocess.CompletedProcess(argv, 0,
+                    f"PID COMM OSREL PATH\n{PID} dvtws2 1500000 {EXE}\n", "")
+            return self.ps(argv, **kwargs)
+        with patch("auto_detect_storage.ROOT", producer), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning):
+            def continuation():
+                return owner_mod._attest_stopped_core(
+                    journal=self.journal, work_root=self.work_root, active=self.active,
+                    child_pidfile=self.child, monitor_pidfile=self.monitor,
+                    epoch_root=self.epochs, runner=runner, owner_uid=UID,
+                    learning_schema3=True, daemon_pidfile=daemon,
+                    argv_reader=lambda pid: vector, stop_continuation_operation=OP_ID,
+                    pending_auto_retirement_record=pending)
+            partial = continuation()
+            self.assertIs(type(partial), owner_mod.StopContinuationProof)
+            self.assertEqual((partial.pid, partial.started, partial.epoch_sha256),
+                             (result.pid, result.started, result.epoch_sha256))
+            vector.append("--foreign")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            vector.pop()
+            self.assertEqual(continuation(), partial)
+        self.assertEqual((self.journal / "operation.json").read_bytes(), original)
         self.assertEqual(store.read(), pending)
 
     def test_bound_staged_learning_owner_private_exact_scope(self):
