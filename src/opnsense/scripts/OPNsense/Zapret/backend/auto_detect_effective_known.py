@@ -1795,12 +1795,13 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         QuiescentPreimage, _cold_locked_producer, _zero_processes, _empty_kernel,
         CHILD_PID, MONITOR_PID, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
-    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
+    from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,
+        verify_learning_recovery_successor)
     from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
         _linked_learning_delta, _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope,
-        _qualify_running_auto_linked_preimage)
+        _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt)
     from shared_apply_seal import WORK
-    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_previous_physical import _full_prior_tree, _recovery_prior_tree
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1819,9 +1820,11 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
     store = SharedApplyOperation(owner=0)
     before = store.read()
     keys = {"schema", "phase", "detail", "previous", "previous_manifest", "manifest"}
-    if changed and phase != "prepared":
+    recovery = _running_auto_recovery_attempt(before)
+    linked = changed or recovery
+    if linked and phase != "prepared":
         keys.add("linked_learning")
-    running_origin = changed and type(before) is dict and "running_auto_origin" in before
+    running_origin = linked and type(before) is dict and "running_auto_origin" in before
     if running_origin:
         keys.add("running_auto_origin")
     if (type(before) is not dict or set(before) != keys or
@@ -1832,7 +1835,7 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             before["previous"]["candidate"] != config_digest or
             before["previous_manifest"].get("schema") != 2 or
             before["manifest"].get("schema") != 2 or
-            (changed and not _linked_learning_delta(before)) or
+            (linked and not _linked_learning_delta(before)) or
             (not changed and (before["detail"]["candidate"] != config_digest or
                               before["detail"]["changed_fields"] != []))):
         raise EffectiveKnownRefused("S11_NATIVE_PREPARED_ORIGINAL_OWNER_REQUIRED")
@@ -1861,6 +1864,14 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             if len(live) != info.st_size or pin(os.fstat(config_fd)) != pin(info):
                 raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_RACED")
             _changed_auto_model_scope(live, _secure_bytes(new / "candidate.xml", 16777216, 0), value)
+        elif recovery:
+            from auto_detect_owner import _secure_bytes
+            verify_learning_recovery_successor(before, WORK)
+            xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
+            if (os.fstat(config_fd).st_size != len(xml) or
+                    os.pread(config_fd, len(xml) + 1, 0) != xml or
+                    os.fstat(config_fd).st_size != len(xml)):
+                raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED")
         else:
             verify_learning_start_successor(old, new, config_digest)
         print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
@@ -1879,7 +1890,8 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_RETIREMENT_INVALID")
         # Reuse the exact original predecessor full sealed tree verifier,
         # not a new subset or an independently guessed installed hash.
-        original = _full_prior_tree(old, COMMON_ACTIVE, 0)
+        original = (_recovery_prior_tree(before, old, COMMON_ACTIVE, 0)
+                    if recovery else _full_prior_tree(old, COMMON_ACTIVE, 0))
         print("S11_FD3_FD4_TRACE=07", file=sys.stderr, flush=True)
         kernel = _empty_kernel(old / "release")
         if _empty_kernel(new / "release") != kernel:
@@ -1909,7 +1921,7 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         # successor cannot silently discard those postimages. Refuse until
         # a separately qualified immutable successor incorporates them.
         _qualify_running_auto_linked_preimage(before, preimage)
-    if changed and phase != "prepared" and _linked_learning_preimage(before) != preimage:
+    if linked and phase != "prepared" and _linked_learning_preimage(before) != preimage:
         raise EffectiveKnownRefused("S13_CHANGED_AUTO_DURABLE_PREIMAGE_CHANGED")
     return before, preimage
 
@@ -1968,7 +1980,8 @@ def _native_begin_saved_start_locked(operation: str, config_digest: str,
     No public verb. Caller must keep original FD9/P2a/Config through launch,
     rollback and finalization. Use the existing bound WAL transition only.
     """
-    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_operation import (SharedApplyOperation, _running_auto_recovery_attempt,
+        _linked_learning_preimage)
 
     def observe():
         return _native_saved_start_preimage_locked(
@@ -1976,9 +1989,17 @@ def _native_begin_saved_start_locked(operation: str, config_digest: str,
 
     record, preimage = observe()
     store = SharedApplyOperation(owner=0)
+    recovery = _running_auto_recovery_attempt(record)
+    args = ({"linked_learning_preimage": preimage,
+             "_running_auto_origin": record["running_auto_origin"]} if recovery else {})
     result = store._advance_bound_ordinary(
-        "activating", record, lambda: observe() == (record, preimage))
-    if result != {**record, "phase": "activating"} or store.read() != result:
+        "activating", record, lambda: observe() == (record, preimage), **args)
+    expected = {**record, "phase": "activating"}
+    if recovery:
+        if _linked_learning_preimage(result) != preimage:
+            raise EffectiveKnownRefused("S13_RECOVERY_ACTIVATING_PREIMAGE_CHANGED")
+        expected["linked_learning"] = result["linked_learning"]
+    if result != expected or store.read() != result:
         raise EffectiveKnownRefused("S11_NATIVE_ACTIVATING_READBACK_CHANGED")
     return result, preimage
 
@@ -2031,7 +2052,7 @@ def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
     a complete, drained zero-cut successor may be removed; partial or
     nonempty data and uncertain replies retain ACTIVATING for review.
     """
-    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_operation import SharedApplyOperation, _running_auto_recovery_attempt, RUNNING_AUTO_RESTORE_REQUIRED
     from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
     detail = record["detail"]
     store = SharedApplyOperation(owner=0)
@@ -2044,8 +2065,13 @@ def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
         return _native_saved_start_pristine_locked(detail["id"], detail["base"],
             config_fd=config_fd, queue_fd=queue_fd) == (record, preimage)
 
-    result = store._advance_bound_ordinary("restored", record, attest)
-    if result != {**record, "phase": "restored"} or store.read() != result:
+    recovery = _running_auto_recovery_attempt(record)
+    args = {"_running_auto_origin": record["running_auto_origin"]} if recovery else {}
+    result = store._advance_bound_ordinary("restored", record, attest, **args)
+    expected = {**record, "phase": RUNNING_AUTO_RESTORE_REQUIRED if recovery else "restored"}
+    if recovery:
+        expected.pop("linked_learning")
+    if result != expected or store.read() != result:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_RESTORE_READBACK_CHANGED")
     return result
 
@@ -2060,13 +2086,19 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
     """
     from neutral_schema3_quiescent_preimage import (
         _run_bound_restore_joined, StagedBoundRuntimeReceipt, SCRIPT)
-    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_operation import SharedApplyOperation, _running_auto_recovery_attempt, _linked_learning_preimage
 
     prepared, original = _native_saved_start_pristine_locked(operation, config_digest,
         config_fd=config_fd, queue_fd=queue_fd, phase="prepared")
     record, preimage = _native_begin_saved_start_locked(operation, config_digest,
         config_fd=config_fd, queue_fd=queue_fd)
-    if record != {**prepared, "phase": "activating"} or preimage != original:
+    recovery = _running_auto_recovery_attempt(prepared)
+    expected = {**prepared, "phase": "activating"}
+    if recovery:
+        if _linked_learning_preimage(record) != original:
+            raise EffectiveKnownRefused("S13_RECOVERY_HANDOFF_PREIMAGE_CHANGED")
+        expected["linked_learning"] = record["linked_learning"]
+    if record != expected or preimage != original:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_HANDOFF_CHANGED")
     if _native_saved_start_pristine_locked(operation, config_digest,
             config_fd=config_fd, queue_fd=queue_fd) != (record, preimage):
@@ -2088,6 +2120,10 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
             # the existing restore path must supersede the actuator cause.
             _native_restore_pristine_saved_start_locked(record, preimage,
                 config_fd=config_fd, queue_fd=queue_fd)
+            if recovery:
+                # The old bytes are STOPPED but the original obligation
+                # remains. Never return the ordinary terminal restored receipt.
+                raise EffectiveKnownRefused("S13_RECOVERY_RUNNING_STILL_REQUIRED")
             if failure is not None:
                 stage, activation_rc, cause = failure.groups()
                 raise SavedStartPhysicalRestored(
@@ -2098,7 +2134,12 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
     store = SharedApplyOperation(owner=0)
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
         config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd)
-    if (result != {**record, "phase": "activated"} or store.read() != result or
+    expected = {**record, "phase": "activated"}
+    if recovery:
+        if _linked_learning_preimage(result) != preimage:
+            raise EffectiveKnownRefused("S13_RECOVERY_ACTIVATED_PREIMAGE_CHANGED")
+        expected["linked_learning"] = result["linked_learning"]
+    if (result != expected or store.read() != result or
             type(receipt) is not StagedBoundRuntimeReceipt or receipt.running is None or
             receipt.pretraffic_sha256 is None or
             receipt.backup_sha256 != preimage.previous_release_sha256 or
@@ -2122,16 +2163,20 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_post_drop import native_finish_linked_bound_learning_epoch_locked
     from neutral_schema3_quiescent_preimage import QuiescentPreimage, StagedBoundRuntimeReceipt
-    from shared_apply_operation import SharedApplyOperation, DIGEST
+    from shared_apply_operation import (SharedApplyOperation, DIGEST,
+        _running_auto_recovery_attempt, _linked_learning_preimage)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import cleanup_committed
 
+    recovery = _running_auto_recovery_attempt(record)
+    keys = {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"}
+    if recovery:
+        keys.update(("running_auto_origin", "linked_learning"))
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
-            type(record) is not dict or set(record) != {
-                "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            type(record) is not dict or set(record) != keys or
             record["phase"] != "activated" or
             record["manifest"].get("schema") != 2 or
             record["previous_manifest"].get("schema") != 2 or
@@ -2145,7 +2190,8 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
             detail["page"] != "strategies" or detail["changed_fields"] != [] or
             preimage.old_state != "committed-stopped" or
             preimage.retirement_state != "original-epoch-ack-retired" or
-            activated_receipt.running is None or activated_receipt.pretraffic_sha256 is None):
+            activated_receipt.running is None or activated_receipt.pretraffic_sha256 is None or
+            (recovery and _linked_learning_preimage(record) != preimage)):
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_FINISH_IMAGE_REQUIRED")
     store = SharedApplyOperation(owner=0)
 
@@ -2179,7 +2225,11 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
     result = store._finish_native_bound_ordinary(current, config_fd=config_fd,
         config_digest=config_digest, enabled=True, runtime_mode="1",
         activated_receipt=activated_receipt, queue_fd=queue_fd)
-    if result != {**record, "phase": "committed"}:
+    expected = {**record, "phase": "committed"}
+    if recovery:
+        expected.pop("running_auto_origin")
+        expected.pop("linked_learning")
+    if result != expected:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_COMMITTED_READBACK_CHANGED")
     owner(result)
     return result

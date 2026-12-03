@@ -124,6 +124,22 @@ def _attest_prepared_previous(*, generation: str, native: NativeParity,
         # release and IPFW inspector. It demands the older sealed release,
         # actual current owner, and the exact bounded original rules.
         # It refuses partial/foreign kernel or mixed engine/monitor.
+        from shared_apply_operation import _running_auto_recovery_attempt
+        if _running_auto_recovery_attempt(before):
+            # The exact retired native scope checks the old birth/epoch,
+            # zero processes and owned IPFW; never synthesize a committed
+            # old owner to authorize recovery. Full tree follows in quiescent.
+            from auto_detect_owner import RetiredRunningAutoScope
+            if (owner_uid != 0 or parent != WORK or journal_root != DEFAULT_ROOT or
+                    not schema3 or not enabled):
+                raise OriginalPredecessorRefused("ORIGINAL_RECOVERY_PREVIOUS_SCOPE")
+            scope = RetiredRunningAutoScope.from_record(before)
+            first = scope.require_empty_ipfw()
+            if (scope.require_empty_ipfw() != first or store.read() != before or
+                    _attest_bound_candidate(**bound_args) != root):
+                raise OriginalPredecessorRefused("ORIGINAL_RECOVERY_PREVIOUS_CHANGED")
+            return PreviousRuntimeReceipt(generation, root.root_sha256,
+                previous["id"], previous["candidate"], "stopped", 0, 0)
         old = {"schema": 1, "phase": "committed", "detail": previous}
         first = _qualified_observation(
             examine_shared(old, work_root=parent), previous)

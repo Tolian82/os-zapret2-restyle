@@ -1343,6 +1343,22 @@ def verify_learning_retired_successor(previous: Path, successor: Path,
     return result
 
 
+def verify_learning_recovery_successor(record: dict, parent: Path) -> tuple:
+    """Only the exact saved recovery WAL may select its retired projection.
+
+    Caller must independently hold original FD9 and observe the native
+    Config/retirement/physical witnesses; this only verifies immutable bytes.
+    """
+    from shared_apply_operation import _validate_record, _running_auto_recovery_attempt
+    _validate_record(record)
+    if not _running_auto_recovery_attempt(record):
+        raise AttributionError("learning_recovery_successor_scope_required")
+    detail = record["detail"]
+    return verify_learning_retired_successor(parent / record["previous"]["id"],
+        parent / detail["id"], detail["base"], detail["candidate"],
+        record["running_auto_origin"]["retired_tree_sha256"])
+
+
 def promote_learning_release(workspace: Path, candidate_digest: str) -> dict:
     """Promote native two-tier candidate in the ORIGINAL shared workspace.
 

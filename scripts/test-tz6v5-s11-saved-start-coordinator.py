@@ -761,6 +761,50 @@ class Coordinator(unittest.TestCase):
                         corrupted["running_auto_origin"]["recovery"]["failed_manifest"] = None
                         with self.assertRaises(op.SharedOperationError):
                             op._validate_record(corrupted)
+            # Real saved Start coordinator with the recovery marker, same
+            # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
+            from dataclasses import replace
+            recovered = {**successor, "manifest": {**pin(RETRY,NEW_ROOT),
+                "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
+            pre = replace(self.preimage,generation=RETRY,idle_producer=idle)
+            staged = replace(self.staged,generation=RETRY)
+            final = replace(self.final,generation=RETRY)
+            launches = []
+            def launch_recovery(command, **kw):
+                current = self.store.read()
+                self.assertEqual(current["phase"], "activating")
+                self.assertEqual(op._linked_learning_preimage(current),pre)
+                self.assertEqual(current["running_auto_origin"],saved_origin)
+                self.assertEqual(command[-5:], ("shared-apply-saved-start-physical", RETRY, DIG, "lo0", "--inherited-queue"))
+                self.assertEqual(kw["pass_fds"],(9,4,3))
+                launches.append(RETRY)
+                return self.reply
+            def finish_recovery(current, **kw):
+                self.assertEqual(current["phase"], "epoch-finalizing")
+                self.assertEqual(current["running_auto_origin"],saved_origin)
+                self.assertEqual(kw["preimage"],pre)
+                return {"pretraffic_sha256":SEED}
+            with patch.object(origin,"verify_learning_recovery_successor"), patch.object(owner,"_secure_bytes",return_value=config), patch.object(physical,"_recovery_prior_tree",return_value=TREE), patch.object(q,"_cold_locked_producer",return_value=((READY,idle),idle)), patch.object(q,"_first_running_digest",return_value="8"*64), patch.object(q,"_run_bound_restore_joined",side_effect=launch_recovery), patch.object(q,"attest_bound_quiescent_staged_under_fd9",return_value=staged), patch.object(physical,"attest_bound_candidate_final_under_fd9",return_value=final), patch.object(post,"native_finish_linked_bound_learning_epoch_locked",side_effect=finish_recovery):
+                self.store._persist_record(recovered)
+                with patch.object(physical,"_recovery_prior_tree",return_value=NEW_TREE):
+                    with self.assertRaises(op.SharedOperationError):
+                        ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),recovered)
+                self.assertEqual(launches,[])
+                self.reply = subprocess.CompletedProcess([],70,b"saved-start-physical=failed:D16:70:no-live-pid\n",b"")
+                with self.assertRaisesRegex(ek.EffectiveKnownRefused,"RECOVERY_RUNNING_STILL_REQUIRED"):
+                    ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),{**recovered,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(launches,[RETRY])
+                # Independent success fixture, not an automatic replay.
+                self.store._persist_record(recovered)
+                self.reply = subprocess.CompletedProcess([],0,b"saved-start-physical=activated\n",b"")
+                committed_recovery = ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                expected = {k:v for k,v in recovered.items() if k != "running_auto_origin"}
+                self.assertEqual(committed_recovery,{**expected,"phase":"committed"})
+                self.assertEqual(self.store.read(),committed_recovery)
+                self.assertEqual(launches,[RETRY,RETRY])
             self.store._persist_record(bound)
             with self.assertRaises(op.SharedOperationError):
                 self.store._advance_bound_ordinary("activating", bound, lambda: True)

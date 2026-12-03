@@ -575,8 +575,14 @@ def _validate_stopped_predecessor(record: dict) -> None:
         raise SharedOperationError("invalid original STOPPED predecessor checkpoint")
 
 
+def _running_auto_recovery_attempt(record: object) -> bool:
+    """Discriminate saved recovery from ordinary linked Config change."""
+    marker = record.get("running_auto_origin") if type(record) is dict else None
+    return type(marker) is dict and "recovery" in marker
+
+
 def _linked_learning_delta(record: dict) -> bool:
-    """Narrow changed linked Auto shape; not an authority or a new journal."""
+    """Narrow changed or saved recovery linked Auto shape; not authority."""
     if type(record) is not dict:
         return False
     detail, prior = record.get("detail"), record.get("previous")
@@ -589,8 +595,12 @@ def _linked_learning_delta(record: dict) -> bool:
             detail["id"] != prior["id"] and
             type(detail.get("base")) is str and DIGEST.fullmatch(detail["base"]) is not None and
             type(detail.get("candidate")) is str and DIGEST.fullmatch(detail["candidate"]) is not None and
-            prior.get("candidate") == detail["base"] != detail["candidate"] and
-            detail.get("changed_fields") == ["general.autorestart"])
+            prior.get("candidate") == detail["base"] and
+            ((detail["base"] != detail["candidate"] and
+              detail.get("changed_fields") == ["general.autorestart"] and
+              not _running_auto_recovery_attempt(record)) or
+             (_running_auto_recovery_attempt(record) and
+              detail["base"] == detail["candidate"] and detail.get("changed_fields") == [])))
 
 
 def _validate_linked_learning(record: dict) -> None:
@@ -722,8 +732,7 @@ def _validate_running_auto_origin(record: dict) -> None:
     original_detail = record["detail"]
     if recovery:
         transfer = marker["recovery"]
-        if (phase not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) or
-                type(transfer) is not dict or set(transfer) != {
+        if (type(transfer) is not dict or set(transfer) != {
                     "schema", "failed_detail", "failed_manifest", "failed_wal_sha256",
                     "candidate_seal_sha256"} or
                 type(transfer["schema"]) is not int or transfer["schema"] != 1 or
@@ -1542,10 +1551,6 @@ class SharedApplyOperation:
         running_origin = "running_auto_origin" in before
         if running_origin:
             _validate_running_auto_origin(before)
-            if "recovery" in before["running_auto_origin"]:
-                # Transfer is durable, but not a physical permit. The joined
-                # saved-start recovery executor must be qualified separately.
-                raise SharedOperationError("RUNNING Auto recovery executor not admitted")
             if (type(_running_auto_origin) is not dict or
                     _running_auto_origin != before["running_auto_origin"] or
                     (before["phase"] == "prepared" and linked_learning_preimage is None) or
