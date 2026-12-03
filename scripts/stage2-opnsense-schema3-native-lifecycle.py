@@ -265,6 +265,19 @@ def self_test() -> None:
         pass
     else:
         raise Refused("S13_RUNNING_SAVED_DOUBLE_OVERLAY_ACCEPTED")
+    service_source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+    fault_overlay = render_running_auto_prepared_interruption(service_source.read_bytes())
+    require(fault_overlay.count(b"S13_DISPOSABLE_RUNNING_AUTO_CHANGE_BIND_REFUSAL") == 1 and
+            fault_overlay.count(b"S13_DISPOSABLE_RUNNING_AUTO_RECOVERY_PREPARED") == 1 and
+            subprocess.run(["/bin/sh","-n"], input=fault_overlay, capture_output=True,
+                           timeout=15, check=False).returncode == 0,
+            "S13_RUNNING_AUTO_PREPARED_FAULT_PROJECTION")
+    try:
+        render_running_auto_prepared_interruption(fault_overlay)
+    except Refused:
+        pass
+    else:
+        raise Refused("S13_RUNNING_AUTO_PREPARED_DOUBLE_OVERLAY_ACCEPTED")
     # A local import inside execute() shadows the module-level clock
     # even on a different branch and breaks this native failure watcher.
     require("time" not in execute.__code__.co_cellvars,
@@ -2502,9 +2515,62 @@ def changed_auto_fault_request(request, *, after_save):
     return reply
 
 
+
+def render_running_auto_prepared_interruption(original: bytes) -> bytes:
+    """Disposable-only deliberate refusal, then stop after recovery transfer.
+
+    The first refusal occurs before changed successor binding; original
+    retirement, P1, saved-recovery rendering, seal and WAL transfer still
+    execute. The second boundary leaves the actual transferred PREPARED
+    unbound. This is not a hardware power cut or a forged WAL.
+    """
+    before = b'           shared_apply_original_source_gate "$_running_apply_new" --changed-auto-bind &&'
+    after = b'        shared_apply_original_source_gate "$_running_resume_new" --saved-start-bind || return 70'
+    marker1 = b'S13_DISPOSABLE_RUNNING_AUTO_CHANGE_BIND_REFUSAL'
+    marker2 = b'S13_DISPOSABLE_RUNNING_AUTO_RECOVERY_PREPARED'
+    require(type(original) is bytes and original.count(before) == original.count(after) == 1
+            and marker1 not in original and marker2 not in original,
+            "S13_RUNNING_AUTO_PREPARED_FAULT_ANCHOR_REFUSED")
+    return original.replace(before,
+        b"           (printf '%s\\n' " + marker1 + b" >&2; false) &&").replace(after,
+        b"        printf '%s\\n' " + marker2 + b" >&2\n        return 70\n" + after)
+
+
+def running_auto_prepared_fault_request(request):
+    native_root()
+    require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+            "S13_RUNNING_AUTO_FAULT_REUSABLE_GUEST_FORBIDDEN")
+    source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+    require(source.is_file() and not source.is_symlink() and
+            SERVICE.is_file() and not SERVICE.is_symlink() and
+            SERVICE.read_bytes() == source.read_bytes(),
+            "S13_RUNNING_AUTO_FAULT_INSTALLED_SERVICE_NOT_EXACT")
+    original = SERVICE.read_bytes()
+    overlay = render_running_auto_prepared_interruption(original)
+    require(subprocess.run(["/bin/sh","-n"], input=overlay, capture_output=True,
+                           timeout=15, check=False).returncode == 0,
+            "S13_RUNNING_AUTO_FAULT_OVERLAY_SYNTAX")
+    _install_disposable_retirement_overlay(SERVICE, overlay, original)
+    try:
+        reply = subprocess.run(
+            [str(SERVICE), "shared-apply-run", "strategies", request],
+            env=owner_service_environment(), capture_output=True, text=True,
+            timeout=420, check=False)
+    finally:
+        _install_disposable_retirement_overlay(SERVICE, original, overlay)
+    require(reply.returncode != 0 and
+            reply.stderr.splitlines().count("S13_DISPOSABLE_RUNNING_AUTO_CHANGE_BIND_REFUSAL") == 1 and
+            reply.stderr.splitlines().count("S13_DISPOSABLE_RUNNING_AUTO_RECOVERY_PREPARED") == 1 and
+            not any(line.startswith(("apply-decision=", "applied-id="))
+                    for line in reply.stdout.splitlines()) and
+            SERVICE.read_bytes() == original,
+            "S13_RUNNING_AUTO_PREPARED_FAULT_NOT_ATTESTED:rc=" + str(reply.returncode))
+    return reply
+
+
 def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
                                  g04_runtime, _release_hash, *, diagnostic_context=None,
-                                 reusable_context=None):
+                                 reusable_context=None, recovery_fault=False):
     """Genuine schedule-only RUNNING Auto Apply; never Stop to stage the edit."""
     # Use a linked running owner, rather than only the original first owner.
     service_action("stop")
@@ -2544,11 +2610,12 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         require(proc.returncode == 0, "S13_RUNNING_DIAGNOSTIC_PROCESS_UNAVAILABLE")
         return (files, proc.stdout, reusable_firewall_image(), schema3_receipts(prior_id, current))
 
-    require(diagnostic_context is None or reusable_context is None,
-            "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
+    require(sum((diagnostic_context is not None, reusable_context is not None,
+                 recovery_fault)) <= 1, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     learned = None
-    if reusable_context is not None:
-        initial_config, initial_foreign = reusable_context
+    if reusable_context is not None or recovery_fault:
+        initial_config, initial_foreign = (reusable_context if reusable_context is not None
+                                          else (foreign_config, reusable_firewall_image()[1]))
         require(foreign_config == initial_config and
                 bool(reusable_firewall_image()[0]) and
                 reusable_firewall_image()[1] == initial_foreign,
@@ -2591,6 +2658,111 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         require(foreign_config == initial_config and
                 bool(diagnostic_before[2][0]) and diagnostic_before[2][1] == initial_foreign,
                 "S13_RUNNING_DIAGNOSTIC_INITIAL_FOREIGN_DRIFT")
+
+
+    if recovery_fault:
+        # A controlled interrupted call is intentionally unsuccessful. Its
+        # exact durable recovery generation, not a second Apply, must resume.
+        running_auto_prepared_fault_request(
+            envelope({"general": {"autorestart": "off"}}, saved))
+        from shared_apply_seal import WORK, verify_seal
+        from shared_apply_operation import _validate_record
+        pending = json.loads(JOURNAL.read_bytes())
+        _validate_record(pending)
+        resume_id = pending["detail"]["id"]
+        marker = pending.get("running_auto_origin", {})
+        transfer = marker.get("recovery", {})
+        require(pending["phase"] == "prepared" and "manifest" not in pending and
+                bool(transfer) and resume_id not in epochs and
+                pending["previous"] == old["detail"] and
+                pending["previous_manifest"] == old["manifest"] and
+                pending["detail"]["base"] == pending["detail"]["candidate"] ==
+                    old["detail"]["candidate"] and not pending["detail"]["changed_fields"] and
+                (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config and
+                not os.path.lexists(PID) and
+                not os.path.lexists("/var/run/zapret2-supervisor-monitor.pid") and
+                not os.path.lexists(EPOCHS / resume_id) and
+                {p.name for p in EPOCHS.iterdir()} == epochs and
+                reusable_firewall_image() == ([], initial_foreign) and
+                not g04_runtime.owned_rules() and foreign_rules() == foreign and
+                reusable_config_projection() == initial_config and
+                _release_hash(ACTIVE, 0) == marker["retired_tree_sha256"],
+                "S13_RUNNING_AUTO_PREPARED_NATIVE_CHECKPOINT")
+        census = command("/bin/ps", "-ax", "-o", "pid=", "-o", "command=", timeout=15)
+        require(census.returncode == 0 and not any(
+                len(row.strip().split(None, 1)) == 2 and
+                (row.strip().split(None, 1)[1] == str(ENGINE) or
+                 row.strip().split(None, 1)[1].startswith(str(ENGINE) + " "))
+                for row in census.stdout.splitlines()),
+                "S13_RUNNING_AUTO_PREPARED_PROCESS_SURVIVED")
+        work = WORK / resume_id
+        require(not os.path.lexists(work / "manifest.json") and
+                not os.path.lexists(work / ".manifest.json.pending") and
+                hashlib.sha256((work / "bundle-seal.json").read_bytes()).hexdigest() ==
+                    transfer["candidate_seal_sha256"],
+                "S13_RUNNING_AUTO_PREPARED_UNBOUND_SEAL_REFUSED")
+        sealed = verify_seal(work, owner=0)
+        files = ("candidate.xml", "plan.json", "bundle-seal.json")
+        image = tuple((name, (work / name).read_bytes(), config_identity((work / name).lstat()))
+                      for name in files)
+        stopped_receipts(prior_id, prior_learning, prior_debug)
+        archived = completed_history_snapshot()
+        require(set(archived) == set(history) | {prior_id} and
+                all(archived.get(k) == v for k,v in history.items()),
+                "S13_RUNNING_AUTO_PREPARED_HISTORY_CHANGED")
+        managed, found, manual_before, owned_before, learned_root, p2c = learned
+        def verify_p1():
+            require(set(managed.read_bytes().splitlines()) ==
+                    set(manual_before.splitlines()) | {learned_root} and
+                    set(found.read_bytes().splitlines()) ==
+                    set(owned_before.splitlines()) | {learned_root} and
+                    bool(p2c.ack_files(prior_id)) and
+                    (work / "release" / "managed" / managed.name).read_bytes() ==
+                    managed.read_bytes(), "S13_RUNNING_AUTO_PREPARED_P1_DRIFT")
+        verify_p1()
+        print("S13_NATIVE_RUNNING_AUTO_RECOVERY_UNBOUND_PREPARED=PASS", flush=True)
+        # Exact restored product bytes, normal public Start/Boot route;
+        # never issue another changed Apply or manually edit the WAL.
+        service_action("start")
+        pid = check_process(True)
+        committed = json.loads(JOURNAL.read_bytes())
+        require(committed_id() == resume_id and pid not in (None, prior_pid) and
+                committed["detail"] == pending["detail"] and
+                committed["previous"] == pending["previous"] and
+                committed["previous_manifest"] == pending["previous_manifest"] and
+                committed["manifest"]["seal_sha256"] == transfer["candidate_seal_sha256"] and
+                verify_seal(work, owner=0) == sealed and
+                tuple((name, (work / name).read_bytes(), config_identity((work / name).lstat()))
+                      for name in files) == image and
+                (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config and
+                {p.name for p in EPOCHS.iterdir()} == epochs | {resume_id} and
+                completed_history_snapshot() == archived and
+                reusable_config_projection() == initial_config and
+                g04_runtime.owned_rules() == owned and foreign_rules() == foreign,
+                "S13_RUNNING_AUTO_PREPARED_RESUME_CHANGED_IDENTITY")
+        verify_p1()
+        new_learning, new_debug = schema3_receipts(resume_id, pid)
+        print("S13_NATIVE_RUNNING_AUTO_RECOVERY_SAME_ID=PASS", flush=True)
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(resume_id, new_learning, new_debug)
+        require(committed_id() == resume_id and
+                (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config and
+                reusable_config_projection() == initial_config and
+                reusable_firewall_image() == ([], initial_foreign) and
+                not g04_runtime.owned_rules() and
+                all(completed_history_snapshot().get(k) == v for k,v in archived.items()),
+                "S13_RUNNING_AUTO_PREPARED_FINAL_STOP")
+        verify_p1()
+        print("S13_NATIVE_RUNNING_AUTO_RECOVERY_FINAL_STOPPED=PASS", flush=True)
+        return {"status": "PASS_S13_NATIVE_RUNNING_AUTO_RECOVERY_PREPARED",
+                "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
+                "generation": resume_id, "previous_generation": prior_id,
+                "failed_apply_not_success": True, "same_prepared_generation": True,
+                "saved_config_preserved": True, "retired_p1_preserved": True,
+                "foreign_config_preserved": True, "foreign_ipfw_preserved": True,
+                "test_injected_native_event": True, "terminal_stopped": True,
+                "disposable_fault_injection": True, "actual_reboot": False}
 
     reply = subprocess.run(
         [str(SERVICE), "shared-apply-run", "strategies",
@@ -3104,9 +3276,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             retired_enable: bool = False, retired_enable_saved: bool = False,
             retired_auto_change: bool = False, retired_auto_change_recovery: bool = False,
             running_auto_change: bool = False, running_auto_diagnostic: bool = False,
-            running_auto_reusable: bool = False) -> dict:
-    require((not (running_auto_diagnostic or running_auto_reusable) or running_auto_change) and
-            not (running_auto_diagnostic and running_auto_reusable),
+            running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False) -> dict:
+    require((not (running_auto_diagnostic or running_auto_reusable or running_auto_recovery_fault)
+             or running_auto_change) and
+            sum((running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault)) <= 1,
             "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     require(not running_auto_change or not any((crash, start_preflight, start_physical,
                 stopped_p2c, stopped_list, first_on, reusable_auto, auto_no_change,
@@ -3126,6 +3299,9 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
             reusable_auto_context("s13-auto-no-change") if auto_no_change else
             reusable_auto_context() if reusable_auto else native_root())
+    if running_auto_recovery_fault:
+        require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S13_RUNNING_AUTO_FAULT_REUSABLE_GUEST_FORBIDDEN")
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
     # upstream v1.0.7 as ordinary G04/G07. No direct Config XML editing.
@@ -3313,7 +3489,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         return running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
             g04_runtime, _release_hash, diagnostic_context=(
                 (foreign_config, nce_foreign_rules) if running_auto_diagnostic else None),
-            reusable_context=((foreign_config, nce_foreign_rules) if running_auto_reusable else None))
+            reusable_context=((foreign_config, nce_foreign_rules) if running_auto_reusable else None),
+            recovery_fault=running_auto_recovery_fault)
 
     if not crash:
         nc_after = verify_auto_no_change(ident, first_pid, saved)
@@ -5186,7 +5363,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -5205,9 +5382,11 @@ def main() -> int:
                          retired_auto_change=sys.argv[1:] in (["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"]),
                          retired_auto_change_recovery=sys.argv[1:] == ["--native-retired-auto-change-recovery"],
                          running_auto_change=sys.argv[1:] in (["--native-running-auto-change"],
-                             ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"]),
+                             ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"],
+                             ["--native-running-auto-recovery-prepared"]),
                          running_auto_diagnostic=sys.argv[1:] == ["--native-reusable-running-auto-diagnostic"],
-                         running_auto_reusable=sys.argv[1:] == ["--native-reusable-running-auto-change"])
+                         running_auto_reusable=sys.argv[1:] == ["--native-reusable-running-auto-change"],
+                         running_auto_recovery_fault=sys.argv[1:] == ["--native-running-auto-recovery-prepared"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
