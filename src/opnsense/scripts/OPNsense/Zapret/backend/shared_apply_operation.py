@@ -3787,6 +3787,37 @@ def _saved_start_plan_scope(plan: object, saved_digest: str) -> None:
         raise SharedOperationError("saved Start requires unchanged enabled Auto")
 
 
+def _changed_auto_plan_scope(plan: object, saved_digest: str) -> str:
+    """A distinct detached schedule-only enabled Auto edit, not saved Start."""
+    if (type(plan) is not dict or plan.get("changed_fields") != ["general.autorestart"]):
+        raise SharedOperationError("changed Auto detached schedule scope refused")
+    # Keep the existing unchanged validator's exact page, dependencies,
+    # enabled, selected native mode and absence-of-Found requirements.
+    _saved_start_plan_scope({**plan, "changed_fields": []}, saved_digest)
+    value = plan["candidate"]["general"].get("autorestart")
+    if type(value) is not str or value not in ("off", "hourly", "daily", "weekly", "monthly"):
+        raise SharedOperationError("changed Auto detached schedule value refused")
+    return value
+
+
+def _changed_auto_model_scope(old_xml: bytes, new_xml: bytes, value: str) -> None:
+    """Verify all original plugin scalar settings except the one actual edit.
+
+    Native PHP still owns logical digests and Config::save. Do not invent a
+    parallel serializer or allow this comparison to grant a write.
+    """
+    from config_projection_opnsense import xml_snapshot
+    old, new = xml_snapshot(old_xml), xml_snapshot(new_xml)
+    old_general, new_general = old["general"], new["general"]
+    if (old_general.get("enabled") != "1" or new_general.get("enabled") != "1" or
+            old["hostlist"].get("mode") != "auto" or new["hostlist"].get("mode") != "auto" or
+            old_general.get("autorestart") not in ("off", "hourly", "daily", "weekly", "monthly") or
+            value not in ("off", "hourly", "daily", "weekly", "monthly") or
+            new_general.get("autorestart") != value or old_general["autorestart"] == value or
+            {**old, "general": {**old_general, "autorestart": value}} != new):
+        raise SharedOperationError("changed Auto model contains an unqualified delta")
+
+
 def native_bound_inert_saved_state(operation: str, page: str) -> str:
     """Exact saved terminal All/List ON/OFF and actual runtime, no mutation.
 
@@ -3992,7 +4023,17 @@ def native_bound_no_change_gate(operation: str | None = None, *, sealed: bool = 
 
 
 def native_bound_saved_start_build_gate(operation: str) -> None:
-    """Read-only original FD9 admission of PHP saved-unchanged Start candidate.
+    """Preserve the exact saved-unchanged public Start build admission."""
+    _native_bound_auto_successor_build_gate(operation, changed=False)
+
+
+def native_bound_changed_auto_build_gate(operation: str) -> None:
+    """Read-only detached schedule edit; not connected to public activation."""
+    _native_bound_auto_successor_build_gate(operation, changed=True)
+
+
+def _native_bound_auto_successor_build_gate(operation: str, *, changed: bool) -> None:
+    """Read-only original FD9 admission of a stopped Auto successor.
 
     Only a fresh detached work directory may be inspected. The old root,
     Config, stopped processes, retirement ACK/archives, base-only queue and
@@ -4055,21 +4096,48 @@ def native_bound_saved_start_build_gate(operation: str) -> None:
                 len(plan_raw) != before[0][2] or
                 len(candidate_xml) != before[1][2]):
             raise SharedOperationError("saved Start candidate inode changed")
-        _saved_start_plan_scope(json.loads(plan_raw), prior["candidate"])
-        # Original native Config lock is acquired by PHP's existing preflight.
-        # Require exactly its saved digest and no changed user field.
+        plan = json.loads(plan_raw)
+        if changed:
+            schedule = _changed_auto_plan_scope(plan, prior["candidate"])
+        else:
+            _saved_start_plan_scope(plan, prior["candidate"])
+        # Original native Config lock and digest owner remain PHP.
         config = _native_preflight(operation, "strategies")
-        if (type(config) is not dict or config.get("base") != prior["candidate"] or
+        if changed:
+            from neutral_schema3_saved_wan_preimage import _qualified_config
+            if (type(config) is not dict or type(config.get("candidate")) is not str or
+                    not DIGEST.fullmatch(config["candidate"]) or
+                    config["candidate"] == prior["candidate"]):
+                raise SharedOperationError("changed Auto native Config delta refused")
+            _qualified_config(config, {"base": prior["candidate"],
+                "candidate": config["candidate"], "changed_fields": ["general.autorestart"]}, True)
+        elif (type(config) is not dict or config.get("base") != prior["candidate"] or
                 config.get("candidate") != prior["candidate"] or
                 config.get("fields") != [] or config.get("enabled") != "1"):
             raise SharedOperationError("saved Start native Config does not match")
-        # A no-change PHP candidate contains byte-identical saved XML. The
-        # independent native Config probe brackets this read; it never writes.
+        # No-change retains the original byte-identical saved XML check.
+        # Changed candidates must differ by just the admitted model field.
         from auto_detect_original_lock_handoff import CONFIG_PATH
         fd = os.open(CONFIG_PATH, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
             current = os.fstat(fd)
-            if (not stat.S_ISREG(current.st_mode) or
+            if changed:
+                if not stat.S_ISREG(current.st_mode) or not 0 < current.st_size <= 16777216:
+                    raise SharedOperationError("changed Auto native Config source refused")
+                live_xml = os.read(fd, current.st_size + 1)
+                def pin(info):
+                    return (info.st_dev, info.st_ino, info.st_size, info.st_mode,
+                            info.st_uid, info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+                if (len(live_xml) != current.st_size or pin(os.fstat(fd)) != pin(current) or
+                        pin(CONFIG_PATH.lstat()) != pin(current)):
+                    raise SharedOperationError("changed Auto native Config source changed")
+                from auto_detect_origin_map import _capture_file
+                old_xml = _capture_file(old_work / "candidate.xml", 16777216, 0)
+                _changed_auto_model_scope(old_xml, candidate_xml, schedule)
+                _changed_auto_model_scope(live_xml, candidate_xml, schedule)
+                if _native_preflight(operation, "strategies") != config:
+                    raise SharedOperationError("changed Auto native Config preflight raced")
+            elif (not stat.S_ISREG(current.st_mode) or
                     current.st_size != len(candidate_xml) or
                     os.read(fd, len(candidate_xml) + 1) != candidate_xml or
                     os.fstat(fd) != current):
@@ -4091,7 +4159,8 @@ def native_bound_saved_start_build_gate(operation: str) -> None:
             raise SharedOperationError("saved Start detached inode changed")
         if store.read() != record:
             raise SharedOperationError("saved Start committed owner changed")
-        return before, hashlib.sha256(plan_raw).hexdigest(), hashlib.sha256(candidate_xml).hexdigest(), ready, idle
+        result = (before, hashlib.sha256(plan_raw).hexdigest(), hashlib.sha256(candidate_xml).hexdigest(), ready, idle)
+        return (*result, config) if changed else result
 
     before = observe()
     if observe() != before or native_bound_start_preflight(prior["id"], "strategies") != "stopped":
@@ -4100,7 +4169,17 @@ def native_bound_saved_start_build_gate(operation: str) -> None:
 
 
 def native_bound_saved_start_sealed_gate(operation: str) -> None:
-    """Verify one rebuilt sealed saved-Config generation before any WAL write.
+    """Preserve the strict original saved-unchanged sealed successor gate."""
+    _native_bound_auto_successor_sealed_gate(operation, changed=False)
+
+
+def native_bound_changed_auto_sealed_gate(operation: str) -> None:
+    """Read-only changed Auto sealed successor; no public lifecycle permit."""
+    _native_bound_auto_successor_sealed_gate(operation, changed=True)
+
+
+def _native_bound_auto_successor_sealed_gate(operation: str, *, changed: bool) -> None:
+    """Verify one rebuilt sealed Auto generation before any WAL write.
 
     The original shell has already used the protected detached PHP candidate,
     source parity and the ONE existing bundle seal. It may present that
@@ -4108,7 +4187,7 @@ def native_bound_saved_start_sealed_gate(operation: str) -> None:
     stopped Auto generation with generation identity rebinding. This is not
     a physical Start permit; its sole effect is a bounded read-only result.
     """
-    from auto_detect_origin_map import verify_learning_start_successor
+    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -4141,13 +4220,26 @@ def native_bound_saved_start_sealed_gate(operation: str) -> None:
         regular(new, 0, directory=True)
         qualified = verify_seal(new, owner=0)
         plan = json.loads((new / "plan.json").read_bytes())
-        _saved_start_plan_scope(plan, prior["candidate"])
-        # A release copied from a previous generation without the newly
-        # qualified original PHP plan/XML/seal cannot pass both checks.
-        verify_learning_start_successor(old, new, prior["candidate"])
+        if changed:
+            _changed_auto_plan_scope(plan, prior["candidate"])
+            from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+            config = _native_preflight(operation, "strategies")
+            if (type(config) is not dict or type(config.get("candidate")) is not str or
+                    not DIGEST.fullmatch(config["candidate"]) or
+                    config["candidate"] == prior["candidate"]):
+                raise SharedOperationError("changed Auto sealed Config delta refused")
+            _qualified_config(config, {"base": prior["candidate"],
+                "candidate": config["candidate"], "changed_fields": ["general.autorestart"]}, True)
+            verify_learning_changed_successor(old, new, prior["candidate"], config["candidate"])
+            if _native_preflight(operation, "strategies") != config:
+                raise SharedOperationError("changed Auto sealed native Config raced")
+        else:
+            _saved_start_plan_scope(plan, prior["candidate"])
+            # Retain exact unchanged release projection.
+            verify_learning_start_successor(old, new, prior["candidate"])
         if store.read() != record:
             raise SharedOperationError("sealed Start successor original owner raced")
-        return qualified
+        return (qualified, config) if changed else qualified
 
     if native_bound_start_preflight(prior["id"], "strategies") != "stopped":
         raise SharedOperationError("sealed Start successor requires STOPPED")

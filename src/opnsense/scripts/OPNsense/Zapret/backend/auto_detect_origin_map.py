@@ -1169,14 +1169,15 @@ def verify_learning_promotion(workspace: Path, candidate_digest: str) -> dict:
     return expected
 
 
-def _learning_start_projection(previous: Path, generation: str,
-                              candidate_digest: str) -> dict[str, bytes]:
-    """Rebind the previous native release to a fresh epoch without a rebuild."""
+def _learning_successor_projection(previous: Path, generation: str,
+                                  previous_digest: str,
+                                  candidate_digest: str) -> dict[str, bytes]:
+    """Project identity rebinding; callers must separately qualify Config scope."""
     from auto_detect_owner import LEARNING_ACTIVE, MAP_NAME, MAX_MAP
 
     if not re.fullmatch(r"[0-9a-f]{32}", generation) or previous.name == generation:
         raise AttributionError("learning_start_requires_fresh_generation")
-    verify_learning_promotion(previous, candidate_digest)
+    verify_learning_promotion(previous, previous_digest)
     release = previous / "release"
     original = _capture_file(release / "dvtws.original.args", owner_uid=os.geteuid())
     source = json.loads(_capture_file(release / ORIGIN_FILE, limit=MAX_MAP,
@@ -1203,6 +1204,13 @@ def _learning_start_projection(previous: Path, generation: str,
     return projection
 
 
+def _learning_start_projection(previous: Path, generation: str,
+                              candidate_digest: str) -> dict[str, bytes]:
+    """Saved-unchanged Start retains its exact single-digest contract."""
+    return _learning_successor_projection(
+        previous, generation, candidate_digest, candidate_digest)
+
+
 def verify_learning_start_successor(previous: Path, successor: Path,
                                     candidate_digest: str) -> None:
     """Require the exact sealed predecessor with only epoch identity rebinding."""
@@ -1221,6 +1229,57 @@ def verify_learning_start_successor(previous: Path, successor: Path,
             after["sha256"]["release"] or verify_seal(previous, owner=uid) != before or
             verify_seal(successor, owner=uid) != after):
         raise AttributionError("learning_start_successor_release_changed")
+
+
+def verify_learning_changed_successor(previous: Path, successor: Path,
+                                      previous_digest: str,
+                                      candidate_digest: str) -> None:
+    """Read-only schedule-only Auto successor proof; never an activation permit.
+
+    The native Config owner independently supplies the old/new logical
+    digests. Both complete original seals and their XML/plan sources must
+    agree. Do not treat a changed runtime profile, managed file, WAN, port
+    or Found write as a scheduler-only edit.
+    """
+    from auto_detect_owner import MAX_MAP
+    from shared_apply_operation import _changed_auto_plan_scope, _changed_auto_model_scope
+    from shared_apply_seal import _release_hash, verify_seal
+
+    if (type(previous_digest) is not str or type(candidate_digest) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", previous_digest) or
+            not re.fullmatch(r"[a-f0-9]{64}", candidate_digest) or
+            previous_digest == candidate_digest or previous.parent != successor.parent or
+            previous == successor):
+        raise AttributionError("learning_changed_successor_scope_required")
+    uid = os.geteuid()
+    before = verify_seal(previous, owner=uid)
+    after = verify_seal(successor, owner=uid)
+
+    def observe():
+        plan_raw = _capture_file(successor / "plan.json", 65536, uid)
+        old_xml = _capture_file(previous / "candidate.xml", 16777216, uid)
+        new_xml = _capture_file(successor / "candidate.xml", 16777216, uid)
+        if (_sha(plan_raw) != after["sha256"]["plan.json"] or
+                _sha(old_xml) != before["sha256"]["candidate.xml"] or
+                _sha(new_xml) != after["sha256"]["candidate.xml"]):
+            raise AttributionError("learning_changed_successor_sources_changed")
+        value = _changed_auto_plan_scope(json.loads(plan_raw), previous_digest)
+        _changed_auto_model_scope(old_xml, new_xml, value)
+        projection = _learning_successor_projection(
+            previous, successor.name, previous_digest, candidate_digest)
+        verify_learning_promotion(successor, candidate_digest)
+        replacements = tuple(
+            (name, _sha(_capture_file(previous / "release" / name,
+                                     limit=MAX_MAP, owner_uid=uid)), _sha(data))
+            for name, data in projection.items())
+        if (_release_hash(previous / "release", uid, replacements=replacements) !=
+                after["sha256"]["release"] or verify_seal(previous, owner=uid) != before or
+                verify_seal(successor, owner=uid) != after):
+            raise AttributionError("learning_changed_successor_release_changed")
+        return value, tuple(sorted(projection.items()))
+
+    if observe() != observe():
+        raise AttributionError("learning_changed_successor_witness_changed")
 
 
 def promote_learning_release(workspace: Path, candidate_digest: str) -> dict:

@@ -62,7 +62,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, work/s13-retired-auto-changed]
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/native-opnsense-package.py
@@ -167,6 +167,7 @@ jobs:
             OriginalQuiescentTests.test_first_learning_wan_uses_sealed_candidate_before_config_save
           python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
           python3.13 scripts/test-tz6v5-s11-saved-start-build.py
+          python3.13 scripts/test-tz6v5-s10b2b1-original-schema3-preimage.py GenuineNativePromotedS10b2b1.test_changed_auto_schedule_successor_requires_two_digests_and_exact_release GenuineNativePromotedS10b2b1.test_start_successor_preserves_generated_release_except_epoch_identity
           python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
           python3.13 scripts/test-tz6v5-s12-graceful-stop.py
           python3.13 scripts/test-tz6v5-s12-supervisor-pair.py
@@ -262,6 +263,8 @@ jobs:
           grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/tz6v4-native-refusal.log
 
   native:
+    # Private development branch qualifies the read-only source block only.
+    if: github.ref != 'refs/heads/work/s13-retired-auto-changed'
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -316,7 +319,7 @@ jobs:
 
   native-stopped-list:
     # This private candidate's exact-SHA cloud route qualifies retired Auto ON -> List ON only.
-    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
+    if: ${{ github.ref != 'refs/heads/work/s13-retired-auto-changed' && !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
