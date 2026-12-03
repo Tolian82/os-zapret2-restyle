@@ -3,6 +3,16 @@
 **TNAS/ZFS is preferred, not exclusive; minimize calendar time to accepted functionality.** Follow the normative [testing rules](TESTING_RULES.md), [GitHub publication rules](GITHUB_PUBLICATION.md) and [development planning](DEVELOPMENT_PLANNING.md). Before each active cycle classify necessary ready/blocked checks, exact source, dependencies, environment and usable launch route. Run independently ready checks on available qualified TNAS and GitHub capacity in parallel; TNAS busy/unavailable or faster independent placement justifies GitHub for a compatible scenario. Record the concrete routing reason, verify actual run/job identity after submission, investigate a missing launch without blind retry, and continue other ready work. Mandatory ZFS evidence is never replaced with UFS. Do not duplicate checks merely for utilization or cross acceptance dependencies. TNAS remains one protected exact-source job at a time, with actual STOPPED receipt, separate scoped purge and independent CLEAN before reuse. Source-only GitHub checks remain separate. Existing disposable PHP/OPT/UFS and reboot checks retain their actual environment limits. For C3 use the existing registry and bounded cloud exception mechanisms only for their supported reasons (ufs-specific, independent-release, tnas-unavailable); a busy TNAS does not waive a required ZFS result or expand that allowlist. No blind fallback after FAIL/BLOCKED/ambiguous state, extra permissions, new service, paid OpenAI API or unattended agent. Use actual exact-SHA receipts, never a skipped job or submitted request as native PASS. See [#1367](https://github.com/Tolian82/os-zapret2-restyle/issues/1367). Historical handoff follows.
 ---
 
+## Current product handoff — 3 December 2026: bounded Boot diagnostic Source GO, exact native request submitted
+
+Continue on **work/s13-running-auto-change**, exact head [e0005c75](https://github.com/Tolian82/os-zapret2-restyle/commit/e0005c75b9cc3a04c3e54b3c678d8d2d6e699a48). This documentation branch is not a tested product package.
+
+* Exact source [47159864906](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/47159864906), job 144444026695 SUCCESS: native source, 25 NCE tests, cold guard and both original recovery/changed Apply joins PASS, Linux refusal markers verified. Immutable cloud ref checked; request e7a4f8b681d667fc9fba7a62ce7d16a3e74b545e; broker [47160789327](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/47160789327) submitted. Verify actual child and its fixed refusal codes or canonical terminal evidence. No duplicate or speculative further logic edits.
+* Last native [47156657123](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/47156657123) left original generation PREPARED and no dvtws2; IPFW modules loaded, Config projection equal, WAL preserved. Metadata fix alone did not resolve actual refusal. Current candidate only adds fixed failure diagnostics, no authority or activation change.
+* S13 OPEN; S14 not admitted. TNAS unchanged. See #1365.
+
+---
+
 ## Current product handoff — 3 December 2026: native Boot still PREPARED; bounded refusal localization
 
 Continue on **work/s13-running-auto-change**, exact head [e0005c75](https://github.com/Tolian82/os-zapret2-restyle/commit/e0005c75b9cc3a04c3e54b3c678d8d2d6e699a48). This documentation branch is not a tested product package.
