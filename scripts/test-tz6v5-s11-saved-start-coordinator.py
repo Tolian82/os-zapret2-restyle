@@ -625,6 +625,58 @@ class Coordinator(unittest.TestCase):
             with self.assertRaises(op.SharedOperationError):
                 self.store._advance_bound_ordinary("activating", bound, lambda: True)
             self.assertEqual(self.store.read(),bound)
+            # Original linked checkpoints retain the exact RUNNING origin.
+            # Generic call still refuses; a scope mismatch cannot progress.
+            from dataclasses import replace
+            preimage = replace(self.preimage, config_candidate_sha256=candidate["candidate"],
+                idle_producer=idle)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:True,
+                    linked_learning_preimage=preimage, _running_auto_origin={})
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:True,
+                    linked_learning_preimage=replace(preimage, previous_release_sha256=NEW_TREE),
+                    _running_auto_origin=marker)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:False,
+                    linked_learning_preimage=preimage, _running_auto_origin=marker)
+            activating = self.store._advance_bound_ordinary("activating",bound,lambda:True,
+                linked_learning_preimage=preimage,_running_auto_origin=marker)
+            self.assertEqual(activating["running_auto_origin"],marker)
+            self.assertEqual(op._linked_learning_preimage(activating),preimage)
+            for phase in ("activating","activated"):
+                current = self.store.read()
+                if phase == "activated":
+                    current = self.store._advance_bound_ordinary("activated",current,lambda:True,
+                        linked_learning_activation=("6"*64,SEED),_running_auto_origin=marker)
+                self.assertEqual(current["running_auto_origin"],marker)
+                restored = self.store._advance_bound_ordinary("restored",current,lambda:True,
+                    _running_auto_origin=marker)
+                self.assertEqual(restored["phase"],op.RUNNING_AUTO_RESTORE_REQUIRED)
+                self.assertEqual(restored["running_auto_origin"],marker)
+                self.assertNotIn("linked_learning",restored)
+                self.assertIsNone(op.committed_owner(restored))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    self.store.advance("prepared",detail(RETRY))
+                self.store._persist_record(activating)
+            activated = self.store._advance_bound_ordinary("activated",activating,lambda:True,
+                linked_learning_activation=("6"*64,SEED),_running_auto_origin=marker)
+            finalizing = self.store._advance_bound_ordinary("epoch-finalizing",activated,lambda:True,
+                _running_auto_origin=marker)
+            self.assertEqual(finalizing["running_auto_origin"],marker)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("committed",finalizing,lambda:True)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("committed",finalizing,lambda:False,
+                    _running_auto_origin=marker)
+            self.assertEqual(self.store.read(),finalizing)
+            committed = self.store._advance_bound_ordinary("committed",finalizing,lambda:True,
+                _running_auto_origin=marker)
+            self.assertEqual(committed["phase"],"committed")
+            self.assertNotIn("running_auto_origin",committed)
+            self.assertNotIn("linked_learning",committed)
+            self.assertEqual(op.committed_owner(committed),candidate)
             self.assertEqual(self.config.read_bytes(),config)
             self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
             p1.assert_not_called()

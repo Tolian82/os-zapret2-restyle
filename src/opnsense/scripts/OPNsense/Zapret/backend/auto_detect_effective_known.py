@@ -2328,9 +2328,11 @@ def _finish_changed_auto_base_locked(store, record, preimage, witness, *, config
             config_fd=config_fd, queue_fd=queue_fd, phase=record["phase"],
             changed=True) == (record, preimage)
     os.fsync(config_fd)
-    result = store._advance_bound_ordinary("restored", record, attest)
+    from shared_apply_operation import RUNNING_AUTO_RESTORE_REQUIRED
+    result = store._advance_bound_ordinary("restored", record, attest,
+        _running_auto_origin=record.get("running_auto_origin"))
     expected = {k:v for k,v in record.items() if k != "linked_learning"}
-    expected["phase"] = "restored"
+    expected["phase"] = (RUNNING_AUTO_RESTORE_REQUIRED if "running_auto_origin" in record else "restored")
     if result != expected or store.read() != expected:
         raise EffectiveKnownRefused("S13_CHANGED_AUTO_RESTORE_READBACK_CHANGED")
     return result
@@ -2433,7 +2435,7 @@ def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, que
     result = store._finish_native_bound_ordinary(current, config_fd=config_fd,
         config_digest=image, enabled=True, runtime_mode="1", activated_receipt=receipt,
         queue_fd=queue_fd)
-    expected = {k:v for k,v in current.items() if k != "linked_learning"}
+    expected = {k:v for k,v in current.items() if k not in ("linked_learning", "running_auto_origin")}
     expected["phase"] = "committed"
     if result != expected or store.read() != expected:
         raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_TERMINAL_CHANGED")

@@ -45,6 +45,7 @@ FOUND_RESTORING = "found-restoring"
 MANAGED_WRITING = "managed-writing"
 MANAGED_CONFIG_SAVING = "managed-config-saving"
 RUNNING_AUTO_RETIRING = "running-auto-retiring"
+RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
     "activating": {"activated"},
@@ -66,7 +67,7 @@ PHASES = frozenset((
     "epoch-finalizing", "committed", "restored", "restore-failed", "requires-review",
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
-    MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING,
+    MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -600,8 +601,11 @@ def _validate_linked_learning(record: dict) -> None:
               "wan", "kernel"}
     if activated:
         fields |= {"running_sha256", "pretraffic_sha256"}
-    if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
-                        "previous_manifest", "linked_learning"} or
+    keys = {"schema", "phase", "detail", "previous", "manifest",
+            "previous_manifest", "linked_learning"}
+    if "running_auto_origin" in record:
+        keys.add("running_auto_origin")
+    if (set(record) != keys or
             not _linked_learning_delta(record) or
             phase not in ("activating", "activated", "epoch-finalizing") or
             type(marker) is not dict or set(marker) != fields or
@@ -684,11 +688,11 @@ def _validate_running_auto_retirement(record: dict) -> None:
 
 
 def _validate_running_auto_origin(record: dict) -> None:
-    """PREPARED carries the exact retired RUNNING intent, not a Start permit.
+    """The original retired RUNNING intent survives the linked transaction.
 
-    The pending record is reconstructed from fixed fields and authenticated
-    by its canonical digest. Keep the original RUNNING obligation in the
-    same fsynced WAL until a dedicated linked execution/recovery consumes it.
+    Reconstruct the pending record and validate its exact canonical digest.
+    A physical rollback leaves a nonterminal restore-required checkpoint;
+    neither a stopped predecessor nor a matched Config clears the intent.
     """
     from auto_detect_owner import PendingAutoLearningScope
     marker = record["running_auto_origin"]
@@ -696,8 +700,15 @@ def _validate_running_auto_origin(record: dict) -> None:
               "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
     required = {"schema", "phase", "detail", "previous", "previous_manifest",
                 "running_auto_origin"}
-    if (record["phase"] != "prepared" or
-            set(record) - {"manifest"} != required or
+    phase = record["phase"]
+    if phase in ("activating", "activated", "epoch-finalizing"):
+        required |= {"manifest", "linked_learning"}
+    elif phase == RUNNING_AUTO_RESTORE_REQUIRED:
+        required.add("manifest")
+    allowed = required | ({"manifest"} if phase == "prepared" else set())
+    if (phase not in ("prepared", "activating", "activated", "epoch-finalizing",
+                      RUNNING_AUTO_RESTORE_REQUIRED) or
+            not required <= set(record) or set(record) - allowed or
             type(marker) is not dict or set(marker) != fields or
             type(marker["schema"]) is not int or marker["schema"] != 1 or
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
@@ -718,6 +729,13 @@ def _validate_running_auto_origin(record: dict) -> None:
             record["manifest"]["schema"] != 2 or
             record["manifest"]["seal_sha256"] != marker["retirement"]["candidate_seal_sha256"]):
         raise SharedOperationError("RUNNING Auto retired handoff candidate pin changed")
+    if "linked_learning" in record:
+        linked = record["linked_learning"]
+        if (type(linked) is not dict or
+                linked.get("previous_release_sha256") != marker["retired_tree_sha256"] or
+                linked.get("retired_ready_sha256") != marker["retired_ready_sha256"] or
+                linked.get("idle_producer") != marker["idle_producer"]):
+            raise SharedOperationError("RUNNING Auto linked preimage differs from retired handoff")
 
 
 def _validate_record(record: object) -> dict:
@@ -747,6 +765,8 @@ def _validate_record(record: object) -> dict:
     _validate_detail(record["detail"])
     if (record["phase"] == RUNNING_AUTO_RETIRING) != ("running_auto_retirement" in record):
         raise SharedOperationError("RUNNING Auto retirement phase lacks exact intent")
+    if record["phase"] == RUNNING_AUTO_RESTORE_REQUIRED and "running_auto_origin" not in record:
+        raise SharedOperationError("RUNNING Auto recovery phase lacks exact origin")
     if "running_auto_retirement" in record:
         _validate_running_auto_retirement(record)
     if "manifest" in record:
@@ -1417,7 +1437,8 @@ class SharedApplyOperation:
                                 stopped_idle_producer: tuple | None = None,
                                 stopped_retired_ready_sha256: str | None = None,
                                 linked_learning_preimage=None,
-                                linked_learning_activation: tuple | None = None) -> dict:
+                                linked_learning_activation: tuple | None = None,
+                                _running_auto_origin: dict | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -1434,7 +1455,8 @@ class SharedApplyOperation:
         before = self.read()
         if (type(expected) is not dict or before != expected or
                 type(before) is not dict or "found" in before or
-                {"running_predecessor", "running_auto_origin"} & before.keys() or
+                "running_predecessor" in before or
+                ("running_auto_origin" in before) != (_running_auto_origin is not None) or
                 "manifest" not in before or not isinstance(parent, Path) or
                 phase not in NEXT.get(before["phase"], frozenset()) or
                 (before["phase"] == "prepared" and phase != "activating") or
@@ -1444,6 +1466,16 @@ class SharedApplyOperation:
                 before["previous"]["candidate"] != before["detail"]["base"]):
             raise SharedOperationError("bound ordinary predecessor Config mismatch")
 
+        running_origin = "running_auto_origin" in before
+        if running_origin:
+            _validate_running_auto_origin(before)
+            if (type(_running_auto_origin) is not dict or
+                    _running_auto_origin != before["running_auto_origin"] or
+                    (before["phase"] == "prepared" and linked_learning_preimage is None) or
+                    (before["phase"] != "prepared" and "linked_learning" not in before) or
+                    phase not in ("activating", "activated", "epoch-finalizing", "restored", "committed") or
+                    (phase == "committed" and before["phase"] != "epoch-finalizing")):
+                raise SharedOperationError("RUNNING Auto linked transition scope refused")
         next_record = {**before, "phase": phase}
         if linked_learning_preimage is not None:
             from neutral_schema3_quiescent_preimage import QuiescentPreimage
@@ -1480,6 +1512,15 @@ class SharedApplyOperation:
                 raise SharedOperationError("changed linked learning phase refused")
         elif linked_learning_activation is not None:
             raise SharedOperationError("unscoped changed linked learning activation pins")
+        if running_origin:
+            if phase == "restored":
+                # Old runtime bytes restored is not old service RUNNING.
+                # Preserve the obligation for the original FD9 recovery.
+                next_record["phase"] = RUNNING_AUTO_RESTORE_REQUIRED
+            elif phase == "committed":
+                next_record.pop("running_auto_origin")
+            else:
+                _validate_running_auto_origin(next_record)
         if "linked_learning" in next_record:
             _validate_linked_learning(next_record)
         if running_idle_producer is not None and running_predecessor is None:
@@ -1640,7 +1681,8 @@ class SharedApplyOperation:
                         _first_running_digest(release, receipt.running, config_fd=config_fd) == digest)
 
             result = self._advance_bound_ordinary("activated", record, attest_linked,
-                linked_learning_activation=(digest, initial.pretraffic_sha256))
+                linked_learning_activation=(digest, initial.pretraffic_sha256),
+                _running_auto_origin=record.get("running_auto_origin"))
         elif "stopped_predecessor" in record:
             if not attest():
                 raise SharedOperationError("STOPPED activated physical witness refused")
@@ -1742,7 +1784,8 @@ class SharedApplyOperation:
                     (receipt.pretraffic_sha256 is not None) == learning)
 
         return self._advance_bound_ordinary(
-            "epoch-finalizing" if learning else "config-saved", record, attest)
+            "epoch-finalizing" if learning else "config-saved", record, attest,
+            _running_auto_origin=record.get("running_auto_origin"))
 
 
     def _finish_native_bound_ordinary(self, record: dict, *, config_fd: int,
@@ -1802,7 +1845,12 @@ class SharedApplyOperation:
                     receipt.authorization == "NONE" and
                     receipt.physical_transition_allowed is False)
 
-        return self._advance_bound_ordinary("committed", record, attest)
+        if "running_auto_origin" in record and (
+                enabled is not True or runtime_mode != "1" or queue_fd != 3 or config_fd != 4 or
+                activated_receipt.running is None or activated_receipt.pretraffic_sha256 is None):
+            raise SharedOperationError("RUNNING Auto terminal running scope refused")
+        return self._advance_bound_ordinary("committed", record, attest,
+            _running_auto_origin=record.get("running_auto_origin"))
 
 
     def bind_prepared_manifest(self, generation: str, *,
