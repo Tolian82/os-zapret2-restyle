@@ -5857,7 +5857,8 @@ def main(argv: list[str]) -> int:
                     "common-running-auto-recovery-record") and
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
     running_auto_recovery_abort = (len(argv) == 4 and
-        argv[1:3] == ["native-gate", "common-running-auto-recovery-abort"] and
+        argv[1] == "native-gate" and argv[2] in (
+            "common-running-auto-recovery-abort", "common-running-auto-recovery-cancel") and
         bool(OP_ID.fullmatch(argv[3])))
     pending_auto_stop_request = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-pending-auto-stop-intent", "common-pending-auto-stop-classify",
@@ -6022,10 +6023,17 @@ def main(argv: list[str]) -> int:
             native_archive_first_restored(argv[2])
             print("first-restored-archived=" + argv[2])
         elif running_auto_recovery_abort:
-            record = native_bound_running_auto_abort_prepared(argv[3])
-            if record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or record["detail"]["id"] != argv[3]:
-                raise SharedOperationError("RUNNING Auto abort readback refused")
-            print("running-auto-recovery-abort=restore-required")
+            if argv[2] == "common-running-auto-recovery-cancel":
+                record = native_bound_running_auto_cancel_intent(argv[3])
+                if (record["phase"] != "committed" or record["detail"]["id"] == argv[3] or
+                        record["detail"]["page"] != "strategies"):
+                    raise SharedOperationError("RUNNING Auto warm cancellation readback refused")
+                print("running-auto-recovery-cancelled=" + record["detail"]["id"])
+            else:
+                record = native_bound_running_auto_abort_prepared(argv[3])
+                if record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or record["detail"]["id"] != argv[3]:
+                    raise SharedOperationError("RUNNING Auto abort readback refused")
+                print("running-auto-recovery-abort=restore-required")
         elif running_auto_recovery_build:
             if argv[2] == "common-running-auto-recovery-record":
                 record = native_bound_running_auto_recovery_record_prepared(argv[3], argv[4])

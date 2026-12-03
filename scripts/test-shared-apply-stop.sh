@@ -686,8 +686,10 @@ PY
         if [ "$#" -eq 1 ] && [ "$1" = --running-auto-recovery ]; then
             cat "$STATE"
         else
-            [ "$(cat "$STATE")" = "committed $FRESH strategies" ] || return 69
-            cat "$STATE"
+            case "$(cat "$STATE")" in
+                "committed $FRESH strategies"|"committed $PRIOR strategies") cat "$STATE" ;;
+                *) return 69 ;;
+            esac
         fi
     }
     shared_apply_running_auto_retire_service() {
@@ -699,6 +701,13 @@ PY
     preflight_shared_apply_journal() {
         echo "$1" >> "$LOG"
         case "$1" in
+            common-pending-auto-stop-classify)
+                [ "$2:$3" = "$FAILED:$PRIOR" ] && [ "$FAULT" != classify ] || return 69
+                printf 'pending-auto-stop=%s\n' "$STOP_PHASE" ;;
+            common-running-auto-recovery-cancel)
+                [ "$2" = "$FAILED" ] && [ "$STOP_PHASE" = warm ] && [ "$FAULT" != cancel ] || return 69
+                printf 'committed %s strategies\n' "$PRIOR" > "$STATE"
+                printf 'running-auto-recovery-cancelled=%s\n' "$PRIOR" ;;
             common-running-auto-recovery-abort)
                 [ "$2" = "$FAILED" ] && [ "$FAULT" != abort ] || return 69
                 printf 'running-auto-restore-required %s strategies\n' "$FAILED" > "$STATE"
@@ -708,7 +717,8 @@ PY
                 printf 'unbound %s strategies\n' "$FRESH" > "$STATE"
                 echo running-auto-recovery-record=prepared ;;
             common-bound-start)
-                [ "$2:$3" = "$FRESH:strategies" ] && [ "$FAULT" != running ] || return 69
+                case "$2:$3" in "$FRESH:strategies"|"$PRIOR:strategies") ;; *) return 69 ;; esac
+                [ "$FAULT" != running ] || return 69
                 echo bound-start=running ;;
             *) return 69 ;;
         esac
@@ -744,6 +754,7 @@ PY
         printf '%s\n' '{"result":"saved-start-committed","id":"'"$FRESH"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$FRESH"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$FRESH"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}'
     }
     shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    STOP_PHASE=cleanup
     for PHASE in retiring prepared restore-required recovery-bound-prepared; do
         case "$PHASE" in
             retiring) SELECTED="running-auto-retiring $FAILED strategies $PRIOR" ;;
@@ -762,7 +773,7 @@ PY
         fi
     done
     SELECTED="running-auto-retiring $FAILED strategies $PRIOR"
-    for FAULT in retire abort wan build build-receipt record bind launch reply running status; do
+    for FAULT in classify retire abort wan build build-receipt record bind launch reply running status; do
         : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
         _recovery_source_in_current_shell=0
         if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
@@ -775,6 +786,28 @@ PY
             *) ! grep -q '^launch$' "$LOG" || fail "recovery launched without proof $FAULT" ;;
         esac
     done
+    # The original owner is still RUNNING: cancel rather than restart.
+    STOP_PHASE=warm
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "warm recovery"
+    [ "$(cat "$ROOT/receipt")" = "native-common-boot=$PRIOR" ] || fail "warm recovery owner changed"
+    ! grep -Eq '^(retire|build|bind|launch|common-running-auto-recovery-abort|common-running-auto-recovery-record)
+        fail "recovery stale selection accepted"
+    fi
+    [ ! -s "$LOG" ] || fail "stale recovery performed action"
+    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
+)
+ "$LOG" || fail "warm recovery mutated runtime"
+    FAULT=cancel; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then fail "warm cancel refusal"; fi
+    [ ! -s "$ROOT/receipt" ] || fail "warm cancel fabricated receipt"
+    ! grep -Eq '^(retire|build|bind|launch)
+        fail "recovery stale selection accepted"
+    fi
+    [ ! -s "$LOG" ] || fail "stale recovery performed action"
+    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
+)
+ "$LOG" || fail "warm refusal fell through"
     FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     if shared_apply_running_auto_resume_service "running-auto-prepared $FAILED strategies" > "$ROOT/receipt"; then
         fail "recovery stale selection accepted"

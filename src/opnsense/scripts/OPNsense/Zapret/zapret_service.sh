@@ -3251,8 +3251,15 @@ shared_apply_run_service()
             printf 'apply-recovered=%s\n' "$_found_pending"
             return 0
         fi
-        _shared_existing_pending=$(shared_apply_inspect_service) || return 69
+        _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
         case "$_shared_existing_pending" in
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *)
+                # Reconcile the original obligation only. Do not execute
+                # a second candidate or report the new Apply as successful.
+                _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
+                shared_apply_running_auto_resume_service "$_shared_existing_pending" >/dev/null || return 70
+                printf 'apply-recovered=%s\n' "$_shared_existing_id"
+                return 0 ;;
             linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
                 shared_apply_recover_running_service "$_shared_existing_pending" >/dev/null || return 70
@@ -3605,8 +3612,26 @@ EOF_AUTO_RECOVERY
     esac
     [ "$(shared_apply_inspect_service --running-auto-recovery)" = "$1" ] || return 69
     if [ "$_running_resume_phase" = running-auto-retiring ]; then
-        # The existing pending Stop classifies warm/continuation/exited/
-        # cleanup itself. It cannot replay completed signals or retirement.
+        # A still-exact RUNNING predecessor can cancel the abandoned
+        # intent without any signal or new generation. Select exactly one
+        # branch from the native observer; a failed warm cancellation is
+        # never permission to fall through to a destructive Stop.
+        _running_resume_stop=$(preflight_shared_apply_journal common-pending-auto-stop-classify \
+            "$_running_resume_failed" "$_running_resume_prior") || return 70
+        case "$_running_resume_stop" in
+            pending-auto-stop=warm)
+                [ "$(preflight_shared_apply_journal common-running-auto-recovery-cancel "$_running_resume_failed")" = \
+                    "running-auto-recovery-cancelled=$_running_resume_prior" ] || return 70
+                [ "$(shared_apply_inspect_service)" = "committed $_running_resume_prior strategies" ] || return 70
+                [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_prior" strategies)" = bound-start=running ] || return 70
+                [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+                printf 'native-common-boot=%s\n' "$_running_resume_prior"
+                return 0 ;;
+            pending-auto-stop=continuation|pending-auto-stop=finalization|pending-auto-stop=cleanup) ;;
+            *) return 70 ;;
+        esac
+        # The existing pending Stop independently reattests continuation/
+        # exited/cleanup. It cannot replay completed signals or retirement.
         [ "$(shared_apply_running_auto_retire_service "$_running_resume_failed" "$_running_resume_prior")" = \
             "running-auto-prepared=$_running_resume_failed" ] || return 70
         _running_resume_phase=running-auto-prepared
