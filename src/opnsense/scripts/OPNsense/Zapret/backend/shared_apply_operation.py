@@ -4351,6 +4351,74 @@ def native_bound_running_auto_abort_prepared(operation: str) -> dict:
     return result
 
 
+def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str,
+                                                       *, sealed: bool = False) -> None:
+    """Original saved-unchanged detached recovery build, no WAL transition.
+
+    A fresh ID must reproduce saved Config and the fully ACK-qualified
+    retired tree, with only original learning identity rebinding.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from neutral_schema3_saved_wan_preimage import _native_preflight
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation, fresh)) or
+            fresh == operation or type(sealed) is not bool):
+        raise SharedOperationError("RUNNING Auto recovery candidate scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or
+            record["detail"]["id"] != operation or "running_auto_origin" not in record or
+            fresh == record["previous"]["id"] or
+            fresh == (record["running_auto_origin"]["retirement"]["previous_record"].get("previous") or {}).get("id")):
+        raise SharedOperationError("RUNNING Auto recovery candidate requires exact restore obligation")
+    _validate_record(record)
+    old, work = WORK / record["previous"]["id"], WORK / fresh
+    digest = record["previous"]["candidate"]
+    history = native_bound_running_auto_recovery_gate(operation)
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("RUNNING Auto recovery candidate WAL changed")
+        regular(WORK, 0, directory=True)
+        regular(work, 0, directory=True)
+        if not sealed and set(os.listdir(work)) != {"candidate.xml", "plan.json"}:
+            raise SharedOperationError("RUNNING Auto recovery requires fresh detached files")
+        plan = _capture_file(work / "plan.json", 65536, 0)
+        xml = _capture_file(work / "candidate.xml", 16777216, 0)
+        live = _capture_file(CONFIG_PATH, 16777216)
+        _saved_start_plan_scope(json.loads(plan), digest)
+        if live != xml:
+            raise SharedOperationError("RUNNING Auto recovery candidate XML changed")
+        config = _native_preflight(fresh, "strategies")
+        if config != {"result": "prepared", "snapshot": digest, "enabled": "1",
+                       "changes": 0, "base": digest, "candidate": digest, "fields": []}:
+            raise SharedOperationError("RUNNING Auto recovery saved Config differs")
+        signature = None
+        if sealed:
+            signature = verify_seal(work, owner=0)
+            if (verify_learning_retired_successor(old, work, digest, digest, history[1]) != history[4] or
+                    verify_seal(work, owner=0) != signature):
+                raise SharedOperationError("RUNNING Auto recovery successor differs from retired image")
+        if (_capture_file(work / "plan.json", 65536, 0) != plan or
+                _capture_file(work / "candidate.xml", 16777216, 0) != xml or
+                _capture_file(CONFIG_PATH, 16777216) != live or
+                _native_preflight(fresh, "strategies") != config or store.read() != record):
+            raise SharedOperationError("RUNNING Auto recovery candidate source raced")
+        return plan, xml, config, signature
+
+    first = observe()
+    if (observe() != first or native_bound_running_auto_recovery_gate(operation) != history or
+            store.read() != record):
+        raise SharedOperationError("RUNNING Auto recovery candidate evidence raced")
+
+
 def native_bound_pending_auto_stop_step(operation: str, previous: str, action: str) -> str:
     """Private shell bridge to the ONE original Stop/retirement coordinator.
 
@@ -5637,6 +5705,9 @@ def main(argv: list[str]) -> int:
         argv[1] == "native-gate" and argv[2] in (
             "common-bound-retired-disable-build", "common-bound-retired-enable-build") and
         bool(OP_ID.fullmatch(argv[3])))
+    running_auto_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-running-auto-recovery-build", "common-running-auto-recovery-sealed") and
+        all(OP_ID.fullmatch(value) for value in argv[3:5]))
     pending_auto_stop_request = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-pending-auto-stop-intent", "common-pending-auto-stop-classify",
                     "common-pending-auto-stop-warm", "common-pending-auto-stop-continuation",
@@ -5749,7 +5820,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -5799,6 +5870,10 @@ def main(argv: list[str]) -> int:
             from auto_detect_aborted_first import native_archive_first_restored
             native_archive_first_restored(argv[2])
             print("first-restored-archived=" + argv[2])
+        elif running_auto_recovery_build:
+            native_bound_running_auto_recovery_candidate_gate(argv[3], argv[4],
+                sealed=argv[2] == "common-running-auto-recovery-sealed")
+            print("running-auto-recovery-candidate=qualified")
         elif pending_auto_stop_request:
             action = argv[2][len("common-pending-auto-stop-"):]
             print("pending-auto-stop=" + native_bound_pending_auto_stop_step(argv[3], argv[4], action))

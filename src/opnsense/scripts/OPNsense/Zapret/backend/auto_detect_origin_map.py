@@ -1282,6 +1282,67 @@ def verify_learning_changed_successor(previous: Path, successor: Path,
         raise AttributionError("learning_changed_successor_witness_changed")
 
 
+def verify_learning_retired_successor(previous: Path, successor: Path,
+                                     previous_digest: str, candidate_digest: str,
+                                     retired_tree_sha256: str) -> tuple:
+    """Immutable successor of the *qualified* retired P1 tree.
+
+    The caller must independently obtain the full ACK-qualified old tree
+    digest from original FD9 WAL/Config/P2 evidence. The two managed files
+    in the NEW seal must reconstruct exactly that digest against the OLD
+    immutable seal. Then rebind only original generation identity bytes.
+    No untrusted GUI hash, seal rewrite, or physical authorization.
+    """
+    from auto_detect_owner import MAX_MAP
+    from shared_apply_operation import _saved_start_plan_scope, _changed_auto_plan_scope, _changed_auto_model_scope
+    from shared_apply_seal import _release_hash, _hash_file, verify_seal, MAX_BYTES
+
+    if (any(type(value) is not str or not re.fullmatch(r"[a-f0-9]{64}", value)
+            for value in (previous_digest, candidate_digest, retired_tree_sha256)) or
+            previous.parent != successor.parent or previous == successor):
+        raise AttributionError("learning_retired_successor_scope_required")
+    uid = os.geteuid()
+    before = verify_seal(previous, owner=uid)
+    after = verify_seal(successor, owner=uid)
+    paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+
+    def observe():
+        plan_raw = _capture_file(successor / "plan.json", 65536, uid)
+        old_xml = _capture_file(previous / "candidate.xml", 16777216, uid)
+        new_xml = _capture_file(successor / "candidate.xml", 16777216, uid)
+        if (_sha(plan_raw) != after["sha256"]["plan.json"] or
+                _sha(old_xml) != before["sha256"]["candidate.xml"] or
+                _sha(new_xml) != after["sha256"]["candidate.xml"]):
+            raise AttributionError("learning_retired_successor_sources_changed")
+        plan = json.loads(plan_raw)
+        if previous_digest == candidate_digest:
+            _saved_start_plan_scope(plan, previous_digest)
+        else:
+            value = _changed_auto_plan_scope(plan, previous_digest)
+            _changed_auto_model_scope(old_xml, new_xml, value)
+        identity = _learning_successor_projection(
+            previous, successor.name, previous_digest, candidate_digest)
+        verify_learning_promotion(successor, candidate_digest)
+        managed = tuple((path, _hash_file(previous / "release" / path, uid, MAX_BYTES),
+                         _hash_file(successor / "release" / path, uid, MAX_BYTES))
+                        for path in paths)
+        if _release_hash(previous / "release", uid, replacements=managed) != retired_tree_sha256:
+            raise AttributionError("learning_retired_successor_managed_postimage_changed")
+        replacements = managed + tuple(
+            (name, _sha(_capture_file(previous / "release" / name, limit=MAX_MAP, owner_uid=uid)),
+             _sha(raw)) for name, raw in identity.items())
+        if (_release_hash(previous / "release", uid, replacements=replacements) !=
+                after["sha256"]["release"] or verify_seal(previous, owner=uid) != before or
+                verify_seal(successor, owner=uid) != after):
+            raise AttributionError("learning_retired_successor_full_tree_changed")
+        return tuple((name, digest) for name, _, digest in managed)
+
+    result = observe()
+    if observe() != result:
+        raise AttributionError("learning_retired_successor_witness_changed")
+    return result
+
+
 def promote_learning_release(workspace: Path, candidate_digest: str) -> dict:
     """Promote native two-tier candidate in the ORIGINAL shared workspace.
 

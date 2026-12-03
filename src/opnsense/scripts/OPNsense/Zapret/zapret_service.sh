@@ -3545,6 +3545,26 @@ shared_apply_saved_start_stage_service()
     [ "$#" -eq 0 ] && [ -x /usr/local/bin/php ] || return 69
     /usr/local/bin/php "$SCRIPT_DIR/shared_apply_request.php" saved-unchanged
 }
+# Private original renderer for recovery, not a Start permit. Reuse
+# saved-unchanged PHP stage and the same source frame/seal in this shell.
+shared_apply_running_auto_recovery_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _running_recovery_failed="$1"
+    _running_recovery_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_running_recovery_stage" in
+        prepared-id=*) _running_recovery_id="${_running_recovery_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_running_recovery_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_recovery_id}" -eq 32 ] &&
+        [ "$_running_recovery_id" != "$_running_recovery_failed" ] || return 69
+    shared_apply_prepare_service "$_running_recovery_id" "bound-running-auto-recovery:$_running_recovery_failed" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_recovery_id" ] || return 69
+    printf 'running-auto-recovery-sealed=%s\n' "$_running_recovery_id"
+}
 shared_apply_saved_start_join_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -4082,7 +4102,17 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-retired-disable ] || [ "$2" = bound-retired-enable ] || [ "$2" = bound-changed-auto ]; }; } || return 64
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
+    _shared_running_auto_recovery=
+    case "${2:-}" in
+        "") [ "$#" -eq 1 ] || return 64 ;;
+        first-retry|bound-no-change|bound-list|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto) ;;
+        bound-running-auto-recovery:*)
+            _shared_running_auto_recovery="${2#bound-running-auto-recovery:}"
+            case "$_shared_running_auto_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_running_auto_recovery}" -eq 32 ] || return 64 ;;
+        *) return 64 ;;
+    esac
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -4092,7 +4122,10 @@ shared_apply_prepare_service()
     # sealed STOPPED Auto successor. The last is only an inert build; public
     # Start, generic record and runtime activation remain fenced.
     _shared_saved_start_build=0
-    if [ "${2:-}" = bound-changed-auto ]; then
+    if [ -n "$_shared_running_auto_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-build \
+            "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || return 69
+    elif [ "${2:-}" = bound-changed-auto ]; then
         preflight_shared_apply_journal common-bound-changed-auto-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = first-retry ]; then
         preflight_shared_apply_journal common-first-retry-prepare "$1" || return 69
@@ -4288,7 +4321,14 @@ shared_apply_prepare_service()
             return 0
         }
     fi
-    if [ "${2:-}" = bound-changed-auto ]; then
+    if [ -n "$_shared_running_auto_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-sealed \
+            "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "${2:-}" = bound-changed-auto ]; then
         [ "$(preflight_shared_apply_journal common-bound-changed-auto-sealed "$1")" = bound-changed-auto-sealed=qualified ] || {
             _shared_prepare_receipt=preflight-rejected=seal
             printf '%s\n' "$_shared_prepare_receipt"

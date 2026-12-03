@@ -269,6 +269,67 @@ class Coordinator(unittest.TestCase):
             self.assertEqual((new / "candidate.xml").read_bytes(), changed_xml)
 
 
+    def test_retired_successor_preserves_exact_p1_postimages_in_new_seal(self):
+        import hashlib
+        import json
+        work = self.t / "projection"
+        work.mkdir()
+        old, active, new = work / OLD, work / "active", work / NEW
+        old_xml = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                   b"<autorestart>daily</autorestart></general><hostlist><mode>auto</mode>"
+                   b"</hostlist></Zapret></OPNsense></opnsense>")
+        unchanged = {"result":"prepared","page":"strategies","dependencies":DIG,
+                     "changed_fields":[],"candidate":{"general":{"enabled":"1"},
+                     "hostlist":{"mode":"auto"}}}
+        managed = {"managed/hostlist-youtube.txt":b"old.example\n",
+                   "managed/hostlist-user.txt":b"user.example\n"}
+        projected = {**managed,"managed/hostlist-youtube.txt":b"old.example\nnew.example\n"}
+        files = {**managed,"dvtws.args":b"old-identity\n","ipfw.txt":b"original\n"}
+        def create(root, data, *, plan=unchanged, xml=old_xml):
+            root.mkdir()
+            (root/"release").mkdir()
+            (root/"release"/"managed").mkdir()
+            for name, raw in data.items():
+                (root/"release"/name).write_bytes(raw)
+            (root/"candidate.xml").write_bytes(xml)
+            (root/"plan.json").write_text(json.dumps(plan))
+            return seal.create_seal(root,owner=uid)
+        uid = work.stat().st_uid
+        # The coordinator fixtures emulate root; hashing uses the actual
+        # temp-directory owner and real immutable bundle seals.
+        with patch.object(os,"geteuid",return_value=uid), \
+             patch.object(origin,"_learning_successor_projection",return_value={"dvtws.args":b"new-identity\n"}), \
+             patch.object(origin,"verify_learning_promotion"):
+            create(old,files)
+            active.mkdir()
+            (active/"managed").mkdir()
+            for name, raw in {**files,**projected}.items():
+                (active/name).write_bytes(raw)
+            retired = seal._release_hash(active,uid)
+            original = seal.verify_seal(old,owner=uid)
+            expected = tuple((name,hashlib.sha256(raw).hexdigest()) for name,raw in projected.items())
+            next_files = {**files,**projected,"dvtws.args":b"new-identity\n"}
+            create(new,next_files)
+            proof = origin.verify_learning_retired_successor
+            self.assertEqual(proof(old,new,DIG,DIG,retired),expected)
+            self.assertEqual(seal.verify_seal(old,owner=uid),original)
+            for changes, retired_hash in (
+                    ({"managed/hostlist-youtube.txt":managed["managed/hostlist-youtube.txt"]},retired),
+                    ({"managed/hostlist-user.txt":b"foreign.example\n"},retired),
+                    ({"ipfw.txt":b"foreign\n"},retired),
+                    ({}, "0"*64)):
+                # Separate fresh immutable candidate; never re-seal one.
+                trial = work / ("%032x" % (len(list(work.iterdir()))+1))
+                create(trial,{**next_files,**changes})
+                with self.assertRaises(origin.AttributionError):
+                    proof(old,trial,DIG,DIG,retired_hash)
+            trial = work / ("f"*32)
+            changed = {**unchanged,"changed_fields":["general.autorestart"],
+                       "candidate":{"general":{"enabled":"1","autorestart":"off"},
+                                    "hostlist":{"mode":"auto"}}}
+            create(trial,next_files,plan=changed,xml=old_xml.replace(b">daily<",b">off<"))
+            self.assertEqual(proof(old,trial,DIG,"9"*64,retired),expected)
+
     def test_running_auto_retirement_intent_durable_and_fenced(self):
         import hashlib
         import json
