@@ -670,3 +670,115 @@ PY
     ! grep -q '^guard:' "$LOG" || fail malformed-guard
     printf 'PASS: first running base shell stop cases (including guard race)\n'
 )
+
+# Original recovery shell bridge. Actual function body, mocked native
+# evidence; record and bind must happen in order, and launch at most once.
+(
+    sed -n '/^shared_apply_running_auto_resume_service()$/,/^}$/p' "$SOURCE" > "$ROOT/running-auto-resume.sh"
+    sh -n "$ROOT/running-auto-resume.sh" || fail "running Auto recovery syntax"
+    . "$ROOT/running-auto-resume.sh"
+    FAILED=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    PRIOR=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    FRESH=cccccccccccccccccccccccccccccccc
+    STATE="$ROOT/recovery-state"
+    LOG="$ROOT/recovery-events"
+    shared_apply_inspect_service() {
+        if [ "$#" -eq 1 ] && [ "$1" = --running-auto-recovery ]; then
+            cat "$STATE"
+        else
+            [ "$(cat "$STATE")" = "committed $FRESH strategies" ] || return 69
+            cat "$STATE"
+        fi
+    }
+    shared_apply_running_auto_retire_service() {
+        echo retire >> "$LOG"
+        [ "$1:$2" = "$FAILED:$PRIOR" ] && [ "$FAULT" != retire ] || return 69
+        printf 'running-auto-prepared %s strategies\n' "$FAILED" > "$STATE"
+        printf 'running-auto-prepared=%s\n' "$FAILED"
+    }
+    preflight_shared_apply_journal() {
+        echo "$1" >> "$LOG"
+        case "$1" in
+            common-running-auto-recovery-abort)
+                [ "$2" = "$FAILED" ] && [ "$FAULT" != abort ] || return 69
+                printf 'running-auto-restore-required %s strategies\n' "$FAILED" > "$STATE"
+                echo running-auto-recovery-abort=restore-required ;;
+            common-running-auto-recovery-record)
+                [ "$2:$3" = "$FAILED:$FRESH" ] && [ "$FAULT" != record ] || return 69
+                printf 'unbound %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-recovery-record=prepared ;;
+            common-bound-start)
+                [ "$2:$3" = "$FRESH:strategies" ] && [ "$FAULT" != running ] || return 69
+                echo bound-start=running ;;
+            *) return 69 ;;
+        esac
+    }
+    wan_first_service() { [ "$1" = require ] && [ "$FAULT" != wan ]; }
+    shared_apply_running_auto_recovery_build_service() {
+        echo build >> "$LOG"
+        [ "$1" = "$FAILED" ] && [ "$FAULT" != build ] || return 69
+        _running_recovery_id="$FRESH"
+        _shared_prepare_receipt="prepared-id=$FRESH"
+        _recovery_source_in_current_shell=1
+        [ "$FAULT" != build-receipt ] || _shared_prepare_receipt=invalid
+        printf 'running-auto-recovery-sealed=%s\n' "$FRESH"
+    }
+    shared_apply_original_source_gate() {
+        echo bind >> "$LOG"
+        [ "$1:$2" = "$FRESH:--saved-start-bind" ] &&
+            [ "${_recovery_source_in_current_shell:-0}" = 1 ] &&
+            [ "$(cat "$STATE")" = "unbound $FRESH strategies" ] &&
+            [ "$FAULT" != bind ] || return 69
+        printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+    }
+    shared_apply_saved_start_join_service() {
+        echo launch >> "$LOG"
+        [ "$1" = "$FRESH" ] &&
+            [ "$(cat "$STATE")" = "running-auto-recovery-bound-prepared $FRESH strategies" ] &&
+            [ "$FAULT" != launch ] || return 70
+        if [ "$FAULT" = reply ]; then
+            echo malformed
+            return 0
+        fi
+        printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+        printf '%s\n' '{"result":"saved-start-committed","id":"'"$FRESH"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$FRESH"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$FRESH"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}'
+    }
+    shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    for PHASE in retiring prepared restore-required recovery-bound-prepared; do
+        case "$PHASE" in
+            retiring) SELECTED="running-auto-retiring $FAILED strategies $PRIOR" ;;
+            recovery-bound-prepared) SELECTED="running-auto-recovery-bound-prepared $FRESH strategies" ;;
+            *) SELECTED="running-auto-$PHASE $FAILED strategies" ;;
+        esac
+        FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "recovery $PHASE"
+        [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "recovery terminal receipt"
+        [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "recovery duplicate launch"
+        if [ "$PHASE" = recovery-bound-prepared ]; then
+            ! grep -Eq '^(build|bind|retire|common-running-auto-recovery-record)$' "$LOG" || fail "bound recovery rebuilt"
+        fi
+        if [ "$PHASE" = restore-required ]; then
+            ! grep -q '^common-running-auto-recovery-abort$' "$LOG" || fail "restored obligation aborted twice"
+        fi
+    done
+    SELECTED="running-auto-retiring $FAILED strategies $PRIOR"
+    for FAULT in retire abort wan build build-receipt record bind launch reply running status; do
+        : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        _recovery_source_in_current_shell=0
+        if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+            fail "recovery accepted fault $FAULT"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "recovery fabricated success $FAULT"
+        case "$FAULT" in
+            launch|reply|running|status)
+                [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "recovery replay $FAULT" ;;
+            *) ! grep -q '^launch$' "$LOG" || fail "recovery launched without proof $FAULT" ;;
+        esac
+    done
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "running-auto-prepared $FAILED strategies" > "$ROOT/receipt"; then
+        fail "recovery stale selection accepted"
+    fi
+    [ ! -s "$LOG" ] || fail "stale recovery performed action"
+    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
+)

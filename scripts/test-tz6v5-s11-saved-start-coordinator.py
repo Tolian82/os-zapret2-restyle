@@ -761,11 +761,22 @@ class Coordinator(unittest.TestCase):
                         corrupted["running_auto_origin"]["recovery"]["failed_manifest"] = None
                         with self.assertRaises(op.SharedOperationError):
                             op._validate_record(corrupted)
+            # Only dedicated recovery selection exposes original pending IDs.
+            self.assertEqual(op._running_auto_recovery_selection(bound),
+                             "running-auto-prepared " + NEW + " strategies")
+            self.assertEqual(op._running_auto_recovery_selection({**bound, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}),
+                             "running-auto-restore-required " + NEW + " strategies")
+            with self.assertRaises(op.SharedOperationError):
+                op._running_auto_recovery_selection(successor)
             # Real saved Start coordinator with the recovery marker, same
             # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
             from dataclasses import replace
             recovered = {**successor, "manifest": {**pin(RETRY,NEW_ROOT),
                 "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
+            self.assertEqual(op._running_auto_recovery_selection(recovered),
+                             "running-auto-recovery-bound-prepared " + RETRY + " strategies")
+            with self.assertRaises(op.SharedOperationError):
+                op._running_auto_recovery_selection({**recovered, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED})
             pre = replace(self.preimage,generation=RETRY,idle_producer=idle)
             staged = replace(self.staged,generation=RETRY)
             final = replace(self.final,generation=RETRY)

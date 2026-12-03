@@ -488,7 +488,11 @@ ordinary_service_owner_service()
         printf '%s\n' legacy
         return 0
     fi
-    _ordinary_selected=$(shared_apply_inspect_service) || return 69
+    if [ "$1" = recovery ]; then
+        _ordinary_selected=$(shared_apply_inspect_service --running-auto-recovery) || return 69
+    else
+        _ordinary_selected=$(shared_apply_inspect_service) || return 69
+    fi
     case "$_ordinary_selected" in
         committed\ *) printf '%s\n' "$_ordinary_selected" ;;
         none|restored)
@@ -1227,8 +1231,9 @@ shared_apply_recover_prepared_service()
 # tiny native boot dispatcher, not a second runtime or Config persistence.
 shared_apply_inspect_service()
 {
+    case "$#:${1:-}" in 0:|1:--running-auto-recovery) ;; *) return 64 ;; esac
     [ -x "${PYTHON_RUNTIME}" ] || return 69
-    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" inspect
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" inspect "$@"
 }
 
 # The original RUNNING WAL has its own PHP/FD4 recovery. Do not select
@@ -3575,6 +3580,78 @@ shared_apply_saved_start_join_service()
         /usr/bin/lockf -s -t 0 3 || exit 70
         shared_apply_native_config saved-start-locked-execute "$1" strategies --queue-fd=3
     )
+}
+# Recover the saved ON/Auto owner after original RUNNING replacement was
+# interrupted before activation. One joined Start, no generic rollback,
+# Config save or second physical actuator. Original FD9 remains inherited.
+shared_apply_running_auto_resume_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    IFS=' ' read -r _running_resume_phase _running_resume_failed _running_resume_page _running_resume_prior <<EOF_AUTO_RECOVERY
+$1
+EOF_AUTO_RECOVERY
+    case "$_running_resume_failed" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_resume_failed}" -eq 32 ] &&
+        [ "$_running_resume_page" = strategies ] || return 69
+    case "$_running_resume_phase" in
+        running-auto-retiring)
+            case "$_running_resume_prior" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_running_resume_prior}" -eq 32 ] &&
+                [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
+                [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-bound-prepared)
+            [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_inspect_service --running-auto-recovery)" = "$1" ] || return 69
+    if [ "$_running_resume_phase" = running-auto-retiring ]; then
+        # The existing pending Stop classifies warm/continuation/exited/
+        # cleanup itself. It cannot replay completed signals or retirement.
+        [ "$(shared_apply_running_auto_retire_service "$_running_resume_failed" "$_running_resume_prior")" = \
+            "running-auto-prepared=$_running_resume_failed" ] || return 70
+        _running_resume_phase=running-auto-prepared
+        [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+            "running-auto-prepared $_running_resume_failed strategies" ] || return 70
+    fi
+    if [ "$_running_resume_phase" = running-auto-prepared ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-abort "$_running_resume_failed")" = \
+            running-auto-recovery-abort=restore-required ] || return 70
+        _running_resume_phase=running-auto-restore-required
+    fi
+    wan_first_service require || return $?
+    if [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
+        # PREPARED cannot itself authorize a replay. The joined executor
+        # reattests both original locks, immutable roots and absence of
+        # candidate process/epoch/rename residue before its first launch.
+        _running_resume_new="$_running_resume_failed"
+    else
+        [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+            "running-auto-restore-required $_running_resume_failed strategies" ] || return 70
+        # Do not use command substitution here: the original renderer sets
+        # the thirteen native source fields in this very shell for S10 bind.
+        _running_recovery_id=
+        shared_apply_running_auto_recovery_build_service "$_running_resume_failed" >/dev/null || return $?
+        _running_resume_new="$_running_recovery_id"
+        case "$_running_resume_new" in ""|*[!a-f0-9]*) return 70 ;; esac
+        [ "${#_running_resume_new}" -eq 32 ] &&
+            [ "$_running_resume_new" != "$_running_resume_failed" ] &&
+            [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_resume_new" ] || return 70
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-record "$_running_resume_failed" "$_running_resume_new")" = \
+            running-auto-recovery-record=prepared ] || return 70
+        shared_apply_original_source_gate "$_running_resume_new" --saved-start-bind || return 70
+    fi
+    [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+        "running-auto-recovery-bound-prepared $_running_resume_new strategies" ] || return 70
+    _running_resume_reply=$(shared_apply_saved_start_join_service "$_running_resume_new") || return 70
+    # The SAME canonical PHP receipt and independent original RUNNING
+    # observation used for ordinary saved Start. A restored/uncertain reply
+    # never becomes success or permits another actuator in this invocation.
+    _running_resume_expected=$(printf '%s' '{"result":"saved-start-committed","id":"'"$_running_resume_new"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$_running_resume_new"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$_running_resume_new"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}')
+    [ "$_running_resume_reply" = "$_running_resume_expected" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $_running_resume_new strategies" ] || return 70
+    [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_new" strategies)" = bound-start=running ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'native-common-boot=%s\n' "$_running_resume_new"
 }
 # S11-C: only the five canonical PHP typed outcome shapes are evidence.
 # No stderr/configd parsing, guessing of codes, or second physical action.
@@ -6357,6 +6434,11 @@ EOF_FIRST
                     case "$_shared_owner" in
                         committed\ *)
                             shared_apply_boot_service "$_shared_owner" "$1"
+                            service_api_complete "$?"
+                            return $?
+                            ;;
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *)
+                            shared_apply_running_auto_resume_service "$_shared_owner"
                             service_api_complete "$?"
                             return $?
                             ;;
