@@ -160,7 +160,15 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
             type(record) is not dict or type(seed_raw) is not bytes or
             record.get('manifest', {}).get('schema') != 2):
         refuse()
-    if linked_start:
+    changed = linked_start and "linked_learning" in record
+    if changed:
+        from shared_apply_operation import _validate_linked_learning
+        _validate_linked_learning(record)
+        if (historical or record["phase"] not in ("activating", "activated") or
+                (record["phase"] == "activated" and hashlib.sha256(seed_raw).hexdigest() !=
+                 record["linked_learning"]["pretraffic_sha256"])):
+            refuse()
+    elif linked_start:
         # Only the joined failure coordinator may use this exact scope. The
         # caller independently checks both immutable pins, old STOPPED,
         # unchanged Config, absence of writers and in-flight preimage.
@@ -184,7 +192,7 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
     candidate = detail['candidate']
     if (not re.fullmatch(r'[0-9a-f]{32}', generation) or
             not re.fullmatch(r'[0-9a-f]{64}', candidate) or
-            (detail['base'] == candidate) != linked_start or
+            (detail['base'] == candidate) != (linked_start and not changed) or
             type(sources) is not tuple or not 1 <= len(sources) <= 255):
         refuse()
     import json
@@ -817,7 +825,7 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     from auto_detect_epoch_receipts import ROOT as EPOCH_ROOT, _directory, _read
     from auto_detect_fd import FDState, _probe_attested_original_inode
     from auto_detect_learning_retirement import _image
-    from auto_detect_origin_map import verify_learning_start_successor
+    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
     from auto_detect_owner import _secure_bytes
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_previous_physical import _full_prior_tree
@@ -825,30 +833,38 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         QuiescentPreimage, _present, _zero_processes, _empty_kernel,
         _reject_cold_recovery_residue, _verify_retired_history, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
-    from shared_apply_operation import SharedApplyOperation, OP_ID, DIGEST
+    from shared_apply_operation import (SharedApplyOperation, OP_ID, DIGEST,
+        _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
 
+    changed = type(record) is dict and "linked_learning" in record
+    keys = {"schema","phase","detail","previous","manifest","previous_manifest"}
+    if changed:
+        keys.add("linked_learning")
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
             type(preimage) is not QuiescentPreimage or type(record) is not dict or
-            set(record) != {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
-            record["phase"] != "activating" or record["manifest"].get("schema") != 2 or
+            set(record) != keys or
+            record["phase"] not in (("activating","activated") if changed else ("activating",)) or
+            record["manifest"].get("schema") != 2 or
             record["previous_manifest"].get("schema") != 2):
         raise PostDropRefused("linked_zero_cleanup_scope_required")
     detail, prior = record["detail"], record["previous"]
     op, previous, candidate = detail["id"], prior["id"], detail["candidate"]
     retired, idle = preimage.retired_ready_sha256, preimage.idle_producer
     if (not OP_ID.fullmatch(op) or not OP_ID.fullmatch(previous) or op == previous or
-            not DIGEST.fullmatch(candidate) or detail["base"] != candidate or
-            prior["candidate"] != candidate or detail["page"] != "strategies" or
-            detail["changed_fields"] != [] or type(retired) is not str or not DIGEST.fullmatch(retired) or
+            not DIGEST.fullmatch(candidate) or prior["candidate"] != detail["base"] or
+            detail["page"] != "strategies" or
+            (changed and _linked_learning_preimage(record) != preimage) or
+            (not changed and (detail["base"] != candidate or detail["changed_fields"] != [])) or
+            type(retired) is not str or not DIGEST.fullmatch(retired) or
             type(idle) is not tuple or len(idle) != 2 or
             any(type(row) is not tuple or len(row) != 4 for row in idle) or
             preimage != QuiescentPreimage(op, record["manifest"]["root_sha256"], previous,
-                preimage.previous_release_sha256, candidate, candidate, preimage.verified_wan_device,
+                preimage.previous_release_sha256, detail["base"], candidate, preimage.verified_wan_device,
                 "committed-stopped", preimage.kernel_state, "original-epoch-ack-retired",
                 retired_ready_sha256=retired, idle_producer=idle)):
         raise PostDropRefused("linked_zero_cleanup_preimage_required")
@@ -872,13 +888,25 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     def scope():
         owner()
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-        verify_learning_start_successor(old, work, candidate)
-        # The saved-unchanged original renderer pinned byte-identical XML.
-        # Read only from the inherited Config FD without changing its offset.
         xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
-        if (os.pread(config_fd, len(xml) + 1, 0) != xml or
-                os.fstat(config_fd).st_size != len(xml)):
-            raise PostDropRefused("linked_zero_cleanup_config_changed")
+        if changed:
+            import json
+            verify_learning_changed_successor(old, work, detail["base"], candidate)
+            value = _changed_auto_plan_scope(json.loads(_secure_bytes(work / "plan.json", 4*1024*1024,0)), detail["base"])
+            info = os.fstat(config_fd)
+            if not 0 < info.st_size <= 16777216:
+                raise PostDropRefused("linked_zero_cleanup_config_changed")
+            live = os.pread(config_fd, info.st_size + 1,0)
+            def pin(st):
+                return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+            if len(live) != info.st_size or pin(os.fstat(config_fd)) != pin(info):
+                raise PostDropRefused("linked_zero_cleanup_config_changed")
+            _changed_auto_model_scope(live, xml, value)
+        else:
+            verify_learning_start_successor(old, work, candidate)
+            if (os.pread(config_fd, len(xml) + 1, 0) != xml or
+                    os.fstat(config_fd).st_size != len(xml)):
+                raise PostDropRefused("linked_zero_cleanup_config_changed")
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         if (any(_present(path) for path in artifacts) or
                 _full_prior_tree(old, COMMON_ACTIVE, 0) != preimage.previous_release_sha256 or

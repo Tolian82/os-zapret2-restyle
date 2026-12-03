@@ -2618,10 +2618,22 @@ def restored_changed_auto_start_owner(record: dict | None) -> bool:
         return False
 
 
+def restored_changed_linked_learning_owner(record: dict | None) -> bool:
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        _validate_record(record)
+        return (set(record) == {"schema","phase","detail","previous","manifest","previous_manifest"}
+                and _linked_learning_delta(record))
+    except (ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def restored_auto_start_owner(record: dict | None) -> bool:
-    """Only the two explicitly qualified historical Start scopes."""
+    """Only the explicitly qualified historical Start scopes."""
     return (restored_linked_start_owner(record) or
-            restored_changed_auto_start_owner(record))
+            restored_changed_auto_start_owner(record) or
+            restored_changed_linked_learning_owner(record))
 
 
 def _attest_restored_changed_auto_layout(record: dict) -> tuple:
@@ -2768,7 +2780,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     # neither Found preparation nor sealed Found execution may borrow
     # this scope. The original Start gate reattests the aborted release,
     # retired learning history, idle queue, Config, WAN and empty kernel.
-    if restored_linked_start_owner(record):
+    if restored_linked_start_owner(record) or restored_changed_linked_learning_owner(record):
         if operation is not None:
             raise SharedOperationError("restored linked Start is not Found execution")
         prior = committed_owner(record)

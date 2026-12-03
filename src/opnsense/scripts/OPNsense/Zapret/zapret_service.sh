@@ -5313,7 +5313,7 @@ service_dispatch()
             shift
             shared_apply_first_running_base_stop_service "$@"
             ;;
-        shared-apply-saved-start-physical)
+        shared-apply-saved-start-physical|shared-apply-changed-auto-physical)
             # Private inherited FD9/FD3/FD4 only, never acquire another lock.
             [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ] || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -5321,8 +5321,10 @@ service_dispatch()
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#3}" -eq 64 ] || return 64
             [ -x "$PYTHON_RUNTIME" ] || return 69
+            _s11_guard_verb=guard-saved-start-shell
+            [ "$1" != shared-apply-changed-auto-physical ] || _s11_guard_verb=guard-changed-auto-shell
             _s11_physical_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-saved-start-shell "$2" "$3" "$4" "$5") || return 69
+                "$_s11_guard_verb" "$2" "$3" "$4" "$5") || return 69
             [ "$_s11_physical_guard" = saved-start-shell=qualified ] || return 69
             _s11_physical_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             # Same original actuator and launcher; native child must not
@@ -5350,15 +5352,20 @@ service_dispatch()
             [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
             printf '%s\n' saved-start-physical=activated
             ;;
-        shared-apply-stopped-bound-restore-physical)
+        shared-apply-stopped-bound-restore-physical|shared-apply-changed-auto-restore-physical)
             [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#3}" -eq 64 ] || return 64
             [ -x "$PYTHON_RUNTIME" ] || return 69
+            _stopped_restore_verb=guard-stopped-bound-restore-shell
+            if [ "$1" = shared-apply-changed-auto-restore-physical ]; then
+                [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ] || return 64
+                _stopped_restore_verb=guard-changed-auto-restore-shell
+            fi
             _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                guard-stopped-bound-restore-shell "$2" "$3" ${4:+--inherited-queue}) || return 69
+                "$_stopped_restore_verb" "$2" "$3" ${4:+--inherited-queue}) || return 69
             [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
             apply_runtime_clear
             APPLY_PHASE=activated

@@ -185,6 +185,33 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(self.store.read(), expected)
 
 
+    def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
+        image = "9" * 64
+        record = {"detail":{"base":DIG,"candidate":image}}
+        proof = object()
+        restored = {"phase":"restored"}
+        committed = {"phase":"committed"}
+        with patch.object(ek, "_changed_auto_locked_scope",return_value=(self.store,record,proof,DIG)), \
+             patch.object(ek, "_finish_changed_auto_base_locked",return_value=restored) as base, \
+             patch.object(ek, "_finish_changed_auto_saved_locked",return_value=committed) as saved, \
+             patch.object(ek, "native_execute_changed_auto_locked") as launch:
+            with self.assertRaises(ek.EffectiveKnownRefused):
+                ek.native_finish_changed_auto_locked(NEW,"6"*64,config_fd=4,queue_fd=3,recovery=False)
+            base.assert_not_called()
+            self.assertEqual(ek.native_finish_changed_auto_locked(NEW,"6"*64,
+                config_fd=4,queue_fd=3,recovery=True),restored)
+            base.assert_called_once()
+            saved.assert_not_called()
+            launch.assert_not_called()
+        with patch.object(ek,"_changed_auto_locked_scope",return_value=(self.store,record,proof,image)), \
+             patch.object(ek,"_finish_changed_auto_saved_locked",return_value=committed) as saved, \
+             patch.object(ek,"_finish_changed_auto_base_locked") as base:
+            for recovery in (False,True):
+                self.assertEqual(ek.native_finish_changed_auto_locked(NEW,"6"*64,
+                    config_fd=4,queue_fd=3,recovery=recovery),committed)
+            self.assertEqual(saved.call_count,2)
+            base.assert_not_called()
+
     def test_success_real_wal(self):
         self.assertEqual(self.start(),{**self.initial,'phase':'committed'})
         self.assertEqual(self.calls,['launch','ipfw','epoch'])
