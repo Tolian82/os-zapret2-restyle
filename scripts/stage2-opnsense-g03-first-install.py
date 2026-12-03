@@ -332,8 +332,109 @@ def five_hostlist_native_apply(config_path: Path):
          hashlib.sha256(config_path.read_bytes()).hexdigest() == same_config,
          "FIVE_HOSTLIST_STOPPED_APPLY_STARTED_SERVICE_OR_CHANGED_CONFIG")
     need(invalid_confirmed, "FIVE_HOSTLIST_INVALID_DRAFT_LACKS_FIELD_ERROR")
+    # Read-only diagnostics after the actual refusal. Do not repeat Restart,
+    # alter guards, stage another candidate, or print Config/list/argv bytes.
+    work_root = Path("/var/db/zapret2/shared-work")
+    stage_file = Path("/var/run/zapret2-execution.status")
+
+    def work_ids():
+        need(work_root.is_dir() and not work_root.is_symlink(),
+             "FIVE_HOSTLIST_DIAGNOSTIC_WORK_ROOT_UNQUALIFIED")
+        ids = {p.name for p in work_root.iterdir()
+               if re.fullmatch(r"[a-f0-9]{32}", p.name)}
+        need(len(ids) <= 256, "FIVE_HOSTLIST_DIAGNOSTIC_WORK_LIMIT")
+        return ids
+
+    def stage_bytes():
+        if not stage_file.exists() and not stage_file.is_symlink():
+            return b""
+        need(stage_file.is_file() and not stage_file.is_symlink() and
+             stage_file.stat().st_size <= 4096,
+             "FIVE_HOSTLIST_DIAGNOSTIC_STAGE_UNQUALIFIED")
+        return stage_file.read_bytes()
+
+    def tree_image(root):
+        if not root.is_dir() or root.is_symlink():
+            return None
+        image = {}
+        budget = 16 * 1024 * 1024
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            for name in sorted(dirs + files):
+                path = Path(directory) / name
+                rel = str(path.relative_to(root))
+                meta = path.lstat()
+                if len(image) >= 128:
+                    return None
+                if stat.S_ISLNK(meta.st_mode):
+                    image[rel] = ("link", os.readlink(path))
+                elif stat.S_ISDIR(meta.st_mode):
+                    image[rel] = ("dir",)
+                elif stat.S_ISREG(meta.st_mode) and meta.st_size <= budget:
+                    budget -= meta.st_size
+                    image[rel] = ("file", meta.st_size,
+                                  hashlib.sha256(path.read_bytes()).digest())
+                else:
+                    return None
+        return image
+
+    def restart_refusal(before_ids, before_stage, before_journal, completed):
+        try:
+            after_stage = stage_bytes()
+            parts = after_stage.decode("utf-8", "replace").strip().split("|", 5)
+            stage = parts[2] if len(parts) == 6 and parts[2] in (
+                "source-gate", "release-modes", "runtime-build", "config",
+                "validate", "stop", "start", "prepare", "commit", "runtime",
+                "firewall", "rollback", "verify", "complete") else "other"
+            phase = parts[3] if len(parts) == 6 and parts[3] in (
+                "running", "ok", "failed", "stopped") else "unknown"
+            codes = []
+            for line in completed.stderr.splitlines() + completed.stdout.splitlines():
+                match = re.fullmatch(
+                    r"(?:ORIGINAL_SOURCE_GATE_REFUSAL|S13_(?:RUNNING|STOPPED)_APPLY_REFUSAL|S11_SAVED_BIND_SOURCE_REASON)=([A-Z0-9_]{1,64})",
+                    line)
+                if match:
+                    codes.append(match.group(1))
+                elif re.fullmatch(r"preflight-rejected=[a-z0-9-]{1,80}", line):
+                    codes.append(line)
+            new_ids = work_ids() - before_ids
+            old_id = json.loads(before_journal).get("detail", {}).get("id", "")
+            old_image = (tree_image(work_root / old_id / "release")
+                         if re.fullmatch(r"[a-f0-9]{32}", old_id) else None)
+            active = tree_image(ROOT / "runtime-v2")
+            candidate = (tree_image(work_root / next(iter(new_ids)) / "release")
+                         if len(new_ids) == 1 else None)
+            comparison = {}
+            if old_image is not None and candidate is not None:
+                shared = old_image.keys() & candidate.keys()
+                comparison = {
+                    "old_candidate_equal": old_image == candidate,
+                    "added": len(candidate.keys() - old_image.keys()),
+                    "removed": len(old_image.keys() - candidate.keys()),
+                    "changed": sum(old_image[key] != candidate[key] for key in shared),
+                }
+            print("FIVE_HOSTLIST_RESTART_REFUSAL=" + json.dumps({
+                "stage_changed": after_stage != before_stage,
+                "stage": stage, "stage_state": phase, "fixed_codes": codes[:8],
+                "stderr_nonempty": bool(completed.stderr),
+                "journal_unchanged": journal.read_bytes() == before_journal,
+                "new_work_count": len(new_ids),
+                "old_active_equal": (old_image == active if old_image is not None
+                                     and active is not None else None),
+                "release_comparison": comparison,
+            }, sort_keys=True), flush=True)
+        except (Refusal, OSError, ValueError, TypeError):
+            print("FIVE_HOSTLIST_RESTART_REFUSAL=DIAGNOSTIC_UNAVAILABLE", flush=True)
+
     def lifecycle(action):
+        diagnostic = None
+        if action == "restart":
+            try:
+                diagnostic = (work_ids(), stage_bytes(), journal.read_bytes())
+            except (Refusal, OSError):
+                pass
         completed = run([str(service), action], timeout=120)
+        if completed.returncode != 0 and diagnostic is not None:
+            restart_refusal(*diagnostic, completed)
         setup_state = status()["service"]
         native_status = run([str(service), "status"]).returncode
         receipt = bool(re.search(r"^native-common-boot=[0-9a-f]{32}$", completed.stdout,
