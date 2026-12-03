@@ -197,6 +197,37 @@ class OriginalLockHandoffTests(unittest.TestCase):
                     php_script=PHP_FIXTURE, timeout=15,
                     retired=True, learning=True, stopped_learning=True)
 
+    def test_pending_auto_learning_bridge_pins_exact_wal_and_original_fds(self):
+        from unittest.mock import patch
+        from auto_detect_owner import PendingAutoLearningScope
+        generation = "a" * 32
+        scope = PendingAutoLearningScope(generation, "b" * 64)
+        pending = self.queue.pending / generation
+        accepted = {"kind": "original-learning-minute-completed", "processed": True,
+                    "generation": generation, "ack_authorized": False}
+        with self.queue.exclusive(), patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch.object(PendingAutoLearningScope, "require_empty_ipfw",
+                             return_value="exact-proof") as check, \
+                patch("auto_detect_original_lock_handoff.subprocess.run",
+                      return_value=subprocess.CompletedProcess(
+                          ["php"], 0, json.dumps(accepted).encode(), b"")) as run:
+            kwargs = dict(php_bin="php", php_script=PHP_FIXTURE, timeout=15,
+                          learning=True, stopped_learning=True, _pending_auto_scope=scope)
+            self.assertEqual(_original_completion_locked(self.queue, pending, **kwargs), accepted)
+            self.assertEqual(run.call_args.args[0][2:], [
+                "commit-pending-auto-learning-with-fds", str(self.queue.locked_fd),
+                generation, scope.wal_sha256])
+            self.assertEqual(run.call_args.kwargs["pass_fds"], (self.queue.locked_fd, 9))
+            self.assertEqual(check.call_count, 2)
+            for change in ({"stopped_learning": False}, {"preview_stop": True},
+                           {"_pending_auto_scope": object()},
+                           {"_pending_auto_scope": PendingAutoLearningScope("c"*32, "b"*64)}):
+                with self.assertRaises(OriginalLockRefused):
+                    _original_completion_locked(self.queue, pending, **{**kwargs, **change})
+            check.side_effect = ["exact-proof", "changed-proof"]
+            with self.assertRaisesRegex(OriginalLockRefused, "pending_auto_learning_owner_raced"):
+                _original_completion_locked(self.queue, pending, **kwargs)
+
     def test_stop_preview_uses_original_bridge_and_never_accepts_commit_receipt(self):
         from unittest.mock import patch
         generation = "a" * 32

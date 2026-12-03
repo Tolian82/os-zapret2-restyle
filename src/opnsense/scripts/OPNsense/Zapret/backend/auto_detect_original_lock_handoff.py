@@ -23,8 +23,8 @@ from auto_detect_storage import ROOT as QUEUE_ROOT
 from auto_detect_destination_commit import DestinationCommit, DestinationRefused
 from auto_detect_fd import (probe_pending_fd, probe_stopped_pending_fd,
                             probe_stopped_learning_pending_fd)
-from auto_detect_owner import (GenerationProof, attest_running_generation,
-                               attest_stopped_generation)
+from auto_detect_owner import (GenerationProof, PendingAutoLearningScope,
+                               attest_running_generation, attest_stopped_generation)
 from auto_detect_epoch_receipts import EpochReceipts, ReceiptRefused
 from auto_detect_gui_hostlist import AUTO_HOSTLIST, AUTO_LOCK
 from auto_detect_owned_sources import OWNED_ROOT
@@ -190,7 +190,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                                 timeout: int, retired: bool = False,
                                 learning: bool = False,
                                 stopped_learning: bool = False,
-                                preview_stop: bool = False) -> dict:
+                                preview_stop: bool = False,
+                                _pending_auto_scope: PendingAutoLearningScope | None = None) -> dict:
     """One genuine PHP Config-held completion while ORIGINAL queue FD is held.
 
     The caller owns queue.exclusive(); this function MUST NOT take a second
@@ -204,6 +205,10 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
             (learning and retired) or
             (stopped_learning and (retired or not learning)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
+            (_pending_auto_scope is not None and (
+                type(_pending_auto_scope) is not PendingAutoLearningScope or
+                not stopped_learning or preview_stop or
+                _pending_auto_scope.generation != pending.name)) or
             type(timeout) is not int or not 1 <= timeout <= 120 or
             not isinstance(php_bin, str) or not php_bin or
             not isinstance(php_script, Path) or not php_script.is_absolute()):
@@ -214,14 +219,18 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
     if retired or learning:
         from voice_ipfw_adapter import require_lifecycle_lock
         require_lifecycle_lock()
+    if _pending_auto_scope is not None:
+        prior = _pending_auto_scope.require_empty_ipfw()
     try:
         result = subprocess.run(
             [php_bin, str(php_script),
+             'commit-pending-auto-learning-with-fds' if _pending_auto_scope is not None else
              'preview-stopped-learning-with-fds' if preview_stop else
              'commit-stopped-learning-with-fds' if stopped_learning else
              'commit-learning-with-fds' if learning else
              'commit-retired-with-fds' if retired else 'commit-with-fds',
-             str(original_fd), pending.name],
+             str(original_fd), pending.name] + (
+                 [_pending_auto_scope.wal_sha256] if _pending_auto_scope is not None else []),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             pass_fds=(original_fd, 9) if retired or learning else (original_fd,),
@@ -267,6 +276,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                            response.get('generation') != pending.name)) or
             response.get('ack_authorized') is not False):
         raise OriginalLockRefused('unqualified_original_owner_result')
+    if _pending_auto_scope is not None and _pending_auto_scope.require_empty_ipfw() != prior:
+        raise OriginalLockRefused('pending_auto_learning_owner_raced')
     return response  # returned child receipt, NOT ACK permission
 
 
@@ -343,7 +354,8 @@ def _original_v2_cycle_locked(queue: DurableInbox, writer: DestinationCommit, *,
 
 def run_native_original_v2_cycle_once(*, retired: bool = False,
                                       learning: bool = False,
-                                      stopped_learning: bool = False) -> bool:
+                                      stopped_learning: bool = False,
+                                      _pending_auto_scope: PendingAutoLearningScope | None = None) -> bool:
     """One original FD9 service-owned native minute, with no new worker."""
     if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
         raise OriginalLockRefused("original_native_fd9_required")
@@ -355,6 +367,10 @@ def run_native_original_v2_cycle_once(*, retired: bool = False,
         require_lifecycle_lock()
     except RuntimeError as exc:
         raise OriginalLockRefused("original_native_fd9_not_held") from exc
+    if _pending_auto_scope is not None and (
+            type(_pending_auto_scope) is not PendingAutoLearningScope or
+            not learning or not stopped_learning or retired):
+        raise OriginalLockRefused('pending_auto_learning_mode_refused')
     import pwd
     from auto_detect_storage import ENGINE_USER
     try:
@@ -378,13 +394,14 @@ def run_native_original_v2_cycle_once(*, retired: bool = False,
                     attest_learning_running_generation,
                     attest_learning_stopped_generation,
                 )
-                proof = (attest_learning_stopped_generation() if stopped_learning
+                proof = (_pending_auto_scope.require_empty_ipfw() if _pending_auto_scope is not None
+                         else attest_learning_stopped_generation() if stopped_learning
                          else attest_learning_running_generation())
                 response = _original_completion_locked(
                     queue, queue.pending / proof.generation,
                     php_bin="/usr/local/bin/php", php_script=PHP_CONFIG,
                     timeout=25, learning=True,
-                    stopped_learning=stopped_learning)
+                    stopped_learning=stopped_learning, _pending_auto_scope=_pending_auto_scope)
                 return response["processed"]
             return _original_v2_cycle_locked(
                 queue, writer, php_bin="/usr/local/bin/php",
@@ -448,7 +465,8 @@ def read_bounded_original_model(reader=os.read) -> bytes:
 def _native_fd_child(pending_name: str, payload: dict, *,
                      retired: bool = False, learning: bool = False,
                      stopped_learning: bool = False,
-                     preview_stop: bool = False) -> dict:
+                     preview_stop: bool = False,
+                     _pending_auto_wal_sha256: str | None = None) -> dict:
     """Original PHP Config child with BOTH verified inherited lock descriptors."""
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             not (re.fullmatch(r"[0-9a-f]{32}", pending_name) if learning
@@ -456,6 +474,10 @@ def _native_fd_child(pending_name: str, payload: dict, *,
             (learning and retired) or
             (stopped_learning and (not learning or retired)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
+            (_pending_auto_wal_sha256 is not None and (
+                not stopped_learning or preview_stop or
+                type(_pending_auto_wal_sha256) is not str or
+                not re.fullmatch(r'[0-9a-f]{64}', _pending_auto_wal_sha256))) or
             not isinstance(payload, dict) or
             set(payload) != {"manual_hostlists", "global_exclude",
                              "config_snapshot_sha256"} or
@@ -484,9 +506,13 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                 attest_learning_stopped_generation, WORK,
             )
             from auto_detect_original_v2_model import process_original_learning_cycle
-            learning_attest = (attest_learning_stopped_generation if stopped_learning
+            pending_scope = (PendingAutoLearningScope(pending_name, _pending_auto_wal_sha256)
+                             if _pending_auto_wal_sha256 is not None else None)
+            learning_attest = (pending_scope if pending_scope is not None else
+                               attest_learning_stopped_generation if stopped_learning
                                else attest_learning_running_generation)
-            proof = learning_attest()
+            proof = (pending_scope.require_empty_ipfw() if pending_scope is not None
+                     else learning_attest())
             if proof.generation != pending_name:
                 raise OriginalLockRefused("learning_original_generation_changed_in_child")
             if preview_stop:
@@ -516,14 +542,21 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                     first = observe()
                 return dict(kind="original-learning-stop-preview", generation=proof.generation,
                             tree_sha256=first[1], ack_authorized=False)
+            if pending_scope is not None:
+                from functools import partial
+                learning_inspect = partial(probe_stopped_learning_pending_fd,
+                                           _pending_auto_scope=pending_scope)
+            else:
+                learning_inspect = probe_stopped_learning_pending_fd if stopped_learning else probe_pending_fd
             processed = process_original_learning_cycle(
                 writer, proof, WORK / proof.operation_id, config_fd=4,
                 config_path=CONFIG_PATH, owned_root=OWNED_ROOT,
                 manual_hostlists=payload["manual_hostlists"],
                 global_exclude=payload["global_exclude"],
                 attest=learning_attest,
-                inspect=probe_stopped_learning_pending_fd if stopped_learning else probe_pending_fd,
-                stopped=stopped_learning)
+                inspect=learning_inspect, stopped=stopped_learning)
+            if pending_scope is not None and pending_scope.require_empty_ipfw() != proof:
+                raise OriginalLockRefused('pending_auto_learning_child_owner_raced')
             return dict(kind="original-learning-minute-completed", processed=processed,
                         generation=proof.generation, ack_authorized=False)
         completion = commit_with_original_v2_model(
@@ -540,9 +573,12 @@ def _native_fd_child(pending_name: str, payload: dict, *,
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if (len(argv) != 2 or argv[0] not in (
-            "commit-fds", "commit-retired-fds", "commit-learning-fds",
-            "commit-stopped-learning-fds", "preview-stopped-learning-fds") or
+    pending_auto = len(argv) == 3 and argv[0] == "commit-pending-auto-learning-fds"
+    ordinary = len(argv) == 2 and argv[0] in (
+        "commit-fds", "commit-retired-fds", "commit-learning-fds",
+        "commit-stopped-learning-fds", "preview-stopped-learning-fds")
+    if (not (pending_auto or ordinary) or
+            (pending_auto and not re.fullmatch(r"[0-9a-f]{64}", argv[2])) or
             not sys.platform.startswith("freebsd") or os.geteuid() != 0):
         return 64
     try:
@@ -551,10 +587,12 @@ def main(argv: list[str] | None = None) -> int:
                                     learning=argv[0] in (
                                         "commit-learning-fds",
                                         "commit-stopped-learning-fds",
-                                        "preview-stopped-learning-fds"),
+                                        "preview-stopped-learning-fds", "commit-pending-auto-learning-fds"),
                                     stopped_learning=argv[0] in (
-                                        "commit-stopped-learning-fds", "preview-stopped-learning-fds"),
-                                    preview_stop=argv[0] == "preview-stopped-learning-fds")
+                                        "commit-stopped-learning-fds", "preview-stopped-learning-fds",
+                                        "commit-pending-auto-learning-fds"),
+                                    preview_stop=argv[0] == "preview-stopped-learning-fds",
+                                    _pending_auto_wal_sha256=argv[2] if pending_auto else None)
         print(json.dumps(response, sort_keys=True, separators=(",", ":")))
         return 0
     except (OriginalLockRefused, V2OriginalConfigRefused,

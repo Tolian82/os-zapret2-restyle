@@ -716,8 +716,11 @@ final class AutoDetectConfigSnapshot
 
     public static function main(array $argv): int
     {
+        $pendingAuto = count($argv) === 5 &&
+            $argv[1] === 'commit-pending-auto-learning-with-fds' &&
+            preg_match('/^[0-9a-f]{64}$/D', $argv[4]) === 1;
         if (!self::nativeRootAllowed() ||
-            (count($argv) !== 2 && count($argv) !== 3 && count($argv) !== 4)) {
+            (!$pendingAuto && count($argv) !== 2 && count($argv) !== 3 && count($argv) !== 4)) {
             fwrite(STDERR, "ERROR: root native original Config required\n");
             return 64;
         }
@@ -740,16 +743,19 @@ final class AutoDetectConfigSnapshot
                     $config, static fn() => new \OPNsense\Zapret\Zapret(), $argv[2]
                 );
                 $result = ['result' => $state];
-            } elseif (count($argv) === 4 &&
+            } elseif (($pendingAuto || count($argv) === 4) &&
                       in_array($argv[1], [
                           'commit-with-fds', 'commit-retired-with-fds',
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'commit-pending-auto-learning-with-fds',
                       ], true) &&
+                      ($pendingAuto || $argv[1] !== 'commit-pending-auto-learning-with-fds') &&
                       preg_match('/^[0-9]{1,4}$/D', $argv[2]) === 1 &&
                       preg_match(in_array($argv[1], [
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'commit-pending-auto-learning-with-fds',
                       ], true) ? '/^[0-9a-f]{32}$/D' :
                         '/^[0-9a-f]{32}-[0-9a-f]{32}\.txt$/D', $argv[3]) === 1) {
                 // No direct worker, no independent Config/XML writer. A
@@ -758,20 +764,22 @@ final class AutoDetectConfigSnapshot
                     $config, static fn() => new \OPNsense\Zapret\Zapret(),
                     (int)$argv[2], '/var/db/zapret2-auto-detect/worker.lock',
                     '/conf/config.xml',
-                    [self::NATIVE_PYTHON, self::FD_COMMIT,
-                     $argv[1] === 'preview-stopped-learning-with-fds' ?
+                    array_merge([self::NATIVE_PYTHON, self::FD_COMMIT,
+                     $pendingAuto ? 'commit-pending-auto-learning-fds' :
+                     ($argv[1] === 'preview-stopped-learning-with-fds' ?
                          'preview-stopped-learning-fds' :
                      ($argv[1] === 'commit-stopped-learning-with-fds' ?
                          'commit-stopped-learning-fds' :
                          ($argv[1] === 'commit-learning-with-fds' ?
                              'commit-learning-fds' :
                              ($argv[1] === 'commit-retired-with-fds' ?
-                                 'commit-retired-fds' : 'commit-fds'))),
-                     $argv[3]],
+                                 'commit-retired-fds' : 'commit-fds')))),
+                     $argv[3]], $pendingAuto ? [$argv[4]] : []),
                     $argv[1] === 'commit-retired-with-fds',
                     in_array($argv[1], [
                         'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                         'preview-stopped-learning-with-fds',
+                        'commit-pending-auto-learning-with-fds',
                     ], true),
                     $argv[1] === 'preview-stopped-learning-with-fds'
                 );

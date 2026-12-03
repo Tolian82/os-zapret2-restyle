@@ -1403,6 +1403,85 @@ def attest_pending_auto_stopped_learning(record: dict) -> LearningGenerationProo
         raise GenerationRefused("pending_auto_learning_original_owner_refused") from exc
 
 
+@dataclass(frozen=True)
+class PendingAutoLearningScope:
+    """Exact private P2a/P1/P2b scope, transported as old ID + WAL digest.
+
+    No ambient environment, global committed-owner projection or trusted
+    caller-supplied attester. Every use independently reads actual WAL.
+    """
+    generation: str
+    wal_sha256: str
+
+    @staticmethod
+    def _digest(record: dict) -> str:
+        return hashlib.sha256(json.dumps(record, sort_keys=True,
+            separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+
+    @classmethod
+    def from_record(cls, record: dict):
+        if type(record) is not dict:
+            raise GenerationRefused("pending_auto_learning_record_required")
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        _validate_record(record)
+        if record.get("phase") != RUNNING_AUTO_RETIRING or "stop_cleanup" not in record:
+            raise GenerationRefused("pending_auto_learning_cleanup_required")
+        scope = cls(record["previous"]["id"], cls._digest(record))
+        if scope.read_record() != record:
+            raise GenerationRefused("pending_auto_learning_record_raced")
+        return scope
+
+    def read_record(self) -> dict:
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(self.generation) is not str or not HEX32.fullmatch(self.generation) or
+                type(self.wal_sha256) is not str or not HEX64.fullmatch(self.wal_sha256)):
+            raise GenerationRefused("pending_auto_learning_scope_refused")
+        require_lifecycle_lock()
+        record = SharedApplyOperation(owner=0).read()
+        if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+                "stop_cleanup" not in record or
+                record.get("previous", {}).get("id") != self.generation or
+                self._digest(record) != self.wal_sha256):
+            raise GenerationRefused("pending_auto_learning_wal_changed")
+        _validate_record(record)
+        return record
+
+    def __call__(self) -> LearningGenerationProof:
+        record = self.read_record()
+        proof = attest_pending_auto_stopped_learning(record)
+        if (type(proof) is not LearningGenerationProof or
+                proof.generation != self.generation or self.read_record() != record):
+            raise GenerationRefused("pending_auto_learning_scope_raced")
+        return proof
+
+    def require_empty_ipfw(self) -> LearningGenerationProof:
+        # Reuse the original immutable pin and original read-only firewall
+        # verification. No cleanup actuator, no permission to mutate Config.
+        from neutral_root_stage import verify_original_operation_pins
+        from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+        from voice_firewall_transaction import verify_prior_state
+        record = self.read_record()
+        proof = self()
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        manifest = shared_release_manifest(WORK / self.generation / "release")
+        if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+            raise GenerationRefused("pending_auto_learning_original_ipfw_range")
+        empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
+        if self() != proof or self.read_record() != record:
+            raise GenerationRefused("pending_auto_learning_ipfw_owner_raced")
+        return proof
+
+
+def attest_original_stopped_learning_for_scope(attest) -> LearningGenerationProof:
+    """Independent native model check; ordinary callers keep old attester."""
+    if type(attest) is PendingAutoLearningScope:
+        return attest()
+    return attest_learning_stopped_generation()
+
+
 def attest_bound_found_stopped_learning_predecessor(
         record: dict, config_fd: int) -> LearningGenerationProof:
     """Private FD9/FD4 historical owner; no retirement, ACK or worker permission."""

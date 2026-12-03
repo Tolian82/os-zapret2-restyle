@@ -28,7 +28,8 @@ from auto_detect_epoch_receipts import ReceiptRefused, _read
 from auto_detect_fd import FDState, probe_pending_fd
 from auto_detect_original_v2_source import (qualified_current_source,
                                             detached_original_raw, OriginalSourceRefused)
-from auto_detect_owner import GenerationProof, attest_running_generation
+from auto_detect_owner import (GenerationProof, attest_running_generation,
+                               attest_original_stopped_learning_for_scope)
 from auto_detect_owned_sources import (KNOWN_HOSTLISTS, OwnedSourcesRefused,
                                        read_owned)
 from domain_policy import (AutoDomainPolicyError, DomainPolicyError,
@@ -3655,8 +3656,7 @@ def _original_stopped_learning_live_preimages(
         # Production cannot turn a synthetic FD9 callback into a STOPPED
         # lifecycle witness: prove the real saved owner/epoch and zero
         # dvtws2/supervisor under the *same* lifecycle lock.
-        from auto_detect_owner import attest_learning_stopped_generation
-        if attest_learning_stopped_generation() != proof:
+        if attest_original_stopped_learning_for_scope(attest) != proof:
             raise V2OriginalConfigRefused("learning_stopped_original_owner_not_stopped")
     canonical = {}
     for name in KNOWN_HOSTLISTS:
@@ -3749,8 +3749,7 @@ def _commit_with_original_learning_slot(
             raise V2OriginalConfigRefused(
                 "learning_forward_original_config_owner_changed")
         if stopped and sys.platform.startswith("freebsd"):
-            from auto_detect_owner import attest_learning_stopped_generation
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused(
                     "learning_forward_original_stopped_not_attested")
 
@@ -4655,9 +4654,8 @@ def preview_original_partial_learning_tree_locked(
     def snapshot():
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
-            from auto_detect_owner import attest_learning_stopped_generation
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_partial_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -4704,7 +4702,7 @@ def preview_original_partial_learning_tree_locked(
             raise V2OriginalConfigRefused("learning_partial_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_partial_stopped_owner_changed")
         return tip, qualified, projected, pins
 
@@ -4913,9 +4911,8 @@ def preview_original_checkpointed_learning_tree_locked(
         s13_phase("entry")
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
-            from auto_detect_owner import attest_learning_stopped_generation
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_checkpoint_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -4995,7 +4992,7 @@ def preview_original_checkpointed_learning_tree_locked(
             raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_checkpoint_stopped_owner_changed")
         s13_phase("return")
         return tip, cp, cp_raw, plan, projected, pins
@@ -5069,9 +5066,8 @@ def preview_original_finished_learning_cleanup_locked(
     def snapshot():
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
-            from auto_detect_owner import attest_learning_stopped_generation
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_progress_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -5256,7 +5252,7 @@ def preview_original_finished_learning_cleanup_locked(
             raise V2OriginalConfigRefused("learning_progress_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_progress_stopped_owner_changed")
         return (tip, cp, cp_raw, progress, projected, tuple(physical),
                 tuple(pins), tuple(finished), tuple(unprocessed))
@@ -5327,9 +5323,8 @@ def preview_original_inflight_learning_rebind_locked(
     def snapshot():
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
-            from auto_detect_owner import attest_learning_stopped_generation
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_inflight_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -5550,7 +5545,7 @@ def preview_original_inflight_learning_rebind_locked(
             raise V2OriginalConfigRefused("learning_inflight_queue_raced")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_inflight_stopped_owner_raced")
         return (tip, cp, cp_raw, action, phase, projected,
                 tuple(native_pins), tuple(target_pins))
@@ -5712,8 +5707,7 @@ def process_original_learning_cycle(
     with writer.exclusive_targets():
         _held(writer, proof, workspace, config_fd, config_path, attest)
         if stopped and sys.platform.startswith("freebsd"):
-            from auto_detect_owner import attest_learning_stopped_generation
-            if attest_learning_stopped_generation() != proof:
+            if attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_cycle_not_stopped_owner")
         if stopped:
             _preflight_original_stopped_learning_resume_locked(

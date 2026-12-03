@@ -143,6 +143,25 @@ class FDPortable(unittest.TestCase):
         self.assertEqual(attest.call_count, 2)
         self.assertEqual([x[0] for x in runner.commands], ["/usr/bin/fstat"])
 
+    def test_pending_auto_learning_census_rechecks_exact_scope(self):
+        from auto_detect_owner import PendingAutoLearningScope, GenerationRefused
+        scope = PendingAutoLearningScope("a"*32, "b"*64)
+        proof = SimpleNamespace(owner=self.owner)
+        def probe(runner):
+            return mod.probe_stopped_learning_pending_fd(
+                self.segment, self.devid, self.stat.st_ino, owner=self.owner,
+                runner=runner, platform="freebsd", _pending_auto_scope=scope)
+        with mock.patch.object(PendingAutoLearningScope, "__call__", return_value=proof) as attest:
+            runner = FakeRunner()
+            self.assertEqual(probe(runner), mod.FDState.DRAINED)
+            self.assertEqual(attest.call_count, 2)
+            self.assertEqual([x[0] for x in runner.commands], ["/usr/bin/fstat"])
+            row = (f"root previous 991 7 {self.devid} {self.stat.st_ino} "
+                   f"100600 8 w {self.segment}\n")
+            self.assertEqual(probe(FakeRunner(fstat=HEADER + row)), mod.FDState.BUSY)
+            attest.side_effect = [proof, GenerationRefused("changed WAL")]
+            self.assertEqual(probe(FakeRunner()), mod.FDState.UNKNOWN)
+
     def test_schema3_prepared_predecessor_uses_same_global_fd_scan(self):
         from unittest.mock import Mock
         attest = Mock(return_value=SimpleNamespace(owner=self.owner))
