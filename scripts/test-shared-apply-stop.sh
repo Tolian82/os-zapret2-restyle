@@ -682,6 +682,13 @@ PY
     FRESH=cccccccccccccccccccccccccccccccc
     STATE="$ROOT/recovery-state"
     LOG="$ROOT/recovery-events"
+    COLD=0
+    shared_apply_ipfw_kernel_absent_service() { [ "$COLD" = 1 ]; }
+    prepare_firewall_prerequisites() {
+        echo prepare-cold >> "$LOG"
+        [ "$FAULT" != cold-prepare ] || return 70
+        COLD=0
+    }
     shared_apply_inspect_service() {
         if [ "$#" -eq 1 ] && [ "$1" = --running-auto-recovery ]; then
             cat "$STATE"
@@ -712,6 +719,11 @@ PY
                 [ "$2" = "$FAILED" ] && [ "$FAULT" != abort ] || return 69
                 printf 'running-auto-restore-required %s strategies\n' "$FAILED" > "$STATE"
                 echo running-auto-recovery-abort=restore-required ;;
+            common-running-auto-recovery-cold-preflight)
+                [ "$2" = "$FRESH" ] && [ "$COLD" = 1 ] &&
+                    [ "$(cat "$STATE")" = "running-auto-recovery-unbound-prepared $FRESH strategies" ] &&
+                    [ "$FAULT" != cold-preflight ] || return 69
+                echo running-auto-recovery-cold=qualified ;;
             common-running-auto-recovery-rearm)
                 [ "$2" = "$FRESH" ] && [ "$FAULT" != rearm ] &&
                     [ "$(cat "$STATE")" = "running-auto-recovery-restored $FRESH strategies" ] || return 69
@@ -750,7 +762,7 @@ PY
         echo resume-bind >> "$LOG"
         [ "$1" = "$FRESH" ] &&
             [ "$(cat "$STATE")" = "running-auto-recovery-unbound-prepared $FRESH strategies" ] &&
-            [ "$FAULT" != resume-bind ] || return 69
+            [ "$FAULT" != resume-bind ] && [ "$COLD" = 0 ] || return 69
         printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
     }
     shared_apply_saved_start_join_service() {
@@ -867,6 +879,47 @@ PY
     fi
     [ ! -s "$ROOT/receipt" ] || fail "resume bind fabricated success"
     ! grep -Eq '^(build|bind|retire|launch|common-running-auto-recovery-record)$' "$LOG" || fail "resume refusal fell through"
+    # Exact cold transferred Start only. No firewall preparation before
+    # the complete read-only admission, and no bind/launch after refusal.
+    SELECTED="running-auto-recovery-unbound-prepared $FRESH strategies"
+    for FAULT in none wan cold-preflight cold-prepare resume-bind; do
+        COLD=1; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        if shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt"; then
+            [ "$FAULT" = none ] || fail "cold recovery accepted $FAULT"
+            [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "cold recovery terminal receipt"
+            [ "$(cat "$LOG")" = "$(printf '%s\n' common-running-auto-recovery-cold-preflight prepare-cold resume-bind launch common-bound-start)" ] || fail "cold recovery wrong order"
+        else
+            [ "$FAULT" != none ] && [ ! -s "$ROOT/receipt" ] || fail "cold recovery false success"
+            [ "$(cat "$STATE")" = "$SELECTED" ] || fail "cold refusal changed WAL"
+            ! grep -q '^launch)
+
+ "$LOG" || fail "cold refusal launched"
+            case "$FAULT" in
+                wan|cold-preflight)
+                    ! grep -Eq '^(prepare-cold|resume-bind))
+
+ "$LOG" || fail "cold proof refusal mutated kernel" ;;
+                cold-prepare)
+                    ! grep -q '^resume-bind)
+
+ "$LOG" || fail "cold preparation failure bound" ;;
+            esac
+        fi
+    done
+    # The same unbound pending record through reconfigure gets no cold
+    # preparation authority, and loaded public Start keeps the warm path.
+    COLD=1; FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "cold reconfigure launched"
+    fi
+    ! grep -Eq '^(common-running-auto-recovery-cold-preflight|prepare-cold|launch))
+
+ "$LOG" || fail "cold reconfigure gained authority"
+    [ "$(cat "$STATE")" = "$SELECTED" ] && [ ! -s "$ROOT/receipt" ] || fail "cold reconfigure changed state"
+    COLD=0; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt" || fail "loaded recovery refused"
+    [ "$(cat "$LOG")" = "$(printf '%s\n' resume-bind launch common-bound-start)" ] || fail "loaded recovery changed route"
+    printf 'S13_RUNNING_AUTO_COLD_GUARD=PASS\n'
     printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
 )
 
