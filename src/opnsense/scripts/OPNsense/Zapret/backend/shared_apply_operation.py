@@ -3319,7 +3319,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
 
 def _native_bound_terminal_acked_tree(
         operation: str, candidate_sha256: str, old_work: Path,
-        active: Path, owner_uid: int) -> str:
+        active: Path, owner_uid: int, *, _pending_auto_scope=None) -> str:
     """Original FD9-only terminal ACK/Found/managed full tree readback.
 
     A legitimate original STOPPED P1 changes only two sealed managed
@@ -3328,7 +3328,7 @@ def _native_bound_terminal_acked_tree(
     treating the old sealed release as though P1 never happened. No writer,
     Config operation, ACK, Start, second journal or implicit recovery.
     """
-    from auto_detect_owner import attest_retiring_learning_predecessor
+    from auto_detect_owner import attest_retiring_learning_predecessor, PendingAutoLearningScope
     from auto_detect_queue import DurableInbox
     from auto_detect_storage import ROOT as QUEUE_ROOT, ENGINE_USER
     from auto_detect_epoch_receipts import EpochReceipts
@@ -3350,7 +3350,13 @@ def _native_bound_terminal_acked_tree(
             active != Path("/usr/local/etc/zapret2/runtime-v2")):
         raise SharedOperationError("original terminal ACK full-tree scope required")
     require_lifecycle_lock()
-    proof = attest_retiring_learning_predecessor()
+    if _pending_auto_scope is not None and (
+            type(_pending_auto_scope) is not PendingAutoLearningScope or
+            _pending_auto_scope.generation != operation):
+        raise SharedOperationError("pending terminal ACK scope refused")
+    attest = (attest_retiring_learning_predecessor if _pending_auto_scope is None
+              else _pending_auto_scope.require_empty_ipfw)
+    proof = attest()
     if (proof.generation != operation or proof.operation_id != operation or
             proof.owner_candidate_sha256 != candidate_sha256):
         raise SharedOperationError("original terminal ACK predecessor changed")
@@ -3367,7 +3373,7 @@ def _native_bound_terminal_acked_tree(
         with writer.exclusive_targets():
             def snapshot():
                 require_lifecycle_lock()
-                if attest_retiring_learning_predecessor() != proof:
+                if attest() != proof:
                     raise SharedOperationError("original terminal ACK owner raced")
                 qualified_completed_learning(
                     receipts, queue, operation,
@@ -3407,7 +3413,7 @@ def _native_bound_terminal_acked_tree(
                 seal = verify_seal(old_work, owner=owner_uid)
                 if (not isinstance(seal, dict) or
                         seal.get("sha256", {}).get("release") is None or
-                        attest_retiring_learning_predecessor() != proof):
+                        attest() != proof):
                     raise SharedOperationError(
                         "original terminal ACK sealed owner changed")
                 return projected, tip["sequence"], tip["previous_ack_sha256"], tuple(pins), seal
@@ -3416,7 +3422,7 @@ def _native_bound_terminal_acked_tree(
                 raise SharedOperationError(
                     "original terminal ACK full-tree observation raced")
     require_lifecycle_lock()
-    if attest_retiring_learning_predecessor() != proof:
+    if attest() != proof:
         raise SharedOperationError("original terminal ACK owner after release changed")
     return first[0]
 

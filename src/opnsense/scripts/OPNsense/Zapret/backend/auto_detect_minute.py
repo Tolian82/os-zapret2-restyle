@@ -17,7 +17,7 @@ from auto_detect_owner import (
     MAP_NAME, MAX_ARGS, GenerationProof, GenerationRefused,
     _secure_bytes, attest_running_generation, attest_stopped_generation,
     attest_retiring_predecessor,
-    LearningGenerationProof, attest_learning_running_generation,
+    LearningGenerationProof, attest_learning_running_generation, PendingAutoLearningScope,
 )
 from auto_detect_storage import RAW_PATH, DEBUG_PATH
 from auto_detect_original_lock_handoff import (
@@ -313,7 +313,8 @@ def original_lock_guard(exc: BaseException) -> str | None:
 
 
 def native_retire_once(*, terminal_only: bool = False,
-                       acked_terminal: bool = False) -> int:
+                       acked_terminal: bool = False,
+                       _pending_auto_scope: PendingAutoLearningScope | None = None) -> int:
     """One old-owner post-Stop Config/P1/ACK, never a cron restart gate.
 
     Caller must have removed the single old engine and original monitor.
@@ -326,6 +327,10 @@ def native_retire_once(*, terminal_only: bool = False,
         require_lifecycle_lock()
         if acked_terminal and not terminal_only:
             raise MinuteRefused("retirement_acked_terminal_requires_terminal_only")
+        if _pending_auto_scope is not None and (
+                type(_pending_auto_scope) is not PendingAutoLearningScope or
+                terminal_only or acked_terminal):
+            raise MinuteRefused("pending_auto_retirement_mode_refused")
         # The original post-Stop command has ONE owner, ONE FD9 and ONE
         # PHP Config/P1 completion. Native schema3 may use the very same
         # transaction for actual stopped N/debug events, but it must never
@@ -340,12 +345,18 @@ def native_retire_once(*, terminal_only: bool = False,
                 raise MinuteRefused("retirement_original_schema_unqualified")
             if mapping["schema"] == 3:
                 from auto_detect_owner import attest_learning_stopped_generation
-                stopped_proof = attest_learning_stopped_generation()
+                attest = (attest_learning_stopped_generation if _pending_auto_scope is None
+                          else _pending_auto_scope.require_empty_ipfw)
+                stopped_proof = attest()
                 if (not isinstance(stopped_proof, LearningGenerationProof) or
                         stopped_proof.operation_id != stopped_proof.generation):
                     raise MinuteRefused("retirement_original_learning_owner_unqualified")
                 from auto_detect_learning_retirement import retired_learning_stopped
                 from auto_detect_fd import probe_stopped_learning_pending_fd
+                from functools import partial
+                inspect = (probe_stopped_learning_pending_fd if _pending_auto_scope is None
+                           else partial(probe_stopped_learning_pending_fd,
+                                        _pending_auto_scope=_pending_auto_scope))
                 from shared_apply_seal import WORK
                 import pwd
                 gid = pwd.getpwnam(ENGINE_USER).pw_gid
@@ -353,15 +364,16 @@ def native_retire_once(*, terminal_only: bool = False,
                     raise MinuteRefused("retirement_original_learning_gid_unqualified")
                 queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
                 receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
-                if terminal_only:
-                    # Cold archive-only path may not initialize a missing
+                if terminal_only or _pending_auto_scope is not None:
+                    # Cold archive-only or exact pending cleanup path may not initialize a missing
                     # original P2a lock or an epoch.
                     info = (QUEUE_ROOT / "worker.lock").lstat()
                     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
                             info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or
                             info.st_nlink != 1):
                         raise MinuteRefused("retirement_original_existing_lock_required")
-                with (queue.exclusive(existing_only=True) if terminal_only else queue.exclusive()):
+                with (queue.exclusive(existing_only=True)
+                      if terminal_only or _pending_auto_scope is not None else queue.exclusive()):
                     folder = receipts._generation(
                         stopped_proof.generation, create=False)
                     # An immutable terminal intent may have been published
@@ -383,19 +395,19 @@ def native_retire_once(*, terminal_only: bool = False,
                         finished = retired_learning_stopped(
                             receipts, queue, stopped_proof,
                             WORK / stopped_proof.generation,
-                            attest=attest_learning_stopped_generation,
-                            inspect=probe_stopped_learning_pending_fd,
+                            attest=attest, inspect=inspect,
                             repair=True)
-                        if not finished:
+                        if not finished or (_pending_auto_scope is not None and attest() != stopped_proof):
                             raise MinuteRefused("retirement_original_learning_incomplete")
                         print("auto-detect-retire=idle")
                         return 0
                     if terminal_only:
                         raise MinuteRefused("retirement_original_terminal_intent_required")
+                scope = ({} if _pending_auto_scope is None else
+                         {"_pending_auto_scope": _pending_auto_scope})
                 processed = run_native_original_v2_cycle_once(
-                    learning=True, stopped_learning=True)
-                if (type(processed) is not bool or
-                        attest_learning_stopped_generation() != stopped_proof):
+                    learning=True, stopped_learning=True, **scope)
+                if (type(processed) is not bool or attest() != stopped_proof):
                     raise MinuteRefused("retirement_original_learning_owner_raced")
                 if processed:
                     print("auto-detect-retire=processed")
@@ -403,18 +415,18 @@ def native_retire_once(*, terminal_only: bool = False,
                 # Terminal N/debug retirement is permitted only after the
                 # SAME dynamic native cursor tip has zero open/partial WAL,
                 # every byte is ACKed, and every old inode is P2b DRAINED.
-                with queue.exclusive():
+                with (queue.exclusive(existing_only=True) if _pending_auto_scope is not None
+                      else queue.exclusive()):
                     finished = retired_learning_stopped(
                         receipts, queue, stopped_proof,
                         WORK / stopped_proof.generation,
-                        attest=attest_learning_stopped_generation,
-                        inspect=probe_stopped_learning_pending_fd,
+                        attest=attest, inspect=inspect,
                         repair=True)
-                    if not finished:
+                    if not finished or (_pending_auto_scope is not None and attest() != stopped_proof):
                         raise MinuteRefused("retirement_original_learning_incomplete")
                 print("auto-detect-retire=idle")
                 return 0
-        if terminal_only:
+        if terminal_only or _pending_auto_scope is not None:
             raise MinuteRefused("retirement_original_terminal_schema3_required")
         proof = attest_stopped_generation()
         if not isinstance(proof, GenerationProof):
@@ -469,7 +481,8 @@ def native_retire_once(*, terminal_only: bool = False,
 
 
 
-def native_retired_ready(*, queue_fd: int | None = None) -> int:
+def native_retired_ready(*, queue_fd: int | None = None,
+                         _pending_auto_scope: PendingAutoLearningScope | None = None) -> int:
     """Pure read-only old-epoch retirement proof before replacing ACTIVE_DIR.
 
     Both terminal committed and one prepared/activating *predecessor* are
@@ -481,6 +494,9 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
     fd_refusals = set()
     try:
         require_lifecycle_lock()
+        if _pending_auto_scope is not None and (
+                type(_pending_auto_scope) is not PendingAutoLearningScope or queue_fd is not None):
+            raise MinuteRefused("pending_auto_retired_ready_scope_refused")
         if queue_fd is not None and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (4, 9)):
             raise MinuteRefused("invalid_retired_ready_queue_fd")
         mapping_path = COMMON_ACTIVE / MAP_NAME
@@ -499,29 +515,46 @@ def native_retired_ready(*, queue_fd: int | None = None) -> int:
                 gid = pwd.getpwnam(ENGINE_USER).pw_gid
                 if gid <= 0:
                     raise MinuteRefused("retired_ready_learning_gid_unqualified")
-                proof = attest_retiring_learning_predecessor()
+                attest = (attest_retiring_learning_predecessor if _pending_auto_scope is None
+                          else _pending_auto_scope.require_empty_ipfw)
+                proof = attest()
                 workspace = WORK / proof.generation
                 queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
                 receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
-                lock = queue.exclusive() if queue_fd is None else queue.inherited_exclusive(queue_fd)
+                lock = (queue.exclusive(existing_only=True) if _pending_auto_scope is not None else
+                        queue.exclusive() if queue_fd is None else queue.inherited_exclusive(queue_fd))
                 with lock:
                     if queue_fd is not None:
                         from neutral_schema3_previous_physical import _full_prior_tree
                         tree = _full_prior_tree(workspace, COMMON_ACTIVE, 0)
                     def inspect_retired(*args, **kwargs):
+                        if _pending_auto_scope is not None:
+                            from auto_detect_fd import probe_stopped_learning_pending_fd
+                            return probe_stopped_learning_pending_fd(
+                                *args, **kwargs, _pending_auto_scope=_pending_auto_scope)
                         return probe_retiring_learning_pending_fd(
                             *args, **kwargs, refusal=fd_refusals.add)
                     if (not retired_learning_stopped(
                             receipts, queue, proof, workspace,
-                            attest=attest_retiring_learning_predecessor,
-                            inspect=inspect_retired,
-                            repair=False) or
-                            attest_retiring_learning_predecessor() != proof):
+                            attest=attest, inspect=inspect_retired,
+                            repair=False) or attest() != proof):
                         raise MinuteRefused("retired_ready_learning_not_terminal")
                     if queue_fd is not None and _full_prior_tree(workspace, COMMON_ACTIVE, 0) != tree:
                         raise MinuteRefused("retired_ready_learning_tree_changed")
+                if _pending_auto_scope is not None:
+                    # Do not nest the original P2a lock. Reuse the full
+                    # ACK/Found projection only after the retirement lock exits.
+                    from shared_apply_operation import _native_bound_terminal_acked_tree
+                    _native_bound_terminal_acked_tree(
+                        proof.generation, proof.owner_candidate_sha256,
+                        workspace, COMMON_ACTIVE, 0,
+                        _pending_auto_scope=_pending_auto_scope)
+                    if attest() != proof:
+                        raise MinuteRefused("pending_auto_retired_ready_owner_raced")
                 print("auto-detect-retire=ready")
                 return 0
+        if _pending_auto_scope is not None:
+            raise MinuteRefused("pending_auto_retired_ready_schema3_required")
         if queue_fd is not None:
             raise MinuteRefused("inherited_queue_requires_retired_learning_owner")
         previous = attest_retiring_predecessor()
