@@ -5987,7 +5987,7 @@ def _running_auto_recovery_selection(record: dict) -> str:
         if phase == "prepared":
             return ("running-auto-recovery-bound-prepared " if "manifest" in record else
                     "running-auto-recovery-unbound-prepared ") + operation + " strategies"
-        if phase in ("activated", "epoch-finalizing") and _linked_learning_delta(record):
+        if phase in ("activating", "activated", "epoch-finalizing") and _linked_learning_delta(record):
             return "running-auto-recovery-" + phase + " " + operation + " strategies"
         raise SharedOperationError("RUNNING Auto recovery attempt requires exact reconciliation")
     if phase == "prepared":

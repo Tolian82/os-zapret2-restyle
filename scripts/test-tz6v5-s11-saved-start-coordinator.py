@@ -950,10 +950,36 @@ class Coordinator(unittest.TestCase):
                 self.store._persist_record(recovered)
                 activating = self.store._advance_bound_ordinary("activating", recovered, lambda:True,
                     linked_learning_preimage=pre, _running_auto_origin=saved_origin)
-                with self.assertRaises(op.SharedOperationError):
-                    op._running_auto_recovery_selection(activating)
+                self.assertEqual(op._running_auto_recovery_selection(activating),
+                    "running-auto-recovery-activating "+RETRY+" strategies")
                 active = self.store._advance_bound_ordinary("activated", activating, lambda:True,
                     linked_learning_activation=("8"*64,SEED), _running_auto_origin=saved_origin)
+                self.store._persist_record(activating)
+                terminal = {k:v for k,v in active.items() if k not in ("linked_learning","running_auto_origin")}
+                terminal["phase"] = "committed"
+                def complete_activating(store, record, preimage, **kw):
+                    self.assertEqual((record,preimage),(active,pre))
+                    self.assertEqual(kw,{"config_fd":4,"queue_fd":3})
+                    self.assertEqual(store.read(),active)
+                    store._persist_record(terminal)
+                    return terminal
+                with patch.object(op,"_saved_start_plan_scope"), \
+                     patch.object(owner,"_secure_bytes",side_effect=lambda path,*a:b"{}" if path.name=="plan.json" else config), \
+                     patch.object(ek,"_finish_changed_auto_saved_locked",side_effect=complete_activating) as finish:
+                    with patch.object(q,"attest_bound_quiescent_staged_under_fd9",side_effect=op.SharedOperationError("uncertain physical outcome")):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(self.store.read(),activating)
+                    finish.assert_not_called()
+                    with patch.object(q,"attest_bound_quiescent_staged_under_fd9",return_value=replace(staged,running=None)):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(self.store.read(),activating)
+                    finish.assert_not_called()
+                    self.assertEqual(ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3),terminal)
+                    finish.assert_called_once()
+                    self.assertEqual(self.store.read(),terminal)
+                self.assertEqual(launches,[RETRY])
                 for phase in ("activated","epoch-finalizing"):
                     late = {**active,"phase":phase}
                     self.store._persist_record(late)

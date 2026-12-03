@@ -769,7 +769,7 @@ PY
         printf '%s\n' '{"result":"committed","id":"'"$FRESH"'"}'
     }
     shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
-    for PHASE in activated epoch-finalizing; do
+    for PHASE in activating activated epoch-finalizing; do
         SELECTED="running-auto-recovery-$PHASE $FRESH strategies"
         for FAULT in none reconcile reply running status; do
             : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"

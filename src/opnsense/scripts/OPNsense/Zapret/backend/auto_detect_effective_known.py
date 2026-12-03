@@ -2518,7 +2518,11 @@ def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, que
 
 def native_reconcile_saved_auto_running_locked(operation: str, config_digest: str, *,
                                                config_fd: int, queue_fd: int) -> dict:
-    """Finish only a positively pinned already activated saved recovery.
+    """Finish only an exactly attested running saved recovery.
+
+    ACTIVATING requires the original durable preimage and a complete
+    staged native running witness. A missing/partial witness never causes
+    cleanup, physical replay, or a synthetic committed checkpoint.
 
     The native Config owner has classified the same saved image under FD4.
     Unlike changed Apply, base and candidate are identical; do not run the
@@ -2544,7 +2548,7 @@ def native_reconcile_saved_auto_running_locked(operation: str, config_digest: st
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if (not _running_auto_recovery_attempt(record) or
-            record["phase"] not in ("activated", "epoch-finalizing") or
+            record["phase"] not in ("activating", "activated", "epoch-finalizing") or
             record["detail"]["id"] != operation or
             record["detail"]["base"] != config_digest or
             record["detail"]["candidate"] != config_digest or
@@ -2579,6 +2583,28 @@ def native_reconcile_saved_auto_running_locked(operation: str, config_digest: st
     first = observe()
     if observe() != first:
         raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_EVIDENCE_CHANGED")
+    if record["phase"] == "activating":
+        # The physical receipt was lost before the original ACTIVATED
+        # checkpoint. The original writer reattests full installed/backup
+        # roots, staged IPFW, exact retired queue, live PID/birth and seed
+        # twice, and pins that same witness. No actuator, no rollback and
+        # no fallback to Start when this observation refuses.
+        from neutral_schema3_quiescent_preimage import StagedBoundRuntimeReceipt
+        active, receipt = store._record_native_bound_activated(record, preimage=preimage,
+            config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd)
+        if (type(receipt) is not StagedBoundRuntimeReceipt or
+                receipt.running is None or receipt.kernel_state != "native-managed-kernel-staged" or
+                receipt.backup_sha256 != preimage.previous_release_sha256 or
+                receipt.retired_ready_sha256 != preimage.retired_ready_sha256 or
+                receipt.idle_producer is not None or
+                active != {**record, "phase":"activated", "linked_learning":active["linked_learning"]} or
+                _linked_learning_preimage(active) != preimage or
+                receipt.pretraffic_sha256 != active["linked_learning"]["pretraffic_sha256"] or
+                store.read() != active):
+            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_ACTIVATED_READBACK_CHANGED")
+        record = active
+        if observe() != first:
+            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_EVIDENCE_CHANGED")
     # Existing finalizer independently attests pinned process/birth, staged
     # or final kernel, exact retirement, seed, full tree and original locks.
     # No physical actuator and no Config::save on this path.
