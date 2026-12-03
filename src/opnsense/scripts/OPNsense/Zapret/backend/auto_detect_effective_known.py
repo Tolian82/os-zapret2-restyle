@@ -2515,6 +2515,82 @@ def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, que
     return result
 
 
+
+def native_reconcile_saved_auto_running_locked(operation: str, config_digest: str, *,
+                                               config_fd: int, queue_fd: int) -> dict:
+    """Finish only a positively pinned already activated saved recovery.
+
+    The native Config owner has classified the same saved image under FD4.
+    Unlike changed Apply, base and candidate are identical; do not run the
+    changed-image classifier or replay a physical Start.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import _secure_bytes
+    from auto_detect_origin_map import verify_learning_recovery_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
+        _validate_record, _running_auto_recovery_attempt, _linked_learning_preimage,
+        _saved_start_plan_scope)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (not _running_auto_recovery_attempt(record) or
+            record["phase"] not in ("activated", "epoch-finalizing") or
+            record["detail"]["id"] != operation or
+            record["detail"]["base"] != config_digest or
+            record["detail"]["candidate"] != config_digest or
+            record["previous"]["candidate"] != config_digest or
+            record["detail"]["changed_fields"] != []):
+        raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_OWNER_SCOPE")
+    _validate_record(record)
+    work = WORK / operation
+    preimage = _linked_learning_preimage(record)
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_OWNER_CHANGED")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        verify_learning_recovery_successor(record, WORK)
+        plan = _secure_bytes(work / "plan.json", 65536, 0)
+        _saved_start_plan_scope(json.loads(plan), config_digest)
+        xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
+        info = os.fstat(config_fd)
+        def pin(st):
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mode, st.st_uid,
+                    st.st_gid, st.st_nlink, st.st_mtime_ns, st.st_ctime_ns)
+        if (not 0 < len(xml) <= 16777216 or info.st_size != len(xml) or
+                os.pread(config_fd, len(xml) + 1, 0) != xml or
+                pin(os.fstat(config_fd)) != pin(info) or store.read() != record):
+            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_CONFIG_CHANGED")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        return plan, xml, pin(info)
+
+    first = observe()
+    if observe() != first:
+        raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_EVIDENCE_CHANGED")
+    # Existing finalizer independently attests pinned process/birth, staged
+    # or final kernel, exact retirement, seed, full tree and original locks.
+    # No physical actuator and no Config::save on this path.
+    result = _finish_changed_auto_saved_locked(store, record, preimage,
+        config_fd=config_fd, queue_fd=queue_fd)
+    expected = {k:v for k,v in record.items() if k not in ("linked_learning","running_auto_origin")}
+    expected["phase"] = "committed"
+    if result != expected or store.read() != expected:
+        raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_TERMINAL_CHANGED")
+    return result
+
+
 def native_finish_changed_auto_locked(operation: str, witness: str, *,
                                       config_fd: int, queue_fd: int, recovery: bool) -> dict:
     store, record, preimage, image = _changed_auto_locked_scope(operation, witness,
@@ -2604,6 +2680,17 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
             print("ERROR: original changed Auto physical guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] == "reconcile-saved-auto-running-locked":
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        try:
+            result = native_reconcile_saved_auto_running_locked(
+                argv[1], argv[2], config_fd=4, queue_fd=3)
+            print(json.dumps({"result":result["phase"], "id":result["detail"]["id"]}, separators=(",",":")))
+            return 0
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+            print("ERROR: original saved Auto reconciliation refused", file=sys.stderr)
+            return 70
     if argv and argv[0] == "execute-saved-start-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":
             return 64

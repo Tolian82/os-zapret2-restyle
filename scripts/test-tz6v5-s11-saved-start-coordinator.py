@@ -945,6 +945,42 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.store.read(),{**recovered,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
                 self.assertIsNone(op.committed_owner(self.store.read()))
                 self.assertEqual(launches,[RETRY])
+                # Lost late receipt: resume only an already activated or
+                # epoch-finalizing exact owner, with no second launch.
+                self.store._persist_record(recovered)
+                activating = self.store._advance_bound_ordinary("activating", recovered, lambda:True,
+                    linked_learning_preimage=pre, _running_auto_origin=saved_origin)
+                with self.assertRaises(op.SharedOperationError):
+                    op._running_auto_recovery_selection(activating)
+                active = self.store._advance_bound_ordinary("activated", activating, lambda:True,
+                    linked_learning_activation=("8"*64,SEED), _running_auto_origin=saved_origin)
+                for phase in ("activated","epoch-finalizing"):
+                    late = {**active,"phase":phase}
+                    self.store._persist_record(late)
+                    self.assertEqual(op._running_auto_recovery_selection(late),
+                        "running-auto-recovery-"+phase+" "+RETRY+" strategies")
+                    terminal = {k:v for k,v in late.items() if k not in ("linked_learning","running_auto_origin")}
+                    terminal["phase"] = "committed"
+                    def complete(store, record, preimage, **kw):
+                        self.assertEqual((record,preimage),(late,pre))
+                        self.assertEqual(kw,{"config_fd":4,"queue_fd":3})
+                        store._persist_record(terminal)
+                        return terminal
+                    with patch.object(op,"_saved_start_plan_scope"), \
+                         patch.object(ek,"_finish_changed_auto_saved_locked",side_effect=complete) as finish:
+                        with self.assertRaises(ek.EffectiveKnownRefused):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,"0"*64,config_fd=4,queue_fd=3)
+                        finish.assert_not_called()
+                        self.assertEqual(self.store.read(),late)
+                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a: b"{}" if path.name=="plan.json" else b"wrong"):
+                            with self.assertRaises(ek.EffectiveKnownRefused):
+                                ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                        finish.assert_not_called()
+                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a:b"{}" if path.name=="plan.json" else config):
+                            self.assertEqual(ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3),terminal)
+                        finish.assert_called_once()
+                        self.assertEqual(self.store.read(),terminal)
+                    self.assertEqual(launches,[RETRY])
                 # Independent success fixture, not an automatic replay.
                 self.store._persist_record(recovered)
                 self.reply = subprocess.CompletedProcess([],0,b"saved-start-physical=activated\n",b"")

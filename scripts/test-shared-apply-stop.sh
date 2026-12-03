@@ -760,7 +760,30 @@ PY
         printf 'committed %s strategies\n' "$FRESH" > "$STATE"
         printf '%s\n' '{"result":"saved-start-committed","id":"'"$FRESH"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$FRESH"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$FRESH"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}'
     }
+    shared_apply_native_config() {
+        echo reconcile >> "$LOG"
+        [ "$1:$2:$3" = "saved-start-locked-reconcile:$FRESH:strategies" ] &&
+            [ "$FAULT" != reconcile ] || return 70
+        printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+        [ "$FAULT" != reply ] || { echo malformed; return 0; }
+        printf '%s\n' '{"result":"committed","id":"'"$FRESH"'"}'
+    }
     shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    for PHASE in activated epoch-finalizing; do
+        SELECTED="running-auto-recovery-$PHASE $FRESH strategies"
+        for FAULT in none reconcile reply running status; do
+            : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+            if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+                [ "$FAULT" = none ] || fail "late recovery accepted $FAULT"
+                [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "late recovery receipt"
+            else
+                [ "$FAULT" != none ] || fail "late recovery refused $PHASE"
+                [ ! -s "$ROOT/receipt" ] || fail "late recovery false receipt"
+            fi
+            [ "$(grep -c '^reconcile$' "$LOG")" = 1 ] || fail "late recovery duplicate reconciliation"
+            ! grep -Eq '^(launch|retire|build|bind|resume-bind|common-running-auto-recovery-record)$' "$LOG" || fail "late recovery replayed launch"
+        done
+    done
     STOP_PHASE=cleanup
     for PHASE in retiring prepared restore-required recovery-unbound-prepared recovery-bound-prepared; do
         case "$PHASE" in

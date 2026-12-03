@@ -780,7 +780,7 @@ shared_apply_native_config()
     fi
     if [ "$#" -eq 3 ] && [ "$3" = strategies ]; then
         case "$1" in
-            changed-auto-apply|changed-auto-recover)
+            changed-auto-apply|changed-auto-recover|saved-start-locked-reconcile)
                 (
                     _changed_queue=/var/db/zapret2-auto-detect/worker.lock
                     [ -f "$_changed_queue" ] && [ ! -L "$_changed_queue" ] || exit 70
@@ -3253,7 +3253,7 @@ shared_apply_run_service()
         fi
         _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
         case "$_shared_existing_pending" in
-            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                 # Reconcile the original obligation only. Do not execute
                 # a second candidate or report the new Apply as successful.
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
@@ -3709,12 +3709,22 @@ EOF_AUTO_RECOVERY
             [ "${#_running_resume_prior}" -eq 32 ] &&
                 [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
                 [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
-        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-recovery-activated|running-auto-recovery-epoch-finalizing|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
             [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
         *) return 69 ;;
     esac
     [ "$(shared_apply_inspect_service --running-auto-recovery)" = "$1" ] || return 69
     case "$_running_resume_phase" in
+        running-auto-recovery-activated|running-auto-recovery-epoch-finalizing)
+            # Finish only the existing pinned RUNNING successor; never
+            # recreate a recovery generation or re-enter physical Start.
+            _running_resume_outcome=$(shared_apply_native_config saved-start-locked-reconcile "$_running_resume_failed" strategies) || return 70
+            [ "$_running_resume_outcome" = "{\"result\":\"committed\",\"id\":\"$_running_resume_failed\"}" ] &&
+                [ "$(shared_apply_inspect_service)" = "committed $_running_resume_failed strategies" ] &&
+                [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_failed" strategies)" = bound-start=running ] &&
+                [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+            printf 'native-common-boot=%s\n' "$_running_resume_failed"
+            return 0 ;;
         running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
             # Original PHP classifies the saved image under FD3/FD4.
             # Only exact restored-base or committed-candidate receipts
@@ -6629,7 +6639,7 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                             shared_apply_running_auto_resume_service "$_shared_owner"
                             service_api_complete "$?"
                             return $?
