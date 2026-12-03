@@ -191,6 +191,16 @@ def render_changed_auto_exit(original: bytes, *, after_save: bool) -> bytes:
 
 
 def self_test() -> None:
+    require(reboot_firewall_parts("19000 allow ip from any to any\n65535 allow ip from any to any") ==
+            (["19000 allow ip from any to any"], ["65535 allow ip from any to any"]),
+            "S13_REBOOT_IPFW_PARTITION_SELFTEST")
+    for invalid in ("", "bad rule", "19000 allow ip from any to any"):
+        try:
+            reboot_firewall_parts(invalid)
+        except Refused:
+            pass
+        else:
+            raise Refused("S13_REBOOT_IPFW_PARTITION_ACCEPTED_INVALID")
     encoded = envelope(
         {"general": {"waninterface": "lo0", "enabled": "1"},
          "hostlist": {"mode": "auto"}}, "")
@@ -2763,10 +2773,198 @@ def running_auto_recovery_early_exit(pending, config, excluded_pid):
     return fresh, restored
 
 
+REBOOT_ROOT = Path("/root/s13-running-auto-disposable-reboot")
+REBOOT_BOOT = Path("/usr/local/etc/rc.syshook.d/start/20-zapret")
+
+
+def reboot_sha(path):
+    require(path.is_file() and not path.is_symlink(),
+            "S13_REBOOT_FILE_UNTRUSTED")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def reboot_history():
+    return {key: [mtime, {name: [inode, hashlib.sha256(raw).hexdigest()]
+                          for name, (inode, raw) in sorted(files.items())}]
+            for key, (mtime, files) in completed_history_snapshot().items()}
+
+
+def reboot_config_projection():
+    # Compare complete Config except the stock root revision, never ignore
+    # a plugin field. Before/after the syshook also require byte identity.
+    root = ET.fromstring(CONFIG.read_bytes())
+    require(len(root.findall("revision")) <= 1 and
+            len(root.findall("./OPNsense/Zapret")) == 1,
+            "S13_REBOOT_CONFIG_SCOPE")
+    for node in root.findall("revision"):
+        root.remove(node)
+    return hashlib.sha256(ET.tostring(root, encoding="utf-8")).hexdigest()
+
+
+def reboot_firewall_parts(raw):
+    owned, foreign = [], []
+    for line in raw.splitlines():
+        fields = line.split()
+        require(bool(fields) and fields[0].isdigit(), "S13_REBOOT_IPFW_CENSUS")
+        (owned if 19000 <= int(fields[0]) <= 19099 else foreign).append(line)
+    require(bool(foreign), "S13_REBOOT_IPFW_EMPTY")
+    return owned, foreign
+
+
+def reboot_preflight():
+    head = native_root()
+    require(os.environ.get("ZAPRET2_S13_AUTO_REAL_REBOOT") == "1" and
+            not os.path.lexists("/root/zapret2-ci-tools/universal-v1") and
+            reboot_sha(REBOOT_BOOT) == reboot_sha(HERE.parent / "src/etc/rc.syshook.d/start/20-zapret") and
+            reboot_sha(SERVICE) == reboot_sha(HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"),
+            "S13_REBOOT_DISPOSABLE_EXACT_SOURCE_REQUIRED")
+    return head
+
+
+def prepare_running_auto_reboot(pending, work, managed, found, p2c, owned):
+    head = reboot_preflight()
+    boot = module("stage0-opnsense-real-boot-pkg-recovery.py")
+    generation = pending["detail"]["id"]
+    previous = pending["previous"]["id"]
+    require(pending["phase"] == "prepared" and "manifest" not in pending and
+            pending == json.loads(JOURNAL.read_bytes()) and not os.path.lexists(REBOOT_ROOT),
+            "S13_REBOOT_PREPARED_SCOPE")
+    require(bool(p2c.ack_files(previous)) and managed.name in
+            ("hostlist-youtube.txt", "hostlist-user.txt") and
+            found.name in ("youtube.txt", "user.txt"),
+            "S13_REBOOT_P1_SCOPE")
+    REBOOT_ROOT.mkdir(mode=0o700)
+    before = boot.boot_id()
+    witness = {
+        "source": head, "boot": before, "pending": pending,
+        "wal_sha": reboot_sha(JOURNAL), "config_sha": reboot_sha(CONFIG),
+        "config_projection": reboot_config_projection(),
+        "root_files": {name: reboot_sha(work / name) for name in
+                       ("candidate.xml", "plan.json", "bundle-seal.json")},
+        "history": reboot_history(),
+        "epochs": sorted(p.name for p in EPOCHS.iterdir()),
+        "managed_name": managed.name, "found_name": found.name,
+        "managed_sha": reboot_sha(managed), "found_sha": reboot_sha(found),
+        "ack": {key: hashlib.sha256(raw).hexdigest() for key, raw in
+                p2c.ack_files(previous).items()},
+        "owned": owned,
+    }
+    boot.write_exclusive(REBOOT_ROOT / "witness.json",
+                         (json.dumps(witness, sort_keys=True) + "\n").encode())
+    # Passive, disposable hooks bracket the ORIGINAL installed 20-zapret.
+    # No service invocation, Config write, WAL write, lock or IPFW mutation.
+    for slot, label in ((19, "before"), (21, "after")):
+        path = REBOOT_BOOT.parent / f"{slot}-zapret-s13-auto-reboot-observer"
+        prefix = REBOOT_ROOT / label
+        contents = (
+            "#!/bin/sh\nset -eu\numask 077\nset -C\n"
+            f"/sbin/sha256 -q '{JOURNAL}' > '{prefix}.wal'\n"
+            f"/sbin/sha256 -q '{CONFIG}' > '{prefix}.config'\n"
+            f"/sbin/ipfw -q list > '{prefix}.ipfw'\n"
+            f"/sbin/sysctl -n kern.boottime > '{prefix}.boot'\n"
+        ).encode("ascii")
+        boot.write_exclusive(path, contents, 0o755)
+        require(boot.qualified_file(path, 0o755) == contents,
+                "S13_REBOOT_PASSIVE_OBSERVER_INSTALL")
+    print("S13_NATIVE_RUNNING_AUTO_REBOOT_PREPARED=PASS", flush=True)
+    return {"status": "PREPARED_S13_NATIVE_RUNNING_AUTO_REBOOT",
+            "source_sha": head, "generation": generation, "actual_reboot": False}
+
+
+def verify_running_auto_reboot():
+    head = reboot_preflight()
+    boot = module("stage0-opnsense-real-boot-pkg-recovery.py")
+    st = REBOOT_ROOT.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and
+            stat.S_IMODE(st.st_mode) == 0o700 and not REBOOT_ROOT.is_symlink(),
+            "S13_REBOOT_WITNESS_ROOT")
+    w = json.loads(boot.qualified_file(REBOOT_ROOT / "witness.json", 0o600))
+    require(w["source"] == head, "S13_REBOOT_WITNESS_SOURCE")
+    # SSH can become ready before the official startup hooks have completed.
+    # Await a passive hint only. No retry or manual Start is permitted.
+    after = REBOOT_ROOT / "after.boot"
+    deadline = time.monotonic() + 180
+    while not os.path.lexists(after) and time.monotonic() < deadline:
+        time.sleep(2)
+
+    def observation(label, item):
+        return boot.qualified_file(REBOOT_ROOT / (label + "." + item), 0o600).decode().strip()
+
+    current = boot.boot_id()
+    boot.verify_boot_transition(w["boot"], current, observation("before", "boot"))
+    boot.verify_boot_transition(w["boot"], current, observation("after", "boot"))
+    print("S13_NATIVE_RUNNING_AUTO_REAL_REBOOT=PASS", flush=True)
+    require(observation("before", "wal") == w["wal_sha"] and
+            observation("after", "wal") == reboot_sha(JOURNAL) and
+            observation("after", "wal") != w["wal_sha"],
+            "S13_REBOOT_ORIGINAL_SYSHOOK_WAL_TRANSITION")
+    require(observation("before", "config") == observation("after", "config") ==
+            reboot_sha(CONFIG) and reboot_config_projection() == w["config_projection"],
+            "S13_REBOOT_CONFIG_DRIFT")
+    before_owned, before_foreign = reboot_firewall_parts(observation("before", "ipfw"))
+    after_owned, after_foreign = reboot_firewall_parts(observation("after", "ipfw"))
+    require(not before_owned and after_owned == w["owned"] and
+            before_foreign == after_foreign,
+            "S13_REBOOT_IPFW_TRANSITION")
+    sys.path.insert(0, str(SERVICE.parent / "backend"))
+    from shared_apply_seal import WORK, verify_seal
+    from shared_apply_operation import _validate_record
+    pending = w["pending"]
+    _validate_record(pending)
+    committed = json.loads(JOURNAL.read_bytes())
+    _validate_record(committed)
+    generation = pending["detail"]["id"]
+    previous = pending["previous"]["id"]
+    pid = check_process(True)
+    work = WORK / generation
+    require(pid is not None and committed_id() == generation and
+            all(committed[key] == pending[key] for key in
+                ("detail", "previous", "previous_manifest")) and
+            committed["manifest"]["seal_sha256"] == w["root_files"]["bundle-seal.json"] and
+            bool(verify_seal(work, owner=0)) and
+            all(reboot_sha(work / name) == digest for name, digest in w["root_files"].items()) and
+            sorted(p.name for p in EPOCHS.iterdir()) == sorted(w["epochs"] + [generation]) and
+            reboot_history() == w["history"],
+            "S13_REBOOT_GENERATION_OR_HISTORY_DRIFT")
+    p2c = module("test-tz6v5-s13-c3-real-stopped-owner-native.py")
+    managed = ACTIVE / "managed" / w["managed_name"]
+    found = p2c.OWNED / w["found_name"]
+
+    def verify_p1():
+        require(reboot_sha(managed) == reboot_sha(work / "release" / "managed" / managed.name) ==
+                w["managed_sha"] and reboot_sha(found) == w["found_sha"] and
+                {key: hashlib.sha256(raw).hexdigest() for key, raw in
+                 p2c.ack_files(previous).items()} == w["ack"],
+                "S13_REBOOT_P1_ACK_DRIFT")
+
+    verify_p1()
+    learning, debug = schema3_receipts(generation, pid)
+    owned, foreign = reusable_firewall_image()
+    require(owned == w["owned"], "S13_REBOOT_RUNNING_IPFW_DRIFT")
+    print("S13_NATIVE_RUNNING_AUTO_REBOOT_SAME_ID=PASS", flush=True)
+    service_action("stop")
+    check_process(False)
+    stopped_receipts(generation, learning, debug)
+    verify_p1()
+    history = reboot_history()
+    require(committed_id() == generation and
+            reboot_sha(CONFIG) == observation("after", "config") and
+            reusable_firewall_image() == ([], foreign) and
+            all(history.get(key) == value for key, value in w["history"].items()),
+            "S13_REBOOT_FINAL_STOPPED_DRIFT")
+    print("S13_NATIVE_RUNNING_AUTO_REBOOT_FINAL_STOPPED=PASS", flush=True)
+    return {"status": "PASS_S13_NATIVE_RUNNING_AUTO_RECOVERY_REBOOT",
+            "source_sha": head, "generation": generation,
+            "previous_generation": previous, "actual_reboot": True,
+            "automatic_original_syshook": True, "same_prepared_generation": True,
+            "saved_config_preserved": True, "retired_p1_preserved": True,
+            "foreign_ipfw_preserved_across_syshook": True, "terminal_stopped": True}
+
+
 def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
                                  g04_runtime, _release_hash, *, diagnostic_context=None,
                                  reusable_context=None, recovery_fault=False, recovery_late=False,
-                                 recovery_retry=False):
+                                 recovery_retry=False, recovery_reboot=False):
     """Genuine schedule-only RUNNING Auto Apply; never Stop to stage the edit."""
     # Use a linked running owner, rather than only the original first owner.
     service_action("stop")
@@ -2807,8 +3005,8 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         return (files, proc.stdout, reusable_firewall_image(), schema3_receipts(prior_id, current))
 
     require(sum((diagnostic_context is not None, reusable_context is not None,
-                 recovery_fault)) <= 1 and (not (recovery_late or recovery_retry) or recovery_fault) and
-            not (recovery_late and recovery_retry),
+                 recovery_fault)) <= 1 and (not (recovery_late or recovery_retry or recovery_reboot) or recovery_fault) and
+            sum((recovery_late, recovery_retry, recovery_reboot)) <= 1,
             "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     learned = None
     if reusable_context is not None or recovery_fault:
@@ -2919,6 +3117,8 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
                     managed.read_bytes(), "S13_RUNNING_AUTO_PREPARED_P1_DRIFT")
         verify_p1()
         print("S13_NATIVE_RUNNING_AUTO_RECOVERY_UNBOUND_PREPARED=PASS", flush=True)
+        if recovery_reboot:
+            return prepare_running_auto_reboot(pending, work, managed, found, p2c, owned)
         # Exact restored product bytes, normal public Start/Boot route;
         # never issue another changed Apply or manually edit the WAL.
         running_image = None
@@ -3594,12 +3794,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             retired_auto_change: bool = False, retired_auto_change_recovery: bool = False,
             running_auto_change: bool = False, running_auto_diagnostic: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
-            running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False) -> dict:
+            running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
+            running_auto_recovery_reboot: bool = False) -> dict:
     require((not (running_auto_diagnostic or running_auto_reusable or running_auto_recovery_fault)
              or running_auto_change) and
             sum((running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault)) <= 1 and
-            (not (running_auto_recovery_late or running_auto_recovery_retry) or running_auto_recovery_fault) and
-            not (running_auto_recovery_late and running_auto_recovery_retry),
+            (not (running_auto_recovery_late or running_auto_recovery_retry or running_auto_recovery_reboot) or running_auto_recovery_fault) and
+            sum((running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot)) <= 1,
             "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     require(not running_auto_change or not any((crash, start_preflight, start_physical,
                 stopped_p2c, stopped_list, first_on, reusable_auto, auto_no_change,
@@ -3619,6 +3820,9 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
             reusable_auto_context("s13-auto-no-change") if auto_no_change else
             reusable_auto_context() if reusable_auto else native_root())
+    if running_auto_recovery_reboot:
+        require(os.environ.get("ZAPRET2_S13_AUTO_REAL_REBOOT") == "1",
+                "S13_REBOOT_EXPLICIT_DISPOSABLE_OPT_IN_REQUIRED")
     if running_auto_recovery_fault:
         require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
                 "S13_RUNNING_AUTO_FAULT_REUSABLE_GUEST_FORBIDDEN")
@@ -3811,7 +4015,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 (foreign_config, nce_foreign_rules) if running_auto_diagnostic else None),
             reusable_context=((foreign_config, nce_foreign_rules) if running_auto_reusable else None),
             recovery_fault=running_auto_recovery_fault, recovery_late=running_auto_recovery_late,
-            recovery_retry=running_auto_recovery_retry)
+            recovery_retry=running_auto_recovery_retry, recovery_reboot=running_auto_recovery_reboot)
 
     if not crash:
         nc_after = verify_auto_no_change(ident, first_pid, saved)
@@ -5684,10 +5888,14 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
+        if sys.argv[1:] == ["--native-running-auto-recovery-reboot-verify"]:
+            record = verify_running_auto_reboot()
+            print("TZ6V4_SCHEMA3_NATIVE=" + json.dumps(record, sort_keys=True))
+            return 0
         record = execute(crash=sys.argv[1:] == ["--native-crash"],
                          start_preflight=sys.argv[1:] == ["--native-start-preflight"],
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
@@ -5704,12 +5912,13 @@ def main() -> int:
                          retired_auto_change_recovery=sys.argv[1:] == ["--native-retired-auto-change-recovery"],
                          running_auto_change=sys.argv[1:] in (["--native-running-auto-change"],
                              ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"],
-                             ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"]),
+                             ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"]),
                          running_auto_diagnostic=sys.argv[1:] == ["--native-reusable-running-auto-diagnostic"],
                          running_auto_reusable=sys.argv[1:] == ["--native-reusable-running-auto-change"],
-                         running_auto_recovery_fault=sys.argv[1:] in (["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"]),
+                         running_auto_recovery_fault=sys.argv[1:] in (["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"]),
                          running_auto_recovery_late=sys.argv[1:] == ["--native-running-auto-recovery-late"],
-                         running_auto_recovery_retry=sys.argv[1:] == ["--native-running-auto-recovery-retry"])
+                         running_auto_recovery_retry=sys.argv[1:] == ["--native-running-auto-recovery-retry"],
+                         running_auto_recovery_reboot=sys.argv[1:] == ["--native-running-auto-recovery-reboot-prepare"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)

@@ -274,6 +274,13 @@ jobs:
             exit 1
           fi
           grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/tz6v4-native-refusal.log
+          for mode in prepare verify; do
+            if python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-reboot-${mode} >/tmp/s13-reboot-linux-refusal.log 2>&1; then
+              echo '::error::S13 reboot mode accepted Linux'
+              exit 1
+            fi
+            grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/s13-reboot-linux-refusal.log
+          done
 
   native:
     if: github.ref != 'refs/heads/work/s13-running-auto-change'
@@ -293,6 +300,7 @@ jobs:
           path: .ci-private-curl-cache
           key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
+        if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: '26.7'
@@ -321,13 +329,57 @@ jobs:
             /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
             /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
-            if [ '${{ github.event_name }}' = workflow_dispatch ] && [ '${{ github.ref }}' = 'refs/heads/ci/cloud/${{ github.sha }}' ]; then
-              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-retry
-            elif [ '${{ github.event_name }}' = push ]; then
+            if [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
             fi
+
+      - name: Actual guest reboot from original saved Auto PREPARED
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha) }}
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          cache-after-prepare: true
+          cpu: 2
+          mem: 4096
+          prepare: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            /bin/df -T /conf /var/db /usr/local/etc
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
+            /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
+            /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
+            export ZAPRET2_S13_AUTO_REAL_REBOOT=1
+            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-reboot-prepare
+          run: |
+            set -eu
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            export ZAPRET2_S13_AUTO_REAL_REBOOT=1
+            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-reboot-verify
 
   native-stopped-list:
     if: ${{ github.ref != 'refs/heads/work/s13-running-auto-change' && !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
