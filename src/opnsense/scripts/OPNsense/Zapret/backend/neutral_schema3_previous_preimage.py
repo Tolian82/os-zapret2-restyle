@@ -124,8 +124,8 @@ def _attest_prepared_previous(*, generation: str, native: NativeParity,
         # release and IPFW inspector. It demands the older sealed release,
         # actual current owner, and the exact bounded original rules.
         # It refuses partial/foreign kernel or mixed engine/monitor.
-        from shared_apply_operation import _running_auto_recovery_attempt
-        if _running_auto_recovery_attempt(before):
+        from shared_apply_operation import _running_auto_retired_projection
+        if _running_auto_retired_projection(before):
             # The exact retired native scope checks the old birth/epoch,
             # zero processes and owned IPFW; never synthesize a committed
             # old owner to authorize recovery. Full tree follows in quiescent.

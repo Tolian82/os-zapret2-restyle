@@ -812,6 +812,39 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_detail"],rebuilt["detail"])
                 self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_manifest"],rebuilt_bound["manifest"])
                 self.assertEqual(self.store.read(),after_rebuild)
+                self.assertTrue(op._running_auto_retired_projection(rebuilt_bound))
+                self.assertTrue(op._running_auto_retired_projection(after_rebuild))
+                self.assertFalse(op._running_auto_recovery_attempt(rebuilt_bound))
+                self.assertTrue(op._running_auto_recovery_attempt(after_rebuild))
+                self.assertFalse(op._running_auto_retired_projection(bound))
+                # Real locked changed coordinator selects retired projection,
+                # not the ordinary original sealed tree. Both are doubled
+                # only at the physical/source boundaries.
+                from dataclasses import replace
+                import auto_detect_owner as ao
+                self.store._persist_record(rebuilt_bound)
+                value = b'{"candidate":{"general":{"autorestart":"off"}}}'
+                with contextlib.ExitStack() as projection_stack:
+                    for module,name,kwargs in (
+                        (origin,"verify_learning_recovery_successor",{}),
+                        (origin,"verify_learning_changed_successor",{"side_effect":AssertionError("ordinary projection")}),
+                        (physical,"_recovery_prior_tree",{"return_value":TREE}),
+                        (physical,"_full_prior_tree",{"side_effect":AssertionError("ordinary tree")}),
+                        (ao,"_secure_bytes",{"return_value":value}),
+                        (op,"_changed_auto_plan_scope",{"return_value":"off"}),
+                        (op,"_changed_auto_model_scope",{}),
+                        (q,"_cold_locked_producer",{"return_value":((READY,idle),idle)}),
+                    ):
+                        projection_stack.enter_context(patch.object(module,name,**kwargs))
+                    selected, verified = ek._native_saved_start_preimage_locked(RETRY,DIG,
+                        config_fd=4,queue_fd=3,changed=True)
+                    self.assertEqual(selected,rebuilt_bound)
+                    self.assertEqual(verified,replace(self.preimage,generation=RETRY,
+                        config_candidate_sha256=candidate["candidate"],idle_producer=idle))
+                    with patch.object(physical,"_recovery_prior_tree",return_value=NEW_TREE):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek._native_saved_start_preimage_locked(RETRY,DIG,config_fd=4,queue_fd=3,changed=True)
+                self.assertEqual(self.store.read(),rebuilt_bound)
             # Only dedicated recovery selection exposes original pending IDs.
             self.assertEqual(op._running_auto_recovery_selection(bound),
                              "running-auto-prepared " + NEW + " strategies")

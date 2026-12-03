@@ -581,6 +581,12 @@ def _running_auto_recovery_attempt(record: object) -> bool:
     return type(marker) is dict and "recovery" in marker
 
 
+def _running_auto_retired_projection(record: object) -> bool:
+    """Only explicit immutable successor transfer selects the retired P1 tree."""
+    marker = record.get("running_auto_origin") if type(record) is dict else None
+    return type(marker) is dict and bool({"rebuilt", "recovery"} & marker.keys())
+
+
 def _linked_learning_delta(record: dict) -> bool:
     """Narrow changed or saved recovery linked Auto shape; not authority."""
     if type(record) is not dict:

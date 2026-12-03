@@ -425,9 +425,9 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
         schema3 = native.mode == "auto" and enabled
         if before["manifest"].get("schema") != (2 if schema3 else 1):
             raise QuiescentPreimageRefused("QUIESCENT_BOUND_MODE_MISMATCH")
-        from shared_apply_operation import _running_auto_recovery_attempt, _qualify_running_auto_linked_preimage
+        from shared_apply_operation import _running_auto_retired_projection, _qualify_running_auto_linked_preimage
         from neutral_schema3_previous_physical import _recovery_prior_tree
-        recovery = _running_auto_recovery_attempt(before)
+        recovery = _running_auto_retired_projection(before)
         detail = before["detail"]
         old = before.get("previous")
         def prior_tree():
@@ -675,10 +675,10 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                         (not retired and
                          inspect_inert_release(old_work / "release", owner_uid=0) != "inactive")):
                     raise QuiescentPreimageRefused("BOUND_STAGED_PREVIOUS_SOURCE_CHANGED")
-                from shared_apply_operation import _running_auto_recovery_attempt
+                from shared_apply_operation import _running_auto_retired_projection
                 from neutral_schema3_previous_physical import _recovery_prior_tree
                 old_tree = (_recovery_prior_tree(record, old_work, backup, 0)
-                            if _running_auto_recovery_attempt(record)
+                            if _running_auto_retired_projection(record)
                             else _full_prior_tree(old_work, backup, 0))
                 if old_tree != preimage.previous_release_sha256:
                     raise QuiescentPreimageRefused("BOUND_STAGED_BACKUP_CHANGED")

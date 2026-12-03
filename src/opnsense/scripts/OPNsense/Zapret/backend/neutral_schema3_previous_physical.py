@@ -104,10 +104,10 @@ def _full_prior_tree(previous_work: Path, active: Path,
 def _recovery_prior_tree(record: dict, previous_work: Path, active: Path,
                          owner_uid: int) -> str:
     """Read the exact ACK-qualified retired full tree, never arbitrary drift."""
-    from shared_apply_operation import _validate_record, _running_auto_recovery_attempt
+    from shared_apply_operation import _validate_record, _running_auto_retired_projection
     from auto_detect_origin_map import verify_learning_recovery_successor
     _validate_record(record)
-    if (not _running_auto_recovery_attempt(record) or
+    if (not _running_auto_retired_projection(record) or
             previous_work.name != record["previous"]["id"] or owner_uid != os.geteuid()):
         raise PreviousPhysicalRefused("RECOVERY_PRIOR_TREE_SCOPE")
     expected = record["running_auto_origin"]["retired_tree_sha256"]

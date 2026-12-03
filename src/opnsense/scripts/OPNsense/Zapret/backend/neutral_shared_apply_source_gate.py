@@ -1052,7 +1052,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_operation import (
         SharedApplyOperation, _saved_start_plan_scope, _changed_auto_plan_scope,
-        _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt)
+        _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt,
+        _running_auto_retired_projection)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1091,8 +1092,11 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
         plan = json.loads(_read(new / "plan.json", 0, MAX_FILE))
         if changed:
             _changed_auto_plan_scope(plan, expected["detail"]["base"])
-            verify_learning_changed_successor(old,new,expected["detail"]["base"],
-                                              expected["detail"]["candidate"])
+            if _running_auto_retired_projection(expected):
+                verify_learning_recovery_successor(expected, WORK)
+            else:
+                verify_learning_changed_successor(old,new,expected["detail"]["base"],
+                                                  expected["detail"]["candidate"])
         else:
             _saved_start_plan_scope(plan, expected["detail"]["candidate"])
             if recovery:

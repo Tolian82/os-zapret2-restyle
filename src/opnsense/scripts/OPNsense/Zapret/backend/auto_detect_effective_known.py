@@ -1799,7 +1799,8 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         verify_learning_recovery_successor)
     from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
         _linked_learning_delta, _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope,
-        _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt)
+        _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt,
+        _running_auto_retired_projection)
     from shared_apply_seal import WORK
     from neutral_schema3_previous_physical import _full_prior_tree, _recovery_prior_tree
     from voice_live_inspect import COMMON_ACTIVE
@@ -1851,7 +1852,10 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
         if changed:
             from auto_detect_owner import _secure_bytes
-            verify_learning_changed_successor(old, new, config_digest, before["detail"]["candidate"])
+            if _running_auto_retired_projection(before):
+                verify_learning_recovery_successor(before, WORK)
+            else:
+                verify_learning_changed_successor(old, new, config_digest, before["detail"]["candidate"])
             plan = json.loads(_secure_bytes(new / "plan.json", 65536, 0))
             value = _changed_auto_plan_scope(plan, config_digest)
             info = os.fstat(config_fd)
@@ -1891,7 +1895,7 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         # Reuse the exact original predecessor full sealed tree verifier,
         # not a new subset or an independently guessed installed hash.
         original = (_recovery_prior_tree(before, old, COMMON_ACTIVE, 0)
-                    if recovery else _full_prior_tree(old, COMMON_ACTIVE, 0))
+                    if _running_auto_retired_projection(before) else _full_prior_tree(old, COMMON_ACTIVE, 0))
         print("S11_FD3_FD4_TRACE=07", file=sys.stderr, flush=True)
         kernel = _empty_kernel(old / "release")
         if _empty_kernel(new / "release") != kernel:
@@ -2241,11 +2245,11 @@ def _changed_auto_locked_scope(operation: str, witness: str, *, config_fd: int,
     """Original PHP supplied exact observed Config digest under borrowed locks."""
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from config_projection_opnsense import xml_snapshot
-    from auto_detect_origin_map import verify_learning_changed_successor
+    from auto_detect_origin_map import verify_learning_changed_successor, verify_learning_recovery_successor
     from auto_detect_owner import _secure_bytes
     from shared_apply_operation import (SharedApplyOperation, OP_ID, DIGEST,
         _linked_learning_preimage, _config_observation_witness, _changed_auto_plan_scope,
-        _changed_auto_model_scope)
+        _changed_auto_model_scope, _running_auto_retired_projection)
     from shared_apply_seal import WORK, verify_seal
     from neutral_root_stage import verify_original_operation_pins
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -2264,7 +2268,10 @@ def _changed_auto_locked_scope(operation: str, witness: str, *, config_fd: int,
     detail, prior = record["detail"], record["previous"]
     work, old = WORK / operation, WORK / prior["id"]
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-    verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
+    if _running_auto_retired_projection(record):
+        verify_learning_recovery_successor(record, WORK)
+    else:
+        verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
     seal = verify_seal(work, owner=0)
     images = [image for image in (detail["base"], detail["candidate"])
               if witness == _config_observation_witness(detail, seal["sha256"]["plan.json"], image)]
@@ -2404,15 +2411,15 @@ def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, que
     from dataclasses import replace
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_owner import attest_learning_epoch_finalizing_generation
-    from auto_detect_origin_map import verify_learning_changed_successor
+    from auto_detect_origin_map import verify_learning_changed_successor, verify_learning_recovery_successor
     from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
                                       native_finish_linked_bound_learning_epoch_locked)
     from neutral_root_stage import verify_original_operation_pins
-    from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_previous_physical import _full_prior_tree, _running_native, _recovery_prior_tree
     from neutral_schema3_quiescent_preimage import (StagedBoundRuntimeReceipt, _verify_retired_history,
         _verify_prior_idle_inode_identity, _present, EPOCH_ROOT, PRODUCER_ROOT)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
-    from shared_apply_operation import _linked_learning_pins_match
+    from shared_apply_operation import _linked_learning_pins_match, _running_auto_retired_projection
     from shared_apply_seal import WORK
     from voice_firewall_transaction import plan_postcommit_cleanup, cleanup_committed, verify_prior_state
     from voice_ipfw_adapter import FreeBSDIPFWAdapter, require_lifecycle_lock, shared_release_manifest
@@ -2444,8 +2451,13 @@ def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, que
         if store.read() != current:
             raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_OWNER_CHANGED")
         verify_original_operation_pins(record=current, parent=WORK, owner_uid=0)
-        verify_learning_changed_successor(old, work, detail["base"], image)
-        if (_full_prior_tree(old, backup, 0) != preimage.previous_release_sha256 or
+        if _running_auto_retired_projection(current):
+            verify_learning_recovery_successor(current, WORK)
+            old_tree = _recovery_prior_tree(current, old, backup, 0)
+        else:
+            verify_learning_changed_successor(old, work, detail["base"], image)
+            old_tree = _full_prior_tree(old, backup, 0)
+        if (old_tree != preimage.previous_release_sha256 or
                 _native_wan_locked(config_fd) != preimage.verified_wan_device or
                 any(_present(COMMON_ACTIVE.parent / f".{COMMON_ACTIVE.name}.{kind}.{detail['id']}")
                     for kind in ("stage","old"))):
