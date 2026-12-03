@@ -100,6 +100,7 @@ on:
       - scripts/test-strategy-lab-restoration-recovery.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s11-saved-start-coordinator.py
       - scripts/test-tz6v5-s13-restart-unchanged.py
       - scripts/test-tz6v5-s13-no-change.py
       - scripts/test-tz6v5-s13-auto-restart-bound.py
