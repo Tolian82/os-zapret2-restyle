@@ -1145,6 +1145,44 @@ class OwnerGenerationTests(unittest.TestCase):
         self.assertEqual(learning(checkpoint), proof)
         self.assertEqual(store.read(), checkpoint)
 
+        # The real cross-process scope re-reads the exact actual WAL under
+        # FD9; only the native environment and physical witnesses are mocked.
+        scope_type = owner_mod.PendingAutoLearningScope
+        with patch.object(owner_mod.sys, "platform", "freebsd15"), \
+                patch.object(owner_mod.os, "geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch.object(owner_mod.SharedApplyOperation, "read") as wal, \
+                patch.object(owner_mod, "attest_pending_auto_stopped_learning", return_value=proof) as actual, \
+                patch.object(owner_mod, "attest_learning_stopped_generation", side_effect=owner_mod.GenerationRefused("ordinary")):
+            wal.return_value = checkpoint
+            scope = scope_type.from_record(checkpoint)
+            self.assertEqual(scope.generation, OP_ID)
+            self.assertEqual(scope(), proof)
+            self.assertEqual(owner_mod.attest_original_stopped_learning_for_scope(scope), proof)
+            actual.assert_called_with(checkpoint)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                owner_mod.attest_original_stopped_learning_for_scope(lambda: proof)
+            for stale in (scope_type("f"*32, scope.wal_sha256),
+                          scope_type(OP_ID, "0"*64)):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    stale()
+            wal.return_value = pending
+            with self.assertRaises(owner_mod.GenerationRefused):
+                scope()
+            wal.return_value = checkpoint
+            with patch("neutral_root_stage.verify_original_operation_pins"), \
+                    patch("voice_ipfw_adapter.shared_release_manifest",
+                          return_value={"rule_base":19000, "rule_max":19099}), \
+                    patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"), \
+                    patch("voice_firewall_transaction.verify_prior_state") as verify:
+                self.assertEqual(scope.require_empty_ipfw(), proof)
+                self.assertEqual(verify.call_args.args[1:],
+                    ({"rule_base":19000, "rule_max":19099, "rules":{}, "tables":{}},)*2)
+                verify.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaises(RuntimeError):
+                    scope.require_empty_ipfw()
+        self.assertEqual(store.read(), checkpoint)
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")

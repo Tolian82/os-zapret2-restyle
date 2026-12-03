@@ -346,12 +346,12 @@ def probe_stopped_learning_pending_fd(
     sealed N map, unchanged FD9 journal and zero real engine/supervisor.
     """
     def learning_owner_still_quiescent() -> bool:
-        from auto_detect_owner import (
-            PendingAutoLearningScope, attest_learning_stopped_generation)
         if _pending_auto_scope is not None:
+            from auto_detect_owner import PendingAutoLearningScope
             if type(_pending_auto_scope) is not PendingAutoLearningScope:
                 return False
             return _pending_auto_scope().owner == owner
+        from auto_detect_owner import attest_learning_stopped_generation
         return attest_learning_stopped_generation().owner == owner
 
     return _probe_original_inode(
