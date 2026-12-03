@@ -92,7 +92,7 @@ class Coordinator(unittest.TestCase):
         def cleanup(*a,**kw):
             self.assertEqual(self.store.read()['phase'],'epoch-finalizing'); self.calls.append('ipfw')
         for module,name,value in (
-            (op,'DEFAULT_ROOT',self.store.root), (op,'SharedApplyOperation',lambda **kw:self.store),
+            (op,'DEFAULT_ROOT',self.store.root), (op,'SharedApplyOperation',lambda *args, **kw:self.store),
             (seal,'WORK',self.t/'work'), (live,'COMMON_ACTIVE',active), (q,'EPOCH_ROOT',epochs),
             (locks,'CONFIG_PATH',config), (locks,'assert_inherited_config_fd',lambda *a,**kw:None),
             (roots,'verify_original_operation_pins',lambda **kw:None),
@@ -113,6 +113,21 @@ class Coordinator(unittest.TestCase):
         stack.enter_context(patch.object(sys,'platform','freebsd15'))
         stack.enter_context(patch.object(os,'geteuid',return_value=0))
         self.config=config
+    def test_resume_saved_source_original_shell_frame(self):
+        import shared_apply_render as render
+        template = (b"TRAFFIC_ARGS=$(cat <<'EOF'\n--new\n\nEOF\n)\n"
+                    b"USER_DOMAINS='example.org'\nHOSTLIST_MODE=auto\nDIVERT_PORT=1234\nWAN_IF=wan\n")
+        with patch.object(render,"canonical_rendered_images",return_value={"zapret.conf":template}):
+            frame = source._resume_saved_start_frame(b"<opnsense/>")
+        parsed = source.decode_pipe(frame)
+        self.assertEqual(parsed["strategy"],b"--new")
+        self.assertEqual(parsed["user"],b"example.org")
+        self.assertEqual(parsed["exclude_ipset"],b"")
+        self.assertEqual((parsed["mode"],parsed["port"],parsed["wan"]),(b"auto",b"1234",b"wan"))
+        with patch.object(render,"canonical_rendered_images",return_value={"zapret.conf":b"HOSTLIST_MODE=wrong\n"}):
+            with self.assertRaises(source.OriginalSourceGateRefused):
+                source._resume_saved_start_frame(b"<opnsense/>")
+
     def start(self):
         return ek._native_execute_saved_start_locked(NEW,DIG,config_fd=4,queue_fd=3)
     def test_changed_linked_durable_preimage_and_activated_pins(self):
@@ -184,6 +199,1034 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(result, expected)
             self.assertEqual(self.store.read(), expected)
 
+
+    def test_running_changed_auto_detached_gate_is_read_only(self):
+        import hashlib
+        import json
+        import shared_apply_render as render
+
+        candidate = "9" * 64
+        previous = {"schema": 1, "phase": "committed",
+                    "detail": detail(OLD), "manifest": pin(OLD, OLD_ROOT)}
+        self.store._persist_record(previous)
+        work = self.t / "work"
+        work.mkdir(mode=0o700)
+        old, new = work / OLD, work / NEW
+        for directory in (old, new):
+            directory.mkdir(mode=0o700)
+        old_xml = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                   b"<waninterface>lo0</waninterface><autorestart>daily</autorestart>"
+                   b"</general><hostlist><mode>auto</mode></hostlist></Zapret></OPNsense></opnsense>")
+        changed_xml = old_xml.replace(b">daily<", b">off<")
+        self.config.write_bytes(old_xml)
+        (old / "candidate.xml").write_bytes(old_xml)
+        (new / "candidate.xml").write_bytes(changed_xml)
+        plan = {"result": "prepared", "page": "strategies", "dependencies": DIG,
+                "changed_fields": ["general.autorestart"],
+                "candidate": {"general": {"enabled": "1", "autorestart": "off"},
+                              "hostlist": {"mode": "auto"}}}
+        def put(value):
+            (new / "plan.json").write_text(json.dumps(value))
+        put(plan)
+        for path in (old / "candidate.xml", new / "candidate.xml", new / "plan.json"):
+            path.chmod(0o600)
+        receipt = {"result": "prepared", "snapshot": candidate, "enabled": "1",
+                   "changes": 1, "base": DIG, "candidate": candidate,
+                   "fields": ["general.autorestart"]}
+        uid = work.stat().st_uid
+        regular = render.regular
+        def signature():
+            return {"sha256": {name: hashlib.sha256((new / name).read_bytes()).hexdigest()
+                               for name in ("plan.json", "candidate.xml")}}
+        with patch.object(render, "regular", side_effect=lambda p, owner, **kw: regular(p, uid, **kw)), \
+             patch.object(op, "native_bound_start_preflight", return_value="running") as running, \
+             patch.object(wan, "_native_preflight", return_value=receipt) as native, \
+             patch.object(seal, "verify_seal", side_effect=lambda *a, **kw: signature()), \
+             patch.object(origin, "verify_learning_changed_successor") as projection:
+            gate = op.native_bound_running_changed_auto_gate
+            self.assertEqual(gate(NEW), (OLD, candidate))
+            projection.assert_not_called()
+            self.assertEqual(gate(NEW, sealed=True), (OLD, candidate))
+            projection.assert_called_with(old, new, DIG, candidate)
+            self.assertEqual(self.store.read(), previous)
+            self.assertEqual(self.config.read_bytes(), old_xml)
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_no_change_gate(NEW)
+            for bad in ({**plan, "found_intent": {}},
+                        {**plan, "changed_fields": ["general.waninterface"]},
+                        {**plan, "dependencies": candidate}):
+                put(bad)
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            put(plan)
+            for bad in (changed_xml.replace(b">lo0<", b">em0<"), old_xml):
+                (new / "candidate.xml").write_bytes(bad)
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            (new / "candidate.xml").write_bytes(changed_xml)
+            native.return_value = {**receipt, "candidate": DIG, "snapshot": DIG}
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            native.return_value = receipt
+            self.config.write_bytes(old_xml.replace(b">lo0<", b">em0<"))
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            self.config.write_bytes(old_xml)
+            running.return_value = "stopped"
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            running.return_value = "running"
+            with patch.object(sys, "platform", "linux"):
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            self.assertEqual(self.store.read(), previous)
+            self.assertEqual(self.config.read_bytes(), old_xml)
+            self.assertEqual((new / "candidate.xml").read_bytes(), changed_xml)
+
+
+    def test_retired_successor_preserves_exact_p1_postimages_in_new_seal(self):
+        import hashlib
+        import json
+        work = self.t / "projection"
+        work.mkdir()
+        old, active, new = work / OLD, work / "active", work / NEW
+        old_xml = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                   b"<autorestart>daily</autorestart></general><hostlist><mode>auto</mode>"
+                   b"</hostlist></Zapret></OPNsense></opnsense>")
+        unchanged = {"result":"prepared","page":"strategies","dependencies":DIG,
+                     "changed_fields":[],"candidate":{"general":{"enabled":"1"},
+                     "hostlist":{"mode":"auto"}}}
+        managed = {"managed/hostlist-youtube.txt":b"old.example\n",
+                   "managed/hostlist-user.txt":b"user.example\n"}
+        projected = {**managed,"managed/hostlist-youtube.txt":b"old.example\nnew.example\n"}
+        files = {**managed,"dvtws.args":b"old-identity\n","ipfw.txt":b"original\n"}
+        def create(root, data, *, plan=unchanged, xml=old_xml):
+            root.mkdir()
+            (root/"release").mkdir()
+            (root/"release"/"managed").mkdir()
+            for name, raw in data.items():
+                (root/"release"/name).write_bytes(raw)
+            (root/"candidate.xml").write_bytes(xml)
+            (root/"plan.json").write_text(json.dumps(plan))
+            return seal.create_seal(root,owner=uid)
+        uid = work.stat().st_uid
+        # The coordinator fixtures emulate root; hashing uses the actual
+        # temp-directory owner and real immutable bundle seals.
+        with patch.object(os,"geteuid",return_value=uid), \
+             patch.object(origin,"_learning_successor_projection",return_value={"dvtws.args":b"new-identity\n"}), \
+             patch.object(origin,"verify_learning_promotion"):
+            create(old,files)
+            active.mkdir()
+            (active/"managed").mkdir()
+            for name, raw in {**files,**projected}.items():
+                (active/name).write_bytes(raw)
+            retired = seal._release_hash(active,uid)
+            original = seal.verify_seal(old,owner=uid)
+            expected = tuple((name,hashlib.sha256(raw).hexdigest()) for name,raw in projected.items())
+            next_files = {**files,**projected,"dvtws.args":b"new-identity\n"}
+            create(new,next_files)
+            proof = origin.verify_learning_retired_successor
+            self.assertEqual(proof(old,new,DIG,DIG,retired),expected)
+            self.assertEqual(seal.verify_seal(old,owner=uid),original)
+            for changes, retired_hash in (
+                    ({"managed/hostlist-youtube.txt":managed["managed/hostlist-youtube.txt"]},retired),
+                    ({"managed/hostlist-user.txt":b"foreign.example\n"},retired),
+                    ({"ipfw.txt":b"foreign\n"},retired),
+                    ({}, "0"*64)):
+                # Separate fresh immutable candidate; never re-seal one.
+                trial = work / ("%032x" % (len(list(work.iterdir()))+1))
+                create(trial,{**next_files,**changes})
+                with self.assertRaises(origin.AttributionError):
+                    proof(old,trial,DIG,DIG,retired_hash)
+            trial = work / ("f"*32)
+            changed = {**unchanged,"changed_fields":["general.autorestart"],
+                       "candidate":{"general":{"enabled":"1","autorestart":"off"},
+                                    "hostlist":{"mode":"auto"}}}
+            create(trial,next_files,plan=changed,xml=old_xml.replace(b">daily<",b">off<"))
+            self.assertEqual(proof(old,trial,DIG,"9"*64,retired),expected)
+
+    def test_running_auto_retirement_intent_durable_and_fenced(self):
+        import hashlib
+        import json
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        import auto_detect_owner as owner
+        from auto_detect_epoch_receipts import EpochReceipts
+
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1" * 64, "first_pretraffic_sha256": "2" * 64}
+        self.store._persist_record(previous)
+        proof = LearningGenerationProof(OwnerToken(123, "Mon Dec  1 01:00:00 2025",
+            "/usr/local/bin/dvtws2"), OLD, OLD, DIG, "3"*64, "4"*64, ((1,"n","p"),))
+        seal_raw = b'{"sha256":{"release":"abc"}}'
+        with patch.object(op, "native_bound_running_changed_auto_gate", return_value=(OLD, "9"*64)) as gate, \
+             patch.object(owner, "attest_learning_running_generation", return_value=proof) as running, \
+             patch.object(origin, "_capture_file", return_value=seal_raw), \
+             patch.object(EpochReceipts, "verify_learning_stopped_epoch", return_value={"epoch": OLD}), \
+             patch.object(seal, "verify_seal", return_value=json.loads(seal_raw)):
+            record_intent = op.native_bound_running_changed_auto_record_intent
+            original_config = self.config.read_bytes()
+            # Exact owner witness is mandatory, failure before fsync preserves the old record.
+            running.return_value = types.SimpleNamespace()
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            self.assertEqual(self.store.read(), previous)
+            running.return_value = proof
+            gate.side_effect = [(OLD, "9"*64), (OLD, "8"*64)]
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            self.assertEqual(self.store.read(), previous)
+            gate.side_effect = None
+            result = record_intent(NEW)
+            self.assertEqual(result["phase"], op.RUNNING_AUTO_RETIRING)
+            self.assertEqual(result["previous"], previous["detail"])
+            self.assertEqual(result["previous_manifest"], previous["manifest"])
+            self.assertEqual(result["running_auto_retirement"]["previous_record"], previous)
+            self.assertEqual(result["running_auto_retirement"]["candidate_seal_sha256"],
+                             hashlib.sha256(seal_raw).hexdigest())
+            self.assertEqual(self.store.read(), result)
+            self.assertEqual(self.config.read_bytes(), original_config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+            self.assertIsNone(op.committed_owner(result))
+            self.assertIsNone(op.committed_manifest(result))
+            for action in (None, "common-apply", "strategy-lab-native", "common-recover-activating"):
+                self.assertFalse(op.native_lifecycle_gate(action, root=self.store.root)["safe_to_mutate"])
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("prepared", detail(RETRY))
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("restored", result["detail"])
+            with self.assertRaises(op.SharedOperationError):
+                record_intent(NEW)
+            for bad in (
+                    {**result, "phase": "prepared"},
+                    {k:v for k,v in result.items() if k != "running_auto_retirement"},
+                    {**result, "detail": {**result["detail"], "candidate": DIG}},
+                    {**result, "previous_manifest": pin(OLD, NEW_ROOT)},
+                    {**result, "running_auto_retirement": {
+                        **result["running_auto_retirement"], "previous_record": result}},
+                    {**result, "running_auto_retirement": {
+                        **result["running_auto_retirement"], "candidate_seal_sha256": "bad"}}):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record(bad)
+            self.assertEqual(self.store.read(), result)
+            # The only warm recovery writes the same original WAL, never
+            # a new Config, process, epoch or candidate. No ordinary
+            # Start return string or partially stopped owner may clear it.
+            with patch.object(op, "native_bound_start_preflight", return_value="stopped") as warm, \
+                 patch.object(q, "_reject_cold_recovery_residue") as residue:
+                cancel = op.native_bound_running_auto_cancel_intent
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                self.assertEqual(self.store.read(), result)
+                warm.return_value = "running"
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                warm.return_value = "running-auto-retirement-warm"
+                (q.EPOCH_ROOT / NEW).mkdir()
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                (q.EPOCH_ROOT / NEW).rmdir()
+                active = live.COMMON_ACTIVE
+                stage = active.parent / f".{active.name}.stage.{NEW}"
+                stage.mkdir()
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                stage.rmdir()
+                with patch.object(origin, "_capture_file", return_value=b'{"other":1}'):
+                    with self.assertRaises(op.SharedOperationError):
+                        cancel(NEW)
+                self.assertEqual(self.store.read(), result)
+                self.assertEqual(cancel(NEW), previous)
+                self.assertEqual(self.store.read(), previous)
+                warm.assert_called_with(OLD, "strategies", _running_auto_retirement=result)
+                self.assertEqual(self.config.read_bytes(), original_config)
+                self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+
+    def test_pending_auto_cleanup_preserves_running_intent(self):
+        import auto_detect_owner as owner
+        from auto_detect_epoch_receipts import EpochReceipts
+        import hashlib
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8"*64, "running_proof_sha256": "7"*64}}
+        self.store._persist_record(pending)
+        proof = owner.StopFinalizationProof(OLD, DIG, 123, "Mon Dec  1 01:00:00 2025",
+                                             "3"*64, "4"*64)
+        config = self.config.read_bytes()
+        manifest = {"rule_base":19000, "rule_max":19099, "rules":{19000:"rule"}, "tables":{}}
+        def resume(adapter, observed):
+            checkpoint = self.store.read()
+            self.assertEqual(checkpoint["phase"], op.RUNNING_AUTO_RETIRING)
+            self.assertEqual(checkpoint["running_auto_retirement"], pending["running_auto_retirement"])
+            self.assertEqual(checkpoint["stop_cleanup"]["pid"], proof.pid)
+            self.assertEqual(observed, manifest)
+        with patch.object(op, "native_bound_auto_stop_gate", return_value=proof) as gate, \
+             patch.object(ipfw, "shared_release_manifest", return_value=manifest), \
+             patch.object(fw, "resume_original_stop_cleanup", side_effect=resume) as actuator, \
+             patch.object(fw, "verify_prior_state") as verify:
+            cleanup = op.native_bound_stop_cleanup
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "begin")
+            gate.assert_not_called()
+            cleanup(OLD, "begin", _pending_auto_retirement=pending)
+            checkpoint = self.store.read()
+            self.assertEqual({k:v for k,v in checkpoint.items() if k != "stop_cleanup"}, pending)
+            self.assertEqual(checkpoint["stop_cleanup"]["operation_id"], OLD)
+            self.assertEqual(checkpoint["stop_cleanup"]["seal_sha256"], previous["manifest"]["seal_sha256"])
+            self.assertIsNone(op.committed_owner(checkpoint))
+            actuator.assert_not_called()
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "resume", _pending_auto_retirement=pending)
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "finish", _pending_auto_retirement=checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_running_auto_cancel_intent(NEW)
+            for key, value in (("operation_id", NEW), ("seal_sha256", "0"*64)):
+                bad = {**checkpoint, "stop_cleanup": {**checkpoint["stop_cleanup"], key:value}}
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record(bad)
+            cleanup(OLD, "inspect", _pending_auto_retirement=checkpoint)
+            actuator.assert_not_called()
+            cleanup(OLD, "resume", _pending_auto_retirement=checkpoint)
+            actuator.assert_called_once()
+            verify.assert_called_once()
+            self.assertEqual(self.store.read(), checkpoint)
+            self.assertEqual(self.config.read_bytes(), config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+
+    def test_pending_auto_retirement_coordinator_resumes_only_original_effects(self):
+        import hashlib
+        import json
+        import auto_detect_owner as owner
+        import auto_detect_minute as minute
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        raw = b'{"sha256":{"release":"abc"}}'
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": hashlib.sha256(raw).hexdigest(),
+                "running_proof_sha256": "7"*64}}
+        cleanup = {"operation_id": OLD, "candidate_sha256": DIG, "pid": 123,
+            "started": "Mon Dec  1 01:00:00 2025", "argv_sha256": "3"*64,
+            "epoch_sha256": "4"*64, "schema":1, "stage":"cleanup",
+            "seal_sha256": previous["manifest"]["seal_sha256"],
+            "observed_at":"2026-12-03T08:30:00Z"}
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        proof = owner.LearningGenerationProof(
+            owner.OwnerToken(123, cleanup["started"], "/usr/local/bin/dvtws2"),
+            OLD, OLD, DIG, "3"*64, "4"*64, ((1,"n","p"),))
+        scope = owner.PendingAutoLearningScope(OLD, "f"*64)
+        config = self.config.read_bytes()
+        manifest = {"rule_base":19000, "rule_max":19099, "rules":{19000:"rule"}, "tables":{}}
+        empty = {**manifest, "rules":{}}
+        native = {"result":"prepared", "snapshot":candidate["candidate"],
+            "enabled":"1", "changes":1, "base":DIG,
+            "candidate":candidate["candidate"], "fields":["general.autorestart"]}
+        with patch.object(owner.PendingAutoLearningScope, "from_record", return_value=scope), \
+             patch.object(owner.PendingAutoLearningScope, "read_record", return_value=checkpoint), \
+             patch.object(owner.PendingAutoLearningScope, "__call__", return_value=proof), \
+             patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
+             patch.object(origin, "_capture_file", return_value=raw) as capture, \
+             patch.object(origin, "verify_learning_changed_successor"), \
+             patch.object(seal, "verify_seal", return_value=json.loads(raw)), \
+             patch.object(wan, "_native_preflight", return_value=native) as preflight, \
+             patch.object(q, "_reject_cold_recovery_residue"), \
+             patch.object(ipfw, "shared_release_manifest", return_value=manifest), \
+             patch.object(fw, "plan_original_stop_cleanup", return_value=(empty, ())) as plan, \
+             patch.object(op, "native_bound_stop_cleanup") as actuator, \
+             patch.object(minute, "native_retire_once") as retire, \
+             patch.object(minute, "native_retired_ready") as ready:
+            run = op.native_bound_pending_auto_retire
+            self.store._persist_record(pending)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            retire.assert_not_called()
+            self.store._persist_record(checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                run(RETRY)
+            with patch.object(origin, "_capture_file", return_value=b'{"bad":1}'):
+                with self.assertRaises(op.SharedOperationError):
+                    run(NEW)
+            preflight.return_value = {**native, "base":"0"*64}
+            with self.assertRaises(wan.SavedWanPreimageRefused):
+                run(NEW)
+            preflight.return_value = native
+            retire.assert_not_called()
+            actuator.assert_not_called()
+            # Empty kernel: resume original P1, then terminal retirement,
+            # without requiring old managed-tree equality for physical Stop.
+            responses = iter(("processed","idle"))
+            def cycle(**kwargs):
+                self.assertIs(kwargs["_pending_auto_scope"], scope)
+                self.assertEqual(self.store.read(), checkpoint)
+                print("auto-detect-retire="+next(responses))
+                return 0
+            def ready_ok(**kwargs):
+                self.assertIs(kwargs["_pending_auto_scope"], scope)
+                print("auto-detect-retire=ready")
+                return 0
+            retire.side_effect = cycle
+            ready.side_effect = ready_ok
+            self.assertEqual(run(NEW), checkpoint)
+            self.assertEqual(retire.call_count, 2)
+            ready.assert_called_once_with(_pending_auto_scope=scope)
+            actuator.assert_not_called()
+            # Only exact ordered remaining original rules/tables invoke
+            # existing physical cleanup; old WAL remains pending throughout.
+            for remaining in ((manifest,()), (empty,(("retired","table",()),))):
+                plan.return_value = remaining
+                retire.side_effect = lambda **kw: (print("auto-detect-retire=idle"),0)[1]
+                actuator.reset_mock()
+                self.assertEqual(run(NEW), checkpoint)
+                actuator.assert_called_once_with(OLD,"resume",_pending_auto_retirement=checkpoint)
+            plan.return_value = (empty,())
+            actuator.reset_mock()
+            ready.side_effect = lambda **kw: 69
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            retire.side_effect = lambda **kw: 69
+            ready.reset_mock()
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            ready.assert_not_called()
+            retire.side_effect = lambda **kw: (print("auto-detect-retire=processed"),0)[1]
+            retire.reset_mock()
+            with self.assertRaisesRegex(op.SharedOperationError, "budget exhausted"):
+                run(NEW)
+            self.assertEqual(retire.call_count,16)
+            actuator.assert_not_called()
+            ready.assert_not_called()
+            self.assertEqual(self.store.read(), checkpoint)
+            self.assertIsNone(op.committed_owner(checkpoint))
+            # The shell's private dispatcher checks both IDs and never
+            # replays signals after the durable cleanup checkpoint.
+            with patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,raw,native)), \
+                 patch.object(op, "native_bound_auto_stop_gate") as stop_gate, \
+                 patch.object(op, "native_bound_pending_auto_retire", return_value=checkpoint) as retire_step:
+                step = op.native_bound_pending_auto_stop_step
+                self.assertEqual(step(NEW,OLD,"classify"),"cleanup")
+                for action in ("warm","continuation","finalization","cleanup-begin"):
+                    with self.assertRaises(op.SharedOperationError):
+                        step(NEW,OLD,action)
+                with self.assertRaises(op.SharedOperationError):
+                    step(RETRY,OLD,"retire")
+                self.assertEqual(step(NEW,OLD,"retire"),"retired")
+                retire_step.assert_called_once_with(NEW)
+                stop_gate.assert_not_called()
+            self.assertEqual(self.config.read_bytes(),config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+
+    def test_running_auto_retired_handoff_persists_original_running_obligation(self):
+        import hashlib
+        import auto_detect_owner as owner
+        import auto_detect_minute as minute
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8"*64, "running_proof_sha256": "7"*64}}
+        cleanup = {"operation_id": OLD, "candidate_sha256": DIG, "pid": 123,
+            "started": "Mon Dec  1 01:00:00 2025", "argv_sha256": "3"*64,
+            "epoch_sha256": "4"*64, "schema":1, "stage":"cleanup",
+            "seal_sha256": previous["manifest"]["seal_sha256"],
+            "observed_at":"2026-12-03T08:30:00Z"}
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        scope = owner.PendingAutoLearningScope(OLD, owner.PendingAutoLearningScope._digest(checkpoint))
+        proof = object()
+        empty = hashlib.sha256(b"").hexdigest()
+        idle = ((1,2,0,empty),(1,3,0,empty))
+        config = self.config.read_bytes()
+        from unittest.mock import MagicMock
+        queue = MagicMock(root=q.PRODUCER_ROOT, uid=0)
+        receipts = types.SimpleNamespace(root=q.EPOCH_ROOT)
+        def ready_ok(**kwargs):
+            self.assertIs(kwargs["_pending_auto_scope"], scope)
+            print("auto-detect-retire=ready")
+            return 0
+        with patch.object(owner.PendingAutoLearningScope, "from_record", return_value=scope), \
+             patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
+             patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,b"seal","config")), \
+             patch.object(op, "_native_bound_terminal_acked_tree", return_value=TREE) as tree, \
+             patch.object(post, "_original_epoch_queue", return_value=(queue,receipts)), \
+             patch.object(q, "_retired_ready_digest", return_value=READY), \
+             patch.object(q, "_verify_retired_history"), \
+             patch.object(q, "_verify_idle_producer", return_value=idle), \
+             patch.object(minute, "native_retired_ready", side_effect=ready_ok) as ready, \
+             patch.object(minute, "native_retire_once") as p1, \
+             patch.object(op, "native_bound_stop_cleanup") as cleanup_actuator:
+            run = op.native_bound_pending_auto_record_prepared
+            self.store._persist_record(pending)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.store._persist_record(checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                run(RETRY)
+            ready.side_effect = lambda **kw: 69
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            tree.assert_not_called()
+            ready.side_effect = ready_ok
+            tree.side_effect = [TREE, NEW_TREE]
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.assertEqual(self.store.read(),checkpoint)
+            tree.side_effect = None
+            result = run(NEW)
+            self.assertEqual(result["phase"], "prepared")
+            marker = result["running_auto_origin"]
+            self.assertEqual(marker["retirement"], pending["running_auto_retirement"])
+            self.assertEqual(marker["cleanup"], cleanup)
+            self.assertEqual(marker["wal_sha256"], scope.wal_sha256)
+            self.assertEqual(marker["retired_tree_sha256"], TREE)
+            self.assertEqual(marker["retired_ready_sha256"], READY)
+            self.assertEqual(marker["idle_producer"], [list(row) for row in idle])
+            self.assertEqual(self.store.read(), result)
+            self.assertIsNone(op.committed_owner(result))
+            # Both unbound and bound preactivation refusals must retain
+            # original RUNNING intent; no generic restored owner is visible.
+            from unittest.mock import Mock
+            with patch.object(op, "native_bound_running_auto_recovery_gate") as recover:
+                recover.side_effect = [(proof,TREE), (proof,NEW_TREE)]
+                with self.assertRaises(op.SharedOperationError):
+                    op.native_bound_running_auto_abort_prepared(NEW)
+                self.assertEqual(self.store.read(),result)
+                recover.side_effect = None
+                recover.return_value = (proof,TREE)
+                aborted = op.native_bound_running_auto_abort_prepared(NEW)
+                self.assertEqual(aborted, {**result,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
+                self.assertIsNone(op.committed_owner(aborted))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    op.native_bound_running_auto_abort_prepared(NEW)
+                self.store._persist_record(result)
+            self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+            with self.assertRaises(op.SharedOperationError):
+                self.store.recover_prepared(NEW, lambda: True)
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("restored",candidate)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            for key, value in (("wal_sha256","0"*64), ("idle_producer", [[1,2,0,empty]]*2),
+                               ("cleanup",{**cleanup,"pid":456})):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record({**result,"running_auto_origin":{**marker,key:value}})
+            bound = {**result, "manifest":{**pin(NEW,NEW_ROOT),
+                "candidate_sha256":candidate["candidate"], "seal_sha256":"8"*64}}
+            op._validate_record(bound)
+            with self.assertRaises(op.SharedOperationError):
+                op._validate_record({**bound,"manifest":{**bound["manifest"],"seal_sha256":"0"*64}})
+            # Transfer both pre-bind and bound failures to a fresh saved
+            # Config ID in the actual original fsynced WAL. No launcher.
+            import json
+            fresh_seal = {"id": RETRY, "schema": 1, "sha256": {"release": NEW_TREE}}
+            raw = json.dumps(fresh_seal).encode()
+            transfer = op.native_bound_running_auto_recovery_record_prepared
+            for failed in (result, bound):
+                failed = {**failed, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}
+                self.store._persist_record(failed)
+                with patch.object(op, "native_bound_running_auto_recovery_candidate_gate") as gate, patch.object(origin, "_capture_file", return_value=raw), patch.object(seal, "verify_seal", return_value=fresh_seal):
+                    gate.side_effect = op.SharedOperationError("changed retired postimage")
+                    with self.assertRaises(op.SharedOperationError):
+                        transfer(NEW, RETRY)
+                    self.assertEqual(self.store.read(), failed)
+                    gate.side_effect = None
+                    successor = transfer(NEW, RETRY)
+                    self.assertEqual(gate.call_count, 3)
+                    self.assertEqual(self.store.read(), successor)
+                    self.assertEqual(successor["phase"], "prepared")
+                    self.assertEqual(successor["detail"], detail(RETRY))
+                    self.assertEqual(successor["previous"], previous["detail"])
+                    saved_origin = successor["running_auto_origin"]
+                    self.assertEqual({k:v for k,v in saved_origin.items() if k != "recovery"}, marker)
+                    self.assertEqual(saved_origin["recovery"], {
+                        "schema": 1, "failed_detail": failed["detail"],
+                        "failed_manifest": failed.get("manifest"),
+                        "failed_wal_sha256": owner.PendingAutoLearningScope._digest(failed),
+                        "candidate_seal_sha256": hashlib.sha256(raw).hexdigest()})
+                    self.assertIsNone(op.committed_owner(successor))
+                    self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                    with self.assertRaises(op.SharedOperationError):
+                        transfer(NEW, RETRY)
+                    with self.assertRaises(op.SharedOperationError):
+                        self.store.recover_prepared(RETRY, lambda: True)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["running_auto_origin"]["recovery"]["failed_detail"]["candidate"] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["detail"]["candidate"] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
+                    if failed.get("manifest") is not None:
+                        corrupted = copy.deepcopy(successor)
+                        corrupted["running_auto_origin"]["recovery"]["failed_manifest"] = None
+                        with self.assertRaises(op.SharedOperationError):
+                            op._validate_record(corrupted)
+            # Rebuild the same exact schedule intention with a fresh ID
+            # after retirement, not by modifying the original seal.
+            self.store._persist_record(result)
+            rebuild = op.native_bound_running_auto_rebuild_record_prepared
+            with contextlib.ExitStack() as rebuild_stack:
+                gate = rebuild_stack.enter_context(patch.object(op,"native_bound_running_auto_rebuild_gate"))
+                rebuild_stack.enter_context(patch.object(origin,"_capture_file",return_value=raw))
+                rebuild_stack.enter_context(patch.object(seal,"verify_seal",return_value=fresh_seal))
+                gate.side_effect = op.SharedOperationError("retired postimage changed")
+                with self.assertRaises(op.SharedOperationError):
+                    rebuild(NEW, RETRY)
+                self.assertEqual(self.store.read(),result)
+                gate.side_effect = None
+                rebuilt = rebuild(NEW,RETRY)
+                self.assertEqual(self.store.read(),rebuilt)
+                self.assertEqual(rebuilt["detail"],{**candidate,"id":RETRY})
+                self.assertEqual(rebuilt["running_auto_origin"]["rebuilt"],{
+                    "schema":1,"original_detail":candidate,
+                    "prepared_wal_sha256":owner.PendingAutoLearningScope._digest(result),
+                    "candidate_seal_sha256":hashlib.sha256(raw).hexdigest()})
+                self.assertIsNone(op.committed_owner(rebuilt))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    rebuild(NEW, RETRY)
+                for bad in (
+                    {**rebuilt,"detail":{**rebuilt["detail"],"candidate":"0"*64}},
+                    {**rebuilt,"running_auto_origin":{**rebuilt["running_auto_origin"],
+                        "rebuilt":{**rebuilt["running_auto_origin"]["rebuilt"],"prepared_wal_sha256":"0"*64}}},
+                    {**rebuilt,"detail":{**rebuilt["detail"],"id":NEW}}):
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(bad)
+                rebuilt_bound = {**rebuilt,"manifest":{**pin(RETRY,NEW_ROOT),
+                    "candidate_sha256":candidate["candidate"],"seal_sha256":hashlib.sha256(raw).hexdigest()}}
+                op._validate_record(rebuilt_bound)
+                rebuilt_failed = {**rebuilt_bound,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED}
+                self.store._persist_record(rebuilt_failed)
+                # A subsequent saved recovery retains BOTH immutable prior
+                # attempts, rather than losing the initial retirement intent.
+                new_recovery = "e"*32
+                saved_seal = {**fresh_seal,"id":new_recovery}
+                saved_raw = json.dumps(saved_seal).encode()
+                with contextlib.ExitStack() as saved_stack:
+                    saved_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_candidate_gate"))
+                    saved_stack.enter_context(patch.object(origin,"_capture_file",return_value=saved_raw))
+                    saved_stack.enter_context(patch.object(seal,"verify_seal",return_value=saved_seal))
+                    after_rebuild = transfer(RETRY,new_recovery)
+                self.assertEqual(after_rebuild["detail"],detail(new_recovery))
+                self.assertEqual(after_rebuild["running_auto_origin"]["rebuilt"],rebuilt["running_auto_origin"]["rebuilt"])
+                self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_detail"],rebuilt["detail"])
+                self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_manifest"],rebuilt_bound["manifest"])
+                self.assertEqual(self.store.read(),after_rebuild)
+                self.assertTrue(op._running_auto_retired_projection(rebuilt_bound))
+                self.assertTrue(op._running_auto_retired_projection(after_rebuild))
+                self.assertFalse(op._running_auto_recovery_attempt(rebuilt_bound))
+                self.assertTrue(op._running_auto_recovery_attempt(after_rebuild))
+                self.assertFalse(op._running_auto_retired_projection(bound))
+                # Real locked changed coordinator selects retired projection,
+                # not the ordinary original sealed tree. Both are doubled
+                # only at the physical/source boundaries.
+                from dataclasses import replace
+                import auto_detect_owner as ao
+                self.store._persist_record(rebuilt_bound)
+                value = b'{"candidate":{"general":{"autorestart":"off"}}}'
+                with contextlib.ExitStack() as projection_stack:
+                    for module,name,kwargs in (
+                        (origin,"verify_learning_recovery_successor",{}),
+                        (origin,"verify_learning_changed_successor",{"side_effect":AssertionError("ordinary projection")}),
+                        (physical,"_recovery_prior_tree",{"return_value":TREE}),
+                        (physical,"_full_prior_tree",{"side_effect":AssertionError("ordinary tree")}),
+                        (ao,"_secure_bytes",{"return_value":value}),
+                        (op,"_changed_auto_plan_scope",{"return_value":"off"}),
+                        (op,"_changed_auto_model_scope",{}),
+                        (q,"_cold_locked_producer",{"return_value":((READY,idle),idle)}),
+                    ):
+                        projection_stack.enter_context(patch.object(module,name,**kwargs))
+                    selected, verified = ek._native_saved_start_preimage_locked(RETRY,DIG,
+                        config_fd=4,queue_fd=3,changed=True)
+                    self.assertEqual(selected,rebuilt_bound)
+                    self.assertEqual(verified,replace(self.preimage,generation=RETRY,
+                        config_candidate_sha256=candidate["candidate"],idle_producer=idle))
+                    with patch.object(physical,"_recovery_prior_tree",return_value=NEW_TREE):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek._native_saved_start_preimage_locked(RETRY,DIG,config_fd=4,queue_fd=3,changed=True)
+                self.assertEqual(self.store.read(),rebuilt_bound)
+            # Only dedicated recovery selection exposes original pending IDs.
+            self.assertEqual(op._running_auto_recovery_selection(bound),
+                             "running-auto-prepared " + NEW + " strategies")
+            self.assertEqual(op._running_auto_recovery_selection({**bound, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}),
+                             "running-auto-restore-required " + NEW + " strategies")
+            self.assertEqual(op._running_auto_recovery_selection(successor),
+                             "running-auto-recovery-unbound-prepared " + RETRY + " strategies")
+            self.store._persist_record(successor)
+            resumed = {**successor, "manifest": {**pin(RETRY,NEW_ROOT),
+                "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
+            xml = b"<opnsense/>"
+            frame = source.MARKER + b"\0" + b"\0".join([b""] * 10 + [b"auto",b"1234",b"wan"]) + b"\0"
+            def bind_resume(i, raw_pipe, *, resume_staged=False):
+                self.assertEqual((i,raw_pipe,resume_staged),(RETRY,frame,True))
+                self.assertEqual(self.store.read(),successor)
+                self.store._persist_record(resumed)
+            with contextlib.ExitStack() as resume_stack:
+                gate = resume_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_gate",return_value=("retired",)))
+                resume_stack.enter_context(patch.object(origin,"_capture_file",return_value=xml))
+                resume_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                resume_stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=frame))
+                binder = resume_stack.enter_context(patch.object(source,"native_bind_saved_start_prepared_fd9",side_effect=bind_resume))
+                gate.side_effect = [("retired",),("changed",)]
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_not_called()
+                self.assertEqual(self.store.read(),successor)
+                gate.side_effect = None
+                source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                self.assertEqual(self.store.read(),resumed)
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+            # The exact native Config canonicalizer, not a doubled digest.
+            # Stock metadata alone may change; every actual setting and
+            # foreign leaf remains pinned, and races still fence the bind.
+            schema = (Path(__file__).resolve().parents[1] /
+                "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml").read_bytes()
+            schema_path = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+            xml = (b'<opnsense><revision><time>1760000000</time></revision>'
+                   b'<system><hostname>fixture</hostname></system>'
+                   b'<OPNsense><Zapret version="2.0.0" persisted_at="1760000000.00">'
+                   b'<general><enabled>1</enabled></general></Zapret></OPNsense></opnsense>')
+            metadata = xml.replace(b"1760000000", b"1760000001")
+            with contextlib.ExitStack() as boot_stack:
+                self.store._persist_record(successor)
+                boot_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_gate",return_value=("retired",)))
+                live_reads = [metadata]
+                def captured(path, *args):
+                    if path == locks.CONFIG_PATH:
+                        return live_reads.pop(0) if len(live_reads) > 1 else live_reads[0]
+                    self.assertEqual(path.name, "candidate.xml")
+                    return xml
+                boot_stack.enter_context(patch.object(origin,"_capture_file",side_effect=captured))
+                def read_schema(path, uid, limit):
+                    self.assertEqual((path,uid,limit),(schema_path,0,65536))
+                    return schema
+                boot_stack.enter_context(patch.object(source,"_read",side_effect=read_schema))
+                seal_check = boot_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                render = boot_stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=frame))
+                binder = boot_stack.enter_context(patch.object(source,"native_bind_saved_start_prepared_fd9",side_effect=bind_resume))
+                for drift in (metadata.replace(b"<enabled>1",b"<enabled>0"),
+                              metadata.replace(b"fixture",b"foreign"),
+                              metadata.replace(b'version="2.0.0"',b'version="0.0.0"')):
+                    live_reads[:] = [drift]
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                    self.assertEqual(self.store.read(),successor)
+                    binder.assert_not_called()
+                    render.assert_not_called()
+                live_reads[:] = [metadata, metadata, xml, xml]
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_not_called()
+                self.assertEqual(self.store.read(),successor)
+                render.reset_mock()
+                live_reads[:] = [metadata]
+                source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                render.assert_called_once_with(xml)
+                binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                self.assertEqual(self.store.read(),resumed)
+                # The actual cold Boot refusal was the strict model-version
+                # gate. Only a previously sealed initial-zero image can
+                # use the existing bounded canonicalizer exception.
+                xml = xml.replace(b'version="2.0.0"', b'version="0.0.0"')
+                seal_check.return_value = {"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}
+                migration_guard = q._safe_empty_directory
+                migrations = self.t / "Migrations"
+                def observe_migrations(path, uid):
+                    self.assertEqual((path, uid), (schema_path.parent / "Migrations", 0))
+                    migration_guard(migrations, migrations.parent.lstat().st_uid)
+                with patch.object(q, "_safe_empty_directory", side_effect=observe_migrations):
+                    self.store._persist_record(successor)
+                    render.reset_mock()
+                    binder.reset_mock()
+                    for drift in (metadata.replace(b"<enabled>1", b"<enabled>0"),
+                                  metadata.replace(b"fixture", b"foreign"),
+                                  metadata.replace(b'version="2.0.0"', b'version="1.0.0"')):
+                        live_reads[:] = [drift]
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                        self.assertEqual(self.store.read(),successor)
+                    migrations.mkdir()
+                    (migrations / "M1.php").write_text("fixture")
+                    live_reads[:] = [metadata]
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                    self.assertEqual(self.store.read(),successor)
+                    (migrations / "M1.php").unlink()
+                    render.assert_not_called()
+                    binder.assert_not_called()
+                    for saved_boot in (metadata, metadata.replace(b'version="2.0.0"', b'version="0.0.0"')):
+                        self.store._persist_record(successor)
+                        live_reads[:] = [saved_boot]
+                        render.reset_mock()
+                        binder.reset_mock()
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                        render.assert_called_once_with(xml)
+                        binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                        self.assertEqual(self.store.read(),resumed)
+            # Real saved Start coordinator with the recovery marker, same
+            # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
+            from dataclasses import replace
+            recovered = {**successor, "manifest": {**pin(RETRY,NEW_ROOT),
+                "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
+            self.assertEqual(op._running_auto_recovery_selection(recovered),
+                             "running-auto-recovery-bound-prepared " + RETRY + " strategies")
+            self.assertEqual(op._running_auto_recovery_selection({**recovered, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}),
+                             "running-auto-recovery-restored " + RETRY + " strategies")
+            pre = replace(self.preimage,generation=RETRY,idle_producer=idle)
+            staged = replace(self.staged,generation=RETRY)
+            final = replace(self.final,generation=RETRY)
+            launches = []
+            def launch_recovery(command, **kw):
+                current = self.store.read()
+                self.assertEqual(current["phase"], "activating")
+                self.assertEqual(op._linked_learning_preimage(current),pre)
+                self.assertEqual(current["running_auto_origin"],saved_origin)
+                self.assertEqual(command[-5:], ("shared-apply-saved-start-physical", RETRY, DIG, "lo0", "--inherited-queue"))
+                self.assertEqual(kw["pass_fds"],(9,4,3))
+                launches.append(RETRY)
+                return self.reply
+            def finish_recovery(current, **kw):
+                self.assertEqual(current["phase"], "epoch-finalizing")
+                self.assertEqual(current["running_auto_origin"],saved_origin)
+                self.assertEqual(kw["preimage"],pre)
+                return {"pretraffic_sha256":SEED}
+            with contextlib.ExitStack() as recovery_stack:
+                for module, name, kwargs in (
+                    (origin, "verify_learning_recovery_successor", {}),
+                    (owner, "_secure_bytes", {"return_value": config}),
+                    (physical, "_recovery_prior_tree", {"return_value": TREE}),
+                    (q, "_cold_locked_producer", {"return_value": ((READY,idle),idle)}),
+                    (q, "_first_running_digest", {"return_value": "8"*64}),
+                    (q, "_run_bound_restore_joined", {"side_effect": launch_recovery}),
+                    (q, "attest_bound_quiescent_staged_under_fd9", {"return_value": staged}),
+                    (physical, "attest_bound_candidate_final_under_fd9", {"return_value": final}),
+                    (post, "native_finish_linked_bound_learning_epoch_locked", {"side_effect": finish_recovery}),
+                ):
+                    recovery_stack.enter_context(patch.object(module,name,**kwargs))
+                self.store._persist_record(recovered)
+                # Same real FD4, exact original recovery PREPARED WAL and
+                # native Config comparator; only schema/file witness inputs
+                # are doubled. Metadata drift must not block physical Start.
+                schema = (Path(__file__).resolve().parents[1] /
+                    "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml").read_bytes()
+                sealed_xml = (b'<opnsense><revision><time>1760000000</time></revision>'
+                    b'<system><hostname>fixture</hostname></system><OPNsense>'
+                    b'<Zapret version="0.0.0"><general><enabled>1</enabled></general>'
+                    b'</Zapret></OPNsense></opnsense>')
+                boot_xml = sealed_xml.replace(b"1760000000", b"1760000001").replace(
+                    b'version="0.0.0"', b'version="2.0.0"')
+                migration_guard = q._safe_empty_directory
+                with patch.object(owner,"_secure_bytes",return_value=sealed_xml), \
+                     patch.object(source,"_read",return_value=schema), \
+                     patch.object(q,"_safe_empty_directory",side_effect=lambda path,uid:
+                         migration_guard(self.t / "empty-migrations", self.t.lstat().st_uid)):
+                    try:
+                        for live in (boot_xml.replace(b"fixture",b"foreign"),
+                                     boot_xml.replace(b"<enabled>1",b"<enabled>0")):
+                            self.config.write_bytes(live)
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                ek._native_saved_start_preimage_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                            self.assertEqual(self.store.read(),recovered)
+                            self.assertEqual(launches,[])
+                        self.config.write_bytes(boot_xml)
+                        selected, observed = ek._native_saved_start_preimage_locked(
+                            RETRY,DIG,config_fd=4,queue_fd=3)
+                        self.assertEqual((selected,observed),(recovered,pre))
+                        self.assertEqual(self.config.read_bytes(),boot_xml)
+                        self.assertEqual(launches,[])
+                    finally:
+                        self.config.write_bytes(config)
+                with patch.object(physical,"_recovery_prior_tree",return_value=NEW_TREE):
+                    with self.assertRaises(op.SharedOperationError):
+                        ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),recovered)
+                self.assertEqual(launches,[])
+                self.reply = subprocess.CompletedProcess([],70,b"saved-start-physical=failed:D16:70:no-live-pid\n",b"")
+                with self.assertRaisesRegex(ek.EffectiveKnownRefused,"RECOVERY_RUNNING_STILL_REQUIRED"):
+                    ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),{**recovered,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(launches,[RETRY])
+                restored = self.store.read()
+                with patch.object(op,"native_bound_running_auto_recovery_gate") as gate:
+                    gate.side_effect = [("restored",),("changed",)]
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(RETRY)
+                    self.assertEqual(self.store.read(),restored)
+                    gate.side_effect = None
+                    gate.return_value = ("restored",)
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(NEW)
+                    self.assertEqual(op.native_bound_running_auto_rearm_restored(RETRY),recovered)
+                    self.assertEqual(self.store.read(),recovered)
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_rearm_restored(RETRY)
+                    self.assertEqual(self.store.read(),recovered)
+                self.assertEqual(launches,[RETRY])
+                # Lost late receipt: resume only an already activated or
+                # epoch-finalizing exact owner, with no second launch.
+                self.store._persist_record(recovered)
+                activating = self.store._advance_bound_ordinary("activating", recovered, lambda:True,
+                    linked_learning_preimage=pre, _running_auto_origin=saved_origin)
+                self.assertEqual(op._running_auto_recovery_selection(activating),
+                    "running-auto-recovery-activating "+RETRY+" strategies")
+                active = self.store._advance_bound_ordinary("activated", activating, lambda:True,
+                    linked_learning_activation=("8"*64,SEED), _running_auto_origin=saved_origin)
+                self.store._persist_record(activating)
+                terminal = {k:v for k,v in active.items() if k not in ("linked_learning","running_auto_origin")}
+                terminal["phase"] = "committed"
+                def complete_activating(store, record, preimage, **kw):
+                    self.assertEqual((record,preimage),(active,pre))
+                    self.assertEqual(kw,{"config_fd":4,"queue_fd":3})
+                    self.assertEqual(store.read(),active)
+                    store._persist_record(terminal)
+                    return terminal
+                with patch.object(op,"_saved_start_plan_scope"), \
+                     patch.object(owner,"_secure_bytes",side_effect=lambda path,*a:b"{}" if path.name=="plan.json" else config), \
+                     patch.object(ek,"_finish_changed_auto_saved_locked",side_effect=complete_activating) as finish:
+                    with patch.object(q,"attest_bound_quiescent_staged_under_fd9",side_effect=op.SharedOperationError("uncertain physical outcome")):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(self.store.read(),activating)
+                    finish.assert_not_called()
+                    with patch.object(q,"attest_bound_quiescent_staged_under_fd9",return_value=replace(staged,running=None)):
+                        with self.assertRaises(op.SharedOperationError):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(self.store.read(),activating)
+                    finish.assert_not_called()
+                    self.assertEqual(ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3),terminal)
+                    finish.assert_called_once()
+                    self.assertEqual(self.store.read(),terminal)
+                self.assertEqual(launches,[RETRY])
+                for phase in ("activated","epoch-finalizing"):
+                    late = {**active,"phase":phase}
+                    self.store._persist_record(late)
+                    self.assertEqual(op._running_auto_recovery_selection(late),
+                        "running-auto-recovery-"+phase+" "+RETRY+" strategies")
+                    terminal = {k:v for k,v in late.items() if k not in ("linked_learning","running_auto_origin")}
+                    terminal["phase"] = "committed"
+                    def complete(store, record, preimage, **kw):
+                        self.assertEqual((record,preimage),(late,pre))
+                        self.assertEqual(kw,{"config_fd":4,"queue_fd":3})
+                        store._persist_record(terminal)
+                        return terminal
+                    with patch.object(op,"_saved_start_plan_scope"), \
+                         patch.object(ek,"_finish_changed_auto_saved_locked",side_effect=complete) as finish:
+                        with self.assertRaises(ek.EffectiveKnownRefused):
+                            ek.native_reconcile_saved_auto_running_locked(RETRY,"0"*64,config_fd=4,queue_fd=3)
+                        finish.assert_not_called()
+                        self.assertEqual(self.store.read(),late)
+                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a: b"{}" if path.name=="plan.json" else b"wrong"), \
+                             patch.object(source,"_read",return_value=schema):
+                            with self.assertRaises(ek.EffectiveKnownRefused):
+                                ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                        finish.assert_not_called()
+                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a:b"{}" if path.name=="plan.json" else config):
+                            self.assertEqual(ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3),terminal)
+                        finish.assert_called_once()
+                        self.assertEqual(self.store.read(),terminal)
+                    self.assertEqual(launches,[RETRY])
+                # Independent success fixture, not an automatic replay.
+                self.store._persist_record(recovered)
+                self.reply = subprocess.CompletedProcess([],0,b"saved-start-physical=activated\n",b"")
+                committed_recovery = ek._native_execute_saved_start_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                expected = {k:v for k,v in recovered.items() if k != "running_auto_origin"}
+                self.assertEqual(committed_recovery,{**expected,"phase":"committed"})
+                self.assertEqual(self.store.read(),committed_recovery)
+                self.assertEqual(launches,[RETRY,RETRY])
+            self.store._persist_record(bound)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating", bound, lambda: True)
+            self.assertEqual(self.store.read(),bound)
+            # Original linked checkpoints retain the exact RUNNING origin.
+            # Generic call still refuses; a scope mismatch cannot progress.
+            from dataclasses import replace
+            preimage = replace(self.preimage, config_candidate_sha256=candidate["candidate"],
+                idle_producer=idle)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:True,
+                    linked_learning_preimage=preimage, _running_auto_origin={})
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:True,
+                    linked_learning_preimage=replace(preimage, previous_release_sha256=NEW_TREE),
+                    _running_auto_origin=marker)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating",bound,lambda:False,
+                    linked_learning_preimage=preimage, _running_auto_origin=marker)
+            # Exercise the existing actual changed-Auto begin coordinator,
+            # with only native locked observations doubled. It must pass
+            # the exact retained origin to the original fsynced writer.
+            for field, value in (("retired_ready_sha256","0"*64),
+                                 ("idle_producer",((1,4,0,empty),(1,5,0,empty))),
+                                 ("previous_release_sha256",NEW_TREE)):
+                with self.assertRaises(op.SharedOperationError):
+                    op._qualify_running_auto_linked_preimage(bound, replace(preimage, **{field:value}))
+            op._qualify_running_auto_linked_preimage(bound, preimage)
+            with patch.object(ek, "_native_saved_start_preimage_locked",return_value=(bound,preimage)), \
+                 patch.object(seal, "verify_seal",return_value={"sha256":{"plan.json":"a"*64}}), \
+                 patch.object(q, "_reject_cold_recovery_residue"):
+                witness = op._config_save_witness(candidate,"a"*64)
+                with self.assertRaises(ek.EffectiveKnownRefused):
+                    ek._native_begin_changed_auto_locked(NEW,"0"*64,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),bound)
+                activating, observed = ek._native_begin_changed_auto_locked(NEW,witness,config_fd=4,queue_fd=3)
+                self.assertEqual(observed,preimage)
+            self.assertEqual(activating["running_auto_origin"],marker)
+            self.assertEqual(op._linked_learning_preimage(activating),preimage)
+            for phase in ("activating","activated"):
+                current = self.store.read()
+                if phase == "activated":
+                    current = self.store._advance_bound_ordinary("activated",current,lambda:True,
+                        linked_learning_activation=("6"*64,SEED),_running_auto_origin=marker)
+                self.assertEqual(current["running_auto_origin"],marker)
+                restored = self.store._advance_bound_ordinary("restored",current,lambda:True,
+                    _running_auto_origin=marker)
+                self.assertEqual(restored["phase"],op.RUNNING_AUTO_RESTORE_REQUIRED)
+                self.assertEqual(restored["running_auto_origin"],marker)
+                self.assertNotIn("linked_learning",restored)
+                self.assertIsNone(op.committed_owner(restored))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    self.store.advance("prepared",detail(RETRY))
+                self.store._persist_record(activating)
+            activated = self.store._advance_bound_ordinary("activated",activating,lambda:True,
+                linked_learning_activation=("6"*64,SEED),_running_auto_origin=marker)
+            finalizing = self.store._advance_bound_ordinary("epoch-finalizing",activated,lambda:True,
+                _running_auto_origin=marker)
+            self.assertEqual(finalizing["running_auto_origin"],marker)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("committed",finalizing,lambda:True)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("committed",finalizing,lambda:False,
+                    _running_auto_origin=marker)
+            self.assertEqual(self.store.read(),finalizing)
+            committed = self.store._advance_bound_ordinary("committed",finalizing,lambda:True,
+                _running_auto_origin=marker)
+            self.assertEqual(committed["phase"],"committed")
+            self.assertNotIn("running_auto_origin",committed)
+            self.assertNotIn("linked_learning",committed)
+            self.assertEqual(op.committed_owner(committed),candidate)
+            self.assertEqual(self.config.read_bytes(),config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+            p1.assert_not_called()
+            cleanup_actuator.assert_not_called()
 
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64

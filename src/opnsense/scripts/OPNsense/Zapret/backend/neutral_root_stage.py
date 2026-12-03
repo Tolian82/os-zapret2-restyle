@@ -342,6 +342,32 @@ def verify_original_operation_pins(*, record: dict, parent: Path,
                 _verify_original_pinned_root(
                     detail=record[detail_key], binding=record[key],
                     parent=parent, owner_uid=owner_uid)
+        origin = record.get("running_auto_origin", {})
+        if {"rebuilt", "recovery"} & origin.keys():
+            from auto_detect_origin_map import _capture_file
+            from shared_apply_seal import SEAL
+            from shared_apply_operation import _running_auto_candidate_seal_sha256
+            recovery = origin.get("recovery")
+            rebuilt = origin.get("rebuilt")
+            # Verify each immutable attempt, including the unbound initial
+            # intention, without rewriting or projecting a terminal owner.
+            pins = []
+            if rebuilt is not None:
+                pins.append((rebuilt["original_detail"], origin["retirement"]["candidate_seal_sha256"]))
+            if recovery is not None:
+                pins.append((recovery["failed_detail"], (rebuilt["candidate_seal_sha256"]
+                    if rebuilt is not None else origin["retirement"]["candidate_seal_sha256"])))
+            pins.append((record["detail"], _running_auto_candidate_seal_sha256(record)))
+            for detail, expected in pins:
+                work = parent / detail["id"]
+                raw = _capture_file(work / SEAL, 1024, owner_uid)
+                if (hashlib.sha256(raw).hexdigest() != expected or
+                        json.loads(raw) != verify_seal(work, owner=owner_uid) or
+                        _capture_file(work / SEAL, 1024, owner_uid) != raw):
+                    raise RootStageRefused("ORIGINAL_RUNNING_AUTO_RECOVERY_SEAL_CHANGED")
+            if recovery is not None and recovery["failed_manifest"] is not None:
+                _verify_original_pinned_root(detail=recovery["failed_detail"],
+                    binding=recovery["failed_manifest"], parent=parent, owner_uid=owner_uid)
         if "found" in record and not _original_plan_matches(
                 parent=parent, generation=record["detail"]["id"],
                 journal=record, owner_uid=owner_uid):

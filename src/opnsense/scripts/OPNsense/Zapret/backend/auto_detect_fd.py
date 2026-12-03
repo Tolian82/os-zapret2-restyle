@@ -337,7 +337,7 @@ def probe_stopped_learning_pending_fd(
         owner: OwnerToken, runner=subprocess.run,
         platform: str | None = None,
         writer_gid: int | None = None,
-        _s13_ci_step=None) -> FDState:
+        _s13_ci_step=None, _pending_auto_scope=None) -> FDState:
     """Exact schema3 STOPPED owner around the SAME global P2b FD census.
 
     Schema2's old stopped attester intentionally rejects native-N schema3.
@@ -346,6 +346,11 @@ def probe_stopped_learning_pending_fd(
     sealed N map, unchanged FD9 journal and zero real engine/supervisor.
     """
     def learning_owner_still_quiescent() -> bool:
+        if _pending_auto_scope is not None:
+            from auto_detect_owner import PendingAutoLearningScope
+            if type(_pending_auto_scope) is not PendingAutoLearningScope:
+                return False
+            return _pending_auto_scope().owner == owner
         from auto_detect_owner import attest_learning_stopped_generation
         return attest_learning_stopped_generation().owner == owner
 

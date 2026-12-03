@@ -209,8 +209,9 @@ def cold_saved_config_identity(raw: bytes, schema: bytes, *,
     target = models[0]
     attrs = target.attrib
     # OPNsense BaseModel initializes a new mount at 0.0.0 and serializes
-    # that value until the default migration. Only a separately qualified
-    # pristine owner with the exact current schema may use this exception.
+    # that value until the default migration. The exception requires a
+    # separately qualified pristine owner or authenticated transferred
+    # saved recovery image, with exact current schema and no migrations.
     versions = {version}
     if pristine_zero_version is True and version == '2.0.0':
         versions.add('0.0.0')

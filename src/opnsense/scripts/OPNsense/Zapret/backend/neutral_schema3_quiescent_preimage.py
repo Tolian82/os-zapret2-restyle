@@ -425,8 +425,14 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
         schema3 = native.mode == "auto" and enabled
         if before["manifest"].get("schema") != (2 if schema3 else 1):
             raise QuiescentPreimageRefused("QUIESCENT_BOUND_MODE_MISMATCH")
+        from shared_apply_operation import _running_auto_retired_projection, _qualify_running_auto_linked_preimage
+        from neutral_schema3_previous_physical import _recovery_prior_tree
+        recovery = _running_auto_retired_projection(before)
         detail = before["detail"]
         old = before.get("previous")
+        def prior_tree():
+            return (_recovery_prior_tree(before, parent / old["id"], active, owner_uid)
+                    if recovery else _full_prior_tree(parent / old["id"], active, owner_uid))
         if old is not None and old["candidate"] != detail["base"]:
             raise QuiescentPreimageRefused("QUIESCENT_PREVIOUS_BASE_MISMATCH")
         args = dict(generation=generation, native=native, effective=effective,
@@ -471,7 +477,7 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
                 root = saved
                 config = (saved.config_base_sha256, saved.config_candidate_sha256)
                 wan = saved.verified_wan_device
-                old_hash = _full_prior_tree(parent / old["id"], active, owner_uid)
+                old_hash = prior_tree()
                 if _present(active / MAP_NAME):
                     bound_learning = before.get("previous_manifest", {}).get("schema") == 2
                     if bound_learning:
@@ -500,7 +506,7 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
                 if any(item.name != generation for item in parent.iterdir()):
                     raise QuiescentPreimageRefused("QUIESCENT_OLD_WORK_RESIDUE")
             else:
-                if _full_prior_tree(parent / old["id"], active, owner_uid) != old_hash:
+                if prior_tree() != old_hash:
                     raise QuiescentPreimageRefused("QUIESCENT_ACTIVE_TREE_CHANGED")
             if ((enabled and (type(wan) is not str or not _DEVICE.fullmatch(wan) or
                               wan in _WAN_STATE_MARKERS)) or
@@ -518,6 +524,8 @@ def _attest_quiescent(*, generation: str, native: NativeParity,
                 _attest_bound_candidate(**args, mode=native.mode, schema3=schema3).root_sha256 !=
                 first.root_sha256 or store.read() != before):
             raise QuiescentPreimageRefused("QUIESCENT_PREIMAGE_RACED")
+        if recovery:
+            _qualify_running_auto_linked_preimage(before, first)
         return first
     except (QuiescentPreimageRefused, SavedWanPreimageRefused,
             BoundRootRefused, PreviousPhysicalRefused, SharedOperationError,
@@ -667,7 +675,11 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                         (not retired and
                          inspect_inert_release(old_work / "release", owner_uid=0) != "inactive")):
                     raise QuiescentPreimageRefused("BOUND_STAGED_PREVIOUS_SOURCE_CHANGED")
-                old_tree = _full_prior_tree(old_work, backup, 0)
+                from shared_apply_operation import _running_auto_retired_projection
+                from neutral_schema3_previous_physical import _recovery_prior_tree
+                old_tree = (_recovery_prior_tree(record, old_work, backup, 0)
+                            if _running_auto_retired_projection(record)
+                            else _full_prior_tree(old_work, backup, 0))
                 if old_tree != preimage.previous_release_sha256:
                     raise QuiescentPreimageRefused("BOUND_STAGED_BACKUP_CHANGED")
             idle = None

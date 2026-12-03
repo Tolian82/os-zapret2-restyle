@@ -537,6 +537,68 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
 )
 rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 
+# Exact pending RUNNING Apply uses the same original physical Stop, but
+# only the private scope may proceed to the retired PREPARED handoff.
+(
+    NEW=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    printf '%s\n' '{}' > "$ACTIVE_DIR/auto-detect-generation.json"
+    apply_runtime_observer_preflight() { _apply_native_schema=3; }
+    shared_apply_inspect_service() { fail "pending scope attempted terminal owner projection"; }
+    preflight_shared_apply_journal() {
+        printf 'guard:%s\n' "$1" >> "$LOG"
+        [ "$#" -eq 3 ] && [ "$2" = "$NEW" ] && [ "$3" = "$ID" ] || return 69
+        [ "$1" != "$REFUSE_STEP" ] || return 69
+        case "$1" in
+            common-pending-auto-stop-classify) printf 'pending-auto-stop=%s\n' "$PHASE" ;;
+            common-pending-auto-stop-warm) printf '%s\n' pending-auto-stop=warm ;;
+            common-pending-auto-stop-continuation) printf '%s\n' pending-auto-stop=continuation ;;
+            common-pending-auto-stop-finalization) printf '%s\n' pending-auto-stop=finalization ;;
+            common-pending-auto-stop-cleanup-begin) printf '%s\n' pending-auto-stop=cleanup-begin ;;
+            common-pending-auto-stop-retire) printf '%s\n' pending-auto-stop=retired ;;
+            common-pending-auto-stop-handoff) printf '%s\n' pending-auto-stop=prepared ;;
+            *) return 69 ;;
+        esac
+    }
+    sed -n '/^shared_apply_running_auto_retire_service()$/,/^}$/p' "$SOURCE" > "$ROOT/pending-retire.sh"
+    . "$ROOT/pending-retire.sh"
+    for PHASE in warm continuation finalization cleanup; do
+        reset; REFUSE_STEP=
+        case "$PHASE" in
+            continuation) MONITOR_RUNNING=0 ;;
+            finalization|cleanup) ENGINE_RUNNING=0; MONITOR_RUNNING=0 ;;
+        esac
+        shared_apply_running_auto_retire_service "$NEW" "$ID" > "$ROOT/receipt" || fail "pending $PHASE"
+        [ "$(cat "$ROOT/receipt")" = "running-auto-prepared=$NEW" ] || fail "pending handoff receipt"
+        case "$PHASE" in
+            warm|continuation) grep -Fqx launcher-stop "$LOG" || fail "pending $PHASE missed TERM" ;;
+            *) ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "pending $PHASE repeated signal" ;;
+        esac
+        if [ "$PHASE" = cleanup ]; then
+            ! grep -Fqx guard:common-pending-auto-stop-cleanup-begin "$LOG" || fail "pending cleanup repeated intent"
+        else
+            grep -Fqx guard:common-pending-auto-stop-cleanup-begin "$LOG" || fail "pending cleanup missing intent"
+        fi
+        ! grep -Eq '^ipfw:(install|commit):' "$LOG" || fail "pending used generic kernel actuator"
+        grep -Fqx guard:common-pending-auto-stop-handoff "$LOG" || fail "missing durable handoff"
+    done
+    for REFUSE_STEP in common-pending-auto-stop-classify common-pending-auto-stop-warm \
+                       common-pending-auto-stop-continuation common-pending-auto-stop-cleanup-begin \
+                       common-pending-auto-stop-retire common-pending-auto-stop-handoff; do
+        reset; PHASE=warm
+        if shared_apply_running_auto_retire_service "$NEW" "$ID" > "$ROOT/receipt"; then
+            fail "pending accepted $REFUSE_STEP refusal"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "pending fabricated receipt"
+        case "$REFUSE_STEP" in
+            common-pending-auto-stop-classify|common-pending-auto-stop-warm)
+                ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "pending signal without warm proof" ;;
+            common-pending-auto-stop-continuation)
+                ! grep -Fqx launcher-stop "$LOG" || fail "pending child TERM without continuation proof" ;;
+        esac
+    done
+    printf 'S13_PENDING_AUTO_ORIGINAL_STOP_HANDOFF=PASS\n'
+)
+rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 echo 'PASS: common native stop validates active release and owned kernel lifecycle'
 # Join-only first ACTIVATED Stop, never a public committed Stop.
 sed -n '/^shared_apply_first_running_base_stop_service()$/,/^}$/p' "$SOURCE" > "$ROOT/first-running-base-stop.sh"
@@ -607,4 +669,350 @@ PY
     if shared_apply_first_running_base_stop_service "$ID" "${BASE}x" > "$ROOT/out"; then fail args; fi
     ! grep -q '^guard:' "$LOG" || fail malformed-guard
     printf 'PASS: first running base shell stop cases (including guard race)\n'
+)
+
+# Original recovery shell bridge. Actual function body, mocked native
+# evidence; record and bind must happen in order, and launch at most once.
+(
+    sed -n '/^shared_apply_running_auto_resume_service()$/,/^}$/p' "$SOURCE" > "$ROOT/running-auto-resume.sh"
+    sh -n "$ROOT/running-auto-resume.sh" || fail "running Auto recovery syntax"
+    . "$ROOT/running-auto-resume.sh"
+    FAILED=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    PRIOR=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    FRESH=cccccccccccccccccccccccccccccccc
+    STATE="$ROOT/recovery-state"
+    LOG="$ROOT/recovery-events"
+    COLD=0
+    shared_apply_ipfw_kernel_absent_service() { [ "$COLD" = 1 ]; }
+    prepare_firewall_prerequisites() {
+        echo prepare-cold >> "$LOG"
+        [ "$FAULT" != cold-prepare ] || return 70
+        COLD=0
+    }
+    shared_apply_inspect_service() {
+        if [ "$#" -eq 1 ] && [ "$1" = --running-auto-recovery ]; then
+            cat "$STATE"
+        else
+            case "$(cat "$STATE")" in
+                "committed $FRESH strategies"|"committed $PRIOR strategies") cat "$STATE" ;;
+                *) return 69 ;;
+            esac
+        fi
+    }
+    shared_apply_running_auto_retire_service() {
+        echo retire >> "$LOG"
+        [ "$1:$2" = "$FAILED:$PRIOR" ] && [ "$FAULT" != retire ] || return 69
+        printf 'running-auto-prepared %s strategies\n' "$FAILED" > "$STATE"
+        printf 'running-auto-prepared=%s\n' "$FAILED"
+    }
+    preflight_shared_apply_journal() {
+        echo "$1" >> "$LOG"
+        case "$1" in
+            common-pending-auto-stop-classify)
+                [ "$2:$3" = "$FAILED:$PRIOR" ] && [ "$FAULT" != classify ] || return 69
+                printf 'pending-auto-stop=%s\n' "$STOP_PHASE" ;;
+            common-running-auto-recovery-cancel)
+                [ "$2" = "$FAILED" ] && [ "$STOP_PHASE" = warm ] && [ "$FAULT" != cancel ] || return 69
+                printf 'committed %s strategies\n' "$PRIOR" > "$STATE"
+                printf 'running-auto-recovery-cancelled=%s\n' "$PRIOR" ;;
+            common-running-auto-recovery-abort)
+                [ "$2" = "$FAILED" ] && [ "$FAULT" != abort ] || return 69
+                printf 'running-auto-restore-required %s strategies\n' "$FAILED" > "$STATE"
+                echo running-auto-recovery-abort=restore-required ;;
+            common-running-auto-recovery-cold-preflight)
+                [ "$2" = "$FRESH" ] && [ "$COLD" = 1 ] &&
+                    [ "$(cat "$STATE")" = "running-auto-recovery-unbound-prepared $FRESH strategies" ] &&
+                    [ "$FAULT" != cold-preflight ] || return 69
+                echo running-auto-recovery-cold=qualified ;;
+            common-running-auto-recovery-rearm)
+                [ "$2" = "$FRESH" ] && [ "$FAULT" != rearm ] &&
+                    [ "$(cat "$STATE")" = "running-auto-recovery-restored $FRESH strategies" ] || return 69
+                printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-recovery-rearm=prepared ;;
+            common-running-auto-recovery-record)
+                [ "$2:$3" = "$FAILED:$FRESH" ] && [ "$FAULT" != record ] || return 69
+                printf 'unbound %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-recovery-record=prepared ;;
+            common-bound-start)
+                case "$2:$3" in "$FRESH:strategies"|"$PRIOR:strategies") ;; *) return 69 ;; esac
+                [ "$FAULT" != running ] || return 69
+                echo bound-start=running ;;
+            *) return 69 ;;
+        esac
+    }
+    wan_first_service() { [ "$1" = require ] && [ "$FAULT" != wan ]; }
+    shared_apply_running_auto_recovery_build_service() {
+        echo build >> "$LOG"
+        [ "$1" = "$FAILED" ] && [ "$FAULT" != build ] || return 69
+        _running_recovery_id="$FRESH"
+        _shared_prepare_receipt="prepared-id=$FRESH"
+        _recovery_source_in_current_shell=1
+        [ "$FAULT" != build-receipt ] || _shared_prepare_receipt=invalid
+        printf 'running-auto-recovery-sealed=%s\n' "$FRESH"
+    }
+    shared_apply_original_source_gate() {
+        echo bind >> "$LOG"
+        [ "$1:$2" = "$FRESH:--saved-start-bind" ] &&
+            [ "${_recovery_source_in_current_shell:-0}" = 1 ] &&
+            [ "$(cat "$STATE")" = "unbound $FRESH strategies" ] &&
+            [ "$FAULT" != bind ] || return 69
+        printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+    }
+    shared_apply_running_auto_resume_bind_service() {
+        echo resume-bind >> "$LOG"
+        [ "$1" = "$FRESH" ] &&
+            [ "$(cat "$STATE")" = "running-auto-recovery-unbound-prepared $FRESH strategies" ] &&
+            [ "$FAULT" != resume-bind ] && [ "$COLD" = 0 ] || return 69
+        printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+    }
+    shared_apply_saved_start_join_service() {
+        echo launch >> "$LOG"
+        [ "$1" = "$FRESH" ] &&
+            [ "$(cat "$STATE")" = "running-auto-recovery-bound-prepared $FRESH strategies" ] &&
+            [ "$FAULT" != launch ] || return 70
+        if [ "$FAULT" = reply ]; then
+            echo malformed
+            return 0
+        fi
+        printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+        printf '%s\n' '{"result":"saved-start-committed","id":"'"$FRESH"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$FRESH"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$FRESH"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}'
+    }
+    shared_apply_native_config() {
+        echo reconcile >> "$LOG"
+        [ "$1:$2:$3" = "saved-start-locked-reconcile:$FRESH:strategies" ] &&
+            [ "$FAULT" != reconcile ] || return 70
+        printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+        [ "$FAULT" != reply ] || { echo malformed; return 0; }
+        printf '%s\n' '{"result":"committed","id":"'"$FRESH"'"}'
+    }
+    shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    for PHASE in activating activated epoch-finalizing; do
+        SELECTED="running-auto-recovery-$PHASE $FRESH strategies"
+        for FAULT in none reconcile reply running status; do
+            : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+            if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+                [ "$FAULT" = none ] || fail "late recovery accepted $FAULT"
+                [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "late recovery receipt"
+            else
+                [ "$FAULT" != none ] || fail "late recovery refused $PHASE"
+                [ ! -s "$ROOT/receipt" ] || fail "late recovery false receipt"
+            fi
+            [ "$(grep -c '^reconcile$' "$LOG")" = 1 ] || fail "late recovery duplicate reconciliation"
+            ! grep -Eq '^(launch|retire|build|bind|resume-bind|common-running-auto-recovery-record)$' "$LOG" || fail "late recovery replayed launch"
+        done
+    done
+    SELECTED="running-auto-recovery-restored $FRESH strategies"
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "restored retry accepted without new Start"
+    fi
+    [ ! -s "$LOG" ] && [ ! -s "$ROOT/receipt" ] || fail "restored retry changed state"
+    for FAULT in none wan rearm launch reply running status; do
+        : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        if shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt"; then
+            [ "$FAULT" = none ] || fail "restored retry accepted $FAULT"
+            [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "restored retry receipt"
+        else
+            [ "$FAULT" != none ] || fail "restored retry refused"
+            [ ! -s "$ROOT/receipt" ] || fail "restored retry false receipt"
+        fi
+        case "$FAULT" in
+            wan|rearm) ! grep -q '^launch$' "$LOG" || fail "restored retry launched without proof" ;;
+            *) [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "restored retry duplicate launch" ;;
+        esac
+        ! grep -Eq '^(build|bind|retire|resume-bind|common-running-auto-recovery-record)$' "$LOG" || fail "restored retry rebuilt"
+    done
+    STOP_PHASE=cleanup
+    for PHASE in retiring prepared restore-required recovery-unbound-prepared recovery-bound-prepared; do
+        case "$PHASE" in
+            retiring) SELECTED="running-auto-retiring $FAILED strategies $PRIOR" ;;
+            recovery-unbound-prepared|recovery-bound-prepared) SELECTED="running-auto-$PHASE $FRESH strategies" ;;
+            *) SELECTED="running-auto-$PHASE $FAILED strategies" ;;
+        esac
+        FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "recovery $PHASE"
+        [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "recovery terminal receipt"
+        [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "recovery duplicate launch"
+        if [ "$PHASE" = recovery-bound-prepared ] || [ "$PHASE" = recovery-unbound-prepared ]; then
+            ! grep -Eq '^(build|bind|retire|common-running-auto-recovery-record)$' "$LOG" || fail "transferred recovery rebuilt"
+        fi
+        if [ "$PHASE" = recovery-unbound-prepared ]; then
+            [ "$(grep -c '^resume-bind$' "$LOG")" = 1 ] || fail "resume did not bind same transfer"
+        fi
+        if [ "$PHASE" = restore-required ]; then
+            ! grep -q '^common-running-auto-recovery-abort$' "$LOG" || fail "restored obligation aborted twice"
+        fi
+    done
+    SELECTED="running-auto-retiring $FAILED strategies $PRIOR"
+    for FAULT in classify retire abort wan build build-receipt record bind launch reply running status; do
+        : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        _recovery_source_in_current_shell=0
+        if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+            fail "recovery accepted fault $FAULT"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "recovery fabricated success $FAULT"
+        case "$FAULT" in
+            launch|reply|running|status)
+                [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "recovery replay $FAULT" ;;
+            *) ! grep -q '^launch$' "$LOG" || fail "recovery launched without proof $FAULT" ;;
+        esac
+    done
+    # The original owner is still RUNNING: cancel rather than restart.
+    STOP_PHASE=warm
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "warm recovery"
+    [ "$(cat "$ROOT/receipt")" = "native-common-boot=$PRIOR" ] || fail "warm recovery owner changed"
+    ! grep -Eq '^(retire|build|bind|launch|common-running-auto-recovery-abort|common-running-auto-recovery-record)$' "$LOG" || fail "warm recovery mutated runtime"
+    FAULT=cancel; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then fail "warm cancel refusal"; fi
+    [ ! -s "$ROOT/receipt" ] || fail "warm cancel fabricated receipt"
+    ! grep -Eq '^(retire|build|bind|launch)$' "$LOG" || fail "warm refusal fell through"
+    FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "running-auto-prepared $FAILED strategies" > "$ROOT/receipt"; then
+        fail "recovery stale selection accepted"
+    fi
+    [ ! -s "$LOG" ] || fail "stale recovery performed action"
+    SELECTED="running-auto-recovery-unbound-prepared $FRESH strategies"
+    FAULT=resume-bind; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "resume bind refusal accepted"
+    fi
+    [ ! -s "$ROOT/receipt" ] || fail "resume bind fabricated success"
+    ! grep -Eq '^(build|bind|retire|launch|common-running-auto-recovery-record)$' "$LOG" || fail "resume refusal fell through"
+    # Exact cold transferred Start only. No firewall preparation before
+    # the complete read-only admission, and no bind/launch after refusal.
+    SELECTED="running-auto-recovery-unbound-prepared $FRESH strategies"
+    for FAULT in none wan cold-preflight cold-prepare resume-bind; do
+        COLD=1; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+        if shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt"; then
+            [ "$FAULT" = none ] || fail "cold recovery accepted $FAULT"
+            [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "cold recovery terminal receipt"
+            [ "$(cat "$LOG")" = "$(printf '%s\n' common-running-auto-recovery-cold-preflight prepare-cold resume-bind launch common-bound-start)" ] || fail "cold recovery wrong order"
+        else
+            [ "$FAULT" != none ] && [ ! -s "$ROOT/receipt" ] || fail "cold recovery false success"
+            [ "$(cat "$STATE")" = "$SELECTED" ] || fail "cold refusal changed WAL"
+            ! grep -q '^launch$' "$LOG" || fail "cold refusal launched"
+            case "$FAULT" in
+                wan|cold-preflight)
+                    ! grep -Eq '^(prepare-cold|resume-bind)$' "$LOG" || fail "cold proof refusal mutated kernel" ;;
+                cold-prepare)
+                    ! grep -q '^resume-bind$' "$LOG" || fail "cold preparation failure bound" ;;
+            esac
+        fi
+    done
+    COLD=1; FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "cold reconfigure launched"
+    fi
+    ! grep -Eq '^(common-running-auto-recovery-cold-preflight|prepare-cold|launch)$' "$LOG" || fail "cold reconfigure gained authority"
+    [ "$(cat "$STATE")" = "$SELECTED" ] && [ ! -s "$ROOT/receipt" ] || fail "cold reconfigure changed state"
+    COLD=0; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    shared_apply_running_auto_resume_service "$SELECTED" start > "$ROOT/receipt" || fail "loaded recovery refused"
+    [ "$(cat "$LOG")" = "$(printf '%s\n' resume-bind launch common-bound-start)" ] || fail "loaded recovery changed route"
+    printf 'S13_RUNNING_AUTO_COLD_GUARD=PASS\n'
+    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
+)
+
+# RUNNING changed Auto public route: real shell coordinator, exact native
+# evidence doubles. The original source fields must survive both builds.
+(
+    sed -n '/^shared_apply_running_changed_auto_service()$/,/^}$/p' "$SOURCE" > "$ROOT/changed-running.sh"
+    sed -n '/^shared_apply_changed_auto_commit_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/changed-running.sh"
+    sh -n "$ROOT/changed-running.sh" || fail "running changed syntax"
+    . "$ROOT/changed-running.sh"
+    INITIAL=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    FRESH=cccccccccccccccccccccccccccccccc
+    DIGEST=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+    STATE="$ROOT/changed-state"
+    LOG="$ROOT/changed-events"
+    extra_resources_block_pending_start_service() { [ "$FAULT" != resource ]; }
+    wan_first_service() { [ "$1" = require ] && [ "$FAULT" != wan ]; }
+    shared_apply_prepare_service() {
+        echo prepare >> "$LOG"
+        [ "$1:$2" = "$INITIAL:bound-running-changed-auto" ] && [ "$FAULT" != build ] || return 69
+        _shared_prepare_receipt="prepared-id=$INITIAL"
+        _shared_running_changed_owner="$OLD"
+    }
+    preflight_shared_apply_journal() {
+        echo "$1" >> "$LOG"
+        case "$1" in
+            common-pending-auto-stop-intent)
+                [ "$2:$3" = "$INITIAL:$OLD" ] && [ "$FAULT" != intent ] || return 69
+                printf 'running-auto-retiring %s strategies %s\n' "$INITIAL" "$OLD" > "$STATE"
+                echo pending-auto-stop=intent ;;
+            common-running-auto-rebuild-record)
+                [ "$2:$3" = "$INITIAL:$FRESH" ] && [ "$FAULT" != record ] || return 69
+                printf 'running-auto-prepared %s strategies\n' "$FRESH" > "$STATE"
+                echo running-auto-rebuild-record=prepared ;;
+            common-bound-start)
+                [ "$2:$3" = "$FRESH:strategies" ] && [ "$FAULT" != running ] || return 69
+                echo bound-start=running ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_running_auto_retire_service() {
+        echo retire >> "$LOG"
+        [ "$1:$2" = "$INITIAL:$OLD" ] && [ "$FAULT" != retire ] || return 69
+        printf 'running-auto-prepared %s strategies\n' "$INITIAL" > "$STATE"
+        printf 'running-auto-prepared=%s\n' "$INITIAL"
+    }
+    shared_apply_running_auto_rebuild_service() {
+        echo rebuild >> "$LOG"
+        [ "$1:$2" = "$INITIAL:encoded" ] && [ "$FAULT" != rebuild ] || return 69
+        _running_rebuild_id="$FRESH"
+        _shared_prepare_receipt="prepared-id=$FRESH"
+        _test_original_source="$FRESH"
+        [ "$FAULT" != rebuild-receipt ] || _shared_prepare_receipt=invalid
+    }
+    shared_apply_original_source_gate() {
+        echo bind >> "$LOG"
+        [ "$1:$2:${_test_original_source:-}" = "$FRESH:--changed-auto-bind:$FRESH" ] &&
+        [ "$(cat "$STATE")" = "running-auto-prepared $FRESH strategies" ] && [ "$FAULT" != bind ]
+    }
+    shared_apply_native_config() {
+        case "$1:$2:$3" in
+            "changed-auto-apply:$FRESH:strategies")
+                echo activate >> "$LOG"
+                printf 'running-auto-linked-activating %s strategies\n' "$FRESH" > "$STATE"
+                [ "$FAULT" != activate ] || return 70
+                printf 'committed %s strategies\n' "$FRESH" > "$STATE"
+                printf '{"result":"saved","snapshot":"%s","saved":true,"applied":false,"change_count":1}\n' "$DIGEST" ;;
+            "saved:$FRESH:strategies")
+                [ "$FAULT" != saved ] || return 69
+                printf '{"result":"committed","snapshot":"%s","enabled":"1"}\n' "$DIGEST" ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_json_field() { cat >/dev/null; [ "$FAULT" != receipt ] && echo "$DIGEST"; }
+    shared_apply_inspect_service() { cat "$STATE"; }
+    shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
+    shared_apply_running_auto_resume_service() {
+        echo "recover:$1" >> "$LOG"
+        [ "$1" = "$(cat "$STATE")" ] || return 69
+        echo "native-common-boot=$OLD"
+    }
+    FAULT=none; : > "$LOG"; printf 'committed %s strategies\n' "$OLD" > "$STATE"
+    shared_apply_running_changed_auto_service "$INITIAL" encoded > "$ROOT/receipt" || fail "running changed success"
+    [ "$(cat "$ROOT/receipt")" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$FRESH")" ] || fail "running changed receipt"
+    [ "$(tr '\n' ' ' < "$LOG")" = "prepare common-pending-auto-stop-intent retire rebuild common-running-auto-rebuild-record bind activate common-bound-start " ] || fail "running changed ordering"
+    for FAULT in resource wan build intent retire rebuild rebuild-receipt record bind activate receipt saved running status; do
+        : > "$LOG"; printf 'committed %s strategies\n' "$OLD" > "$STATE"
+        _test_original_source=
+        if shared_apply_running_changed_auto_service "$INITIAL" encoded > "$ROOT/receipt"; then
+            fail "running changed accepted $FAULT"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "running changed false success $FAULT"
+        case "$FAULT" in
+            activate|receipt|saved|running|status)
+                [ "$(grep -c '^activate$' "$LOG")" = 1 ] || fail "running changed duplicate activation" ;;
+            *) ! grep -q '^activate$' "$LOG" || fail "running changed launch before proof $FAULT" ;;
+        esac
+        case "$FAULT" in
+            retire|rebuild|rebuild-receipt|record|bind|activate)
+                [ "$(grep -c '^recover:' "$LOG")" = 1 ] || fail "running changed missing reconciliation $FAULT" ;;
+            *) ! grep -q '^recover:' "$LOG" || fail "running changed unnecessary recovery $FAULT" ;;
+        esac
+    done
+    printf 'S13_RUNNING_AUTO_CHANGED_APPLY_JOIN=PASS\n'
 )

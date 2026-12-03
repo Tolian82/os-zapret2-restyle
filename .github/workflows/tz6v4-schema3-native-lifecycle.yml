@@ -9,6 +9,11 @@ on:
       - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
       - scripts/test-auto-detect-fd.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+      - scripts/test-auto-detect-original-lock-handoff.py
+      - scripts/test-auto-detect-original-lock-handoff.php
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -70,6 +75,11 @@ on:
       - scripts/test-native-curl-ci-route.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
       - scripts/test-auto-detect-fd.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+      - scripts/test-auto-detect-original-lock-handoff.py
+      - scripts/test-auto-detect-original-lock-handoff.php
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
       - scripts/test-voice-firewall-transaction.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
@@ -100,6 +110,7 @@ on:
       - scripts/test-strategy-lab-restoration-recovery.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
       - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s11-saved-start-coordinator.py
       - scripts/test-tz6v5-s13-restart-unchanged.py
       - scripts/test-tz6v5-s13-no-change.py
       - scripts/test-tz6v5-s13-auto-restart-bound.py
@@ -158,6 +169,8 @@ jobs:
           python3.13 scripts/test-nce-list-lifecycle-source.py
           python3.13 scripts/test-auto-detect-post-drop.py
           python3.13 scripts/test-auto-detect-owner.py
+          php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+          python3.13 scripts/test-auto-detect-original-lock-handoff.py
           python3.13 scripts/test-voice-firewall-transaction.py
           python3.13 scripts/test-voice-ipfw-adapter.py
           python3.13 scripts/test-voice-live-inspect.py
@@ -261,6 +274,13 @@ jobs:
             exit 1
           fi
           grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/tz6v4-native-refusal.log
+          for mode in prepare verify; do
+            if python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-reboot-${mode} >/tmp/s13-reboot-linux-refusal.log 2>&1; then
+              echo '::error::S13 reboot mode accepted Linux'
+              exit 1
+            fi
+            grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/s13-reboot-linux-refusal.log
+          done
 
   native:
     needs: source

@@ -95,6 +95,49 @@ class ReusableAutoSource(unittest.TestCase):
         self.assertEqual(entry["evidence"]["hex_fields"]["changed_generation"], 32)
         self.assertIn("S13_NATIVE_STOPPED_CHANGED_AUTO_NO_CHANGE=PASS", entry["evidence"]["markers"])
 
+    def test_running_diagnostic_is_not_product_acceptance(self):
+        execute = ast.unparse(FUNCS["execute"])
+        journey = ast.unparse(FUNCS["running_changed_auto_journey"])
+        self.assertIn("reusable_auto_context('s13-auto-running-diagnostic')", execute)
+        self.assertIn("reply.returncode == 69", journey)
+        self.assertIn("diagnostic_running_image() == diagnostic_before", journey)
+        self.assertIn("'product_apply_accepted': False", journey)
+        self.assertIn("S13_RUNNING_DIAGNOSTIC_UNEXPECTED_ACCEPTANCE", journey)
+        self.assertLess(journey.index("S13_NATIVE_RUNNING_CHANGED_AUTO_REFUSAL_ATTESTED=PASS"),
+                        journey.index("S13_NATIVE_RUNNING_CHANGED_AUTO_DIAGNOSTIC_STOPPED=PASS"))
+        for forbidden in ("overlay", "kill(", "force", "prepare_private_wan_assignment", "reboot("):
+            self.assertNotIn(forbidden, journey)
+        entry = json.loads(SOURCE.with_name("native-ci-suites.json").read_text())["suites"]["s13-auto-running-diagnostic"]
+        self.assertEqual(entry["args"], ["--native-reusable-running-auto-diagnostic"])
+        self.assertEqual(entry["runners"], ["tnas"])
+        self.assertEqual(entry["filesystems"], ["zfs"])
+        self.assertEqual(entry["initial"], "CLEAN")
+        self.assertEqual(entry["final"], "STOPPED")
+        self.assertFalse(entry["requires_disposable"])
+        self.assertFalse(entry["requires_reboot"])
+        self.assertIs(entry["evidence"]["fields"]["product_apply_accepted"], False)
+        self.assertEqual(entry["evidence"]["status"], "PASS_S13_RUNNING_CHANGED_AUTO_REFUSAL_DIAGNOSTIC")
+
+    def test_running_changed_positive_is_distinct_from_diagnostic(self):
+        execute = ast.unparse(FUNCS["execute"])
+        journey = ast.unparse(FUNCS["running_changed_auto_journey"])
+        self.assertIn("reusable_auto_context('s13-auto-running-change')", execute)
+        self.assertIn("S13_NATIVE_RUNNING_CHANGED_AUTO_P1_PRESERVED=PASS", journey)
+        self.assertIn("p2c.append_once(native", journey)
+        self.assertIn("p2c.ack_files(prior_id)", journey)
+        entry = json.loads(SOURCE.with_name("native-ci-suites.json").read_text())["suites"]["s13-auto-running-change"]
+        self.assertEqual(entry["args"], ["--native-reusable-running-auto-change"])
+        self.assertEqual(entry["runners"], ["tnas"])
+        self.assertEqual(entry["filesystems"], ["zfs"])
+        self.assertEqual(entry["initial"], "CLEAN")
+        self.assertEqual(entry["final"], "STOPPED")
+        self.assertFalse(entry["requires_disposable"])
+        self.assertFalse(entry["requires_reboot"])
+        self.assertIs(entry["evidence"]["fields"]["product_apply_accepted"], True)
+        self.assertIs(entry["evidence"]["fields"]["retired_p1_preserved"], True)
+        self.assertIs(entry["evidence"]["fields"]["real_network_discovery"], False)
+        self.assertEqual(entry["evidence"]["status"], "PASS_S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART")
+
     def test_ordinary_scope(self):
         node = FUNCS["ordinary_auto_lifecycle"]
         self.assertEqual([n.args[0].value for n in ast.walk(node)
@@ -201,6 +244,48 @@ class ReusableAutoGuard(unittest.TestCase):
         with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
             self.h.reusable_auto_context()
         self.cmd.assert_not_called()
+
+    def test_exact_running_diagnostic_context_and_conflicts(self):
+        job = {**self.job, "suite": "s13-auto-running-diagnostic"}
+        self.write(self.jobdir / "request.json", self.canonical(job))
+        self.write(self.root / "pending.json", self.canonical({"id": 53, "job": job}))
+        self.assertEqual(self.h.reusable_auto_context("s13-auto-running-diagnostic"), self.sha)
+        self.assertEqual(self.cmd.call_count, 5)
+        self.cmd.reset_mock()
+        with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
+            self.h.reusable_auto_context()
+        self.cmd.assert_not_called()
+        with mock.patch.object(self.h, "native_root") as cloud, \
+                mock.patch.object(self.h, "reusable_auto_context") as local:
+            with self.assertRaisesRegex(self.h.Refused, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT"):
+                self.h.execute(running_auto_diagnostic=True)
+            for other in ("reusable_auto", "auto_no_change", "reusable_list", "crash", "retired_disable"):
+                with self.assertRaisesRegex(self.h.Refused, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT"):
+                    self.h.execute(running_auto_change=True, running_auto_diagnostic=True, **{other: True})
+            cloud.assert_not_called()
+            local.assert_not_called()
+
+    def test_exact_running_change_context_and_conflicts(self):
+        job = {**self.job, "suite": "s13-auto-running-change"}
+        self.write(self.jobdir / "request.json", self.canonical(job))
+        self.write(self.root / "pending.json", self.canonical({"id": 53, "job": job}))
+        self.assertEqual(self.h.reusable_auto_context("s13-auto-running-change"), self.sha)
+        self.assertEqual(self.cmd.call_count, 5)
+        self.cmd.reset_mock()
+        with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
+            self.h.reusable_auto_context("s13-auto-running-diagnostic")
+        self.cmd.assert_not_called()
+        with mock.patch.object(self.h, "native_root") as cloud, \
+                mock.patch.object(self.h, "reusable_auto_context") as local:
+            with self.assertRaisesRegex(self.h.Refused, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT"):
+                self.h.execute(running_auto_reusable=True)
+            with self.assertRaisesRegex(self.h.Refused, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT"):
+                self.h.execute(running_auto_change=True, running_auto_reusable=True, running_auto_diagnostic=True)
+            for other in ("reusable_auto", "auto_no_change", "reusable_list", "crash", "retired_disable"):
+                with self.assertRaisesRegex(self.h.Refused, "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT"):
+                    self.h.execute(running_auto_change=True, running_auto_reusable=True, **{other: True})
+            cloud.assert_not_called()
+            local.assert_not_called()
 
     def test_list_mode_conflicts_refused_before_setup(self):
         with mock.patch.object(self.h, "reusable_auto_context") as guard:

@@ -1028,6 +1028,161 @@ class OwnerGenerationTests(unittest.TestCase):
                 finalization(stop_continuation_operation=OP_ID)
             self.assertEqual(finalization(), result)
 
+    def test_pending_auto_stop_reuses_exact_prior_epoch_without_terminal_projection(self):
+        from shared_apply_operation import (
+            RUNNING_AUTO_RETIRING, _running_auto_retirement_digest, SharedApplyOperation)
+        proof, producer, folder = self._stopped_learning_fixture()
+        daemon = self.run / "daemon.pid"
+        previous = dict(self.record, manifest={
+            "schema": 2, "generation": OP_ID, "root_sha256": "d" * 64,
+            "seal_sha256": "e" * 64, "candidate_sha256": CANDIDATE,
+        })
+        epoch = json.loads((folder / "epoch.json").read_bytes())
+        pending = {"schema": 1, "phase": RUNNING_AUTO_RETIRING,
+            "detail": {"id": "f" * 32, "page": "strategies",
+                       "base": CANDIDATE, "candidate": "9" * 64,
+                       "changed_fields": ["general.autorestart"]},
+            "previous": previous["detail"], "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8" * 64,
+                "running_proof_sha256": _running_auto_retirement_digest(proof, epoch)}}
+        store = SharedApplyOperation(self.journal, owner=UID)
+        store._persist_record(pending)
+        original = (self.journal / "operation.json").read_bytes()
+        def final(**scope):
+            return self._stopped_learning_witness(producer, proof.learning,
+                daemon_pidfile=daemon, stop_finalization_operation=OP_ID, **scope)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final()
+        result = final(pending_auto_retirement_record=pending)
+        self.assertIs(type(result), owner_mod.StopFinalizationProof)
+        self.assertEqual((result.pid, result.started, result.operation_id), (PID, START, OP_ID))
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning,
+                pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, force_finalization=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=previous)
+        bad = {**pending, "running_auto_retirement": {
+            **pending["running_auto_retirement"], "running_proof_sha256": "0"*64}}
+        store._persist_record(bad)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=bad)
+        store._persist_record(pending)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(final(pending_auto_retirement_record=pending), result)
+        # Existing continuation proof must bind the same original child
+        # and epoch even after the monitor has exited.
+        self._write(self.child, str(PID) + "\n")
+        self.ps.stopped = False
+        vector = [EXE, *self.ps.args.split(), "--sockarg=0x200", "--user=nobody"]
+        def runner(argv, **kwargs):
+            if argv[0] == "/usr/bin/procstat":
+                return subprocess.CompletedProcess(argv, 0,
+                    f"PID COMM OSREL PATH\n{PID} dvtws2 1500000 {EXE}\n", "")
+            return self.ps(argv, **kwargs)
+        with patch("auto_detect_storage.ROOT", producer), \
+                patch.object(owner_mod, "_valid_learning_active", return_value=proof.learning):
+            def continuation():
+                return owner_mod._attest_stopped_core(
+                    journal=self.journal, work_root=self.work_root, active=self.active,
+                    child_pidfile=self.child, monitor_pidfile=self.monitor,
+                    epoch_root=self.epochs, runner=runner, owner_uid=UID,
+                    learning_schema3=True, daemon_pidfile=daemon,
+                    argv_reader=lambda pid: vector, stop_continuation_operation=OP_ID,
+                    pending_auto_retirement_record=pending)
+            partial = continuation()
+            self.assertIs(type(partial), owner_mod.StopContinuationProof)
+            self.assertEqual((partial.pid, partial.started, partial.epoch_sha256),
+                             (result.pid, result.started, result.epoch_sha256))
+            vector.append("--foreign")
+            with self.assertRaises(owner_mod.GenerationRefused):
+                continuation()
+            vector.pop()
+            self.assertEqual(continuation(), partial)
+        self.assertEqual((self.journal / "operation.json").read_bytes(), original)
+        self.assertEqual(store.read(), pending)
+
+        # Original P1/P2 may use the stopped identity only after the durable
+        # exact old-owner cleanup checkpoint. No generic terminal projection.
+        self.child.unlink()
+        self.ps.stopped = True
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_retirement_record=pending, pending_auto_learning=True)
+        cleanup = {key: getattr(result, key) for key in (
+            "operation_id", "candidate_sha256", "pid", "started",
+            "argv_sha256", "epoch_sha256")}
+        cleanup.update(schema=1, stage="cleanup", seal_sha256=previous["manifest"]["seal_sha256"],
+                       observed_at="2026-12-03T07:20:00Z")
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        store._persist_record(checkpoint)
+        def learning(record):
+            return final(pending_auto_retirement_record=record, pending_auto_learning=True)
+        self.assertEqual(learning(checkpoint), proof)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(pending)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            final(pending_auto_learning=True)
+        with self.assertRaises(owner_mod.GenerationRefused):
+            self._stopped_learning_witness(producer, proof.learning)
+        for key, value in (("pid", PID + 1), ("argv_sha256", "0"*64),
+                           ("epoch_sha256", "0"*64)):
+            wrong = {**checkpoint, "stop_cleanup": {**cleanup, key: value}}
+            store._persist_record(wrong)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                learning(wrong)
+        store._persist_record(checkpoint)
+        self.ps.stopped_rows = f"{PID} /bin/sleep 20\n"
+        with self.assertRaises(owner_mod.GenerationRefused):
+            learning(checkpoint)
+        self.ps.stopped_rows = "0 [kernel]\n1 /sbin/init\n77 /bin/ps\n"
+        self.assertEqual(learning(checkpoint), proof)
+        self.assertEqual(store.read(), checkpoint)
+
+        # The real cross-process scope re-reads the exact actual WAL under
+        # FD9; only the native environment and physical witnesses are mocked.
+        scope_type = owner_mod.PendingAutoLearningScope
+        with patch.object(owner_mod.sys, "platform", "freebsd15"), \
+                patch.object(owner_mod.os, "geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch.object(owner_mod.SharedApplyOperation, "read") as wal, \
+                patch.object(owner_mod, "attest_pending_auto_stopped_learning", return_value=proof) as actual, \
+                patch.object(owner_mod, "attest_learning_stopped_generation", side_effect=owner_mod.GenerationRefused("ordinary")):
+            wal.return_value = checkpoint
+            scope = scope_type.from_record(checkpoint)
+            self.assertEqual(scope.generation, OP_ID)
+            self.assertEqual(scope(), proof)
+            self.assertEqual(owner_mod.attest_original_stopped_learning_for_scope(scope), proof)
+            actual.assert_called_with(checkpoint)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                owner_mod.attest_original_stopped_learning_for_scope(lambda: proof)
+            for stale in (scope_type("f"*32, scope.wal_sha256),
+                          scope_type(OP_ID, "0"*64)):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    stale()
+            wal.return_value = pending
+            with self.assertRaises(owner_mod.GenerationRefused):
+                scope()
+            wal.return_value = checkpoint
+            with patch("neutral_root_stage.verify_original_operation_pins"), \
+                    patch("voice_ipfw_adapter.shared_release_manifest",
+                          return_value={"rule_base":19000, "rule_max":19099}), \
+                    patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"), \
+                    patch("voice_firewall_transaction.verify_prior_state") as verify:
+                self.assertEqual(scope.require_empty_ipfw(), proof)
+                self.assertEqual(verify.call_args.args[1:],
+                    ({"rule_base":19000, "rule_max":19099, "rules":{}, "tables":{}},)*2)
+                verify.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaises(RuntimeError):
+                    scope.require_empty_ipfw()
+        self.assertEqual(store.read(), checkpoint)
+
     def test_bound_staged_learning_owner_private_exact_scope(self):
         proof, _, _ = self._stopped_learning_fixture()
         self._write(self.child, str(PID) + "\n")

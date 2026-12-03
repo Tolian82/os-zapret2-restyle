@@ -506,6 +506,7 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  reviewed_operation: str | None = None,
                  pending_found_record: dict | None = None,
                  pending_ordinary_record: dict | None = None,
+                 pending_auto_retirement_record: dict | None = None,
                  bound_staged_record: dict | None = None,
                  argv_reader=None,
                  learning_schema3: bool = False) -> GenerationProof | LearningGenerationProof:
@@ -515,7 +516,19 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
             learning_schema3 and reviewed_operation is not None):
         raise GenerationRefused("unsupported_learning_reviewed_owner")
     record = SharedApplyOperation(journal, owner=owner_uid).read()
-    if pending_ordinary_record is not None:
+    if pending_auto_retirement_record is not None:
+        # Private warm recovery only: the real WAL remains nonterminal.
+        # Neither the public worker nor the ACK attesters pass this scope.
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        if (any(v is not None for v in (pending_found_record, pending_ordinary_record,
+                bound_staged_record, reviewed_operation, epoch_finalizing_operation)) or
+                not learning_schema3 or type(pending_auto_retirement_record) is not dict or
+                record != pending_auto_retirement_record or
+                record.get("phase") != RUNNING_AUTO_RETIRING):
+            raise GenerationRefused("unqualified_running_auto_retirement_predecessor")
+        _validate_record(record)
+        owner = record["previous"]
+    elif pending_ordinary_record is not None:
         # Separate private scope: ordinary Apply, never Found or a public worker.
         if (pending_found_record is not None or bound_staged_record is not None or
                 reviewed_operation is not None or epoch_finalizing_operation is not None or
@@ -741,6 +754,27 @@ def attest_learning_running_generation(*,
             subprocess.SubprocessError, SharedOperationError,
             SharedBundleError, ExclusionError) as exc:
         raise GenerationRefused("learning_running_owner_not_attested") from exc
+
+
+def attest_running_auto_retirement_predecessor(record: dict) -> LearningGenerationProof:
+    """Private original FD9 warm recovery proof, not a worker or signal token."""
+    from shared_apply_operation import RUNNING_AUTO_RETIRING
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING):
+        raise GenerationRefused("native_running_auto_retirement_fd9_required")
+    require_lifecycle_lock()
+    proof = _attest_core(
+        journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+        active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+        runner=subprocess.run, owner_uid=0, learning_schema3=True,
+        pending_auto_retirement_record=record)
+    if type(proof) is not LearningGenerationProof:
+        raise GenerationRefused("running_auto_retirement_proof_required")
+    require_lifecycle_lock()
+    if SharedApplyOperation(Path("/var/db/zapret2/shared-apply"), owner=0).read() != record:
+        raise GenerationRefused("running_auto_retirement_journal_changed")
+    return proof
 
 
 def attest_prepared_found_learning_predecessor(record: dict, config_fd: int) -> tuple[LearningGenerationProof, str]:
@@ -971,6 +1005,10 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                          stop_continuation_operation: str | None = None,
                          stop_finalization_operation: str | None = None,
                          force_finalization: bool = False,
+                         pending_auto_retirement_record: dict | None = None,
+                         pending_auto_learning: bool = False,
+                         _retired_running_auto_record: dict | None = None,
+                         _retired_running_auto_activation: bool = False,
                          daemon_pidfile: Path = Path("/var/run/zapret2-supervisor-daemon.pid"),
                          argv_reader=None,
                          ) -> GenerationProof | LearningGenerationProof | StopContinuationProof | StopFinalizationProof:
@@ -988,12 +1026,45 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
     record = SharedApplyOperation(journal, owner=owner_uid).read()
     if record is None:
         raise GenerationRefused("stopped_original_committed_owner_required")
-    if (type(force_finalization) is not bool or
+    if (type(pending_auto_learning) is not bool or
+            (pending_auto_learning and (pending_auto_retirement_record is None or
+                stop_finalization_operation is None)) or
+            type(force_finalization) is not bool or
             (force_finalization and stop_finalization_operation is None) or
             (stop_continuation_operation is not None and stop_finalization_operation is not None)):
         raise GenerationRefused("conflicting_original_stop_scope")
     stop_operation = (stop_continuation_operation if stop_continuation_operation is not None
                       else stop_finalization_operation)
+    pending_auto = pending_auto_retirement_record is not None
+    retired_auto = _retired_running_auto_record is not None
+    stop_record = record
+    if _retired_running_auto_activation and not retired_auto:
+        raise GenerationRefused("retired_running_auto_activation_scope_required")
+    if retired_auto:
+        if (pending_auto or pending_auto_learning or allow_transition or force_finalization or
+                not learning_schema3 or stop_operation is not None or
+                any(v is not None for v in (pending_found_record, restored_record,
+                    restored_start_record)) or record != _retired_running_auto_record or
+                not RetiredRunningAutoScope._qualifies(record, _retired_running_auto_activation)):
+            raise GenerationRefused("retired_running_auto_readonly_scope_refused")
+        from shared_apply_operation import _validate_record
+        _validate_record(record)
+        from neutral_root_stage import verify_original_operation_pins
+        verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+    if pending_auto:
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        if (not learning_schema3 or allow_transition or force_finalization or
+                any(v is not None for v in (pending_found_record, restored_record,
+                    restored_start_record)) or
+                type(pending_auto_retirement_record) is not dict or
+                record != pending_auto_retirement_record or
+                record.get("phase") != RUNNING_AUTO_RETIRING or
+                stop_operation is None):
+            raise GenerationRefused("unqualified_pending_auto_stop_scope")
+        _validate_record(record)
+        if pending_auto_learning and "stop_cleanup" not in record:
+            raise GenerationRefused("pending_auto_learning_cleanup_required")
+        stop_record = record["running_auto_retirement"]["previous_record"]
     if stop_operation is not None:
         # Only the explicit bound schema3 Stop, never historical
         # Found/Start, pending transaction, ordinary retirement or worker.
@@ -1001,15 +1072,17 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                 restored_record is not None or restored_start_record is not None or
                 type(stop_operation) is not str or
                 not HEX32.fullmatch(stop_operation) or
-                record["phase"] != "committed" or "found" in record or "failure" in record or
-                record.get("manifest", {}).get("schema") != 2 or
-                record["detail"]["id"] != stop_operation or
+                stop_record["phase"] != "committed" or "found" in stop_record or "failure" in stop_record or
+                stop_record.get("manifest", {}).get("schema") != 2 or
+                stop_record["detail"]["id"] != stop_operation or
                 (stop_finalization_operation is not None and
-                 ("stop_force" in record) != force_finalization)):
+                 ("stop_force" in stop_record) != force_finalization)):
             raise GenerationRefused("stop_continuation_bound_committed_owner_required")
     if restored_start_record is not None and (pending_found_record is not None or restored_record is not None):
         raise GenerationRefused("conflicting_stopped_historical_context")
-    if pending_found_record is not None:
+    if pending_auto or retired_auto:
+        owner = record["previous"]
+    elif pending_found_record is not None:
         # Private original Found scope only. The public stopped/retirement
         # attesters do not supply this parameter and gain no authority.
         from shared_apply_operation import FOUND_FILE_PHASES, FOUND_CONFIG_PHASES, FOUND_RESTORING
@@ -1103,6 +1176,23 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
             hashlib.sha256(mapping_raw).hexdigest(), learning)
         # Original immutable receipts only; never open mutable old N.
         epoch = receipts.verify_learning_stopped_epoch(proof, workspace=work)
+        if pending_auto or retired_auto:
+            from shared_apply_operation import _running_auto_retirement_digest
+            retirement = (record["running_auto_retirement"] if pending_auto else
+                          record["running_auto_origin"]["retirement"])
+            if (_running_auto_retirement_digest(proof, epoch) !=
+                    retirement["running_proof_sha256"]):
+                raise GenerationRefused("pending_auto_stop_original_epoch_changed")
+        if retired_auto:
+            cleanup = record["running_auto_origin"]["cleanup"]
+            expected = {"operation_id": proof.operation_id,
+                        "candidate_sha256": proof.owner_candidate_sha256,
+                        "pid": proof.owner.pid, "started": proof.owner.started,
+                        "argv_sha256": proof.final_args_sha256,
+                        "epoch_sha256": hashlib.sha256(json.dumps(epoch, sort_keys=True,
+                            separators=(",", ":")).encode("ascii")).hexdigest()}
+            if any(cleanup[key] != value for key, value in expected.items()):
+                raise GenerationRefused("retired_running_auto_cleanup_identity_changed")
     else:
         proof = GenerationProof(
             OwnerToken(saved["owner_pid"], saved["owner_start"], CHILD_EXEC),
@@ -1127,7 +1217,7 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                 pass
             else:
                 return False
-        if stop_finalization_operation is not None and (
+        if (stop_finalization_operation is not None or retired_auto) and (
                 daemon_pidfile.exists() or daemon_pidfile.is_symlink()):
             return False
         census = _run(runner, ["/bin/ps", "-A", "-ww",
@@ -1181,6 +1271,8 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
                             MAX_MAP, owner_uid) != source_bytes)) or
             not physical_check()):
         raise GenerationRefused("stopped_original_owner_changed")
+    if retired_auto and receipts.verify_learning_stopped_epoch(proof, workspace=work) != epoch:
+        raise GenerationRefused("retired_running_auto_epoch_raced")
     if stop_operation is not None:
         # Separate live and exited Stop evidence from one another and from
         # ordinary P2/ACK proofs. Recheck the original immutable epoch.
@@ -1188,15 +1280,28 @@ def _attest_stopped_core(*, journal: Path, work_root: Path, active: Path,
             raise GenerationRefused("stop_continuation_epoch_raced")
         witness_type = (StopFinalizationProof if stop_finalization_operation is not None
                         else StopContinuationProof)
-        return witness_type(
+        witness = witness_type(
             proof.operation_id, proof.owner_candidate_sha256, proof.owner.pid,
             proof.owner.started, proof.final_args_sha256,
             hashlib.sha256(json.dumps(epoch, sort_keys=True,
                                      separators=(",", ":")).encode("ascii")).hexdigest())
+        if pending_auto_learning:
+            cleanup = record["stop_cleanup"]
+            if (type(witness) is not StopFinalizationProof or
+                    any(cleanup[key] != getattr(witness, key) for key in (
+                        "operation_id", "candidate_sha256", "pid", "started",
+                        "argv_sha256", "epoch_sha256")) or
+                    SharedApplyOperation(journal, owner=owner_uid).read() != record):
+                raise GenerationRefused("pending_auto_learning_cleanup_owner_changed")
+            # This private identity is not IPFW-empty or ACK authorization.
+            # The original retirement coordinator must prove those separately.
+            return proof
+        return witness
     return proof
 
 
-def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
+def attest_learning_stop_continuation(operation: str, *,
+        _pending_auto_retirement: dict | None = None) -> StopContinuationProof:
     """Read-only partial Stop witness under the original FD9, no new owner."""
     from voice_ipfw_adapter import require_lifecycle_lock
     require_lifecycle_lock()
@@ -1205,13 +1310,15 @@ def attest_learning_stop_continuation(operation: str) -> StopContinuationProof:
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
         epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
         runner=subprocess.run, owner_uid=0, learning_schema3=True,
-        stop_continuation_operation=operation)
+        stop_continuation_operation=operation,
+        pending_auto_retirement_record=_pending_auto_retirement)
     if type(proof) is not StopContinuationProof:
         raise GenerationRefused("stop_continuation_wrong_proof")
     return proof
 
 
-def attest_learning_stop_finalization(operation: str, *, force: bool = False) -> StopFinalizationProof:
+def attest_learning_stop_finalization(operation: str, *, force: bool = False,
+        _pending_auto_retirement: dict | None = None) -> StopFinalizationProof:
     """Read-only exited original owner for explicit Stop, under original FD9."""
     from voice_ipfw_adapter import require_lifecycle_lock
     if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
@@ -1222,7 +1329,8 @@ def attest_learning_stop_finalization(operation: str, *, force: bool = False) ->
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
         epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
         runner=subprocess.run, owner_uid=0, learning_schema3=True,
-        stop_finalization_operation=operation, force_finalization=force)
+        stop_finalization_operation=operation, force_finalization=force,
+        pending_auto_retirement_record=_pending_auto_retirement)
     if type(proof) is not StopFinalizationProof:
         raise GenerationRefused("stop_finalization_wrong_proof")
     return proof
@@ -1294,6 +1402,205 @@ def attest_learning_stopped_generation(*,
             SharedBundleError, ExclusionError, ReceiptRefused) as exc:
         raise GenerationRefused(
             "stopped_learning_original_owner_not_attested") from exc
+
+
+def attest_pending_auto_stopped_learning(record: dict) -> LearningGenerationProof:
+    """Private original P1/P2 identity; exact pending cleanup WAL, not a committed owner.
+
+    No worker, physical Start/Stop, IPFW-empty or ACK authorization here.
+    Callers must retain the actual record and original FD9 throughout.
+    """
+    from auto_detect_epoch_receipts import ReceiptRefused
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(record) is not dict):
+        raise GenerationRefused("pending_auto_learning_original_fd9_required")
+    try:
+        require_lifecycle_lock()
+        proof = _attest_stopped_core(
+            journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+            active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
+            monitor_pidfile=MONITOR_PID,
+            epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
+            runner=subprocess.run, owner_uid=0, learning_schema3=True,
+            stop_finalization_operation=record["previous"]["id"],
+            pending_auto_retirement_record=record, pending_auto_learning=True)
+        if type(proof) is not LearningGenerationProof:
+            raise GenerationRefused("pending_auto_learning_owner_not_attested")
+        return proof
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError,
+            subprocess.SubprocessError, ReceiptRefused) as exc:
+        raise GenerationRefused("pending_auto_learning_original_owner_refused") from exc
+
+
+@dataclass(frozen=True)
+class PendingAutoLearningScope:
+    """Exact private P2a/P1/P2b scope, transported as old ID + WAL digest.
+
+    No ambient environment, global committed-owner projection or trusted
+    caller-supplied attester. Every use independently reads actual WAL.
+    """
+    generation: str
+    wal_sha256: str
+
+    @staticmethod
+    def _digest(record: dict) -> str:
+        return hashlib.sha256(json.dumps(record, sort_keys=True,
+            separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+
+    @classmethod
+    def from_record(cls, record: dict):
+        if type(record) is not dict:
+            raise GenerationRefused("pending_auto_learning_record_required")
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        _validate_record(record)
+        if record.get("phase") != RUNNING_AUTO_RETIRING or "stop_cleanup" not in record:
+            raise GenerationRefused("pending_auto_learning_cleanup_required")
+        scope = cls(record["previous"]["id"], cls._digest(record))
+        if scope.read_record() != record:
+            raise GenerationRefused("pending_auto_learning_record_raced")
+        return scope
+
+    def read_record(self) -> dict:
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(self.generation) is not str or not HEX32.fullmatch(self.generation) or
+                type(self.wal_sha256) is not str or not HEX64.fullmatch(self.wal_sha256)):
+            raise GenerationRefused("pending_auto_learning_scope_refused")
+        require_lifecycle_lock()
+        record = SharedApplyOperation(owner=0).read()
+        if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+                "stop_cleanup" not in record or
+                record.get("previous", {}).get("id") != self.generation or
+                self._digest(record) != self.wal_sha256):
+            raise GenerationRefused("pending_auto_learning_wal_changed")
+        _validate_record(record)
+        return record
+
+    def __call__(self) -> LearningGenerationProof:
+        record = self.read_record()
+        proof = attest_pending_auto_stopped_learning(record)
+        if (type(proof) is not LearningGenerationProof or
+                proof.generation != self.generation or self.read_record() != record):
+            raise GenerationRefused("pending_auto_learning_scope_raced")
+        return proof
+
+    def require_empty_ipfw(self) -> LearningGenerationProof:
+        # Reuse the original immutable pin and original read-only firewall
+        # verification. No cleanup actuator, no permission to mutate Config.
+        from neutral_root_stage import verify_original_operation_pins
+        from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+        from voice_firewall_transaction import verify_prior_state
+        record = self.read_record()
+        proof = self()
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        manifest = shared_release_manifest(WORK / self.generation / "release")
+        if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+            raise GenerationRefused("pending_auto_learning_original_ipfw_range")
+        empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
+        if self() != proof or self.read_record() != record:
+            raise GenerationRefused("pending_auto_learning_ipfw_owner_raced")
+        return proof
+
+
+@dataclass(frozen=True)
+class RetiredRunningAutoScope:
+    """Historical read-only recovery, NEVER an original P1/ACK writer scope."""
+    generation: str
+    wal_sha256: str
+    activating: bool = False
+    cold_absent: bool = False
+
+    @staticmethod
+    def _qualifies(record: dict, activating: bool) -> bool:
+        from shared_apply_operation import (RUNNING_AUTO_RESTORE_REQUIRED,
+            _running_auto_retired_projection, _linked_learning_delta)
+        if (type(record) is not dict or type(activating) is not bool or
+                "running_auto_origin" not in record):
+            return False
+        if activating:
+            return (record.get("phase") == "activating" and
+                    _running_auto_retired_projection(record) and
+                    "linked_learning" in record and _linked_learning_delta(record))
+        return record.get("phase") in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED)
+
+    @classmethod
+    def from_record(cls, record: dict, *, activating: bool = False,
+                    cold_absent: bool = False):
+        from shared_apply_operation import _validate_record
+        _validate_record(record)
+        if (type(cold_absent) is not bool or
+                (cold_absent and (activating or record.get("phase") != "prepared" or
+                                  "manifest" in record)) or
+                not cls._qualifies(record, activating)):
+            raise GenerationRefused("retired_running_auto_record_required")
+        scope = cls(record["previous"]["id"], PendingAutoLearningScope._digest(record), activating, cold_absent)
+        if scope.read_record() != record:
+            raise GenerationRefused("retired_running_auto_record_raced")
+        return scope
+
+    def read_record(self):
+        from shared_apply_operation import _validate_record
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(self.generation) is not str or not HEX32.fullmatch(self.generation) or
+                type(self.wal_sha256) is not str or not HEX64.fullmatch(self.wal_sha256)):
+            raise GenerationRefused("retired_running_auto_scope_refused")
+        require_lifecycle_lock()
+        record = SharedApplyOperation(owner=0).read()
+        if (type(self.cold_absent) is not bool or
+                (self.cold_absent and (self.activating or record.get("phase") != "prepared" or
+                                       "manifest" in record)) or
+                not self._qualifies(record, self.activating) or
+                record["previous"]["id"] != self.generation or
+                PendingAutoLearningScope._digest(record) != self.wal_sha256):
+            raise GenerationRefused("retired_running_auto_wal_changed")
+        _validate_record(record)
+        return record
+
+    def __call__(self) -> LearningGenerationProof:
+        record = self.read_record()
+        proof = _attest_stopped_core(
+            journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+            active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
+            monitor_pidfile=MONITOR_PID,
+            epoch_root=Path("/var/db/zapret2/auto-detect-epochs"),
+            runner=subprocess.run, owner_uid=0, learning_schema3=True,
+            _retired_running_auto_record=record,
+            _retired_running_auto_activation=self.activating)
+        if (type(proof) is not LearningGenerationProof or
+                proof.generation != self.generation or self.read_record() != record):
+            raise GenerationRefused("retired_running_auto_owner_raced")
+        return proof
+
+    def require_empty_ipfw(self) -> LearningGenerationProof:
+        from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+        from voice_firewall_transaction import verify_prior_state
+        record = self.read_record()
+        proof = self()
+        manifest = shared_release_manifest(WORK / self.generation / "release")
+        if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+            raise GenerationRefused("retired_running_auto_ipfw_range")
+        empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+        if self.cold_absent:
+            from voice_live_inspect import _ipfw_kernel_confirmed_absent
+            if not _ipfw_kernel_confirmed_absent():
+                raise GenerationRefused("retired_running_auto_cold_kernel_not_absent")
+        else:
+            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
+        if (self() != proof or self.read_record() != record or
+                (self.cold_absent and not _ipfw_kernel_confirmed_absent())):
+            raise GenerationRefused("retired_running_auto_ipfw_owner_raced")
+        return proof
+
+
+def attest_original_stopped_learning_for_scope(attest) -> LearningGenerationProof:
+    """Independent native model check; ordinary callers keep old attester."""
+    if type(attest) is PendingAutoLearningScope:
+        return attest()
+    return attest_learning_stopped_generation()
 
 
 def attest_bound_found_stopped_learning_predecessor(

@@ -160,8 +160,10 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
             type(record) is not dict or type(seed_raw) is not bytes or
             record.get('manifest', {}).get('schema') != 2):
         refuse()
-    changed = linked_start and "linked_learning" in record
-    if changed:
+    from shared_apply_operation import _running_auto_recovery_attempt
+    linked = linked_start and "linked_learning" in record
+    changed = linked and not _running_auto_recovery_attempt(record)
+    if linked:
         from shared_apply_operation import _validate_linked_learning
         _validate_linked_learning(record)
         if (historical or record["phase"] not in ("activating", "activated") or
@@ -620,15 +622,21 @@ def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | 
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
     retired = None
     if "previous" in record:
-        from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
-        from shared_apply_operation import _linked_learning_preimage
+        from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,
+            verify_learning_recovery_successor)
+        from shared_apply_operation import (_linked_learning_preimage, _running_auto_recovery_attempt,
+            _running_auto_retired_projection)
         from neutral_schema3_quiescent_preimage import (
             EPOCH_ROOT, _retired_ready_digest, _verify_retired_history,
             _verify_idle_producer, _verify_prior_idle_inode_identity,
         )
 
         detail, prior = record["detail"], record["previous"]
-        changed = "linked_learning" in record
+        linked = "linked_learning" in record
+        recovery = _running_auto_recovery_attempt(record)
+        changed = linked and not recovery
+        if recovery and not linked:
+            raise PostDropRefused("recovery_linked_learning_scope_required")
         if (record.get("previous_manifest", {}).get("schema") != 2 or
                 prior.get("id") == detail["id"] or
                 detail["page"] != "strategies" or not learning_names or
@@ -636,8 +644,12 @@ def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | 
                     detail["base"] != candidate or detail["changed_fields"] != []))):
             raise PostDropRefused("bound_learning_start_predecessor_required")
         try:
-            preimage = _linked_learning_preimage(record) if changed else None
-            if changed:
+            preimage = _linked_learning_preimage(record) if linked else None
+            if linked and queue_fd != 3:
+                raise PostDropRefused("linked_learning_queue_scope")
+            if _running_auto_retired_projection(record):
+                verify_learning_recovery_successor(record, WORK)
+            elif changed:
                 if queue_fd != 3:
                     raise PostDropRefused("changed_linked_learning_queue_scope")
                 verify_learning_changed_successor(WORK / prior["id"], workspace,
@@ -648,12 +660,12 @@ def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | 
             with queue.inherited_exclusive(queue_fd):
                 if preparing:
                     idle = _verify_idle_producer(queue, receipts)
-                    if changed and idle != preimage.idle_producer:
+                    if linked and idle != preimage.idle_producer:
                         raise PostDropRefused("changed_linked_learning_idle_changed")
-                elif changed:
+                elif linked:
                     _verify_prior_idle_inode_identity(queue, preimage.idle_producer)
                 retired = _retired_ready_digest(EPOCH_ROOT, prior["id"], 0)
-                if changed and retired != preimage.retired_ready_sha256:
+                if linked and retired != preimage.retired_ready_sha256:
                     raise PostDropRefused("changed_linked_learning_retired_pin_changed")
                 _verify_retired_history(record, queue, receipts, retired)
                 if _retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != retired:
@@ -825,24 +837,30 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     from auto_detect_epoch_receipts import ROOT as EPOCH_ROOT, _directory, _read
     from auto_detect_fd import FDState, _probe_attested_original_inode
     from auto_detect_learning_retirement import _image
-    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
+    from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,
+        verify_learning_recovery_successor)
     from auto_detect_owner import _secure_bytes
     from neutral_root_stage import verify_original_operation_pins
-    from neutral_schema3_previous_physical import _full_prior_tree
+    from neutral_schema3_previous_physical import _full_prior_tree, _recovery_prior_tree
     from neutral_schema3_quiescent_preimage import (
         QuiescentPreimage, _present, _zero_processes, _empty_kernel,
         _reject_cold_recovery_residue, _verify_retired_history, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (SharedApplyOperation, OP_ID, DIGEST,
-        _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope)
+        _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope,
+        _running_auto_recovery_attempt, _running_auto_retired_projection)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
 
-    changed = type(record) is dict and "linked_learning" in record
+    linked = type(record) is dict and "linked_learning" in record
+    recovery = _running_auto_recovery_attempt(record)
+    changed = linked and not recovery
     keys = {"schema","phase","detail","previous","manifest","previous_manifest"}
-    if changed:
+    if linked:
         keys.add("linked_learning")
+        if "running_auto_origin" in record:
+            keys.add("running_auto_origin")
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
@@ -858,7 +876,7 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     if (not OP_ID.fullmatch(op) or not OP_ID.fullmatch(previous) or op == previous or
             not DIGEST.fullmatch(candidate) or prior["candidate"] != detail["base"] or
             detail["page"] != "strategies" or
-            (changed and _linked_learning_preimage(record) != preimage) or
+            (linked and _linked_learning_preimage(record) != preimage) or
             (not changed and (detail["base"] != candidate or detail["changed_fields"] != [])) or
             type(retired) is not str or not DIGEST.fullmatch(retired) or
             type(idle) is not tuple or len(idle) != 2 or
@@ -891,7 +909,10 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
         if changed:
             import json
-            verify_learning_changed_successor(old, work, detail["base"], candidate)
+            if _running_auto_retired_projection(record):
+                verify_learning_recovery_successor(record, WORK)
+            else:
+                verify_learning_changed_successor(old, work, detail["base"], candidate)
             value = _changed_auto_plan_scope(json.loads(_secure_bytes(work / "plan.json", 4*1024*1024,0)), detail["base"])
             info = os.fstat(config_fd)
             if not 0 < info.st_size <= 16777216:
@@ -903,13 +924,22 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
                 raise PostDropRefused("linked_zero_cleanup_config_changed")
             _changed_auto_model_scope(live, xml, value)
         else:
-            verify_learning_start_successor(old, work, candidate)
-            if (os.pread(config_fd, len(xml) + 1, 0) != xml or
-                    os.fstat(config_fd).st_size != len(xml)):
-                raise PostDropRefused("linked_zero_cleanup_config_changed")
+            if recovery:
+                verify_learning_recovery_successor(record, WORK)
+                from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+                try:
+                    transferred_saved_config_fd4(xml, config_fd)
+                except (OSError, ValueError) as error:
+                    raise PostDropRefused("linked_zero_cleanup_config_changed") from error
+            else:
+                verify_learning_start_successor(old, work, candidate)
+                if (os.pread(config_fd, len(xml) + 1, 0) != xml or
+                        os.fstat(config_fd).st_size != len(xml)):
+                    raise PostDropRefused("linked_zero_cleanup_config_changed")
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         if (any(_present(path) for path in artifacts) or
-                _full_prior_tree(old, COMMON_ACTIVE, 0) != preimage.previous_release_sha256 or
+                (_recovery_prior_tree(record, old, COMMON_ACTIVE, 0) if _running_auto_retired_projection(record)
+                 else _full_prior_tree(old, COMMON_ACTIVE, 0)) != preimage.previous_release_sha256 or
                 _empty_kernel(old / "release") != preimage.kernel_state or
                 _empty_kernel(work / "release") != preimage.kernel_state or
                 _native_wan_locked(config_fd) != preimage.verified_wan_device):
@@ -1127,24 +1157,30 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
     """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_owner import attest_learning_epoch_finalizing_generation
-    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
+    from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,
+        verify_learning_recovery_successor)
     from neutral_root_stage import verify_original_operation_pins
-    from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_previous_physical import _full_prior_tree, _running_native, _recovery_prior_tree
     from neutral_schema3_quiescent_preimage import (
         QuiescentPreimage, StagedBoundRuntimeReceipt, _verify_retired_history,
         _verify_prior_idle_inode_identity)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
-        _linked_learning_preimage, _linked_learning_pins_match)
+        _linked_learning_preimage, _linked_learning_pins_match, _running_auto_recovery_attempt,
+        _running_auto_retired_projection)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import verify_prior_state
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
 
-    changed = type(record) is dict and "linked_learning" in record
+    linked = type(record) is dict and "linked_learning" in record
+    recovery = _running_auto_recovery_attempt(record)
+    changed = linked and not recovery
     keys = {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"}
-    if changed:
+    if linked:
         keys.add("linked_learning")
+        if "running_auto_origin" in record:
+            keys.add("running_auto_origin")
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
@@ -1165,7 +1201,7 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
             detail["candidate"] != config_digest or prior["candidate"] != base or
             detail["page"] != "strategies" or
             (not changed and (base != config_digest or detail["changed_fields"] != [])) or
-            (changed and (_linked_learning_preimage(record) != preimage or
+            (linked and (_linked_learning_preimage(record) != preimage or
                 not _linked_learning_pins_match(record, running, config_fd, pretraffic_sha256=seed))) or
             not OP_ID.fullmatch(detail["id"]) or not OP_ID.fullmatch(prior["id"]) or
             prior["id"] == detail["id"] or
@@ -1201,12 +1237,15 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
         if store.read() != record:
             raise PostDropRefused("linked_bound_epoch_owner_changed")
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-        if changed:
+        if _running_auto_retired_projection(record):
+            verify_learning_recovery_successor(record, WORK)
+        elif changed:
             verify_learning_changed_successor(old, work, base, config_digest)
         else:
             verify_learning_start_successor(old, work, config_digest)
         if (_full_prior_tree(work, COMMON_ACTIVE, 0) != activated_receipt.release_sha256 or
-                _full_prior_tree(old, backup, 0) != preimage.previous_release_sha256 or
+                (_recovery_prior_tree(record, old, backup, 0) if _running_auto_retired_projection(record)
+                 else _full_prior_tree(old, backup, 0)) != preimage.previous_release_sha256 or
                 _native_wan_locked(config_fd) != preimage.verified_wan_device):
             raise PostDropRefused("linked_bound_epoch_release_changed")
         proof = attest_learning_epoch_finalizing_generation(detail["id"])

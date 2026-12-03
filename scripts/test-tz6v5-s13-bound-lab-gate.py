@@ -27,7 +27,11 @@ def main():
     functions = [n for n in parsed.body if isinstance(n, ast.FunctionDef)
                  and n.name == "native_lifecycle_gate"]
     need(len(functions) == 1, "ORIGINAL_GATE_NOT_UNIQUE")
-    module = ast.Module(body=functions, type_ignores=[])
+    constants = [n for n in parsed.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "RUNNING_AUTO_RETIRING"
+                         for t in n.targets)]
+    need(len(constants) == 1, "RETIREMENT_PHASE_NOT_UNIQUE")
+    module = ast.Module(body=constants + functions, type_ignores=[])
     ast.fix_missing_locations(module)
     state = {"record": None, "observed": "running", "calls": []}
 
@@ -111,6 +115,9 @@ def main():
     check("FOUND_PENDING", record(found={"state": "pending"}), "running",
           "strategy-lab-native", "blocked", [])
     check("FAILURE_PENDING", record(failure={"reason": "unknown"}), "running",
+          "strategy-lab-native", "blocked", [])
+    check("RUNNING_AUTO_RETIREMENT_BLOCKED",
+          record(phase=scope["RUNNING_AUTO_RETIRING"]), "running",
           "strategy-lab-native", "blocked", [])
     check("PREPARED_BOUND", record(phase="prepared"), "running",
           "strategy-lab-native", "blocked", [])
