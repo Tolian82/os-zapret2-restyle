@@ -2808,15 +2808,12 @@ def reboot_history():
 
 
 def reboot_config_projection():
-    # Compare complete Config except the stock root revision, never ignore
-    # a plugin field. Before/after the syshook also require byte identity.
-    root = ET.fromstring(CONFIG.read_bytes())
-    require(len(root.findall("revision")) <= 1 and
-            len(root.findall("./OPNsense/Zapret")) == 1,
-            "S13_REBOOT_CONFIG_SCOPE")
-    for node in root.findall("revision"):
-        root.remove(node)
-    return hashlib.sha256(ET.tostring(root, encoding="utf-8")).hexdigest()
+    # Reuse the existing C4 native Boot comparison. Every real setting
+    # and foreign subtree remains pinned; only qualified stock metadata
+    # and serialization are normalized. No production authorization.
+    from s13_c4_config_path_diagnostic import bounded_boot_metadata_digest
+    c4 = module("test-tz6v5-s13-c4-cold-stopped-reboot-native.py")
+    return bounded_boot_metadata_digest(CONFIG.read_bytes(), c4.installed_model_schema())
 
 
 def reboot_firewall_parts(raw):
@@ -2854,8 +2851,12 @@ def render_reboot_observer(label):
         f"printf '%s\\n' \"$?\" > '{prefix}.wal.rc'\n"
         f"/sbin/sha256 -q '{CONFIG}' > '{prefix}.config' 2>/dev/null\n"
         f"printf '%s\\n' \"$?\" > '{prefix}.config.rc'\n"
-        f"/sbin/ipfw -q list > '{prefix}.ipfw' 2>/dev/null\n"
+        f"LC_ALL=C /sbin/ipfw -q list > '{prefix}.ipfw' 2> '{prefix}.ipfw.err'\n"
         f"printf '%s\\n' \"$?\" > '{prefix}.ipfw.rc'\n"
+        f"/sbin/kldstat -q -m ipfw >/dev/null 2>&1\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.ipfw.module.rc'\n"
+        f"/sbin/kldstat -q -m ipdivert >/dev/null 2>&1\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.ipdivert.module.rc'\n"
         f"printf 'done\\n' > '{prefix}.done'\n"
         "exit 0\n"
     ).encode("ascii")
@@ -2879,7 +2880,7 @@ def reboot_observer_diagnostic(witness, boot, current):
                 item[field] = raw == (field + "\n").encode()
             except (OSError, RuntimeError, ValueError):
                 item[field] = False
-        for field in ("boot", "wal", "config", "ipfw"):
+        for field in ("boot", "wal", "config", "ipfw", "ipfw.module", "ipdivert.module"):
             try:
                 raw = boot.qualified_file(REBOOT_ROOT / (label + "." + field + ".rc"), 0o600)
                 item[field + "_rc"] = int(raw) if raw.strip().isdigit() and len(raw) <= 4 else "invalid"
@@ -2974,7 +2975,7 @@ def verify_running_auto_reboot():
         require(observation(label, "entered") == "entered" and
                 observation(label, "done") == "done",
                 "S13_REBOOT_PASSIVE_OBSERVER_INCOMPLETE")
-        for field in ("boot", "wal", "config", "ipfw"):
+        for field in ("boot", "wal", "config"):
             require(observation(label, field + ".rc") == "0",
                     "S13_REBOOT_PASSIVE_PROBE_FAILED:" + label + ":" + field)
         boot.verify_boot_transition(w["boot"], current, observation(label, "boot"))
@@ -2986,11 +2987,29 @@ def verify_running_auto_reboot():
     require(observation("before", "config") == observation("after", "config") ==
             reboot_sha(CONFIG) and reboot_config_projection() == w["config_projection"],
             "S13_REBOOT_CONFIG_DRIFT")
-    before_owned, before_foreign = reboot_firewall_parts(observation("before", "ipfw"))
+    require(observation("after", "ipfw.rc") == "0" and
+            observation("after", "ipfw.module.rc") == "0" and
+            observation("after", "ipdivert.module.rc") == "0",
+            "S13_REBOOT_AFTER_IPFW_UNAVAILABLE")
     after_owned, after_foreign = reboot_firewall_parts(observation("after", "ipfw"))
-    require(not before_owned and after_owned == w["owned"] and
-            before_foreign == after_foreign,
-            "S13_REBOOT_IPFW_TRANSITION")
+    before_rc = observation("before", "ipfw.rc")
+    if before_rc == "0":
+        before_owned, before_foreign = reboot_firewall_parts(observation("before", "ipfw"))
+        require(not before_owned and before_foreign == after_foreign,
+                "S13_REBOOT_LOADED_IPFW_TRANSITION")
+    else:
+        # Only exact unloaded kernel is empty. The existing firewall cold
+        # loader proves default accept before attachment, not a new rule.
+        require(before_rc == "71" and observation("before", "ipfw.module.rc") == "1" and
+                observation("before", "ipdivert.module.rc") == "1" and
+                observation("before", "ipfw") == "" and
+                "retrieving config failed: Protocol not available" in
+                observation("before", "ipfw.err") and
+                after_foreign.count("65535 allow ip from any to any") == 1 and
+                all(line == "65535 allow ip from any to any" or
+                    line.startswith("65535 count ip from any to any not ") for line in after_foreign),
+                "S13_REBOOT_COLD_IPFW_TRANSITION")
+    require(after_owned == w["owned"], "S13_REBOOT_OWNED_IPFW_TRANSITION")
     sys.path.insert(0, str(SERVICE.parent / "backend"))
     from shared_apply_seal import WORK, verify_seal
     from shared_apply_operation import _validate_record
@@ -3043,7 +3062,8 @@ def verify_running_auto_reboot():
             "previous_generation": previous, "actual_reboot": True,
             "automatic_original_syshook": True, "same_prepared_generation": True,
             "saved_config_preserved": True, "retired_p1_preserved": True,
-            "foreign_ipfw_preserved_across_syshook": True, "terminal_stopped": True}
+            "foreign_ipfw_preserved_across_syshook": True,
+            "cold_ipfw_initialized": before_rc == "71", "terminal_stopped": True}
 
 
 def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,

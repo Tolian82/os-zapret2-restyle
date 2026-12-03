@@ -1511,6 +1511,7 @@ class RetiredRunningAutoScope:
     generation: str
     wal_sha256: str
     activating: bool = False
+    cold_absent: bool = False
 
     @staticmethod
     def _qualifies(record: dict, activating: bool) -> bool:
@@ -1526,12 +1527,16 @@ class RetiredRunningAutoScope:
         return record.get("phase") in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED)
 
     @classmethod
-    def from_record(cls, record: dict, *, activating: bool = False):
+    def from_record(cls, record: dict, *, activating: bool = False,
+                    cold_absent: bool = False):
         from shared_apply_operation import _validate_record
         _validate_record(record)
-        if not cls._qualifies(record, activating):
+        if (type(cold_absent) is not bool or
+                (cold_absent and (activating or record.get("phase") != "prepared" or
+                                  "manifest" in record)) or
+                not cls._qualifies(record, activating)):
             raise GenerationRefused("retired_running_auto_record_required")
-        scope = cls(record["previous"]["id"], PendingAutoLearningScope._digest(record), activating)
+        scope = cls(record["previous"]["id"], PendingAutoLearningScope._digest(record), activating, cold_absent)
         if scope.read_record() != record:
             raise GenerationRefused("retired_running_auto_record_raced")
         return scope
@@ -1545,7 +1550,10 @@ class RetiredRunningAutoScope:
             raise GenerationRefused("retired_running_auto_scope_refused")
         require_lifecycle_lock()
         record = SharedApplyOperation(owner=0).read()
-        if (not self._qualifies(record, self.activating) or
+        if (type(self.cold_absent) is not bool or
+                (self.cold_absent and (self.activating or record.get("phase") != "prepared" or
+                                       "manifest" in record)) or
+                not self._qualifies(record, self.activating) or
                 record["previous"]["id"] != self.generation or
                 PendingAutoLearningScope._digest(record) != self.wal_sha256):
             raise GenerationRefused("retired_running_auto_wal_changed")
@@ -1576,8 +1584,14 @@ class RetiredRunningAutoScope:
         if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
             raise GenerationRefused("retired_running_auto_ipfw_range")
         empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
-        verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
-        if self() != proof or self.read_record() != record:
+        if self.cold_absent:
+            from voice_live_inspect import _ipfw_kernel_confirmed_absent
+            if not _ipfw_kernel_confirmed_absent():
+                raise GenerationRefused("retired_running_auto_cold_kernel_not_absent")
+        else:
+            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), empty, empty)
+        if (self() != proof or self.read_record() != record or
+                (self.cold_absent and not _ipfw_kernel_confirmed_absent())):
             raise GenerationRefused("retired_running_auto_ipfw_owner_raced")
         return proof
 

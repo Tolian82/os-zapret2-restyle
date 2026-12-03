@@ -3790,6 +3790,16 @@ EOF_AUTO_RECOVERY
     elif [ "$_running_resume_phase" = running-auto-recovery-unbound-prepared ]; then
         # The transferred seal already exists. Bind the SAME ID.
         _running_resume_new="$_running_resume_failed"
+        # A cold kernel may not yet have IPFW loaded. Only public Start
+        # of this exact unbound recovery may prepare it, AFTER full
+        # read-only retired-owner/Config/seal/ACK proof under original FD9.
+        # The original bind then repeats the strict loaded-kernel proof.
+        if [ "$_running_resume_context" = start ] &&
+           shared_apply_ipfw_kernel_absent_service; then
+            [ "$(preflight_shared_apply_journal common-running-auto-recovery-cold-preflight "$_running_resume_new")" = \
+                running-auto-recovery-cold=qualified ] || return 70
+            prepare_firewall_prerequisites || return 70
+        fi
         shared_apply_running_auto_resume_bind_service "$_running_resume_new" || return 70
     elif [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
         # PREPARED cannot itself authorize a replay. The joined executor
