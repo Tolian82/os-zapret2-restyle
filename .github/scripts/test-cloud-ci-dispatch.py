@@ -91,6 +91,43 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(self.run_job()["source"], sha)
         self.assertEqual(self.posts()[0].args, ("/actions/workflows/21/dispatches", {"ref": ref, "inputs": {"fast_only": "true"}}))
 
+    def test_reviewed_native_caller_routes(self):
+        expected = {
+            "g03-setup": "g03-native-disposable-first-install.yml",
+            "g04-config": "g04-native-disposable-config-init.yml",
+            "g06-voice": "g06-native-shared-voice.yml",
+            "g07-lifecycle": "g07-native-lifecycle.yml",
+            "protected-pkg": "protected-native-pkg-update.yml",
+        }
+        for route, name in expected.items():
+            with self.subTest(route=route):
+                self.api.reset_mock()
+                self.body = json.dumps(dict(self.job, route=route,
+                    reason="native-caller-qualification"), sort_keys=True,
+                    separators=(",", ":")) + "\n"
+                self.responses["/actions/workflows/" + name] = {
+                    "id": 21, "state": "active", "path": ".github/workflows/" + name}
+                self.responses["/contents/.github/workflows/" + name + "?ref=" + SHA] = {
+                    "type": "file", "path": ".github/workflows/" + name}
+                self.assertEqual(self.run_job()["route"], route)
+                self.assertEqual(len(self.posts()), 1)
+                self.assertEqual(self.posts()[0].args,
+                                 ("/actions/workflows/21/dispatches", {"ref": REF}))
+                self.assertIn("/actions/workflows/" + name,
+                              [c.args[0] for c in self.api.call_args_list])
+
+    def test_native_caller_routes_refuse_wrong_reason_and_inputs(self):
+        for route in ("g03-setup", "g04-config", "g06-voice", "g07-lifecycle", "protected-pkg"):
+            for extra in ({"reason": "routine"}, {"reason": "ufs-specific"},
+                          {"inputs": {"fast_only": True}}, {"workflow": "release.yml"}):
+                with self.subTest(route=route, extra=extra):
+                    self.body = json.dumps(dict(dict(self.job, route=route,
+                        reason="native-caller-qualification"), **extra),
+                        sort_keys=True, separators=(",", ":")) + "\n"
+                    with self.assertRaises(ValueError):
+                        self.run_job()
+        self.api.assert_not_called()
+
     def test_ufs_is_not_routine_zfs(self):
         self.body = json.dumps(dict(self.job, route="schema3-ufs", reason="routine"), sort_keys=True, separators=(",", ":")) + "\n"
         with self.assertRaises(ValueError): b.parse(self.body)

@@ -22,6 +22,14 @@ ROUTES = {
     "pkg-reboot": ("stage0-opnsense-real-boot-pkg-recovery.yml", "reboot-disposable"),
     "voice-reboot": ("stage5-native-real-shared-voice-reboot.yml", "reboot-disposable"),
     "dispatch-probe": ("stage5-native-real-shared-voice-reboot.yml", "dispatch-qualification"),
+    # Owner decision 2026-12-04: no routine human dispatch for these
+    # existing disposable native acceptance routes. Fixed default inputs;
+    # no generic workflow name or permission change.
+    "g03-setup": ("g03-native-disposable-first-install.yml", "native-caller-qualification"),
+    "g04-config": ("g04-native-disposable-config-init.yml", "native-caller-qualification"),
+    "g06-voice": ("g06-native-shared-voice.yml", "native-caller-qualification"),
+    "g07-lifecycle": ("g07-native-lifecycle.yml", "native-caller-qualification"),
+    "protected-pkg": ("protected-native-pkg-update.yml", "native-caller-qualification"),
 }
 
 
