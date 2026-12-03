@@ -2501,6 +2501,94 @@ def changed_auto_fault_request(request, *, after_save):
     return reply
 
 
+def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
+                                 g04_runtime, _release_hash):
+    """Genuine schedule-only RUNNING Auto Apply; never Stop to stage the edit."""
+    # Use a linked running owner, rather than only the original first owner.
+    service_action("stop")
+    check_process(False)
+    stopped_receipts(ident, learning, debug_inode)
+    service_action("start")
+    prior_id, prior_pid = committed_id(), check_process(True)
+    require(prior_id != ident and prior_pid is not None and prior_pid != first_pid,
+            "S13_RUNNING_CHANGED_AUTO_LINKED_START_REFUSED")
+    prior_learning, prior_debug = schema3_receipts(prior_id, prior_pid)
+    old = json.loads(JOURNAL.read_bytes())
+    config = CONFIG.read_bytes(), config_identity(CONFIG.lstat())
+    wal = JOURNAL.read_bytes(), config_identity(JOURNAL.lstat())
+    history = completed_history_snapshot()
+    epochs = {p.name for p in EPOCHS.iterdir()}
+    release = _release_hash(ACTIVE, 0)
+    owned = g04_runtime.owned_rules()
+    foreign = foreign_rules()
+    foreign_config = reusable_config_projection()
+    model = ET.fromstring(config[0]).find("./OPNsense/Zapret")
+    require(old["phase"] == "committed" and old["detail"]["id"] == prior_id and
+            old["manifest"]["schema"] == 2 and old["previous"]["id"] == ident and
+            model is not None and model.findtext("hostlist/mode") == "auto" and
+            model.findtext("general/enabled") == "1" and
+            model.findtext("general/autorestart") == "daily" and bool(owned),
+            "S13_RUNNING_CHANGED_AUTO_PREIMAGE_REFUSED")
+    reply = subprocess.run(
+        [str(SERVICE), "shared-apply-run", "strategies",
+         envelope({"general": {"autorestart": "off"}}, saved)],
+        env=owner_service_environment(), capture_output=True, text=True,
+        timeout=420, check=False)
+    if reply.returncode != 0 or not re.fullmatch(
+            r"apply-decision=RESTART\napplied-id=[a-f0-9]{32}\n", reply.stdout):
+        # Actual public refusal, not an accepted NO_CHANGE or preflight result.
+        # Bounded predicates only; no raw Config, argv or WAL.
+        current = json.loads(JOURNAL.read_bytes())
+        print("S13_NATIVE_RUNNING_CHANGED_AUTO_DIAGNOSTIC=" + json.dumps({
+            "rc": reply.returncode,
+            "config_exact": (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config,
+            "wal_exact": (JOURNAL.read_bytes(), config_identity(JOURNAL.lstat())) == wal,
+            "active_exact": _release_hash(ACTIVE, 0) == release,
+            "history_exact": completed_history_snapshot() == history,
+            "epochs_exact": {p.name for p in EPOCHS.iterdir()} == epochs,
+            "owned_rules_exact": g04_runtime.owned_rules() == owned,
+            "foreign_rules_exact": foreign_rules() == foreign,
+            "prior_committed": current.get("phase") == "committed" and
+                current.get("detail", {}).get("id") == prior_id,
+            "success_receipt": bool(re.search(r"(?m)^applied-id=", reply.stdout)),
+        }, sort_keys=True), flush=True)
+        require(check_process(True) == prior_pid,
+                "S13_NATIVE_RUNNING_CHANGED_AUTO_REFUSAL_LOST_OWNER")
+        raise Refused("S13_NATIVE_RUNNING_CHANGED_AUTO_APPLY_REFUSED:rc=" + str(reply.returncode))
+    new_id, new_pid = committed_id(), check_process(True)
+    record = json.loads(JOURNAL.read_bytes())
+    new_model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+    new_history = completed_history_snapshot()
+    require(reply.stdout.splitlines() == ["apply-decision=RESTART", "applied-id=" + new_id] and
+            new_id not in (ident, prior_id) and new_pid is not None and new_pid != prior_pid and
+            record["phase"] == "committed" and record["previous"] == old["detail"] and
+            record["previous_manifest"] == old["manifest"] and record["manifest"]["schema"] == 2 and
+            record["detail"]["base"] == old["detail"]["candidate"] and
+            record["detail"]["candidate"] != record["detail"]["base"] and
+            record["detail"]["changed_fields"] == ["general.autorestart"] and
+            new_model is not None and new_model.findtext("general/autorestart") == "off" and
+            new_model.findtext("general/enabled") == "1" and new_model.findtext("hostlist/mode") == "auto" and
+            CONFIG.read_bytes() != config[0] and reusable_config_projection() == foreign_config and
+            all(new_history.get(k) == v for k, v in history.items()) and
+            set(new_history) == set(history) | {prior_id} and
+            {p.name for p in EPOCHS.iterdir()} == epochs | {new_id} and
+            g04_runtime.owned_rules() == owned and foreign_rules() == foreign,
+            "S13_NATIVE_RUNNING_CHANGED_AUTO_OUTCOME")
+    stopped_receipts(prior_id, prior_learning, prior_debug)
+    new_learning, new_debug = schema3_receipts(new_id, new_pid)
+    print("S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART=PASS", flush=True)
+    service_action("stop")
+    check_process(False)
+    stopped_receipts(new_id, new_learning, new_debug)
+    require(committed_id() == new_id and not g04_runtime.owned_rules() and
+            foreign_rules() == foreign and
+            all(completed_history_snapshot().get(k) == v for k, v in new_history.items()),
+            "S13_NATIVE_RUNNING_CHANGED_AUTO_FINAL_STOP")
+    return {"status": "PASS_S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART",
+            "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
+            "generation": new_id, "previous_generation": prior_id, "focused_only": True}
+
+
 def retired_changed_auto_journey(saved, prior_id, prior_pid, prior_wal,
                                  foreign_before, g04_runtime, _release_hash, *,
                                  recovery=False, verify_retry=False):
@@ -2884,7 +2972,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             reusable_auto: bool = False, auto_no_change: bool = False,
             reusable_list: bool = False, retired_disable: bool = False,
             retired_enable: bool = False, retired_enable_saved: bool = False,
-            retired_auto_change: bool = False, retired_auto_change_recovery: bool = False) -> dict:
+            retired_auto_change: bool = False, retired_auto_change_recovery: bool = False,
+            running_auto_change: bool = False) -> dict:
+    require(not running_auto_change or not any((crash, start_preflight, start_physical,
+                stopped_p2c, stopped_list, first_on, reusable_auto, auto_no_change,
+                reusable_list, retired_disable, retired_enable, retired_enable_saved,
+                retired_auto_change, retired_auto_change_recovery)),
+            "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     require(sum((retired_disable, retired_enable, retired_auto_change)) <= 1 and
             (not retired_enable_saved or retired_enable) and
             (not retired_auto_change_recovery or retired_auto_change), "S13_RETIRED_MODE_CONFLICT")
@@ -2949,7 +3043,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         return stopped_list_matrix(head, saved, reusable=True)
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
-    if start_physical or auto_no_change or retired_disable or retired_enable or retired_auto_change:
+    if start_physical or auto_no_change or retired_disable or retired_enable or retired_auto_change or running_auto_change:
         # The installed backend is not on the canary script's import path.
         # Resolve the original read-only seal helper before starting the
         # expensive physical lifecycle, just as stopped_list_matrix does.
@@ -2977,7 +3071,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         # Strategies Apply; never fake its PHP preference or drift the bound
         # Config after its immutable root was committed.
         initial_fields["general"]["autorestart"] = "daily"
-    if retired_auto_change:
+    if retired_auto_change or running_auto_change:
         initial_fields["general"]["autorestart"] = "daily"
     request = envelope(initial_fields, saved)
     run = subprocess.run(
@@ -3077,6 +3171,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 "retired_auto_disable_activated_restore": True,
                 "restored_changed_auto_start": True,
                 "focused_only": True}
+
+    if running_auto_change:
+        return running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
+                                            g04_runtime, _release_hash)
 
     if not crash:
         nc_after = verify_auto_no_change(ident, first_pid, saved)
@@ -4949,7 +5047,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -4966,7 +5064,8 @@ def main() -> int:
                          retired_enable=sys.argv[1:] in (["--native-retired-enable"], ["--native-retired-enable-saved"]),
                          retired_enable_saved=sys.argv[1:] == ["--native-retired-enable-saved"],
                          retired_auto_change=sys.argv[1:] in (["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"]),
-                         retired_auto_change_recovery=sys.argv[1:] == ["--native-retired-auto-change-recovery"])
+                         retired_auto_change_recovery=sys.argv[1:] == ["--native-retired-auto-change-recovery"],
+                         running_auto_change=sys.argv[1:] == ["--native-running-auto-change"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)

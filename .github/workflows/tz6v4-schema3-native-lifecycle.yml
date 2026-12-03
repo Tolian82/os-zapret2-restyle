@@ -307,13 +307,16 @@ jobs:
             /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
             /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
-            if [ '${{ github.event_name }}' = push ]; then
+            if [ '${{ github.event_name }}' = workflow_dispatch ] && [ '${{ github.ref }}' = 'refs/heads/ci/cloud/${{ github.sha }}' ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-change
+            elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
             fi
 
   native-stopped-list:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
@@ -390,7 +393,7 @@ jobs:
 
 
   native-crash:
-    if: github.event_name != 'push'
+    if: ${{ github.event_name != 'push' && !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Real original worker crash after fsynced N then original FD9 Boot repair
     runs-on: ubuntu-latest
