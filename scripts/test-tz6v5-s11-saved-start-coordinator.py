@@ -714,6 +714,53 @@ class Coordinator(unittest.TestCase):
             op._validate_record(bound)
             with self.assertRaises(op.SharedOperationError):
                 op._validate_record({**bound,"manifest":{**bound["manifest"],"seal_sha256":"0"*64}})
+            # Transfer both pre-bind and bound failures to a fresh saved
+            # Config ID in the actual original fsynced WAL. No launcher.
+            import json
+            fresh_seal = {"id": RETRY, "schema": 1, "sha256": {"release": NEW_TREE}}
+            raw = json.dumps(fresh_seal).encode()
+            transfer = op.native_bound_running_auto_recovery_record_prepared
+            for failed in (result, bound):
+                failed = {**failed, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}
+                self.store._persist_record(failed)
+                with patch.object(op, "native_bound_running_auto_recovery_candidate_gate") as gate, patch.object(origin, "_capture_file", return_value=raw), patch.object(seal, "verify_seal", return_value=fresh_seal):
+                    gate.side_effect = op.SharedOperationError("changed retired postimage")
+                    with self.assertRaises(op.SharedOperationError):
+                        transfer(NEW, RETRY)
+                    self.assertEqual(self.store.read(), failed)
+                    gate.side_effect = None
+                    successor = transfer(NEW, RETRY)
+                    self.assertEqual(gate.call_count, 3)
+                    self.assertEqual(self.store.read(), successor)
+                    self.assertEqual(successor["phase"], "prepared")
+                    self.assertEqual(successor["detail"], detail(RETRY))
+                    self.assertEqual(successor["previous"], previous["detail"])
+                    saved_origin = successor["running_auto_origin"]
+                    self.assertEqual({k:v for k,v in saved_origin.items() if k != "recovery"}, marker)
+                    self.assertEqual(saved_origin["recovery"], {
+                        "schema": 1, "failed_detail": failed["detail"],
+                        "failed_manifest": failed.get("manifest"),
+                        "failed_wal_sha256": owner.PendingAutoLearningScope._digest(failed),
+                        "candidate_seal_sha256": hashlib.sha256(raw).hexdigest()})
+                    self.assertIsNone(op.committed_owner(successor))
+                    self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                    with self.assertRaises(op.SharedOperationError):
+                        transfer(NEW, RETRY)
+                    with self.assertRaises(op.SharedOperationError):
+                        self.store.recover_prepared(RETRY, lambda: True)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["running_auto_origin"]["recovery"]["failed_detail"]["candidate"] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["detail"]["candidate"] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
+                    if failed.get("manifest") is not None:
+                        corrupted = copy.deepcopy(successor)
+                        corrupted["running_auto_origin"]["recovery"]["failed_manifest"] = None
+                        with self.assertRaises(op.SharedOperationError):
+                            op._validate_record(corrupted)
             self.store._persist_record(bound)
             with self.assertRaises(op.SharedOperationError):
                 self.store._advance_bound_ordinary("activating", bound, lambda: True)

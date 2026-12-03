@@ -698,6 +698,9 @@ def _validate_running_auto_origin(record: dict) -> None:
     marker = record["running_auto_origin"]
     fields = {"schema", "retirement", "cleanup", "wal_sha256",
               "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
+    recovery = type(marker) is dict and "recovery" in marker
+    if recovery:
+        fields.add("recovery")
     required = {"schema", "phase", "detail", "previous", "previous_manifest",
                 "running_auto_origin"}
     phase = record["phase"]
@@ -716,18 +719,50 @@ def _validate_running_auto_origin(record: dict) -> None:
             type(marker["idle_producer"]) is not list or
             any(type(row) is not list for row in marker["idle_producer"])):
         raise SharedOperationError("untrusted RUNNING Auto retired handoff")
+    original_detail = record["detail"]
+    if recovery:
+        transfer = marker["recovery"]
+        if (phase not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) or
+                type(transfer) is not dict or set(transfer) != {
+                    "schema", "failed_detail", "failed_manifest", "failed_wal_sha256",
+                    "candidate_seal_sha256"} or
+                type(transfer["schema"]) is not int or transfer["schema"] != 1 or
+                any(type(transfer[key]) is not str or not DIGEST.fullmatch(transfer[key])
+                    for key in ("failed_wal_sha256", "candidate_seal_sha256"))):
+            raise SharedOperationError("RUNNING Auto recovery transfer scope refused")
+        original_detail = _validate_detail(transfer["failed_detail"])
+        fresh = record["detail"]
+        if (fresh["id"] in (original_detail["id"], record["previous"]["id"]) or
+                fresh["page"] != "strategies" or fresh["changed_fields"] != [] or
+                fresh["base"] != record["previous"]["candidate"] or
+                fresh["candidate"] != fresh["base"]):
+            raise SharedOperationError("RUNNING Auto recovery successor identity refused")
     pending = {"schema": SCHEMA, "phase": RUNNING_AUTO_RETIRING,
-               "detail": record["detail"], "previous": record["previous"],
+               "detail": original_detail, "previous": record["previous"],
                "previous_manifest": record["previous_manifest"],
                "running_auto_retirement": marker["retirement"],
                "stop_cleanup": marker["cleanup"]}
     _validate_record(pending)
+    if recovery:
+        if record["detail"]["id"] == (marker["retirement"]["previous_record"].get("previous") or {}).get("id"):
+            raise SharedOperationError("RUNNING Auto recovery predecessor ID reused")
+        failed = {"schema": SCHEMA, "phase": RUNNING_AUTO_RESTORE_REQUIRED,
+                  "detail": original_detail, "previous": record["previous"],
+                  "previous_manifest": record["previous_manifest"],
+                  "running_auto_origin": {key: value for key, value in marker.items()
+                                          if key != "recovery"}}
+        failed_pin = transfer["failed_manifest"]
+        if failed_pin is not None:
+            failed["manifest"] = failed_pin
+        _validate_record(failed)
+        if PendingAutoLearningScope._digest(failed) != transfer["failed_wal_sha256"]:
+            raise SharedOperationError("RUNNING Auto recovery failed WAL changed")
     if PendingAutoLearningScope._digest(pending) != marker["wal_sha256"]:
         raise SharedOperationError("RUNNING Auto retired handoff WAL changed")
     _stopped_idle_producer_digest(tuple(tuple(row) for row in marker["idle_producer"]))
     if "manifest" in record and (
             record["manifest"]["schema"] != 2 or
-            record["manifest"]["seal_sha256"] != marker["retirement"]["candidate_seal_sha256"]):
+            record["manifest"]["seal_sha256"] != _running_auto_candidate_seal_sha256(record)):
         raise SharedOperationError("RUNNING Auto retired handoff candidate pin changed")
     if "linked_learning" in record:
         linked = record["linked_learning"]
@@ -736,6 +771,14 @@ def _validate_running_auto_origin(record: dict) -> None:
                 linked.get("retired_ready_sha256") != marker["retired_ready_sha256"] or
                 linked.get("idle_producer") != marker["idle_producer"]):
             raise SharedOperationError("RUNNING Auto linked preimage differs from retired handoff")
+
+
+def _running_auto_candidate_seal_sha256(record: dict) -> str:
+    """Select the immutable seal of the current attempt, not its failed parent."""
+    marker = record["running_auto_origin"]
+    if "recovery" in marker:
+        return marker["recovery"]["candidate_seal_sha256"]
+    return marker["retirement"]["candidate_seal_sha256"]
 
 
 def _qualify_running_auto_linked_preimage(record: dict, preimage) -> None:
@@ -1499,6 +1542,10 @@ class SharedApplyOperation:
         running_origin = "running_auto_origin" in before
         if running_origin:
             _validate_running_auto_origin(before)
+            if "recovery" in before["running_auto_origin"]:
+                # Transfer is durable, but not a physical permit. The joined
+                # saved-start recovery executor must be qualified separately.
+                raise SharedOperationError("RUNNING Auto recovery executor not admitted")
             if (type(_running_auto_origin) is not dict or
                     _running_auto_origin != before["running_auto_origin"] or
                     (before["phase"] == "prepared" and linked_learning_preimage is None) or
@@ -1957,7 +2004,7 @@ class SharedApplyOperation:
             raise SharedOperationError("original journal changed during root binding")
         if "running_auto_origin" in before and (
                 not schema3 or not enabled or
-                receipt.original_seal_sha256 != before["running_auto_origin"]["retirement"]["candidate_seal_sha256"]):
+                receipt.original_seal_sha256 != _running_auto_candidate_seal_sha256(before)):
             raise SharedOperationError("RUNNING Auto PREPARED root scope refused")
         root = {"schema": 2 if schema3 else 1, "generation": generation,
                 "root_sha256": receipt.root_sha256,
@@ -4253,7 +4300,8 @@ def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
     record = store.read()
     if (type(record) is not dict or
             record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) or
-            record["detail"]["id"] != operation or "running_auto_origin" not in record):
+            record["detail"]["id"] != operation or "running_auto_origin" not in record or
+            "recovery" in record["running_auto_origin"]):
         raise SharedOperationError("RUNNING Auto recovery exact stopped obligation required")
     _validate_record(record)
     scope = RetiredRunningAutoScope.from_record(record)
@@ -4374,6 +4422,7 @@ def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str
     record = store.read()
     if (type(record) is not dict or record["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or
             record["detail"]["id"] != operation or "running_auto_origin" not in record or
+            "recovery" in record["running_auto_origin"] or
             fresh == record["previous"]["id"] or
             fresh == (record["running_auto_origin"]["retirement"]["previous_record"].get("previous") or {}).get("id")):
         raise SharedOperationError("RUNNING Auto recovery candidate requires exact restore obligation")
@@ -4417,6 +4466,71 @@ def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str
     if (observe() != first or native_bound_running_auto_recovery_gate(operation) != history or
             store.read() != record):
         raise SharedOperationError("RUNNING Auto recovery candidate evidence raced")
+
+
+def native_bound_running_auto_recovery_record_prepared(operation: str, fresh: str) -> dict:
+    """Transfer the original obligation to one fresh sealed saved-Config ID.
+
+    The same original FD9 WAL is the only durable writer. Keep the failed
+    detached seal and optional bound root in the original origin marker;
+    no terminal predecessor projection, Config save, epoch or physical Start.
+    Not dispatched until the joined original recovery executor is ready.
+    """
+    from auto_detect_origin_map import _capture_file
+    from auto_detect_owner import PendingAutoLearningScope
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation, fresh)) or
+            operation == fresh):
+        raise SharedOperationError("RUNNING Auto recovery transfer requires original FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before["phase"] != RUNNING_AUTO_RESTORE_REQUIRED or
+            before["detail"]["id"] != operation or "running_auto_origin" not in before or
+            "recovery" in before["running_auto_origin"]):
+        raise SharedOperationError("RUNNING Auto recovery transfer exact failed attempt required")
+    _validate_record(before)
+    work = WORK / fresh
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != before:
+            raise SharedOperationError("RUNNING Auto recovery transfer WAL changed")
+        native_bound_running_auto_recovery_candidate_gate(operation, fresh, sealed=True)
+        sealed = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != sealed or sealed.get("id") != fresh or
+                verify_seal(work, owner=0) != sealed or store.read() != before):
+            raise SharedOperationError("RUNNING Auto recovery transfer seal changed")
+        return hashlib.sha256(raw).hexdigest()
+
+    first = observe()
+    if observe() != first or store.read() != before:
+        raise SharedOperationError("RUNNING Auto recovery transfer evidence raced")
+    prior = before["previous"]
+    result = {"schema": SCHEMA, "phase": "prepared",
+              "detail": {"id": fresh, "page": "strategies", "base": prior["candidate"],
+                         "candidate": prior["candidate"], "changed_fields": []},
+              "previous": prior, "previous_manifest": before["previous_manifest"],
+              "running_auto_origin": {**before["running_auto_origin"],
+                  "recovery": {"schema": 1, "failed_detail": before["detail"],
+                               "failed_manifest": before.get("manifest"),
+                               "failed_wal_sha256": PendingAutoLearningScope._digest(before),
+                               "candidate_seal_sha256": first}}}
+    _validate_record(result)
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    require_lifecycle_lock()
+    if store.read() != before:
+        raise SharedOperationError("RUNNING Auto recovery transfer WAL raced before fsync")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto recovery transfer readback refused")
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    return result
 
 
 def native_bound_pending_auto_stop_step(operation: str, previous: str, action: str) -> str:

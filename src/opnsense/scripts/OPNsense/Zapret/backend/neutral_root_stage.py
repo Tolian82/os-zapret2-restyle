@@ -342,6 +342,26 @@ def verify_original_operation_pins(*, record: dict, parent: Path,
                 _verify_original_pinned_root(
                     detail=record[detail_key], binding=record[key],
                     parent=parent, owner_uid=owner_uid)
+        origin = record.get("running_auto_origin", {})
+        if "recovery" in origin:
+            from auto_detect_origin_map import _capture_file
+            from shared_apply_seal import SEAL
+            recovery = origin["recovery"]
+            # Even an unbound failed attempt and an unbound new attempt
+            # retain exact detached seals. A bound failed root is also
+            # rechecked; no synthetic terminal owner is constructed.
+            for detail, expected in (
+                    (recovery["failed_detail"], origin["retirement"]["candidate_seal_sha256"]),
+                    (record["detail"], recovery["candidate_seal_sha256"])):
+                work = parent / detail["id"]
+                raw = _capture_file(work / SEAL, 1024, owner_uid)
+                if (hashlib.sha256(raw).hexdigest() != expected or
+                        json.loads(raw) != verify_seal(work, owner=owner_uid) or
+                        _capture_file(work / SEAL, 1024, owner_uid) != raw):
+                    raise RootStageRefused("ORIGINAL_RUNNING_AUTO_RECOVERY_SEAL_CHANGED")
+            if recovery["failed_manifest"] is not None:
+                _verify_original_pinned_root(detail=recovery["failed_detail"],
+                    binding=recovery["failed_manifest"], parent=parent, owner_uid=owner_uid)
         if "found" in record and not _original_plan_matches(
                 parent=parent, generation=record["detail"]["id"],
                 journal=record, owner_uid=owner_uid):
