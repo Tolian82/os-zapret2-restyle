@@ -584,6 +584,10 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         learning = pin["schema"] == 2
         retired = record.get("previous_manifest", {}).get("schema") == 2
         prior_idle = preimage.idle_producer
+        if "linked_learning" in record:
+            from shared_apply_operation import _linked_learning_preimage
+            if _linked_learning_preimage(record) != preimage:
+                raise QuiescentPreimageRefused("S13_CHANGED_AUTO_STAGED_DURABLE_PREIMAGE_CHANGED")
         if "stopped_predecessor" in record:
             from shared_apply_operation import _stopped_idle_producer_digest
             pinned_idle = record["stopped_predecessor"].get("idle_producer_sha256")

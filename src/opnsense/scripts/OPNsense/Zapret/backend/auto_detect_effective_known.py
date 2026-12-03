@@ -1782,7 +1782,7 @@ def _managed_refusal_trace(error: BaseException) -> None:
 
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,
                                         *, config_fd: int, queue_fd: int,
-                                        phase: str = "prepared") -> tuple:
+                                        phase: str = "prepared", changed: bool = False) -> tuple:
     """Read-only S11-B original FD9 -> borrowed P2a FD3 -> Config FD4 gate.
 
     Return the exact original PREPARED/ACTIVATING record and canonical QuiescentPreimage.
@@ -1795,8 +1795,9 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         QuiescentPreimage, _cold_locked_producer, _zero_processes, _empty_kernel,
         CHILD_PID, MONITOR_PID, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
-    from auto_detect_origin_map import verify_learning_start_successor
-    from shared_apply_operation import SharedApplyOperation, DIGEST, OP_ID
+    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
+    from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
+        _linked_learning_delta, _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope)
     from shared_apply_seal import WORK
     from neutral_schema3_previous_physical import _full_prior_tree
     from voice_live_inspect import COMMON_ACTIVE
@@ -1807,7 +1808,8 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
-            phase not in ("prepared", "activating")):
+            type(changed) is not bool or
+            phase not in (("prepared", "activating", "activated") if changed else ("prepared", "activating"))):
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_REQUIRED")
     print("S11_FD3_FD4_TRACE=01", file=sys.stderr, flush=True)
     require_lifecycle_lock()
@@ -1815,18 +1817,20 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
     print("S11_FD3_FD4_TRACE=02", file=sys.stderr, flush=True)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    if (type(before) is not dict or
-            set(before) != {"schema", "phase", "detail", "previous",
-                            "previous_manifest", "manifest"} or
+    keys = {"schema", "phase", "detail", "previous", "previous_manifest", "manifest"}
+    if changed and phase != "prepared":
+        keys.add("linked_learning")
+    if (type(before) is not dict or set(before) != keys or
             before.get("phase") != phase or
             before["detail"]["id"] != operation or
             before["detail"]["page"] != "strategies" or
             before["detail"]["base"] != config_digest or
-            before["detail"]["candidate"] != config_digest or
-            before["detail"]["changed_fields"] != [] or
             before["previous"]["candidate"] != config_digest or
             before["previous_manifest"].get("schema") != 2 or
-            before["manifest"].get("schema") != 2):
+            before["manifest"].get("schema") != 2 or
+            (changed and not _linked_learning_delta(before)) or
+            (not changed and (before["detail"]["candidate"] != config_digest or
+                              before["detail"]["changed_fields"] != []))):
         raise EffectiveKnownRefused("S11_NATIVE_PREPARED_ORIGINAL_OWNER_REQUIRED")
     old = WORK / before["previous"]["id"]
     new = WORK / operation
@@ -1838,7 +1842,23 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         if store.read() != before:
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_WAL_RACED")
         verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
-        verify_learning_start_successor(old, new, config_digest)
+        if changed:
+            from auto_detect_owner import _secure_bytes
+            verify_learning_changed_successor(old, new, config_digest, before["detail"]["candidate"])
+            plan = json.loads(_secure_bytes(new / "plan.json", 65536, 0))
+            value = _changed_auto_plan_scope(plan, config_digest)
+            info = os.fstat(config_fd)
+            if not 0 < info.st_size <= 16777216:
+                raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_SIZE_REFUSED")
+            live = os.pread(config_fd, info.st_size + 1, 0)
+            def pin(stat):
+                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mode, stat.st_uid,
+                        stat.st_gid, stat.st_nlink, stat.st_mtime_ns, stat.st_ctime_ns)
+            if len(live) != info.st_size or pin(os.fstat(config_fd)) != pin(info):
+                raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_RACED")
+            _changed_auto_model_scope(live, _secure_bytes(new / "candidate.xml", 16777216, 0), value)
+        else:
+            verify_learning_start_successor(old, new, config_digest)
         print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
         print("S11_FD3_FD4_TRACE=05", file=sys.stderr, flush=True)
@@ -1874,11 +1894,52 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
     if observe() != state:
         raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_PROOF_CHANGED")
     retired_receipt, idle, original, kernel, wan = state
-    return before, QuiescentPreimage(
+    preimage = QuiescentPreimage(
         operation, before["manifest"]["root_sha256"], before["previous"]["id"],
-        original, config_digest, config_digest, wan, "committed-stopped", kernel,
+        original, config_digest, before["detail"]["candidate"], wan, "committed-stopped", kernel,
         "original-epoch-ack-retired", retired_ready_sha256=retired_receipt[0],
         idle_producer=idle)
+    if changed and phase != "prepared" and _linked_learning_preimage(before) != preimage:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_DURABLE_PREIMAGE_CHANGED")
+    return before, preimage
+
+
+def _native_begin_changed_auto_locked(operation: str, witness: str, *,
+                                       config_fd: int, queue_fd: int) -> tuple:
+    """Private original PHP pre-save handoff; no activation, no Config writer."""
+    from shared_apply_operation import SharedApplyOperation, _config_save_witness, _linked_learning_preimage
+    from shared_apply_seal import WORK, verify_seal
+    from neutral_schema3_quiescent_preimage import _present, _reject_cold_recovery_residue, EPOCH_ROOT
+    from voice_live_inspect import COMMON_ACTIVE
+
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if type(before) is not dict or before.get("phase") != "prepared" or before["detail"]["id"] != operation:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_PREPARED_REQUIRED")
+    detail = before["detail"]
+    def observe():
+        record, proof = _native_saved_start_preimage_locked(operation, detail["base"],
+            config_fd=config_fd, queue_fd=queue_fd, changed=True)
+        if record != before or witness != _config_save_witness(detail,
+                verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]):
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_WITNESS_REFUSED")
+        name = COMMON_ACTIVE.name
+        artifacts = (COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+                     COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+                     COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}",
+                     EPOCH_ROOT / operation)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if any(_present(path) for path in artifacts):
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_PRISTINE_REQUIRED")
+        return proof
+
+    first = observe()
+    result = store._advance_bound_ordinary("activating", before,
+        lambda: observe() == first, linked_learning_preimage=first)
+    if (store.read() != result or result["phase"] != "activating" or
+            _linked_learning_preimage(result) != first):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_ACTIVATING_READBACK_CHANGED")
+    return result, first
 
 
 def native_attest_saved_start_locked(operation: str, config_digest: str,
@@ -1913,8 +1974,8 @@ def _native_begin_saved_start_locked(operation: str, config_digest: str,
 
 def _native_saved_start_pristine_locked(operation: str, config_digest: str, *,
                                         config_fd: int, queue_fd: int,
-                                        phase: str = "activating"):
-    """Observe PREPARED/ACTIVATING only while the old STOPPED image is intact.
+                                        phase: str = "activating", changed: bool = False):
+    """Observe the old STOPPED image with no successor artifacts.
 
     No physical permission. Reject any successor epoch or rename residue.
     The original FD9/P2a/Config proof also requires the base-only producer.
@@ -1925,7 +1986,7 @@ def _native_saved_start_pristine_locked(operation: str, config_digest: str, *,
 
     def observe():
         result = _native_saved_start_preimage_locked(operation, config_digest,
-            config_fd=config_fd, queue_fd=queue_fd, phase=phase)
+            config_fd=config_fd, queue_fd=queue_fd, phase=phase, changed=changed)
         name = COMMON_ACTIVE.name
         artifacts = (COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
                      COMMON_ACTIVE.parent / f".{name}.old.{operation}",
@@ -2114,6 +2175,284 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
 
 
 
+def _changed_auto_locked_scope(operation: str, witness: str, *, config_fd: int,
+                               queue_fd: int) -> tuple:
+    """Original PHP supplied exact observed Config digest under borrowed locks."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from config_projection_opnsense import xml_snapshot
+    from auto_detect_origin_map import verify_learning_changed_successor
+    from auto_detect_owner import _secure_bytes
+    from shared_apply_operation import (SharedApplyOperation, OP_ID, DIGEST,
+        _linked_learning_preimage, _config_observation_witness, _changed_auto_plan_scope,
+        _changed_auto_model_scope)
+    from shared_apply_seal import WORK, verify_seal
+    from neutral_root_stage import verify_original_operation_pins
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(witness) is not str or not DIGEST.fullmatch(witness) or
+            config_fd != 4 or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_LOCK_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if type(record) is not dict or "linked_learning" not in record or record["detail"]["id"] != operation:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_OWNER_REQUIRED")
+    preimage = _linked_learning_preimage(record)
+    detail, prior = record["detail"], record["previous"]
+    work, old = WORK / operation, WORK / prior["id"]
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
+    seal = verify_seal(work, owner=0)
+    images = [image for image in (detail["base"], detail["candidate"])
+              if witness == _config_observation_witness(detail, seal["sha256"]["plan.json"], image)]
+    if len(images) != 1:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_IMAGE_REQUIRED")
+    image = images[0]
+    plan = json.loads(_secure_bytes(work / "plan.json", 4 * 1024 * 1024, 0))
+    value = _changed_auto_plan_scope(plan, detail["base"])
+    candidate = _secure_bytes(work / "candidate.xml", 16777216, 0)
+    st = os.fstat(config_fd)
+    if not 0 < st.st_size <= 16777216:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_SIZE_REFUSED")
+    live = os.pread(config_fd, st.st_size + 1, 0)
+    def pin(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid,
+                info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+    if len(live) != st.st_size or pin(os.fstat(config_fd)) != pin(st):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_RACED")
+    if image == detail["base"]:
+        _changed_auto_model_scope(live, candidate, value)
+    elif xml_snapshot(live) != xml_snapshot(candidate):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_MODEL_CHANGED")
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if store.read() != record:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIG_OWNER_CHANGED")
+    return store, record, preimage, image
+
+
+def native_guard_changed_auto_shell_locked(operation: str, candidate: str, wan: str,
+                                           *, config_fd: int, queue_fd: int) -> None:
+    from shared_apply_operation import SharedApplyOperation, _linked_learning_preimage
+    record = SharedApplyOperation(owner=0).read()
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            "linked_learning" not in record or record["detail"]["id"] != operation or
+            record["detail"]["candidate"] != candidate):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_PHYSICAL_OWNER_REQUIRED")
+    if (_native_saved_start_pristine_locked(operation, record["detail"]["base"],
+            config_fd=config_fd, queue_fd=queue_fd, changed=True) !=
+            (record, _linked_learning_preimage(record)) or
+            wan != record["linked_learning"]["wan"]):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_PHYSICAL_PREIMAGE_CHANGED")
+
+
+def native_execute_changed_auto_locked(operation: str, witness: str, *,
+                                       config_fd: int, queue_fd: int) -> dict:
+    """Original PHP pre-save callback, ONE existing physical actuator."""
+    from shared_apply_operation import SharedApplyOperation
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    record, preimage = _native_begin_changed_auto_locked(operation, witness,
+        config_fd=config_fd, queue_fd=queue_fd)
+    detail = record["detail"]
+    native_guard_changed_auto_shell_locked(operation, detail["candidate"],
+        preimage.verified_wan_device, config_fd=config_fd, queue_fd=queue_fd)
+    reply = _run_bound_restore_joined(("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+        "shared-apply-changed-auto-physical", operation, detail["candidate"],
+        preimage.verified_wan_device, "--inherited-queue"),
+        pass_fds=(9, config_fd, queue_fd), budget=120, capture_output=True)
+    if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
+        # The outer owner must classify the actual Config and stopped image.
+        # An absent/ambiguous reply is never permission to replay activation.
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_PHYSICAL_OUTCOME_UNCERTAIN")
+    store = SharedApplyOperation(owner=0)
+    result, receipt = store._record_native_bound_activated(record, preimage=preimage,
+        config_fd=config_fd, config_digest=detail["base"], queue_fd=queue_fd)
+    if (store.read() != result or result["phase"] != "activated" or
+            receipt.pretraffic_sha256 != result["linked_learning"]["pretraffic_sha256"]):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_ACTIVATED_READBACK_CHANGED")
+    return result
+
+
+def _changed_auto_staged_receipt(record, preimage, *, config_fd, queue_fd, image, saved):
+    from neutral_schema3_quiescent_preimage import attest_bound_quiescent_staged_under_fd9
+    from shared_apply_operation import _linked_learning_pins_match
+    receipt = attest_bound_quiescent_staged_under_fd9(record, preimage=preimage,
+        config_fd=config_fd, config_digest=image, queue_fd=queue_fd, saved=saved)
+    if (not _linked_learning_pins_match(record, receipt.running, config_fd,
+            pretraffic_sha256=receipt.pretraffic_sha256) or
+            receipt.backup_sha256 != preimage.previous_release_sha256 or
+            receipt.retired_ready_sha256 != preimage.retired_ready_sha256 or
+            receipt.idle_producer is not None):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_STAGED_PIN_CHANGED")
+    return receipt
+
+
+def native_guard_changed_auto_restore_shell_locked(operation: str, witness: str, *,
+                                                   config_fd: int, queue_fd: int) -> None:
+    store, record, preimage, image = _changed_auto_locked_scope(operation, witness,
+        config_fd=config_fd, queue_fd=queue_fd)
+    if record["phase"] != "activated" or image != record["detail"]["base"]:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_RESTORE_SCOPE_REFUSED")
+    _changed_auto_staged_receipt(record, preimage, config_fd=config_fd, queue_fd=queue_fd,
+        image=image, saved=False)
+    if store.read() != record:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_RESTORE_OWNER_CHANGED")
+
+
+def _finish_changed_auto_base_locked(store, record, preimage, witness, *, config_fd, queue_fd):
+    from auto_detect_post_drop import native_discard_linked_zero_cut_locked
+    from neutral_schema3_quiescent_preimage import (_zero_processes, CHILD_PID, MONITOR_PID,
+        DAEMON_PID, EPOCH_ROOT, _present, _run_bound_restore_joined, SCRIPT,
+        QuiescentPreimageRefused)
+    detail = record["detail"]
+    if record["phase"] not in ("activating", "activated"):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_BASE_PHASE_REFUSED")
+    try:
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    except QuiescentPreimageRefused:
+        native_guard_changed_auto_restore_shell_locked(detail["id"], witness,
+            config_fd=config_fd, queue_fd=queue_fd)
+        reply = _run_bound_restore_joined(("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+            "shared-apply-changed-auto-restore-physical", detail["id"], witness, "--inherited-queue"),
+            pass_fds=(9, config_fd, queue_fd), budget=120, capture_output=True)
+        if reply.returncode != 0 or reply.stdout != b"stopped-bound-physical=restored\n":
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_RESTORE_OUTCOME_UNCERTAIN")
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    if _present(EPOCH_ROOT / detail["id"]):
+        # Only the existing exact drained zero-cut cleanup. Nonempty data,
+        # missing seed or foreign inodes keep the original intent fenced.
+        native_discard_linked_zero_cut_locked(record, preimage, config_fd=config_fd, queue_fd=queue_fd)
+    def attest():
+        return _native_saved_start_pristine_locked(detail["id"], detail["base"],
+            config_fd=config_fd, queue_fd=queue_fd, phase=record["phase"],
+            changed=True) == (record, preimage)
+    os.fsync(config_fd)
+    result = store._advance_bound_ordinary("restored", record, attest)
+    expected = {k:v for k,v in record.items() if k != "linked_learning"}
+    expected["phase"] = "restored"
+    if result != expected or store.read() != expected:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_RESTORE_READBACK_CHANGED")
+    return result
+
+
+def _finish_changed_auto_saved_locked(store, record, preimage, *, config_fd, queue_fd):
+    """Resume only the exact pinned running candidate; never restart or re-save."""
+    from dataclasses import replace
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import attest_learning_epoch_finalizing_generation
+    from auto_detect_origin_map import verify_learning_changed_successor
+    from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
+                                      native_finish_linked_bound_learning_epoch_locked)
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_quiescent_preimage import (StagedBoundRuntimeReceipt, _verify_retired_history,
+        _verify_prior_idle_inode_identity, _present, EPOCH_ROOT, PRODUCER_ROOT)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import _linked_learning_pins_match
+    from shared_apply_seal import WORK
+    from voice_firewall_transaction import plan_postcommit_cleanup, cleanup_committed, verify_prior_state
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, require_lifecycle_lock, shared_release_manifest
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+    detail = record["detail"]
+    image = detail["candidate"]
+    if record["phase"] not in ("activated", "epoch-finalizing"):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_PHASE_REFUSED")
+    current = record
+    if record["phase"] == "activated":
+        staged = _changed_auto_staged_receipt(record, preimage, config_fd=config_fd,
+            queue_fd=queue_fd, image=image, saved=True)
+        receipt = replace(staged, observed_config_sha256=detail["base"])
+        current = store._record_native_bound_saved(record, preimage=preimage,
+            activated_receipt=receipt, config_fd=config_fd, config_digest=image, queue_fd=queue_fd)
+    if current != {**record, "phase":"epoch-finalizing"} or store.read() != current:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_READBACK_CHANGED")
+    work, old = WORK / detail["id"], WORK / record["previous"]["id"]
+    release = work / "release"
+    backup = COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{COMMON_ACTIVE.name}-{detail['id']}"
+    empty = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
+    desired = shared_release_manifest(release)
+    if (desired["rule_base"], desired["rule_max"]) != (19000,19099):
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_KERNEL_SCOPE")
+    marker = current["linked_learning"]
+    def owner():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != current:
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_OWNER_CHANGED")
+        verify_original_operation_pins(record=current, parent=WORK, owner_uid=0)
+        verify_learning_changed_successor(old, work, detail["base"], image)
+        if (_full_prior_tree(old, backup, 0) != preimage.previous_release_sha256 or
+                _native_wan_locked(config_fd) != preimage.verified_wan_device or
+                any(_present(COMMON_ACTIVE.parent / f".{COMMON_ACTIVE.name}.{kind}.{detail['id']}")
+                    for kind in ("stage","old"))):
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_TREE_CHANGED")
+        tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                  monitor_pidfile=MONITOR_PID)
+        if not _linked_learning_pins_match(current, running, config_fd,
+                                            pretraffic_sha256=marker["pretraffic_sha256"]):
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_RUNNING_CHANGED")
+        proof = attest_learning_epoch_finalizing_generation(detail["id"])
+        if (proof.generation != detail["id"] or proof.operation_id != detail["id"] or
+                proof.owner_candidate_sha256 != image or
+                (proof.owner.pid, proof.owner.started) != (running.pid,running.started)):
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_EPOCH_OWNER_CHANGED")
+        return tree, running, proof
+    first = owner()
+    _, names = _qualified_learning_sources(first[2].learning, PRODUCER_ROOT)
+    queue, receipts = _original_epoch_queue(names)
+    with queue.inherited_exclusive(queue_fd):
+        def attest():
+            _verify_retired_history(current, queue, receipts, preimage.retired_ready_sha256)
+            _verify_prior_idle_inode_identity(queue, preimage.idle_producer)
+            if owner() != first:
+                raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_OWNER_CHANGED")
+            return first[2]
+        _, data = receipts._attest_learning_running_seed(first[2], queue, workspace=work, attest=attest)
+        if data["pretraffic_sha256"] != marker["pretraffic_sha256"]:
+            raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_SEED_CHANGED")
+        existing = EPOCH_ROOT / detail["id"] / "epoch.json"
+        if _present(existing):
+            if (receipts.verify_learning_stopped_epoch(first[2], workspace=work) != data or
+                    plan_postcommit_cleanup(FreeBSDIPFWAdapter(19000,19099),empty,desired)):
+                raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_EPOCH_CHANGED")
+        attest()
+    os.fsync(config_fd)
+    cleanup_committed(FreeBSDIPFWAdapter(19000,19099,allow_mutations=True), empty, desired)
+    if owner() != first:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_CLEANUP_CHANGED")
+    receipt = StagedBoundRuntimeReceipt(detail["id"],current["manifest"]["root_sha256"],
+        detail["base"],first[0],preimage.previous_release_sha256,first[1],
+        "native-managed-kernel-staged",detail["base"],marker["pretraffic_sha256"],
+        preimage.retired_ready_sha256,None)
+    if native_finish_linked_bound_learning_epoch_locked(current, config_fd=config_fd,
+            config_digest=image, queue_fd=queue_fd, preimage=preimage,
+            activated_receipt=receipt) != data:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_EPOCH_READBACK_CHANGED")
+    result = store._finish_native_bound_ordinary(current, config_fd=config_fd,
+        config_digest=image, enabled=True, runtime_mode="1", activated_receipt=receipt,
+        queue_fd=queue_fd)
+    expected = {k:v for k,v in current.items() if k != "linked_learning"}
+    expected["phase"] = "committed"
+    if result != expected or store.read() != expected:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_SAVED_TERMINAL_CHANGED")
+    return result
+
+
+def native_finish_changed_auto_locked(operation: str, witness: str, *,
+                                      config_fd: int, queue_fd: int, recovery: bool) -> dict:
+    store, record, preimage, image = _changed_auto_locked_scope(operation, witness,
+        config_fd=config_fd, queue_fd=queue_fd)
+    if image == record["detail"]["candidate"]:
+        return _finish_changed_auto_saved_locked(store, record, preimage,
+            config_fd=config_fd, queue_fd=queue_fd)
+    if not recovery:
+        raise EffectiveKnownRefused("S13_CHANGED_AUTO_CONFIRM_BASE_REFUSED")
+    return _finish_changed_auto_base_locked(store, record, preimage, witness,
+        config_fd=config_fd, queue_fd=queue_fd)
+
+
 def _stopped_trace_refusal(error: BaseException) -> None:
     # Preserve only fixed file IDs and line numbers. No exception messages,
     # Config, process argv or paths leave the original locked child.
@@ -2160,6 +2499,36 @@ def _running_trace_refusal(error: BaseException) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("write-changed-auto-handoff-locked", "confirm-changed-auto-config-locked",
+                            "recover-changed-auto-config-locked", "guard-changed-auto-restore-shell"):
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        try:
+            if argv[0] == "guard-changed-auto-restore-shell":
+                native_guard_changed_auto_restore_shell_locked(argv[1], argv[2], config_fd=4, queue_fd=3)
+                print("stopped-bound-restore-shell=qualified")
+                return 0
+            if argv[0] == "write-changed-auto-handoff-locked":
+                result = native_execute_changed_auto_locked(argv[1], argv[2], config_fd=4, queue_fd=3)
+            else:
+                result = native_finish_changed_auto_locked(argv[1], argv[2], config_fd=4, queue_fd=3,
+                    recovery=argv[0] == "recover-changed-auto-config-locked")
+            print(json.dumps({"result":result["phase"], "id":result["detail"]["id"]}, separators=(",",":")))
+            return 0
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+            _stopped_trace_refusal(sys.exc_info()[1])
+            print("ERROR: original changed Auto handoff refused or uncertain", file=sys.stderr)
+            return 70
+    if argv and argv[0] == "guard-changed-auto-shell":
+        if len(argv) != 5 or argv[4] != "--inherited-queue":
+            return 64
+        try:
+            native_guard_changed_auto_shell_locked(argv[1], argv[2], argv[3], config_fd=4, queue_fd=3)
+            print("saved-start-shell=qualified")
+            return 0
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
+            print("ERROR: original changed Auto physical guard refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "execute-saved-start-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":
             return 64

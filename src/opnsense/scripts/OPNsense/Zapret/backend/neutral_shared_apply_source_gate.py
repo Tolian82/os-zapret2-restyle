@@ -1033,16 +1033,24 @@ def _saved_start_bound_receipt_qualified(source, receipt, bound: object,
 
 
 def native_bind_saved_start_prepared_fd9(operation: str, raw_pipe: bytes) -> None:
+    _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=False)
+
+
+def native_bind_changed_auto_prepared_fd9(operation: str, raw_pipe: bytes) -> None:
+    _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=True)
+
+
+def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *, changed: bool) -> None:
     """Bind one stopped Auto successor using S10's ONLY root/WAL writer.
 
     No new Config/P1 writer, P2a owner, activation or second compiler.
     A failure after S10 staging leaves the actual PREPARED evidence for
     original FD9 recovery, never a fallback to an unbound Start.
     """
-    from auto_detect_origin_map import verify_learning_start_successor
+    from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_operation import (
-        SharedApplyOperation, _saved_start_plan_scope)
+        SharedApplyOperation, _saved_start_plan_scope, _changed_auto_plan_scope)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1058,8 +1066,8 @@ def native_bind_saved_start_prepared_fd9(operation: str, raw_pipe: bytes) -> Non
             before.get("phase") != "prepared" or
             before["detail"]["id"] != operation or
             before["detail"]["page"] != "strategies" or
-            before["detail"]["changed_fields"] != [] or
-            before["detail"]["base"] != before["detail"]["candidate"] or
+            before["detail"]["changed_fields"] != (["general.autorestart"] if changed else []) or
+            (before["detail"]["base"] == before["detail"]["candidate"]) != (not changed) or
             before["detail"]["base"] != before["previous"]["candidate"] or
             before["previous"]["page"] != "strategies" or
             before["previous_manifest"]["schema"] != 2):
@@ -1074,9 +1082,14 @@ def native_bind_saved_start_prepared_fd9(operation: str, raw_pipe: bytes) -> Non
             raise OriginalSourceGateRefused("S11_SAVED_START_BIND_OWNER_CHANGED")
         verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
         plan = json.loads(_read(new / "plan.json", 0, MAX_FILE))
-        _saved_start_plan_scope(plan, expected["detail"]["candidate"])
-        verify_learning_start_successor(
-            old, new, expected["detail"]["candidate"])
+        if changed:
+            _changed_auto_plan_scope(plan, expected["detail"]["base"])
+            verify_learning_changed_successor(old,new,expected["detail"]["base"],
+                                              expected["detail"]["candidate"])
+        else:
+            _saved_start_plan_scope(plan, expected["detail"]["candidate"])
+            verify_learning_start_successor(
+                old, new, expected["detail"]["candidate"])
         return verify_seal(new, owner=0), verify_seal(old, owner=0)
 
     prior = observe(before)
@@ -3828,6 +3841,15 @@ def main(argv: list[str] | None = None) -> int:
             if not re.fullmatch(r"(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE|SOURCE_DRIFT|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK))", code):
                 code = "S13_LIST_APPLY_REFUSED_OR_UNCERTAIN"
             print("ORIGINAL_SOURCE_GATE_REFUSAL=" + code, file=sys.stderr)
+            return 70
+    if "--changed-auto-bind" in args:
+        if len(args) != 2 or args[-1] != "--changed-auto-bind":
+            return 64
+        try:
+            native_bind_changed_auto_prepared_fd9(args[0],sys.stdin.buffer.read(MAX_PIPE+1))
+            return 0
+        except (ValueError,RuntimeError,OSError,TypeError,KeyError,IndexError):
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_CHANGED_AUTO_BIND_REFUSED",file=sys.stderr)
             return 70
     if "--saved-start-bind" in args:
         if len(args) != 2 or args[-1] != "--saved-start-bind":

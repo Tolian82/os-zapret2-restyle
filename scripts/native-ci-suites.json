@@ -210,14 +210,18 @@
           "terminal_stopped": true,
           "foreign_ipfw_preserved": true,
           "no_fault_overlay": true,
-          "actual_reboot": false
+          "actual_reboot": false,
+          "changed_successor_no_change": true
         },
         "hex_fields": {
-          "generation": 32
+          "generation": 32,
+          "changed_generation": 32
         },
         "markers": [
           "S11_NATIVE_FIRST_BOUND_AUTO_NO_REGRESSION=PASS",
           "S13_NATIVE_BOUND_AUTO_NO_CHANGE=PASS",
+          "S13_NATIVE_STOPPED_CHANGED_AUTO_START=PASS",
+          "S13_NATIVE_STOPPED_CHANGED_AUTO_NO_CHANGE=PASS",
           "S13_NATIVE_AUTO_NO_CHANGE_TERMINAL_STOPPED=PASS"
         ]
       }

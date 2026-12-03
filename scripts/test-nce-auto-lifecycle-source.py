@@ -71,6 +71,30 @@ class ReusableAutoSource(unittest.TestCase):
             cloud.assert_not_called()
             local.assert_not_called()
 
+    def test_changed_successor_zfs_retry_uses_exact_existing_oracle(self):
+        execute = ast.unparse(FUNCS["execute"])
+        journey = ast.unparse(FUNCS["retired_changed_auto_journey"])
+        retry = ast.unparse(FUNCS["verify_auto_no_change"])
+        self.assertIn("reusable_auto_context('s13-auto-no-change')", execute)
+        self.assertIn("verify_retry=True", execute)
+        self.assertIn("verify_auto_no_change(ident, pid, saved, changed_retry=True)", journey)
+        self.assertIn("'autorestart': 'off'", retry)
+        self.assertIn("S13_NATIVE_STOPPED_CHANGED_AUTO_NO_CHANGE=PASS", retry)
+        self.assertIn("nc_equal = nc_after == nc_before", retry)
+        self.assertIn("completed_history_snapshot() == history", journey)
+        self.assertLess(journey.index("verify_auto_no_change(ident, pid, saved, changed_retry=True)"),
+                        journey.rindex("service_action('stop')"))
+        registry = json.loads(SOURCE.with_name("native-ci-suites.json").read_text())
+        entry = registry["suites"]["s13-auto-no-change"]
+        self.assertEqual(entry["args"], ["--native-auto-no-change"])
+        self.assertEqual(entry["runners"], ["tnas"])
+        self.assertEqual(entry["filesystems"], ["zfs"])
+        self.assertFalse(entry["requires_disposable"])
+        self.assertEqual(entry["final"], "STOPPED")
+        self.assertIs(entry["evidence"]["fields"]["changed_successor_no_change"], True)
+        self.assertEqual(entry["evidence"]["hex_fields"]["changed_generation"], 32)
+        self.assertIn("S13_NATIVE_STOPPED_CHANGED_AUTO_NO_CHANGE=PASS", entry["evidence"]["markers"])
+
     def test_ordinary_scope(self):
         node = FUNCS["ordinary_auto_lifecycle"]
         self.assertEqual([n.args[0].value for n in ast.walk(node)
@@ -161,6 +185,17 @@ class ReusableAutoGuard(unittest.TestCase):
         self.write(self.jobdir / "request.json", self.canonical(list_job))
         self.write(self.root / "pending.json", self.canonical({"id": 53, "job": list_job}))
         self.assertEqual(self.h.reusable_auto_context("s13-list-lifecycle"), self.sha)
+        self.assertEqual(self.cmd.call_count, 5)
+        self.cmd.reset_mock()
+        with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):
+            self.h.reusable_auto_context()
+        self.cmd.assert_not_called()
+
+    def test_exact_focused_context_and_cross_suite_refusal(self):
+        focused_job = {**self.job, "suite": "s13-auto-no-change"}
+        self.write(self.jobdir / "request.json", self.canonical(focused_job))
+        self.write(self.root / "pending.json", self.canonical({"id": 53, "job": focused_job}))
+        self.assertEqual(self.h.reusable_auto_context("s13-auto-no-change"), self.sha)
         self.assertEqual(self.cmd.call_count, 5)
         self.cmd.reset_mock()
         with self.assertRaisesRegex(self.h.Refused, "NCE_REUSABLE_BINDING_REFUSED"):

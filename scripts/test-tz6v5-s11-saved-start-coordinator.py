@@ -115,6 +115,103 @@ class Coordinator(unittest.TestCase):
         self.config=config
     def start(self):
         return ek._native_execute_saved_start_locked(NEW,DIG,config_fd=4,queue_fd=3)
+    def test_changed_linked_durable_preimage_and_activated_pins(self):
+        import hashlib
+        from dataclasses import replace
+        candidate = "9" * 64
+        before = copy.deepcopy(self.initial)
+        before["detail"].update(candidate=candidate, changed_fields=["general.autorestart"])
+        before["manifest"]["candidate_sha256"] = candidate
+        self.store._persist_record(before)
+        empty = hashlib.sha256(b"").hexdigest()
+        idle = ((1, 2, 0, empty), (1, 3, 0, empty))
+        preimage = replace(self.preimage, config_candidate_sha256=candidate, idle_producer=idle)
+        staged = replace(self.staged, observed_config_sha256=DIG)
+        with patch.object(roots, "verify_original_operation_pins"), \
+             patch.object(q, "attest_bound_quiescent_staged_under_fd9", return_value=staged), \
+             patch.object(q, "_first_running_digest", return_value="8" * 64):
+            # A source-only proposal cannot be substituted for an actual native witness.
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating", before, lambda: False,
+                    linked_learning_preimage=preimage)
+            self.assertEqual(self.store.read(), before)
+            current = self.store._advance_bound_ordinary("activating", before, lambda: True,
+                linked_learning_preimage=preimage)
+            self.assertEqual(op._linked_learning_preimage(current), preimage)
+            self.assertEqual(self.store.read(), current)
+            self.assertNotIn("first_running_sha256", current)
+            self.assertNotIn("stopped_predecessor", current)
+            for bad in (
+                    {**current, "linked_learning": {**current["linked_learning"], "wan": ""}},
+                    {**current, "linked_learning": {**current["linked_learning"], "idle_producer":
+                        [[1,2,0,empty],[1,2,0,empty]]}},
+                    {**current, "linked_learning": {**current["linked_learning"], "pretraffic_sha256": SEED}},
+                    {**current, "detail": {**current["detail"], "changed_fields": ["hostlist.mode"]}},
+                    {**current, "phase": "committed"},
+                    {**current, "stopped_predecessor": {"enabled": True}}):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record(bad)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activated", current, lambda: True)
+            self.assertEqual(self.store.read(), current)
+            activated, receipt = self.store._record_native_bound_activated(current,
+                preimage=preimage, config_fd=4, config_digest=DIG, queue_fd=3)
+            self.assertEqual(receipt, staged)
+            self.assertEqual(activated["linked_learning"]["running_sha256"], "8" * 64)
+            self.assertEqual(activated["linked_learning"]["pretraffic_sha256"], SEED)
+            self.assertFalse(op._linked_learning_pins_match(activated, self.running, 4,
+                                                            pretraffic_sha256="7"*64))
+            self.assertTrue(op._linked_learning_pins_match(activated, self.running, 4,
+                                                           pretraffic_sha256=SEED))
+            # Native Config must now be candidate, not the old saved base.
+            with self.assertRaises(op.SharedOperationError):
+                self.store._record_native_bound_saved(activated, preimage=preimage,
+                    activated_receipt=receipt, config_fd=4, config_digest=DIG, queue_fd=3)
+            self.assertEqual(self.store.read(), activated)
+            with patch.object(q, "attest_bound_quiescent_staged_under_fd9",
+                              return_value=replace(staged, observed_config_sha256=candidate)):
+                saved = self.store._record_native_bound_saved(activated, preimage=preimage,
+                    activated_receipt=receipt, config_fd=4, config_digest=candidate, queue_fd=3)
+            self.assertEqual(saved, {**activated, "phase": "epoch-finalizing"})
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("restored", saved, lambda: True)
+            final = replace(self.final, config_sha256=candidate)
+            with patch.object(physical, "attest_bound_candidate_final_under_fd9", return_value=final):
+                result = self.store._finish_native_bound_ordinary(saved, config_fd=4,
+                    config_digest=candidate, enabled=True, runtime_mode="1",
+                    activated_receipt=receipt, queue_fd=3)
+            expected = {**before, "phase": "committed"}
+            self.assertEqual(result, expected)
+            self.assertEqual(self.store.read(), expected)
+
+
+    def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
+        image = "9" * 64
+        record = {"detail":{"base":DIG,"candidate":image}}
+        proof = object()
+        restored = {"phase":"restored"}
+        committed = {"phase":"committed"}
+        with patch.object(ek, "_changed_auto_locked_scope",return_value=(self.store,record,proof,DIG)), \
+             patch.object(ek, "_finish_changed_auto_base_locked",return_value=restored) as base, \
+             patch.object(ek, "_finish_changed_auto_saved_locked",return_value=committed) as saved, \
+             patch.object(ek, "native_execute_changed_auto_locked") as launch:
+            with self.assertRaises(ek.EffectiveKnownRefused):
+                ek.native_finish_changed_auto_locked(NEW,"6"*64,config_fd=4,queue_fd=3,recovery=False)
+            base.assert_not_called()
+            self.assertEqual(ek.native_finish_changed_auto_locked(NEW,"6"*64,
+                config_fd=4,queue_fd=3,recovery=True),restored)
+            base.assert_called_once()
+            saved.assert_not_called()
+            launch.assert_not_called()
+        with patch.object(ek,"_changed_auto_locked_scope",return_value=(self.store,record,proof,image)), \
+             patch.object(ek,"_finish_changed_auto_saved_locked",return_value=committed) as saved, \
+             patch.object(ek,"_finish_changed_auto_base_locked") as base:
+            for recovery in (False,True):
+                self.assertEqual(ek.native_finish_changed_auto_locked(NEW,"6"*64,
+                    config_fd=4,queue_fd=3,recovery=recovery),committed)
+            self.assertEqual(saved.call_count,2)
+            base.assert_not_called()
+
     def test_success_real_wal(self):
         self.assertEqual(self.start(),{**self.initial,'phase':'committed'})
         self.assertEqual(self.calls,['launch','ipfw','epoch'])
