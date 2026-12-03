@@ -506,6 +506,7 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  reviewed_operation: str | None = None,
                  pending_found_record: dict | None = None,
                  pending_ordinary_record: dict | None = None,
+                 pending_auto_retirement_record: dict | None = None,
                  bound_staged_record: dict | None = None,
                  argv_reader=None,
                  learning_schema3: bool = False) -> GenerationProof | LearningGenerationProof:
@@ -515,7 +516,19 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
             learning_schema3 and reviewed_operation is not None):
         raise GenerationRefused("unsupported_learning_reviewed_owner")
     record = SharedApplyOperation(journal, owner=owner_uid).read()
-    if pending_ordinary_record is not None:
+    if pending_auto_retirement_record is not None:
+        # Private warm recovery only: the real WAL remains nonterminal.
+        # Neither the public worker nor the ACK attesters pass this scope.
+        from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
+        if (any(v is not None for v in (pending_found_record, pending_ordinary_record,
+                bound_staged_record, reviewed_operation, epoch_finalizing_operation)) or
+                not learning_schema3 or type(pending_auto_retirement_record) is not dict or
+                record != pending_auto_retirement_record or
+                record.get("phase") != RUNNING_AUTO_RETIRING):
+            raise GenerationRefused("unqualified_running_auto_retirement_predecessor")
+        _validate_record(record)
+        owner = record["previous"]
+    elif pending_ordinary_record is not None:
         # Separate private scope: ordinary Apply, never Found or a public worker.
         if (pending_found_record is not None or bound_staged_record is not None or
                 reviewed_operation is not None or epoch_finalizing_operation is not None or
@@ -741,6 +754,27 @@ def attest_learning_running_generation(*,
             subprocess.SubprocessError, SharedOperationError,
             SharedBundleError, ExclusionError) as exc:
         raise GenerationRefused("learning_running_owner_not_attested") from exc
+
+
+def attest_running_auto_retirement_predecessor(record: dict) -> LearningGenerationProof:
+    """Private original FD9 warm recovery proof, not a worker or signal token."""
+    from shared_apply_operation import RUNNING_AUTO_RETIRING
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING):
+        raise GenerationRefused("native_running_auto_retirement_fd9_required")
+    require_lifecycle_lock()
+    proof = _attest_core(
+        journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
+        active=COMMON_ACTIVE, child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+        runner=subprocess.run, owner_uid=0, learning_schema3=True,
+        pending_auto_retirement_record=record)
+    if type(proof) is not LearningGenerationProof:
+        raise GenerationRefused("running_auto_retirement_proof_required")
+    require_lifecycle_lock()
+    if SharedApplyOperation(Path("/var/db/zapret2/shared-apply"), owner=0).read() != record:
+        raise GenerationRefused("running_auto_retirement_journal_changed")
+    return proof
 
 
 def attest_prepared_found_learning_predecessor(record: dict, config_fd: int) -> tuple[LearningGenerationProof, str]:

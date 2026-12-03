@@ -3031,7 +3031,8 @@ def native_bound_inert_exit_gate(operation: str, page: str, child: int, monitor:
 
 def native_bound_start_preflight(operation: str, page: str, *, force: bool = False,
                                  _retirement_only: bool = False,
-                                 _inert_stop_only: bool = False) -> str:
+                                 _inert_stop_only: bool = False,
+                                 _running_auto_retirement: dict | None = None) -> str:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -3042,6 +3043,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
     from auto_detect_minute import inspect_inert_release
     from auto_detect_owner import (
         attest_learning_running_generation, attest_learning_stopped_generation,
+        attest_running_auto_retirement_predecessor,
     )
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_previous_physical import (
@@ -3065,7 +3067,18 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
     try:
         require_lifecycle_lock()
         store = SharedApplyOperation(owner=0)
-        record = store.read()
+        actual = store.read()
+        record = actual
+        if _running_auto_retirement is not None:
+            # Only the private warm cancellation coordinator may supply
+            # this exact nonterminal record. Never project it for public
+            # Status, Start, Stop, worker, Lab or Config writer selection.
+            if (force or _retirement_only or _inert_stop_only or
+                    type(actual) is not dict or actual != _running_auto_retirement or
+                    actual.get("phase") != RUNNING_AUTO_RETIRING):
+                raise SharedOperationError("RUNNING Auto retirement scope refused")
+            _validate_record(actual)
+            record = actual["running_auto_retirement"]["previous_record"]
         restored_auto = restored_auto_start_owner(record)
         restored_inert = restored_inert_owner(record)
         restored = restored_auto or restored_inert
@@ -3095,7 +3108,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             nonlocal stage, epoch_point, runtime_point, runtime_state
             stage = "owner"
             require_lifecycle_lock()
-            if store.read() != record:
+            if store.read() != actual:
                 raise SharedOperationError("Start journal changed")
             stage = "config"
             if not _inert_stop_only:
@@ -3172,7 +3185,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                     partial.pid, engine["engine_sha256"], executable=Path(CHILD_EXEC),
                     runner=subprocess.run)
                 if (native_bound_auto_stop_gate(operation, continuation=True) != partial or
-                        store.read() != record):
+                        store.read() != actual):
                     raise SharedOperationError("force Start partial owner changed")
                 return ("blocked", partial, executable), engine, manifest, effective, tree
             runtime_point = "owner-digest"
@@ -3203,10 +3216,18 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             epoch_point = "state"
             if _retirement_only and runtime[0] != "stopped":
                 raise SharedOperationError("retirement-only requires absent physical owner")
+            if _running_auto_retirement is not None and runtime[0] != "running":
+                raise SharedOperationError("RUNNING Auto retirement cannot warm cancel")
             if learning:
                 if runtime[0] == "running":
                     epoch_point = "running-owner"
-                    proof = attest_learning_running_generation()
+                    proof = (attest_learning_running_generation()
+                        if _running_auto_retirement is None else
+                        attest_running_auto_retirement_predecessor(actual))
+                    if _running_auto_retirement is not None and (
+                            _running_auto_retirement_proof_sha256(proof) !=
+                            actual["running_auto_retirement"]["running_proof_sha256"]):
+                        raise SharedOperationError("RUNNING Auto retirement running epoch changed")
                     if (proof.owner.pid, proof.owner.started) != (running.pid, running.started):
                         raise SharedOperationError("running Start epoch process changed")
                 else:
@@ -3251,7 +3272,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                 runtime += (_observe_idle_producer(PRODUCER_ROOT, 0),)
             stage = "owner"
             require_lifecycle_lock()
-            if store.read() != record:
+            if store.read() != actual:
                 raise SharedOperationError("Start journal changed during preflight")
             return runtime, engine, manifest, effective, tree, restored_layout
 
@@ -3259,6 +3280,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         if observe() != before:
             stage = "owner"
             raise SharedOperationError("Start preimage changed")
+        if _running_auto_retirement is not None:
+            return "running-auto-retirement-warm"
         return "retirement-only" if _retirement_only else before[0][0]
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
@@ -4309,6 +4332,22 @@ def native_bound_running_changed_auto_gate(operation: str, *, sealed: bool = Fal
     return prior_id, before[4]["candidate"]
 
 
+def _running_auto_retirement_proof_sha256(proof) -> str:
+    """Bind the live process proof AND immutable original epoch, without P1."""
+    from dataclasses import asdict
+    from auto_detect_owner import LearningGenerationProof
+    from auto_detect_epoch_receipts import EpochReceipts, _canonical
+    from shared_apply_seal import WORK
+    if type(proof) is not LearningGenerationProof:
+        raise SharedOperationError("RUNNING Auto retirement proof type refused")
+    epoch = EpochReceipts(owner_uid=0).verify_learning_stopped_epoch(
+        proof, workspace=WORK / proof.operation_id)
+    return hashlib.sha256(json.dumps({
+        "running": asdict(proof), "epoch_sha256": hashlib.sha256(_canonical(epoch)).hexdigest()},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")).hexdigest()
+
+
 def native_bound_running_changed_auto_record_intent(operation: str) -> dict:
     """Persist the exact pre-Stop RUNNING Auto intent using the original WAL.
 
@@ -4316,7 +4355,6 @@ def native_bound_running_changed_auto_record_intent(operation: str) -> dict:
     primitive. Future recovery must consume this exact nonterminal record;
     generic Apply/Start/Stop cannot interpret it as a terminal owner.
     """
-    from dataclasses import asdict
     from auto_detect_owner import LearningGenerationProof, attest_learning_running_generation
     from auto_detect_origin_map import _capture_file
     from shared_apply_seal import WORK, SEAL, verify_seal
@@ -4347,8 +4385,10 @@ def native_bound_running_changed_auto_record_intent(operation: str) -> dict:
         if (json.loads(raw) != before or verify_seal(work, owner=0) != before or
                 attest_learning_running_generation() != proof or store.read() != old):
             raise SharedOperationError("RUNNING Auto retirement source raced")
-        proof_sha = hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
-            separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+        proof_sha = _running_auto_retirement_proof_sha256(proof)
+        if (attest_learning_running_generation() != proof or
+                _running_auto_retirement_proof_sha256(proof) != proof_sha or store.read() != old):
+            raise SharedOperationError("RUNNING Auto retirement epoch raced")
         return owner, candidate, hashlib.sha256(raw).hexdigest(), proof_sha
 
     first = observe()
@@ -4369,6 +4409,62 @@ def native_bound_running_changed_auto_record_intent(operation: str) -> dict:
     if store.read() != result:
         raise SharedOperationError("RUNNING Auto retirement durable readback refused")
     return result
+
+
+def native_bound_running_auto_cancel_intent(operation: str) -> dict:
+    """Warm recovery only, before any original physical Stop took effect.
+
+    Restore the exact previous WAL only if its full original RUNNING
+    witness, saved Config, immutable epoch and sealed candidate remain
+    unchanged. A partial/exited owner is NOT a warm cancellation and
+    must keep the original intent for its dedicated retirement recovery.
+    """
+    from auto_detect_origin_map import _capture_file
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present, _reject_cold_recovery_residue
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("RUNNING Auto cancellation requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+            record["detail"]["id"] != operation):
+        raise SharedOperationError("RUNNING Auto cancellation intent mismatch")
+    _validate_record(record)
+    marker = record["running_auto_retirement"]
+    previous = marker["previous_record"]
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("RUNNING Auto cancellation journal changed")
+        if native_bound_start_preflight(previous["detail"]["id"], "strategies",
+                _running_auto_retirement=record) != "running-auto-retirement-warm":
+            raise SharedOperationError("RUNNING Auto cancellation requires exact warm predecessor")
+        # No candidate epoch or installed runtime transition can be ignored.
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if _present(EPOCH_ROOT / operation):
+            raise SharedOperationError("RUNNING Auto cancellation candidate epoch exists")
+        work = WORK / operation
+        verified = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != verified or
+                hashlib.sha256(raw).hexdigest() != marker["candidate_seal_sha256"] or
+                verify_seal(work, owner=0) != verified or store.read() != record):
+            raise SharedOperationError("RUNNING Auto cancellation candidate seal changed")
+        return raw, verified
+
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("RUNNING Auto cancellation witness raced")
+    require_lifecycle_lock()
+    store._persist_record(previous)
+    if store.read() != previous:
+        raise SharedOperationError("RUNNING Auto cancellation durable readback refused")
+    return previous
 
 
 def native_bound_saved_start_build_gate(operation: str) -> None:

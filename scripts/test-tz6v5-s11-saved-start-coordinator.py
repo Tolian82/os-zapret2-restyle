@@ -274,6 +274,7 @@ class Coordinator(unittest.TestCase):
         import json
         from auto_detect_owner import LearningGenerationProof, OwnerToken
         import auto_detect_owner as owner
+        from auto_detect_epoch_receipts import EpochReceipts
 
         previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
                     "manifest": pin(OLD, OLD_ROOT),
@@ -285,6 +286,7 @@ class Coordinator(unittest.TestCase):
         with patch.object(op, "native_bound_running_changed_auto_gate", return_value=(OLD, "9"*64)) as gate, \
              patch.object(owner, "attest_learning_running_generation", return_value=proof) as running, \
              patch.object(origin, "_capture_file", return_value=seal_raw), \
+             patch.object(EpochReceipts, "verify_learning_stopped_epoch", return_value={"epoch": OLD}), \
              patch.object(seal, "verify_seal", return_value=json.loads(seal_raw)):
             record_intent = op.native_bound_running_changed_auto_record_intent
             original_config = self.config.read_bytes()
@@ -331,6 +333,32 @@ class Coordinator(unittest.TestCase):
                 with self.assertRaises(op.SharedOperationError):
                     op._validate_record(bad)
             self.assertEqual(self.store.read(), result)
+            # The only warm recovery writes the same original WAL, never
+            # a new Config, process, epoch or candidate. No ordinary
+            # Start return string or partially stopped owner may clear it.
+            with patch.object(op, "native_bound_start_preflight", return_value="stopped") as warm, \
+                 patch.object(q, "_reject_cold_recovery_residue") as residue:
+                cancel = op.native_bound_running_auto_cancel_intent
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                self.assertEqual(self.store.read(), result)
+                warm.return_value = "running"
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                warm.return_value = "running-auto-retirement-warm"
+                (q.EPOCH_ROOT / NEW).mkdir()
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                (q.EPOCH_ROOT / NEW).rmdir()
+                with patch.object(origin, "_capture_file", return_value=b'{"other":1}'):
+                    with self.assertRaises(op.SharedOperationError):
+                        cancel(NEW)
+                self.assertEqual(self.store.read(), result)
+                self.assertEqual(cancel(NEW), previous)
+                self.assertEqual(self.store.read(), previous)
+                warm.assert_called_with(OLD, "strategies", _running_auto_retirement=result)
+                self.assertEqual(self.config.read_bytes(), original_config)
+                self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
 
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
