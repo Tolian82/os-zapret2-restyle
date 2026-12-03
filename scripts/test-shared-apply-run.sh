@@ -47,6 +47,11 @@ shared_apply_build_service() {
         echo "$_shared_build_receipt"
         return 0
     fi
+    if [ "${RETIRED_ENABLE:-0}" = 1 ]; then
+        _shared_build_receipt="retired-enable-id=$ID"
+        _shared_prepare_receipt="prepared-id=$ID"
+        return 0
+    fi
     if [ "${RETIRED_DISABLE:-0}" = 1 ]; then
         _shared_build_receipt="retired-disable-id=$ID"
         _shared_prepare_receipt="prepared-id=$ID"
@@ -225,7 +230,30 @@ BOUND_LIST=0; LIST_REFUSED=0
     ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired disable failure fallback"
     check 69 voice c2FmZQ
     ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired disable Voice admission"
-    RETIRED_DISABLE=0
+    RETIRED_DISABLE=0; RETIRED_ENABLE=1; DISABLE_FAIL=0
+    shared_apply_original_source_gate() {
+        echo "source:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$ID" ] &&
+            [ "$2" = --bound-retired-enable-apply ] || return 69
+        [ "${ENABLE_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$ID"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "retired enable receipt"
+    grep -Fqx "source:$ID:--bound-retired-enable-apply" "$LOG" || fail "retired enable dispatcher"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired enable fallback"
+    ENABLE_FAIL=1
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "retired enable false success"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired enable failure fallback"
+    ENABLE_FAIL=0; AUTO_FAULT=extra
+    check 69 strategies c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired enable pending Extra Resources"
+    AUTO_FAULT=
+    check 69 voice c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired enable Voice admission"
+    RETIRED_ENABLE=0
     # Existing disabled Found path retains its ordinary prepared receipt.
     AUTO_SAVED=0
     check 0 strategies c2FmZQ
@@ -262,6 +290,13 @@ STAGE
                     disable-malformed) echo unexpected ;;
                     *) return 69 ;;
                 esac ;;
+            common-bound-retired-enable-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    enable) echo bound-retired-enable-build=qualified ;;
+                    enable-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
             common-bound-saved-start-build)
                 [ "$2" = "$ID" ] || return 69
                 case "$CHOICE" in
@@ -279,12 +314,14 @@ STAGE
             [ "$#" -eq 1 ] || return 69
         elif [ "$CHOICE" = disable ]; then
             [ "$#" -eq 2 ] && [ "$2" = bound-retired-disable ] || return 69
+        elif [ "$CHOICE" = enable ]; then
+            [ "$#" -eq 2 ] && [ "$2" = bound-retired-enable ] || return 69
         else
             return 69
         fi
         _shared_prepare_receipt="prepared-id=$1"
     }
-    for CHOICE in auto found disable changed malformed disable-malformed; do
+    for CHOICE in auto found disable enable changed malformed disable-malformed enable-malformed; do
         : > "$LOG"
         set +e
         shared_apply_build_service c2FmZQ bound-stopped-gui > "$TMP/build-reply"
@@ -308,6 +345,12 @@ STAGE
                     fail "retired disabled build not selected"
                 ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
                     fail "retired disable attempted saved Start" ;;
+            enable)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "retired-enable-id=$ID" ] &&
+                    grep -Fqx "prepare:$ID" "$LOG" ||
+                    fail "retired enabled build not selected"
+                ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
+                    fail "retired enable attempted saved Start" ;;
             *)
                 [ "$code" = 69 ] && [ ! -s "$TMP/build-reply" ] ||
                     fail "changed or malformed Auto accepted"

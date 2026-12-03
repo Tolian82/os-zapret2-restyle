@@ -531,6 +531,20 @@ def _running_idle_producer_digest(rows: tuple) -> str:
     return hashlib.sha256(b"running-idle-producer-v1\0" + bytes.fromhex(witness)).hexdigest()
 
 
+def _retired_stopped_fields(enabled: bool, fields: object) -> bool:
+    """Only the qualified retired Auto -> inert All/List Config deltas.
+
+    ON is the mode-only change of an already saved enabled Auto. OFF retains
+    its existing explicit enabled+mode delta. Never infer ON from a mode
+    label or accept an unchanged candidate as a changed transaction.
+    """
+    if type(enabled) is not bool or type(fields) is not list or any(
+            type(field) is not str for field in fields):
+        return False
+    return (fields == ["hostlist.mode"] if enabled else
+            {"general.enabled", "hostlist.mode"} <= set(fields))
+
+
 def _validate_stopped_predecessor(record: dict) -> None:
     marker = record["stopped_predecessor"]
     phase = record["phase"]
@@ -544,11 +558,10 @@ def _validate_stopped_predecessor(record: dict) -> None:
              (type(marker["idle_producer_sha256"]) is not str or
               not DIGEST.fullmatch(marker["idle_producer_sha256"]))) or
             (retired != ("retired_ready_sha256" in marker)) or
-            (retired and (marker["enabled"] is not False or
-                          "idle_producer_sha256" not in marker or
+            (retired and ("idle_producer_sha256" not in marker or
                           type(marker["retired_ready_sha256"]) is not str or
                           not DIGEST.fullmatch(marker["retired_ready_sha256"]) or
-                          not {"general.enabled", "hostlist.mode"} <= set(detail["changed_fields"]))) or
+                          not _retired_stopped_fields(marker["enabled"], detail["changed_fields"]))) or
             ("running_sha256" in marker and (type(marker["running_sha256"]) is not str or
                                             not DIGEST.fullmatch(marker["running_sha256"]))) or
             set(record) != {"schema", "phase", "detail", "previous", "manifest",
@@ -1284,7 +1297,8 @@ class SharedApplyOperation:
         if stopped_idle_producer is not None and stopped_enabled is None:
             raise SharedOperationError("unscoped STOPPED idle producer pin")
         if stopped_retired_ready_sha256 is not None and (
-                stopped_enabled is not False or stopped_idle_producer is None):
+                type(stopped_enabled) is not bool or stopped_idle_producer is None or
+                not _retired_stopped_fields(stopped_enabled, before["detail"]["changed_fields"])):
             raise SharedOperationError("unscoped STOPPED retired history pin")
         if stopped_enabled is not None:
             if (type(stopped_enabled) is not bool or phase != "activating" or
@@ -2443,7 +2457,7 @@ def restored_linked_start_owner(record: dict | None) -> bool:
         return False
 
 def restored_changed_auto_start_owner(record: dict | None) -> bool:
-    """Narrow restored STOPPED Auto -> disabled All/List predecessor shape.
+    """Narrow restored STOPPED Auto -> inert All/List predecessor shape.
 
     This is only a WAL classifier, not a Start permit. The original Start
     preflight must still verify both immutable roots, saved Config, actual
@@ -2460,7 +2474,8 @@ def restored_changed_auto_start_owner(record: dict | None) -> bool:
         return (record["manifest"]["schema"] == 1 and
                 record["previous_manifest"]["schema"] == 2 and
                 failed["page"] == prior["page"] == "strategies" and
-                set(failed["changed_fields"]) == {"general.enabled", "hostlist.mode"} and
+                (failed["changed_fields"] == ["hostlist.mode"] or
+                 set(failed["changed_fields"]) == {"general.enabled", "hostlist.mode"}) and
                 failed["base"] == prior["candidate"] and
                 failed["candidate"] != failed["base"] and
                 failed["id"] != prior["id"])
@@ -2495,7 +2510,7 @@ def _attest_restored_changed_auto_layout(record: dict) -> tuple:
     if (old_root["service"]["target_mode"] != "auto" or
             old_root["service"]["enabled"] is not True or
             new_root["service"]["target_mode"] not in ("all", "list") or
-            new_root["service"]["enabled"] is not False or
+            new_root["service"]["enabled"] is not (new["changed_fields"] == ["hostlist.mode"]) or
             inspect_inert_release(WORK / new["id"] / "release", owner_uid=0) != "inactive" or
             _present(EPOCH_ROOT / new["id"])):
         raise SharedOperationError("restored changed Auto Start sealed scope refused")
@@ -3604,7 +3619,8 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
 
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                               stopped_inert: bool = False,
-                              retired_disable: bool = False) -> None:
+                              retired_disable: bool = False,
+                              retired_enable: bool = False) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -3627,8 +3643,10 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
     retired = committed_manifest(record)["schema"] == 2
-    if retired_disable and (not retired or running_off or stopped_inert):
-        raise SharedOperationError("retired disable build scope refused")
+    if (type(retired_enable) is not bool or type(retired_disable) is not bool or
+            (retired_enable and retired_disable) or
+            ((retired_enable or retired_disable) and (not retired or running_off or stopped_inert))):
+        raise SharedOperationError("retired transition build scope refused")
     if retired and native_bound_stopped_gui_gate() != 2:
         raise SharedOperationError("bound prepare retired predecessor refused")
     if stopped_inert:
@@ -3691,6 +3709,10 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                     type(plan.get("changed_fields")) is not list or
                     not {"general.enabled", "hostlist.mode"} <= set(plan["changed_fields"])):
                 raise SharedOperationError("retired disable detached plan refused")
+        elif retired_enable:
+            if (general["enabled"] != "1" or found_plan or
+                    not _retired_stopped_fields(True, plan.get("changed_fields"))):
+                raise SharedOperationError("retired enable detached plan refused")
         elif retired and (general["enabled"] != "0" or not found_plan):
             raise SharedOperationError("bound prepare retired successor must be disabled Found")
         if general["enabled"] == "0" and not found_plan and not retired_disable:
@@ -4409,7 +4431,8 @@ def main(argv: list[str]) -> int:
     bound_prepare_request = (len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-prepare"] and
                              bool(OP_ID.fullmatch(argv[3])))
     bound_retired_disable_build = (len(argv) == 4 and
-        argv[1:3] == ["native-gate", "common-bound-retired-disable-build"] and
+        argv[1] == "native-gate" and argv[2] in (
+            "common-bound-retired-disable-build", "common-bound-retired-enable-build") and
         bool(OP_ID.fullmatch(argv[3])))
     bound_saved_start_build_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-saved-start-build"] and
@@ -4607,8 +4630,10 @@ def main(argv: list[str]) -> int:
         elif bound_prepare_request:
             native_bound_prepare_gate(argv[3])
         elif bound_retired_disable_build:
-            native_bound_prepare_gate(argv[3], retired_disable=True)
-            print("bound-retired-disable-build=qualified")
+            enabled = argv[2] == "common-bound-retired-enable-build"
+            native_bound_prepare_gate(argv[3], **({"retired_enable": True} if enabled else
+                                                 {"retired_disable": True}))
+            print(("bound-retired-enable-build" if enabled else "bound-retired-disable-build") + "=qualified")
         elif bound_saved_start_build_request:
             native_bound_saved_start_build_gate(argv[3])
             print("bound-saved-start-build=qualified")

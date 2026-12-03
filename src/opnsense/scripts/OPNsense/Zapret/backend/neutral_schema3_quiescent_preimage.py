@@ -2193,7 +2193,7 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                               (detail, record["manifest"]))]
         if (type(roots[0]["service"]["enabled"]) is not bool or
                 (retired and (roots[0]["service"]["target_mode"] != "auto" or
-                              roots[0]["service"]["enabled"] is not True or enabled != "0")) or
+                              roots[0]["service"]["enabled"] is not True)) or
                 (not retired and roots[0]["service"]["target_mode"] not in ("all", "list")) or
                 roots[1]["service"]["target_mode"] not in ("all", "list") or
                 roots[1]["service"]["enabled"] is not (enabled == "1")):
@@ -2415,8 +2415,7 @@ def _stopped_bound_pins(record: dict, *, config_fd: int, queue_fd: int | None = 
     retired = record["previous_manifest"]["schema"] == 2
     if (type(roots[0]["service"]["enabled"]) is not bool or
             (retired and (roots[0]["service"]["target_mode"] != "auto" or
-                          roots[0]["service"]["enabled"] is not True or
-                          record["stopped_predecessor"]["enabled"] is not False)) or
+                          roots[0]["service"]["enabled"] is not True)) or
             (not retired and (roots[0]["service"]["target_mode"] not in ("all", "list") or
                               inspect_inert_release(old_work / "release", owner_uid=0) != "inactive")) or
             roots[1]["service"]["target_mode"] not in ("all", "list") or

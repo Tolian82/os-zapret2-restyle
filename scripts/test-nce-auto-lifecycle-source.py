@@ -55,7 +55,7 @@ class ReusableAutoSource(unittest.TestCase):
 
     def test_focused_and_reusable_routes_separate(self):
         execute = ast.unparse(FUNCS["execute"])
-        self.assertIn("if start_physical or auto_no_change or retired_disable:", execute)
+        self.assertIn("if start_physical or auto_no_change or retired_disable or retired_enable:", execute)
         self.assertIn("nc_after = verify_auto_no_change(ident, first_pid, saved)", execute)
         self.assertIn("nc_after[0][0]", execute)
         self.assertIn("return nc_after", ast.unparse(FUNCS["verify_auto_no_change"]))
@@ -180,9 +180,14 @@ class ReusableAutoGuard(unittest.TestCase):
         with mock.patch.object(self.h, "native_root") as cloud, \
                 mock.patch.object(self.h, "reusable_auto_context") as local:
             for mode in ("reusable_auto", "auto_no_change", "reusable_list"):
-                with self.subTest(mode=mode), self.assertRaisesRegex(
-                        self.h.Refused, "NCE_REUSABLE_MODE_CONFLICT"):
-                    self.h.execute(retired_disable=True, **{mode: True})
+                for retired in ("retired_disable", "retired_enable"):
+                    with self.subTest(mode=mode, retired=retired), self.assertRaisesRegex(
+                            self.h.Refused, "NCE_REUSABLE_MODE_CONFLICT"):
+                        self.h.execute(**{retired: True, mode: True})
+            with self.assertRaisesRegex(self.h.Refused, "S13_RETIRED_MODE_CONFLICT"):
+                self.h.execute(retired_disable=True, retired_enable=True)
+            with self.assertRaisesRegex(self.h.Refused, "S13_RETIRED_MODE_CONFLICT"):
+                self.h.execute(retired_enable_saved=True)
             cloud.assert_not_called()
             local.assert_not_called()
         self.assertNotIn("foreign_rules", self.h.execute.__code__.co_varnames)

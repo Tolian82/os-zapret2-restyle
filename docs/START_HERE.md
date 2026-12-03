@@ -16,6 +16,14 @@ The owner's GitHub-only operational instruction for the main development stream 
 ---
 
 
+## Current product handoff — 3 December 2026: retired Auto ON → List ON scoped native GO
+
+Exact integration baseline [3789cdf9 / #46983181910](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46983181910) SUCCESS: source 143829626241; native Auto lifecycle 143830197519 incl restored Auto unchanged Apply and retired OFF rollback/SAVE_ONLY; native All/List 143830197588 incl assigned OPT, warm/cold recovery and idle producer. Separate crash job skipped (not new PASS). Focused [27c0cce4 / #46986149261](https://github.com/Tolian82/os-zapret2-restyle/actions/runs/46986149261) source 143840300902 SUCCESS, native 143840803672 SUCCESS, explicit S13_NATIVE_RETIRED_AUTO_ENABLE_ACTIVATED_RESTORE=PASS and S13_NATIVE_RETIRED_AUTO_ENABLE_START=PASS, receipt PASS_S13_NATIVE_RETIRED_AUTO_ENABLE_START; generation bdb11278d47dfa7e103b3da92e64f241, prior a3548f109719ff567ace6119f7d633e3. Scope: UFS disposable native mode-only STOPPED Auto ON→List ON, prior retirement/ACK/history and producer preserved, one physical engine and original Config save, no genuine Found/WAN delta; no ZFS equivalence claimed.
+
+Reconcile exact seven qualified product/source-test blobs from 27c0cce4 (exclude private cloud selector) with NCE handoff a727da4b. Existing native harness retains both NCE ordinary routes and qualified retired scope, adds focused enabled post-save exit/recovery plus same-owner NO_CHANGE retry with process/rules/Config/WAL/history identity. New integration/fixture not yet qualified. Keep original ordinary workflow. Do not supersede independently running a727da4b lifecycle #47007373128; separate working candidate until reconciled and verified. GitHub only during owner-directed TNAS maintenance. S13 OPEN; S14 not admitted; main _241 / internal _242 unchanged. Next changed Auto→Auto and RUNNING changed Auto remain open. See #1365.
+
+---
+
 ## Current handoff — 3 December 2026: restored changed Auto Start native GO; integrate exact qualified fix
 
 Owner operational instruction remains GitHub-only during TNAS maintenance: do not touch TNAS executor, queue, protected ref, cleanup or diagnostics until explicit permission. Required ZFS-specific evidence is not substituted with UFS.

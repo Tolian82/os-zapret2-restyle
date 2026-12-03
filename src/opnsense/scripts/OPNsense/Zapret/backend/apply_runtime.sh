@@ -537,9 +537,18 @@ apply_runtime_activate()
     if [ "$#" -eq 5 ]; then
         [ "$APPLY_OLD_RUNNING" = 0 ] || return 69
         if [ "$2" = 1 ]; then
-            [ "$APPLY_NEW_RUNNING" = 1 ] &&
-                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
-                return 69
+            [ "$APPLY_NEW_RUNNING" = 1 ] || return 69
+            if [ "${APPLY_EXPECT_RETIRED_INERT_START:-0}" = 1 ]; then
+                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] && [ "$APPLY_SAVE_ONLY" = 0 ] &&
+                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                    [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                    ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto([=-]|[[:space:]]|$)' "$APPLY_CANDIDATE/dvtws.args" ||
+                    return 69
+            else
+                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" || return 69
+            fi
         else
             [ "$APPLY_NEW_RUNNING" = 0 ] && [ "$APPLY_SAVE_ONLY" = 1 ] &&
                 [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
@@ -617,11 +626,21 @@ apply_runtime_activate()
                 }
             fi
         else
-            apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
-                "$CHILD_PIDFILE" "$DVTWS_LOG" 5 || {
-                apply_runtime_abort_after_launcher_failure "replacement engine failed"
-                return $?
-            }
+            if [ "$#" -eq 5 ]; then
+                # Retired Auto history remains pinned in the caller, but the
+                # inert engine and supervisor must not inherit its P2a OFD.
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 3<&- || {
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    return $?
+                }
+            else
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 || {
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    return $?
+                }
+            fi
         fi
     fi
     APPLY_ACTIVATION_STEP=D17

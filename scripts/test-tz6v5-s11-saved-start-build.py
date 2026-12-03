@@ -172,6 +172,17 @@ changed["manifest"]["schema"] = 1
 changed["manifest"]["candidate_sha256"] = changed["detail"]["candidate"]
 assert restored_changed_auto_start_owner(changed)
 assert restored_auto_start_owner(changed)
+from shared_apply_operation import _retired_stopped_fields
+enabled_changed = copy.deepcopy(changed)
+enabled_changed["detail"]["changed_fields"] = ["hostlist.mode"]
+assert restored_changed_auto_start_owner(enabled_changed)
+assert restored_auto_start_owner(enabled_changed)
+assert _retired_stopped_fields(True, ["hostlist.mode"])
+assert _retired_stopped_fields(False, ["general.enabled", "hostlist.mode"])
+for fields in ([], ["general.enabled"], ["hostlist.mode", "general.enabled"],
+               ["hostlist.mode", "general.waninterface"], ["hostlist.mode", "hostlist.mode"], None):
+    assert not _retired_stopped_fields(True, fields)
+assert not _retired_stopped_fields(False, ["hostlist.mode"])
 assert not restored_linked_start_owner(changed)
 assert restored_auto_start_owner(restored)
 assert not restored_changed_auto_start_owner(restored)
@@ -181,7 +192,8 @@ for key, value in (("phase", "activated"), ("phase", "committed"),
     bad = {**changed, key: value}
     assert not restored_auto_start_owner(bad), key
 for key, value in (("base", "a" * 64), ("page", "voice"),
-                   ("changed_fields", ["hostlist.mode"]),
+                   ("changed_fields", ["general.enabled"]),
+                   ("changed_fields", ["hostlist.mode", "general.waninterface"]),
                    ("changed_fields", ["general.enabled", "hostlist.mode", "general.waninterface"]),
                    ("id", oldgen)):
     bad = copy.deepcopy(changed)
@@ -248,6 +260,18 @@ with TemporaryDirectory() as tmp:
             stack.enter_context(patch(target, **kwargs))
         expected = (("1" * 64, None, None, "1" * 64), "2" * 64)
         assert _attest_restored_changed_auto_layout(changed) == expected
+        # The mode-only restored successor must be ON, not a forged OFF root.
+        try:
+            _attest_restored_changed_auto_layout(enabled_changed)
+        except SharedOperationError as exc:
+            assert str(exc) == "restored changed Auto Start sealed scope refused"
+        else:
+            raise AssertionError("mode-only restored Auto accepted disabled successor")
+        with patch("neutral_root_stage._verify_original_pinned_root",
+                   side_effect=lambda *, detail, **kw: json.dumps({"service": {
+                       "target_mode": "auto" if detail["id"] == oldgen else "list",
+                       "enabled": True}}).encode()):
+            assert _attest_restored_changed_auto_layout(enabled_changed) == expected
         for path, error, code in (
                 (backup, QuiescentPreimageRefused, "BOUND_COLD_RECOVERY_ARTIFACT_CHANGED"),
                 (archive, SharedOperationError, "restored changed Auto Start archived stage changed"),
@@ -277,6 +301,7 @@ with TemporaryDirectory() as tmp:
             finally:
                 path.rmdir()
         assert _attest_restored_changed_auto_layout(changed) == expected
+print("S13_RETIRED_AUTO_ENABLED_FIELDS_SOURCE=PASS")
 print("S13_RESTORED_CHANGED_AUTO_START_LAYOUT_SOURCE=PASS")
 print("S13_RESTORED_CHANGED_AUTO_START_SCOPE_SOURCE=PASS")
 print("S13_RESTORED_AUTO_GUI_STAGE_ONLY_SOURCE=PASS")
