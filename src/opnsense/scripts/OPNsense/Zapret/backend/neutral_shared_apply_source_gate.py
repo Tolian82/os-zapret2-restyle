@@ -1050,7 +1050,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_operation import (
-        SharedApplyOperation, _saved_start_plan_scope, _changed_auto_plan_scope)
+        SharedApplyOperation, _saved_start_plan_scope, _changed_auto_plan_scope,
+        _qualify_running_auto_linked_preimage)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1061,8 +1062,12 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     before = store.read()
+    keys = {"schema", "phase", "detail", "previous", "previous_manifest"}
+    running_origin = changed and type(before) is dict and "running_auto_origin" in before
+    if running_origin:
+        keys.add("running_auto_origin")
     if (type(before) is not dict or
-            set(before) != {"schema", "phase", "detail", "previous", "previous_manifest"} or
+            set(before) != keys or
             before.get("phase") != "prepared" or
             before["detail"]["id"] != operation or
             before["detail"]["page"] != "strategies" or
@@ -1131,6 +1136,10 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
             physical.original_executor_recheck_required is not True or
             observe(bound) != prior or store.read() != bound):
         raise OriginalSourceGateRefused("S11_SAVED_START_QUIESCENT_PROPOSAL_REFUSED")
+    if running_origin:
+        _qualify_running_auto_linked_preimage(bound, physical)
+        if store.read() != bound:
+            raise OriginalSourceGateRefused("RUNNING_AUTO_BOUND_ORIGIN_RACED")
     # A START proposal is NOT a physical permit. No ACTIVATING/launcher.
 
 

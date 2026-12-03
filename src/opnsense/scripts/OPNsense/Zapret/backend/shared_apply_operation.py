@@ -738,6 +738,35 @@ def _validate_running_auto_origin(record: dict) -> None:
             raise SharedOperationError("RUNNING Auto linked preimage differs from retired handoff")
 
 
+def _qualify_running_auto_linked_preimage(record: dict, preimage) -> None:
+    """Compare the original bound read-only proof to the durable handoff.
+
+    Called only after original Config/queue/tree/kernel witnesses. No
+    authority to use a historical marker as a fresh physical observation.
+    """
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    if type(record) is not dict or "running_auto_origin" not in record:
+        raise SharedOperationError("RUNNING Auto linked origin required")
+    _validate_record(record)
+    marker = record["running_auto_origin"]
+    if (type(preimage) is not QuiescentPreimage or
+            record["phase"] not in ("prepared", "activating", "activated", "epoch-finalizing") or
+            record.get("manifest", {}).get("schema") != 2 or
+            preimage.generation != record["detail"]["id"] or
+            preimage.root_sha256 != record["manifest"]["root_sha256"] or
+            preimage.previous_generation != record["previous"]["id"] or
+            preimage.config_base_sha256 != record["detail"]["base"] or
+            preimage.config_candidate_sha256 != record["detail"]["candidate"] or
+            preimage.old_state != "committed-stopped" or
+            preimage.retirement_state != "original-epoch-ack-retired" or
+            preimage.previous_release_sha256 != marker["retired_tree_sha256"] or
+            preimage.retired_ready_sha256 != marker["retired_ready_sha256"] or
+            preimage.idle_producer != tuple(tuple(row) for row in marker["idle_producer"]) or
+            preimage.authorization != "NONE" or preimage.physical_transition_allowed or
+            preimage.promotion_allowed or preimage.original_executor_recheck_required is not True):
+        raise SharedOperationError("RUNNING Auto linked physical preimage differs from retired handoff")
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1487,6 +1516,8 @@ class SharedApplyOperation:
                         stopped_running_sha256, stopped_idle_producer, stopped_retired_ready_sha256,
                         linked_learning_activation)) or type(preimage.idle_producer) is not tuple):
                 raise SharedOperationError("changed linked learning preimage scope refused")
+            if running_origin:
+                _qualify_running_auto_linked_preimage(before, preimage)
             next_record["linked_learning"] = {
                 "previous_release_sha256": preimage.previous_release_sha256,
                 "retired_ready_sha256": preimage.retired_ready_sha256,

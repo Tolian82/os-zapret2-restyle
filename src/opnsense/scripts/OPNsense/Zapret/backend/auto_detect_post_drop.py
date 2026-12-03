@@ -843,6 +843,8 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     keys = {"schema","phase","detail","previous","manifest","previous_manifest"}
     if changed:
         keys.add("linked_learning")
+        if "running_auto_origin" in record:
+            keys.add("running_auto_origin")
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
@@ -1145,6 +1147,8 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
     keys = {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"}
     if changed:
         keys.add("linked_learning")
+        if "running_auto_origin" in record:
+            keys.add("running_auto_origin")
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or

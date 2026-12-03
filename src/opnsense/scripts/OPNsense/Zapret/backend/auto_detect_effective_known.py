@@ -1797,7 +1797,8 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from auto_detect_origin_map import verify_learning_start_successor, verify_learning_changed_successor
     from shared_apply_operation import (SharedApplyOperation, DIGEST, OP_ID,
-        _linked_learning_delta, _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope)
+        _linked_learning_delta, _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope,
+        _qualify_running_auto_linked_preimage)
     from shared_apply_seal import WORK
     from neutral_schema3_previous_physical import _full_prior_tree
     from voice_live_inspect import COMMON_ACTIVE
@@ -1820,6 +1821,9 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
     keys = {"schema", "phase", "detail", "previous", "previous_manifest", "manifest"}
     if changed and phase != "prepared":
         keys.add("linked_learning")
+    running_origin = changed and type(before) is dict and "running_auto_origin" in before
+    if running_origin:
+        keys.add("running_auto_origin")
     if (type(before) is not dict or set(before) != keys or
             before.get("phase") != phase or
             before["detail"]["id"] != operation or
@@ -1899,6 +1903,12 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         original, config_digest, before["detail"]["candidate"], wan, "committed-stopped", kernel,
         "original-epoch-ack-retired", retired_ready_sha256=retired_receipt[0],
         idle_producer=idle)
+    if running_origin:
+        # The existing full sealed tree read above is deliberately retained.
+        # If retirement changed managed HOSTLIST bytes, the original sealed
+        # successor cannot silently discard those postimages. Refuse until
+        # a separately qualified immutable successor incorporates them.
+        _qualify_running_auto_linked_preimage(before, preimage)
     if changed and phase != "prepared" and _linked_learning_preimage(before) != preimage:
         raise EffectiveKnownRefused("S13_CHANGED_AUTO_DURABLE_PREIMAGE_CHANGED")
     return before, preimage
@@ -1935,7 +1945,8 @@ def _native_begin_changed_auto_locked(operation: str, witness: str, *,
 
     first = observe()
     result = store._advance_bound_ordinary("activating", before,
-        lambda: observe() == first, linked_learning_preimage=first)
+        lambda: observe() == first, linked_learning_preimage=first,
+        _running_auto_origin=before.get("running_auto_origin"))
     if (store.read() != result or result["phase"] != "activating" or
             _linked_learning_preimage(result) != first):
         raise EffectiveKnownRefused("S13_CHANGED_AUTO_ACTIVATING_READBACK_CHANGED")

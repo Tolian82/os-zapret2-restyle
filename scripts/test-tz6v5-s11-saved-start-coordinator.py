@@ -640,8 +640,24 @@ class Coordinator(unittest.TestCase):
             with self.assertRaises(op.SharedOperationError):
                 self.store._advance_bound_ordinary("activating",bound,lambda:False,
                     linked_learning_preimage=preimage, _running_auto_origin=marker)
-            activating = self.store._advance_bound_ordinary("activating",bound,lambda:True,
-                linked_learning_preimage=preimage,_running_auto_origin=marker)
+            # Exercise the existing actual changed-Auto begin coordinator,
+            # with only native locked observations doubled. It must pass
+            # the exact retained origin to the original fsynced writer.
+            for field, value in (("retired_ready_sha256","0"*64),
+                                 ("idle_producer",((1,4,0,empty),(1,5,0,empty))),
+                                 ("previous_release_sha256",NEW_TREE)):
+                with self.assertRaises(op.SharedOperationError):
+                    op._qualify_running_auto_linked_preimage(bound, replace(preimage, **{field:value}))
+            op._qualify_running_auto_linked_preimage(bound, preimage)
+            with patch.object(ek, "_native_saved_start_preimage_locked",return_value=(bound,preimage)), \
+                 patch.object(seal, "verify_seal",return_value={"sha256":{"plan.json":"a"*64}}), \
+                 patch.object(q, "_reject_cold_recovery_residue"):
+                witness = op._config_save_witness(candidate,"a"*64)
+                with self.assertRaises(ek.EffectiveKnownRefused):
+                    ek._native_begin_changed_auto_locked(NEW,"0"*64,config_fd=4,queue_fd=3)
+                self.assertEqual(self.store.read(),bound)
+                activating, observed = ek._native_begin_changed_auto_locked(NEW,witness,config_fd=4,queue_fd=3)
+                self.assertEqual(observed,preimage)
             self.assertEqual(activating["running_auto_origin"],marker)
             self.assertEqual(op._linked_learning_preimage(activating),preimage)
             for phase in ("activating","activated"):
