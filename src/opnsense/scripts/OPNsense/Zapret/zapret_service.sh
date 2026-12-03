@@ -774,6 +774,19 @@ shared_apply_native_config()
         "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-stopped-original "$2"
         return $?
     fi
+    if [ "$#" -eq 3 ] && [ "$3" = strategies ]; then
+        case "$1" in
+            changed-auto-apply|changed-auto-recover)
+                (
+                    _changed_queue=/var/db/zapret2-auto-detect/worker.lock
+                    [ -f "$_changed_queue" ] && [ ! -L "$_changed_queue" ] || exit 70
+                    exec 3<>"$_changed_queue" || exit 70
+                    /usr/bin/lockf -s -t 0 3 || exit 70
+                    /usr/local/bin/php "${SCRIPT_DIR}/shared_apply_config.php" "$@" --queue-fd=3
+                )
+                return $? ;;
+        esac
+    fi
     /usr/local/bin/php "${SCRIPT_DIR}/shared_apply_config.php" "$@"
 }
 shared_apply_json_field()
@@ -1229,6 +1242,7 @@ EOF_RUNNING
     case "$_running_phase" in
         running-activating|running-activated|running-config-saved) _running_recover_action=running-bound-recover ;;
         stopped-activating|stopped-activated|stopped-config-saved) _running_recover_action=stopped-bound-recover ;;
+        linked-learning-activating|linked-learning-activated|linked-learning-epoch-finalizing) _running_recover_action=changed-auto-recover ;;
         *) return 69 ;;
     esac
     [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
@@ -1240,10 +1254,10 @@ EOF_RUNNING
     _running_reply=$(shared_apply_native_config "$_running_recover_action" "$_running_id" strategies) || return 70
     case "$_running_reply" in
         "{\"result\":\"restored\",\"id\":\"$_running_id\"}")
-            [ "${_running_phase#*-}" != config-saved ] || return 70
+            case "$_running_phase" in *-config-saved|linked-learning-epoch-finalizing) return 70 ;; esac
             _running_expected="committed $_running_old strategies" ;;
         "{\"result\":\"committed\",\"id\":\"$_running_id\"}")
-            [ "${_running_phase#*-}" != activating ] || return 70
+            case "$_running_phase" in *-activating) return 70 ;; esac
             _running_expected="committed $_running_id strategies" ;;
         *) return 70 ;;
     esac
@@ -3140,6 +3154,14 @@ shared_apply_run_service()
             printf 'apply-recovered=%s\n' "$_found_pending"
             return 0
         fi
+        _shared_existing_pending=$(shared_apply_inspect_service) || return 69
+        case "$_shared_existing_pending" in
+            linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
+                _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
+                shared_apply_recover_running_service "$_shared_existing_pending" >/dev/null || return 70
+                printf 'apply-recovered=%s\n' "$_shared_existing_id"
+                return 0 ;;
+        esac
     fi
     _shared_run_retry=
     _shared_run_bound_no_change=
@@ -3214,6 +3236,10 @@ shared_apply_run_service()
             shared_apply_original_source_gate "$_shared_retired_id" --bound-retired-disable-apply
             return $?
             ;;
+        changed-auto-id=*)
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
+            shared_apply_changed_auto_service "${_shared_run_receipt#changed-auto-id=}"
+            return $? ;;
         saved-start-id=*)
             # A detached exact saved ON Auto candidate is not an ordinary
             # Apply transaction. Use that very candidate in the original
@@ -3300,6 +3326,53 @@ shared_apply_run_service()
 # Retain the same original shell source scalars from orchestrator_build_release
 # through PREPARED and S10 immutable bind; an independently invoked renderer
 # cannot supply this original producer's NUL frame.
+# Exact STOPPED changed Auto transaction; no saved-Start fallback, no
+# second Config save or physical attempt on a lost receipt.
+shared_apply_changed_auto_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _changed_id="$1"
+    extra_resources_block_pending_start_service || return 69
+    wan_first_service require || return $?
+    shared_apply_prepare_service "$_changed_id" bound-changed-auto >/dev/null || return $?
+    case "${_shared_prepare_receipt:-}" in
+        "prepared-id=$_changed_id") ;;
+        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0 ;;
+        *) return 69 ;;
+    esac
+    # The original FD9 persists PREPARED and the same original source NUL
+    # frame binds the genuine candidate; keep both in this caller.
+    if [ "$(preflight_shared_apply_journal common-bound-changed-auto-record "$_changed_id")" = bound-changed-auto-record=prepared ] &&
+       shared_apply_original_source_gate "$_changed_id" --changed-auto-bind; then
+        _changed_reply=$(shared_apply_native_config changed-auto-apply "$_changed_id" strategies) || _changed_reply=
+        if [ -n "$_changed_reply" ]; then
+            _changed_snapshot=$(printf '%s\n' "$_changed_reply" | shared_apply_json_field '
+                select(keys==["applied","change_count","result","saved","snapshot"] and
+                .result=="saved" and .saved==true and .applied==false and .change_count==1) |
+                .snapshot | select(test("^[a-f0-9]{64}$"))') || return 70
+            [ "$(shared_apply_inspect_service)" = "committed $_changed_id strategies" ] &&
+            [ "$(shared_apply_native_config saved "$_changed_id" strategies)" = "{\"result\":\"committed\",\"snapshot\":\"$_changed_snapshot\",\"enabled\":\"1\"}" ] &&
+            [ "$(preflight_shared_apply_journal common-bound-start "$_changed_id" strategies)" = bound-start=running ] || return 70
+            printf 'apply-decision=START\napplied-id=%s\n' "$_changed_id"
+            return 0
+        fi
+    fi
+    # Original Config classification decides rollback/commit. Even an
+    # exact recovered result never turns a failed public request into PASS.
+    _changed_pending=$(shared_apply_inspect_service) || return 70
+    case "$_changed_pending" in
+        "prepared $_changed_id strategies")
+            shared_apply_recover_prepared_service "$_changed_pending" >/dev/null || return 70 ;;
+        "linked-learning-activating $_changed_id strategies "*|"linked-learning-activated $_changed_id strategies "*|"linked-learning-epoch-finalizing $_changed_id strategies "*)
+            shared_apply_recover_running_service "$_changed_pending" >/dev/null || return 70 ;;
+    esac
+    return 70
+}
+
 shared_apply_saved_start_bind_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -3716,10 +3789,15 @@ shared_apply_build_service()
             [ "$_shared_retired_gate" = bound-retired-enable-build=qualified ] || return 69
             _shared_retired_enable_build=1
             shared_apply_prepare_service "$_shared_stage_id" bound-retired-enable >/dev/null || return $?
-        else
-            _shared_staged_auto=$(preflight_shared_apply_journal common-bound-saved-start-build "$_shared_stage_id") || return 69
+        elif _shared_staged_auto=$(preflight_shared_apply_journal common-bound-saved-start-build "$_shared_stage_id" 2>/dev/null); then
             [ "$_shared_staged_auto" = bound-saved-start-build=qualified ] || return 69
             _shared_build_receipt="saved-start-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
+            return 0
+        else
+            _shared_staged_auto=$(preflight_shared_apply_journal common-bound-changed-auto-build "$_shared_stage_id") || return 69
+            [ "$_shared_staged_auto" = bound-changed-auto-build=qualified ] || return 69
+            _shared_build_receipt="changed-auto-id=$_shared_stage_id"
             printf '%s\n' "$_shared_build_receipt"
             return 0
         fi
@@ -3912,7 +3990,7 @@ shared_apply_original_source_gate()
 shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-retired-disable ] || [ "$2" = bound-retired-enable ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-retired-disable ] || [ "$2" = bound-retired-enable ] || [ "$2" = bound-changed-auto ]; }; } || return 64
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
@@ -3922,7 +4000,9 @@ shared_apply_prepare_service()
     # sealed STOPPED Auto successor. The last is only an inert build; public
     # Start, generic record and runtime activation remain fenced.
     _shared_saved_start_build=0
-    if [ "${2:-}" = first-retry ]; then
+    if [ "${2:-}" = bound-changed-auto ]; then
+        preflight_shared_apply_journal common-bound-changed-auto-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = first-retry ]; then
         preflight_shared_apply_journal common-first-retry-prepare "$1" || return 69
     elif [ "${2:-}" = bound-no-change ]; then
         preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
@@ -4116,7 +4196,13 @@ shared_apply_prepare_service()
             return 0
         }
     fi
-    if [ "$_shared_saved_start_build" = 1 ]; then
+    if [ "${2:-}" = bound-changed-auto ]; then
+        [ "$(preflight_shared_apply_journal common-bound-changed-auto-sealed "$1")" = bound-changed-auto-sealed=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "$_shared_saved_start_build" = 1 ]; then
         # The same original FD9 must verify the finished seal against the
         # completed predecessor projection before exposing ANY build receipt.
         # A failed projection remains inert, without WAL or launcher fallback.
@@ -6041,7 +6127,7 @@ EOF_FIRST
                    "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 &&
                    _first_pending=$(shared_apply_inspect_service); then
                     case "$_first_pending" in
-                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *)
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
                             _wan_response=
                             if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
                                 extra_resources_block_pending_start_service || return 69
@@ -6142,7 +6228,7 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *)
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
                             shared_apply_resume_running_service "$_shared_owner" "$1"
                             service_api_complete "$?"
                             return $?

@@ -1396,7 +1396,7 @@ final class SharedApplyConfigWorker
                     ($plan['candidate']['general']['enabled'] ?? null) !== '1' ||
                     !in_array($plan['candidate']['general']['autorestart'] ?? null,
                         ['off','hourly','daily','weekly','monthly'],true)) {
-                    throw new \\RuntimeException('Original changed Auto plan refused');
+                    throw new \RuntimeException('Original changed Auto plan refused');
                 }
                 if ($action === 'changed-auto-recover') {
                     $config->lock();
@@ -1407,7 +1407,7 @@ final class SharedApplyConfigWorker
                         if (!in_array($image['image'],['base-image','candidate-image'],true) ||
                             $image['enabled'] !== '1' ||
                             self::readPlan($argv[2],self::ROOT,0,$sha) !== $plan || $sha !== $planSha) {
-                            throw new \\RuntimeException('Original changed Auto recovery image refused');
+                            throw new \RuntimeException('Original changed Auto recovery image refused');
                         }
                         $digest = self::configSaveWitness($plan,$planSha,$image['base'],$image['candidate']);
                         $reply = self::originalLockedFileEvidence($config,$argv[2],'recover-changed-auto-config-locked',
@@ -1415,7 +1415,7 @@ final class SharedApplyConfigWorker
                         $expected = $image['image'] === 'candidate-image' ? 'committed' : 'restored';
                         if ($reply !== ['result'=>$expected,'id'=>$argv[2]] ||
                             self::classifyOrdinaryConfigImage($plan,$factory()->getNodes()) !== $image) {
-                            throw new \\RuntimeException('Original changed Auto recovery receipt changed');
+                            throw new \RuntimeException('Original changed Auto recovery receipt changed');
                         }
                         self::requireReadableConfig();
                     } finally {

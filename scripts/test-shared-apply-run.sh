@@ -57,6 +57,10 @@ shared_apply_build_service() {
         _shared_prepare_receipt="prepared-id=$ID"
         return 0
     fi
+    if [ "${AUTO_CHANGED:-0}" = 1 ]; then
+        _shared_build_receipt="changed-auto-id=$ID"
+        return 0
+    fi
     if [ "${AUTO_SAVED:-0}" = 1 ]; then
         _shared_build_receipt="saved-start-id=${AUTO_ID:-$ID}"
         return 0
@@ -304,6 +308,13 @@ STAGE
                     malformed) echo unexpected ;;
                     *) return 69 ;;
                 esac ;;
+            common-bound-changed-auto-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    schedule) echo bound-changed-auto-build=qualified ;;
+                    schedule-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
             *) return 69 ;;
         esac
     }
@@ -321,7 +332,7 @@ STAGE
         fi
         _shared_prepare_receipt="prepared-id=$1"
     }
-    for CHOICE in auto found disable enable changed malformed disable-malformed enable-malformed; do
+    for CHOICE in auto found disable enable schedule schedule-malformed changed malformed disable-malformed enable-malformed; do
         : > "$LOG"
         set +e
         shared_apply_build_service c2FmZQ bound-stopped-gui > "$TMP/build-reply"
@@ -333,6 +344,11 @@ STAGE
                     [ "$(cat "$TMP/build-reply")" = "$_shared_build_receipt" ] ||
                     fail "exact saved Auto build not selected"
                 ! grep -q '^prepare:' "$LOG" || fail "saved Auto prepared twice" ;;
+            schedule)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "changed-auto-id=$ID" ] &&
+                    [ "$(cat "$TMP/build-reply")" = "$_shared_build_receipt" ] ||
+                    fail "exact changed schedule Auto build not selected"
+                ! grep -q '^prepare:' "$LOG" || fail "changed Auto prepared twice" ;;
             found)
                 [ "$code" = 0 ] && [ "$_shared_build_receipt" = "prepared-id=$ID" ] &&
                     grep -Fqx "prepare:$ID" "$LOG" ||
@@ -358,6 +374,25 @@ STAGE
         esac
         [ "$(grep -cx stage "$LOG")" = 1 ] || fail "GUI restaged"
     done
+)
+(
+    shared_apply_changed_auto_service() {
+        echo "changed-auto:$1" >> "$LOG"
+        [ "$1" = "$ID" ] || return 69
+        [ "${CHANGED_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$1"
+    }
+    GUARD_OK=0; BUILD_OK=1; BOUND_GUI=1; AUTO_CHANGED=1
+    check 0 strategies c2FmZQ
+    [ "$(grep -c '^changed-auto:' "$LOG")" = 1 ] &&
+        ! grep -q '^execute:' "$LOG" || fail "changed Auto fell through or executed twice"
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "changed Auto START receipt"
+    CHANGED_FAIL=1
+    check 70 strategies c2FmZQ
+    [ "$(grep -c '^changed-auto:' "$LOG")" = 1 ] &&
+        ! grep -q '^execute:' "$LOG" && [ ! -s "$TMP/response" ] ||
+        fail "failed changed Auto fallback or false success"
 )
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ

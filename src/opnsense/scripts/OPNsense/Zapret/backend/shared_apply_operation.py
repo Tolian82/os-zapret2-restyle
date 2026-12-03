@@ -4397,6 +4397,14 @@ def _native_bound_auto_successor_sealed_gate(operation: str, *, changed: bool) -
 
 
 def native_bound_saved_start_record_prepared(operation: str) -> dict:
+    return _native_bound_auto_successor_record_prepared(operation, changed=False)
+
+
+def native_bound_changed_auto_record_prepared(operation: str) -> dict:
+    return _native_bound_auto_successor_record_prepared(operation, changed=True)
+
+
+def _native_bound_auto_successor_record_prepared(operation: str, *, changed: bool) -> dict:
     """The ONE original FD9 WAL PREPARED transition for sealed stopped Auto.
 
     The immutable source is independently checked twice before the first
@@ -4435,7 +4443,10 @@ def native_bound_saved_start_record_prepared(operation: str) -> dict:
         require_lifecycle_lock()
         if store.read() != predecessor:
             raise SharedOperationError("saved Start PREPARED original owner changed")
-        native_bound_saved_start_sealed_gate(operation)
+        if changed:
+            native_bound_changed_auto_sealed_gate(operation)
+        else:
+            native_bound_saved_start_sealed_gate(operation)
         verify_original_operation_pins(record=predecessor, parent=WORK, owner_uid=0)
         # PHP owns the original Config lock and is the ONLY settings digest
         # reader. Bracket the exact Config bytes with the same native probe;
@@ -4443,7 +4454,14 @@ def native_bound_saved_start_record_prepared(operation: str) -> dict:
         before = _native_preflight(operation, "strategies")
         expected = {"base": prior["candidate"], "candidate": prior["candidate"],
                     "enabled": "1", "fields": []}
-        if (type(before) is not dict or any(before.get(k) != v
+        if changed:
+            from neutral_schema3_saved_wan_preimage import _qualified_config
+            if (type(before) is not dict or type(before.get("candidate")) is not str or
+                    not DIGEST.fullmatch(before["candidate"]) or before["candidate"] == prior["candidate"]):
+                raise SharedOperationError("changed Auto PREPARED native Config differs")
+            _qualified_config(before, {"base":prior["candidate"], "candidate":before["candidate"],
+                "changed_fields":["general.autorestart"]}, True)
+        elif (type(before) is not dict or any(before.get(k) != v
                 for k, v in expected.items())):
             raise SharedOperationError("saved Start PREPARED native Config differs")
         def snap(path: Path) -> tuple:
@@ -4493,21 +4511,28 @@ def native_bound_saved_start_record_prepared(operation: str) -> dict:
                 os.close(fd)
         original_bytes, original_inode = snap(CONFIG_PATH)
         candidate_bytes, candidate_inode = snap(work / "candidate.xml")
-        if original_bytes != candidate_bytes:
+        if changed:
+            from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
+            plan = json.loads(_capture_file(work / "plan.json", 65536, 0))
+            value = _changed_auto_plan_scope(plan, prior["candidate"])
+            _changed_auto_model_scope(original_bytes, candidate_bytes, value)
+            verify_learning_changed_successor(WORK / prior["id"], work, prior["candidate"], before["candidate"])
+        elif original_bytes != candidate_bytes:
             raise SharedOperationError("saved Start PREPARED candidate XML changed")
         after = _native_preflight(operation, "strategies")
         if after != before or store.read() != predecessor:
             raise SharedOperationError("saved Start PREPARED Config or WAL raced")
         seal = verify_seal(work, owner=0)
-        return (hashlib.sha256(original_bytes).hexdigest(), original_inode,
+        observed = (hashlib.sha256(original_bytes).hexdigest(), original_inode,
                 candidate_inode, seal)
+        return (*observed, before) if changed else observed
 
     first = observe()
     if observe() != first or store.read() != predecessor:
         raise SharedOperationError("saved Start PREPARED source raced")
     detail = {"id": operation, "page": "strategies",
-              "base": prior["candidate"], "candidate": prior["candidate"],
-              "changed_fields": []}
+              "base": prior["candidate"], "candidate": first[4]["candidate"] if changed else prior["candidate"],
+              "changed_fields": ["general.autorestart"] if changed else []}
     # This is exactly the existing original journal's fsync writer. Its
     # PREPARED pin remains old-generation-only until S11-B qualifies the
     # separate native bound root binding and physical activation.
@@ -4673,6 +4698,9 @@ def main(argv: list[str]) -> int:
         argv[1] == "native-gate" and argv[2] in (
             "common-bound-retired-disable-build", "common-bound-retired-enable-build") and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_changed_auto_request = (len(argv) == 4 and argv[1] == "native-gate" and
+        argv[2] in ("common-bound-changed-auto-build", "common-bound-changed-auto-sealed",
+                    "common-bound-changed-auto-record") and bool(OP_ID.fullmatch(argv[3])))
     bound_saved_start_build_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-saved-start-build"] and
         bool(OP_ID.fullmatch(argv[3])))
@@ -4774,7 +4802,7 @@ def main(argv: list[str]) -> int:
     cold_restore = (len(argv) == 4 or cold_bound_only) and argv[1] in (
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
-    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
+    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
             bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
@@ -4873,6 +4901,18 @@ def main(argv: list[str]) -> int:
             native_bound_prepare_gate(argv[3], **({"retired_enable": True} if enabled else
                                                  {"retired_disable": True}))
             print(("bound-retired-enable-build" if enabled else "bound-retired-disable-build") + "=qualified")
+        elif bound_changed_auto_request:
+            if argv[2] == "common-bound-changed-auto-build":
+                native_bound_changed_auto_build_gate(argv[3])
+                print("bound-changed-auto-build=qualified")
+            elif argv[2] == "common-bound-changed-auto-sealed":
+                native_bound_changed_auto_sealed_gate(argv[3])
+                print("bound-changed-auto-sealed=qualified")
+            else:
+                record = native_bound_changed_auto_record_prepared(argv[3])
+                if record["phase"] != "prepared":
+                    raise SharedOperationError("changed Auto PREPARED did not become durable")
+                print("bound-changed-auto-record=prepared")
         elif bound_saved_start_build_request:
             native_bound_saved_start_build_gate(argv[3])
             print("bound-saved-start-build=qualified")
