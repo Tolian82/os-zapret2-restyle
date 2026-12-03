@@ -350,6 +350,12 @@ class Coordinator(unittest.TestCase):
                 with self.assertRaises(op.SharedOperationError):
                     cancel(NEW)
                 (q.EPOCH_ROOT / NEW).rmdir()
+                active = live.COMMON_ACTIVE
+                stage = active.parent / f".{active.name}.stage.{NEW}"
+                stage.mkdir()
+                with self.assertRaises(op.SharedOperationError):
+                    cancel(NEW)
+                stage.rmdir()
                 with patch.object(origin, "_capture_file", return_value=b'{"other":1}'):
                     with self.assertRaises(op.SharedOperationError):
                         cancel(NEW)

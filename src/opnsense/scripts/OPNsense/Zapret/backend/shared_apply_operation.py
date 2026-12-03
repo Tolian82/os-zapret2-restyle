@@ -4446,8 +4446,13 @@ def native_bound_running_auto_cancel_intent(operation: str) -> dict:
             raise SharedOperationError("RUNNING Auto cancellation requires exact warm predecessor")
         # No candidate epoch or installed runtime transition can be ignored.
         _reject_cold_recovery_residue(COMMON_ACTIVE)
-        if _present(EPOCH_ROOT / operation):
-            raise SharedOperationError("RUNNING Auto cancellation candidate epoch exists")
+        name = COMMON_ACTIVE.name
+        locations = (EPOCH_ROOT / operation,
+            COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+            COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+            COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}")
+        if any(_present(item) for item in locations):
+            raise SharedOperationError("RUNNING Auto cancellation candidate transition residue")
         work = WORK / operation
         verified = verify_seal(work, owner=0)
         raw = _capture_file(work / SEAL, 1024, 0)
