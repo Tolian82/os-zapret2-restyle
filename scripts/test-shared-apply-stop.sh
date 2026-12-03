@@ -791,23 +791,11 @@ PY
     FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "warm recovery"
     [ "$(cat "$ROOT/receipt")" = "native-common-boot=$PRIOR" ] || fail "warm recovery owner changed"
-    ! grep -Eq '^(retire|build|bind|launch|common-running-auto-recovery-abort|common-running-auto-recovery-record)
-        fail "recovery stale selection accepted"
-    fi
-    [ ! -s "$LOG" ] || fail "stale recovery performed action"
-    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
-)
- "$LOG" || fail "warm recovery mutated runtime"
+    ! grep -Eq '^(retire|build|bind|launch|common-running-auto-recovery-abort|common-running-auto-recovery-record)$' "$LOG" || fail "warm recovery mutated runtime"
     FAULT=cancel; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then fail "warm cancel refusal"; fi
     [ ! -s "$ROOT/receipt" ] || fail "warm cancel fabricated receipt"
-    ! grep -Eq '^(retire|build|bind|launch)
-        fail "recovery stale selection accepted"
-    fi
-    [ ! -s "$LOG" ] || fail "stale recovery performed action"
-    printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
-)
- "$LOG" || fail "warm refusal fell through"
+    ! grep -Eq '^(retire|build|bind|launch)$' "$LOG" || fail "warm refusal fell through"
     FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
     if shared_apply_running_auto_resume_service "running-auto-prepared $FAILED strategies" > "$ROOT/receipt"; then
         fail "recovery stale selection accepted"
