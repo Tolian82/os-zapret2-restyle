@@ -683,6 +683,43 @@ def _validate_running_auto_retirement(record: dict) -> None:
         raise SharedOperationError("RUNNING Auto retirement predecessor or delta refused")
 
 
+def _validate_running_auto_origin(record: dict) -> None:
+    """PREPARED carries the exact retired RUNNING intent, not a Start permit.
+
+    The pending record is reconstructed from fixed fields and authenticated
+    by its canonical digest. Keep the original RUNNING obligation in the
+    same fsynced WAL until a dedicated linked execution/recovery consumes it.
+    """
+    from auto_detect_owner import PendingAutoLearningScope
+    marker = record["running_auto_origin"]
+    fields = {"schema", "retirement", "cleanup", "wal_sha256",
+              "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
+    required = {"schema", "phase", "detail", "previous", "previous_manifest",
+                "running_auto_origin"}
+    if (record["phase"] != "prepared" or
+            set(record) - {"manifest"} != required or
+            type(marker) is not dict or set(marker) != fields or
+            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
+                for key in ("wal_sha256", "retired_tree_sha256", "retired_ready_sha256")) or
+            type(marker["idle_producer"]) is not list or
+            any(type(row) is not list for row in marker["idle_producer"])):
+        raise SharedOperationError("untrusted RUNNING Auto retired handoff")
+    pending = {"schema": SCHEMA, "phase": RUNNING_AUTO_RETIRING,
+               "detail": record["detail"], "previous": record["previous"],
+               "previous_manifest": record["previous_manifest"],
+               "running_auto_retirement": marker["retirement"],
+               "stop_cleanup": marker["cleanup"]}
+    _validate_record(pending)
+    if PendingAutoLearningScope._digest(pending) != marker["wal_sha256"]:
+        raise SharedOperationError("RUNNING Auto retired handoff WAL changed")
+    _stopped_idle_producer_digest(tuple(tuple(row) for row in marker["idle_producer"]))
+    if "manifest" in record and (
+            record["manifest"]["schema"] != 2 or
+            record["manifest"]["seal_sha256"] != marker["retirement"]["candidate_seal_sha256"]):
+        raise SharedOperationError("RUNNING Auto retired handoff candidate pin changed")
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -700,7 +737,7 @@ def _validate_record(record: object) -> dict:
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
-                     "running_auto_retirement"}) not in allowed or
+                     "running_auto_retirement", "running_auto_origin"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -714,6 +751,8 @@ def _validate_record(record: object) -> dict:
         _validate_running_auto_retirement(record)
     if "manifest" in record:
         _validate_manifest_binding(record["manifest"], record["detail"])
+    if "running_auto_origin" in record:
+        _validate_running_auto_origin(record)
     if "first_retry_archive" in record:
         history = record["first_retry_archive"]
         detail = record["detail"]
@@ -1215,8 +1254,8 @@ class SharedApplyOperation:
             raise SharedOperationError("unrecognized common Apply phase")
         _validate_detail(detail)
         before = self.read()
-        if before is not None and {"stop_force", "stop_cleanup"} & before.keys():
-            raise SharedOperationError("original Stop force intent blocks Apply advance")
+        if before is not None and {"stop_force", "stop_cleanup", "running_auto_origin"} & before.keys():
+            raise SharedOperationError("original Stop or RUNNING Auto intent blocks Apply advance")
         if phase == "prepared":
             if restored_first_learning(before) or restored_first_retry(before):
                 raise SharedOperationError("restored first learning successor not qualified")
@@ -1395,7 +1434,7 @@ class SharedApplyOperation:
         before = self.read()
         if (type(expected) is not dict or before != expected or
                 type(before) is not dict or "found" in before or
-                "running_predecessor" in before or
+                {"running_predecessor", "running_auto_origin"} & before.keys() or
                 "manifest" not in before or not isinstance(parent, Path) or
                 phase not in NEXT.get(before["phase"], frozenset()) or
                 (before["phase"] == "prepared" and phase != "activating") or
@@ -1836,6 +1875,10 @@ class SharedApplyOperation:
             raise SharedOperationError("original S10 root receipt refused")
         if self.read() != before:
             raise SharedOperationError("original journal changed during root binding")
+        if "running_auto_origin" in before and (
+                not schema3 or not enabled or
+                receipt.original_seal_sha256 != before["running_auto_origin"]["retirement"]["candidate_seal_sha256"]):
+            raise SharedOperationError("RUNNING Auto PREPARED root scope refused")
         root = {"schema": 2 if schema3 else 1, "generation": generation,
                 "root_sha256": receipt.root_sha256,
                 "seal_sha256": receipt.original_seal_sha256,
@@ -2193,6 +2236,10 @@ class SharedApplyOperation:
             # physical sources remained untouched after an interrupted
             # found transaction. Do not grant cold recovery by old rules.
             raise SharedOperationError("prepared-only recovery refused")
+        if "running_auto_origin" in record:
+            # Generic PREPARED rollback would drop the obligation to restore
+            # RUNNING. Only the dedicated original coordinator may close it.
+            raise SharedOperationError("RUNNING Auto PREPARED requires dedicated recovery")
         # A first retry has no committed predecessor. A seal alone cannot
         # prove its archived abort and native Config/base/physical state.
         # Keep the same WAL pending until the dedicated recovery qualifies it.
@@ -3886,6 +3933,52 @@ def native_bound_stop_cleanup(operation: str, action: str, *,
     store._persist_record({key: val for key, val in before.items() if key != "stop_cleanup"})
 
 
+def _observe_pending_auto_retirement(store, record: dict, scope) -> tuple:
+    """Same original FD9 detached/Config preimage before and after retirement."""
+    from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _present, _reject_cold_recovery_residue)
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    previous = record["previous"]
+    candidate = record["detail"]
+    marker = record["running_auto_retirement"]
+    operation = candidate["id"]
+    work = WORK / operation
+    require_lifecycle_lock()
+    if scope.read_record() != record or store.read() != record:
+        raise SharedOperationError("pending Auto retirement journal changed")
+    proof = scope()
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    _reject_cold_recovery_residue(COMMON_ACTIVE)
+    name = COMMON_ACTIVE.name
+    if any(_present(item) for item in (
+            EPOCH_ROOT / operation,
+            COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+            COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+            COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}")):
+        raise SharedOperationError("pending Auto candidate physical transition residue")
+    sealed = verify_seal(work, owner=0)
+    raw = _capture_file(work / SEAL, 1024, 0)
+    if (json.loads(raw) != sealed or
+            hashlib.sha256(raw).hexdigest() != marker["candidate_seal_sha256"]):
+        raise SharedOperationError("pending Auto retirement candidate seal changed")
+    verify_learning_changed_successor(
+        WORK / previous["id"], work, previous["candidate"], candidate["candidate"])
+    config = _native_preflight(operation, "strategies")
+    _qualified_config(config, candidate, True)
+    if (verify_seal(work, owner=0) != sealed or
+            _native_preflight(operation, "strategies") != config or
+            scope() != proof or store.read() != record):
+        raise SharedOperationError("pending Auto retirement preimage raced")
+    return proof, raw, config
+
+
+
 def native_bound_pending_auto_retire(operation: str) -> dict:
     """Finish the exact RUNNING Auto predecessor after durable exited Stop.
 
@@ -3899,13 +3992,7 @@ def native_bound_pending_auto_retire(operation: str) -> dict:
     import io
     from auto_detect_owner import PendingAutoLearningScope
     from auto_detect_minute import native_retire_once, native_retired_ready
-    from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
-    from neutral_root_stage import verify_original_operation_pins
-    from neutral_schema3_quiescent_preimage import (
-        EPOCH_ROOT, _present, _reject_cold_recovery_residue)
-    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
-    from shared_apply_seal import WORK, SEAL, verify_seal
-    from voice_live_inspect import COMMON_ACTIVE
+    from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import plan_original_stop_cleanup
 
@@ -3920,39 +4007,8 @@ def native_bound_pending_auto_retire(operation: str) -> dict:
         raise SharedOperationError("pending Auto retirement requires exact exited cleanup")
     _validate_record(record)
     scope = PendingAutoLearningScope.from_record(record)
-    previous = record["previous"]
-    candidate = record["detail"]
-    marker = record["running_auto_retirement"]
-    work = WORK / operation
-
     def observe():
-        require_lifecycle_lock()
-        if scope.read_record() != record or store.read() != record:
-            raise SharedOperationError("pending Auto retirement journal changed")
-        proof = scope()
-        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-        _reject_cold_recovery_residue(COMMON_ACTIVE)
-        name = COMMON_ACTIVE.name
-        if any(_present(item) for item in (
-                EPOCH_ROOT / operation,
-                COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
-                COMMON_ACTIVE.parent / f".{name}.old.{operation}",
-                COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}")):
-            raise SharedOperationError("pending Auto candidate physical transition residue")
-        sealed = verify_seal(work, owner=0)
-        raw = _capture_file(work / SEAL, 1024, 0)
-        if (json.loads(raw) != sealed or
-                hashlib.sha256(raw).hexdigest() != marker["candidate_seal_sha256"]):
-            raise SharedOperationError("pending Auto retirement candidate seal changed")
-        verify_learning_changed_successor(
-            WORK / previous["id"], work, previous["candidate"], candidate["candidate"])
-        config = _native_preflight(operation, "strategies")
-        _qualified_config(config, candidate, True)
-        if (verify_seal(work, owner=0) != sealed or
-                _native_preflight(operation, "strategies") != config or
-                scope() != proof or store.read() != record):
-            raise SharedOperationError("pending Auto retirement preimage raced")
-        return proof, raw, config
+        return _observe_pending_auto_retirement(store, record, scope)
 
     initial = observe()
     if observe() != initial:
@@ -3995,6 +4051,87 @@ def native_bound_pending_auto_retire(operation: str) -> dict:
             raise SharedOperationError("pending Auto terminal retirement owner raced")
         return record
     raise SharedOperationError("pending Auto original retirement budget exhausted")
+
+
+def native_bound_pending_auto_record_prepared(operation: str) -> dict:
+    """One exact retired RUNNING -> PREPARED handoff, no physical mutation.
+
+    Re-attest original terminal archive, global FD census, full ACK/Found
+    projection and idle producer. Do not clear the RUNNING obligation or
+    project the historical owner into a generic committed record.
+    """
+    import contextlib
+    import io
+    from auto_detect_owner import PendingAutoLearningScope
+    from auto_detect_minute import native_retired_ready
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, PRODUCER_ROOT, _retired_ready_digest, _verify_retired_history,
+        _verify_idle_producer)
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("RUNNING Auto handoff requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+            record.get("detail", {}).get("id") != operation or "stop_cleanup" not in record):
+        raise SharedOperationError("RUNNING Auto handoff requires exact exited cleanup")
+    _validate_record(record)
+    scope = PendingAutoLearningScope.from_record(record)
+    previous = record["previous"]
+    def observe():
+        before = _observe_pending_auto_retirement(store, record, scope)
+        if scope.require_empty_ipfw() != before[0]:
+            raise SharedOperationError("RUNNING Auto handoff owner changed")
+        tree = _native_bound_terminal_acked_tree(
+            previous["id"], previous["candidate"], WORK / previous["id"],
+            COMMON_ACTIVE, 0, _pending_auto_scope=scope)
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise SharedOperationError("RUNNING Auto handoff original queue scope refused")
+        with queue.exclusive(existing_only=True):
+            ready = _retired_ready_digest(EPOCH_ROOT, previous["id"], 0)
+            _verify_retired_history(record, queue, receipts, ready)
+            idle = _verify_idle_producer(queue, receipts)
+            _stopped_idle_producer_digest(idle)
+            if _retired_ready_digest(EPOCH_ROOT, previous["id"], 0) != ready:
+                raise SharedOperationError("RUNNING Auto handoff archive raced")
+        if (scope.require_empty_ipfw() != before[0] or
+                _observe_pending_auto_retirement(store, record, scope) != before):
+            raise SharedOperationError("RUNNING Auto handoff preimage raced")
+        return before, tree, ready, idle
+
+    # Read-only original terminal readiness includes physical P2b census.
+    # No new retirement/P1 attempt is authorized by this handoff.
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        rc = native_retired_ready(_pending_auto_scope=scope)
+    if rc != 0 or output.getvalue().splitlines() != ["auto-detect-retire=ready"]:
+        raise SharedOperationError("RUNNING Auto handoff terminal retirement required")
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("RUNNING Auto handoff evidence changed")
+    result = {"schema": SCHEMA, "phase": "prepared", "detail": record["detail"],
+              "previous": previous, "previous_manifest": record["previous_manifest"],
+              "running_auto_origin": {"schema": 1,
+                  "retirement": record["running_auto_retirement"],
+                  "cleanup": record["stop_cleanup"], "wal_sha256": scope.wal_sha256,
+                  "retired_tree_sha256": first[1], "retired_ready_sha256": first[2],
+                  "idle_producer": [list(row) for row in first[3]]}}
+    _validate_record(result)
+    require_lifecycle_lock()
+    if store.read() != record:
+        raise SharedOperationError("RUNNING Auto handoff journal changed before fsync")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto handoff durable readback refused")
+    return result
+
 
 
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
@@ -5086,7 +5223,7 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
-    if phase == RUNNING_AUTO_RETIRING:
+    if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:
         return {"state": "blocked", "reason": "bound-running-auto-retirement-required",
                 "phase": phase, "safe_to_mutate": False}
     if "running_predecessor" in record:
@@ -5507,7 +5644,7 @@ def main(argv: list[str]) -> int:
                     # Returning 'restored' here would send the ordinary
                     # service to LEGACY boot over the preceding common owner.
                     print("committed " + prior["id"] + " " + prior["page"])
-            elif record["phase"] == RUNNING_AUTO_RETIRING:
+            elif record["phase"] == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:
                 # The intent does not expose a Stop/Start route; ordinary
                 # callers must refuse rather than treat the old owner as
                 # committed. The future original recovery route owns it.

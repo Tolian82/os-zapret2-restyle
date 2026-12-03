@@ -535,6 +535,101 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(),config)
             self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
 
+    def test_running_auto_retired_handoff_persists_original_running_obligation(self):
+        import hashlib
+        import auto_detect_owner as owner
+        import auto_detect_minute as minute
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8"*64, "running_proof_sha256": "7"*64}}
+        cleanup = {"operation_id": OLD, "candidate_sha256": DIG, "pid": 123,
+            "started": "Mon Dec  1 01:00:00 2025", "argv_sha256": "3"*64,
+            "epoch_sha256": "4"*64, "schema":1, "stage":"cleanup",
+            "seal_sha256": previous["manifest"]["seal_sha256"],
+            "observed_at":"2026-12-03T08:30:00Z"}
+        checkpoint = {**pending, "stop_cleanup": cleanup}
+        scope = owner.PendingAutoLearningScope(OLD, owner.PendingAutoLearningScope._digest(checkpoint))
+        proof = object()
+        empty = hashlib.sha256(b"").hexdigest()
+        idle = ((1,2,0,empty),(1,3,0,empty))
+        config = self.config.read_bytes()
+        from unittest.mock import MagicMock
+        queue = MagicMock(root=q.PRODUCER_ROOT, uid=0)
+        receipts = types.SimpleNamespace(root=q.EPOCH_ROOT)
+        def ready_ok(**kwargs):
+            self.assertIs(kwargs["_pending_auto_scope"], scope)
+            print("auto-detect-retire=ready")
+            return 0
+        with patch.object(owner.PendingAutoLearningScope, "from_record", return_value=scope), \
+             patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
+             patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,b"seal","config")), \
+             patch.object(op, "_native_bound_terminal_acked_tree", return_value=TREE) as tree, \
+             patch.object(post, "_original_epoch_queue", return_value=(queue,receipts)), \
+             patch.object(q, "_retired_ready_digest", return_value=READY), \
+             patch.object(q, "_verify_retired_history"), \
+             patch.object(q, "_verify_idle_producer", return_value=idle), \
+             patch.object(minute, "native_retired_ready", side_effect=ready_ok) as ready, \
+             patch.object(minute, "native_retire_once") as p1, \
+             patch.object(op, "native_bound_stop_cleanup") as cleanup_actuator:
+            run = op.native_bound_pending_auto_record_prepared
+            self.store._persist_record(pending)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.store._persist_record(checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                run(RETRY)
+            ready.side_effect = lambda **kw: 69
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            tree.assert_not_called()
+            ready.side_effect = ready_ok
+            tree.side_effect = [TREE, NEW_TREE]
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.assertEqual(self.store.read(),checkpoint)
+            tree.side_effect = None
+            result = run(NEW)
+            self.assertEqual(result["phase"], "prepared")
+            marker = result["running_auto_origin"]
+            self.assertEqual(marker["retirement"], pending["running_auto_retirement"])
+            self.assertEqual(marker["cleanup"], cleanup)
+            self.assertEqual(marker["wal_sha256"], scope.wal_sha256)
+            self.assertEqual(marker["retired_tree_sha256"], TREE)
+            self.assertEqual(marker["retired_ready_sha256"], READY)
+            self.assertEqual(marker["idle_producer"], [list(row) for row in idle])
+            self.assertEqual(self.store.read(), result)
+            self.assertIsNone(op.committed_owner(result))
+            self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+            with self.assertRaises(op.SharedOperationError):
+                self.store.recover_prepared(NEW, lambda: True)
+            with self.assertRaises(op.SharedOperationError):
+                self.store.advance("restored",candidate)
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            for key, value in (("wal_sha256","0"*64), ("idle_producer", [[1,2,0,empty]]*2),
+                               ("cleanup",{**cleanup,"pid":456})):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record({**result,"running_auto_origin":{**marker,key:value}})
+            bound = {**result, "manifest":{**pin(NEW,NEW_ROOT),
+                "candidate_sha256":candidate["candidate"], "seal_sha256":"8"*64}}
+            op._validate_record(bound)
+            with self.assertRaises(op.SharedOperationError):
+                op._validate_record({**bound,"manifest":{**bound["manifest"],"seal_sha256":"0"*64}})
+            self.store._persist_record(bound)
+            with self.assertRaises(op.SharedOperationError):
+                self.store._advance_bound_ordinary("activating", bound, lambda: True)
+            self.assertEqual(self.store.read(),bound)
+            self.assertEqual(self.config.read_bytes(),config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+            p1.assert_not_called()
+            cleanup_actuator.assert_not_called()
+
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
         record = {"detail":{"base":DIG,"candidate":image}}
