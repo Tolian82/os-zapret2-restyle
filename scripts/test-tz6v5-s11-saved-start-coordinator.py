@@ -92,7 +92,7 @@ class Coordinator(unittest.TestCase):
         def cleanup(*a,**kw):
             self.assertEqual(self.store.read()['phase'],'epoch-finalizing'); self.calls.append('ipfw')
         for module,name,value in (
-            (op,'DEFAULT_ROOT',self.store.root), (op,'SharedApplyOperation',lambda **kw:self.store),
+            (op,'DEFAULT_ROOT',self.store.root), (op,'SharedApplyOperation',lambda *args, **kw:self.store),
             (seal,'WORK',self.t/'work'), (live,'COMMON_ACTIVE',active), (q,'EPOCH_ROOT',epochs),
             (locks,'CONFIG_PATH',config), (locks,'assert_inherited_config_fd',lambda *a,**kw:None),
             (roots,'verify_original_operation_pins',lambda **kw:None),
