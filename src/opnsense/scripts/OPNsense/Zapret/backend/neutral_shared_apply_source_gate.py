@@ -512,7 +512,8 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
                         candidate_sha256: str | None = None,
                         *, sealed: bool = False,
                         engine_version: str | None = None,
-                        bound_record: dict | None = None) -> SourceGateReceipt:
+                        bound_record: dict | None = None,
+                        staged_record: dict | None = None) -> SourceGateReceipt:
     """Only the installed original FD9 wrapper can invoke this native action."""
     from voice_ipfw_adapter import require_lifecycle_lock
     from shared_apply_seal import WORK
@@ -523,6 +524,21 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
     inputs = decode_pipe(raw_pipe)
     work = WORK / operation
     root_sha = None
+    if staged_record is not None:
+        from shared_apply_operation import SharedApplyOperation, _running_auto_recovery_attempt
+        from neutral_root_stage import verify_original_operation_pins
+        store = SharedApplyOperation(owner=0)
+        if (bound_record is not None or not sealed or
+                not _running_auto_recovery_attempt(staged_record) or
+                store.read() != staged_record or staged_record.get("phase") != "prepared" or
+                "manifest" in staged_record or staged_record["detail"]["id"] != operation):
+            raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_REQUIRED")
+        verify_original_operation_pins(record=staged_record, parent=WORK, owner_uid=0)
+        sibling = work / "manifest.json"
+        if os.path.lexists(sibling):
+            root_sha = hashlib.sha256(_read(sibling, 0, 16384)).hexdigest()
+        # Parity read only; binding must independently recompute exact bytes.
+        _check_original_source_root(work, 0, root_sha)
     if bound_record is not None:
         from shared_apply_operation import SharedApplyOperation
         from neutral_root_stage import verify_original_operation_pins
@@ -552,6 +568,11 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
         verify_original_operation_pins(record=bound_record, parent=WORK, owner_uid=0)
         if store.read() != bound_record:
             raise OriginalSourceGateRefused("ORIGINAL_BOUND_SOURCE_OWNER_CHANGED")
+    if staged_record is not None:
+        verify_original_operation_pins(record=staged_record, parent=WORK, owner_uid=0)
+        _check_original_source_root(work, 0, root_sha)
+        if store.read() != staged_record:
+            raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_CHANGED")
     return receipt
 
 
@@ -601,7 +622,8 @@ def _s10_native_bound_engine_readback() -> dict:
 def native_original_bound_effective_fd9(
         operation: str, raw_pipe: bytes,
         candidate_sha256: str | None = None, *,
-        bound_record: dict | None = None) -> SourceGateReceipt:
+        bound_record: dict | None = None,
+        staged_record: dict | None = None) -> SourceGateReceipt:
     """Strict opt-in S10 source → genuine bound engine → S08d, read-only.
 
     No original Apply path calls this automatically: current legacy Apply and
@@ -633,7 +655,8 @@ def native_original_bound_effective_fd9(
     source = native_original_fd9(
         operation, raw_pipe, candidate_sha256, sealed=True,
         engine_version=bound["engine_version"],
-        **({"bound_record": bound_record} if bound_record is not None else {}))
+        **({"bound_record": bound_record} if bound_record is not None else {}),
+        **({"staged_record": staged_record} if staged_record is not None else {}))
     if (type(source) is not SourceGateReceipt or
             source.generation != operation or
             source.status != "ORIGINAL_SEALED_POSTPROMOTION_PARITY_ONLY" or
@@ -868,7 +891,7 @@ def native_bind_found_prepared_fd9(operation: str, raw_pipe: bytes,
 
 def _bind_original_prepared_source(*, store, parent: Path, before: dict,
                                    source: SourceGateReceipt,
-                                   read_config, config_receipt: dict):
+                                   read_config, config_receipt: dict, resume_staged: bool = False):
     """One original WAL + sibling writer, with the same source in memory.
 
     The native wrapper fixes the work/journal paths and uses the original
@@ -927,7 +950,22 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
                   native=source.native, mode=source.mode, enabled=enabled,
                   parent=parent, journal_root=store.root, owner_uid=store.owner,
                   schema3=schema3)
-    staged = _stage_candidate(candidate=candidate, **common)
+    if resume_staged:
+        from shared_apply_operation import _running_auto_recovery_attempt
+        from neutral_root_stage import attest_staged_candidate
+        if not (_running_auto_recovery_attempt(before) and schema3 and enabled):
+            raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_BIND_SCOPE_REFUSED")
+        sibling = parent / generation / "manifest.json"
+        if os.path.lexists(sibling):
+            # Complete staged sibling only; pending scratch stays fenced.
+            staged = attest_staged_candidate(**common)
+            if (staged.root_sha256 != candidate.sha256 or
+                    staged.original_seal_sha256 != source.original_seal_sha256):
+                raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_ROOT_CHANGED")
+        else:
+            staged = _stage_candidate(candidate=candidate, **common)
+    else:
+        staged = _stage_candidate(candidate=candidate, **common)
     # If any proof is lost after staging, leave its actual evidence for the
     # original PREPARED recovery. Never delete it or silently activate old.
     recheck_config(before)
@@ -954,7 +992,7 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     return receipt
 
 
-def native_bind_original_prepared_fd9(operation: str, raw_pipe: bytes):
+def native_bind_original_prepared_fd9(operation: str, raw_pipe: bytes, *, resume_staged: bool = False):
     """Bind the actual original sealed source to the actual PREPARED owner.
 
     Import-only transaction step for the existing Apply owner; no public
@@ -990,12 +1028,14 @@ def native_bind_original_prepared_fd9(operation: str, raw_pipe: bytes):
     enabled = config["enabled"] == "1"
     _qualified_config(config, detail, enabled)
     source = native_original_bound_effective_fd9(
-        operation, raw_pipe, detail["candidate"] if inputs["mode"] == b"auto" else None)
+        operation, raw_pipe, detail["candidate"] if inputs["mode"] == b"auto" else None,
+        **({"staged_record": before} if resume_staged else {}))
     if source.requested_enabled is not enabled:
         raise OriginalSourceGateRefused("S10_PREPARED_CONFIG_ENABLED_MISMATCH")
     receipt = _bind_original_prepared_source(
         store=store, parent=WORK, before=before, source=source,
-        read_config=read_config, config_receipt=config)
+        read_config=read_config, config_receipt=config,
+        **({"resume_staged": True} if resume_staged else {}))
     # Retain this same typed source in memory for the future existing owner
     # semantic preflight; do not turn the immutable pin into a Start permit.
     return source, receipt
@@ -1032,15 +1072,99 @@ def _saved_start_bound_receipt_qualified(source, receipt, bound: object,
     return True
 
 
-def native_bind_saved_start_prepared_fd9(operation: str, raw_pipe: bytes) -> None:
-    _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=False)
+def native_bind_saved_start_prepared_fd9(operation: str, raw_pipe: bytes, *, resume_staged: bool = False) -> None:
+    _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=False,
+        **({"resume_staged": True} if resume_staged else {}))
+
+
+
+def _resume_saved_start_frame(xml: bytes) -> bytes:
+    """Reproduce the existing native template + shell input in scratch only."""
+    import tempfile
+    from shared_apply_render import canonical_rendered_images
+    config = canonical_rendered_images(xml)["zapret.conf"]
+    if not 0 < len(config) <= MAX_XML:
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_TEMPLATE_REFUSED")
+    script = (
+        '. "$1" || exit 69\n'
+        'config_load "$2" || exit 69\n'
+        'printf "S10C2B1_ORIGINAL_INPUT_V1\\0"\n'
+        'printf "%s\\0" "${TRAFFIC_ARGS:-}" "${YOUTUBE_DOMAINS:-}" "${USER_DOMAINS:-}" '
+        '"${TELEGRAM_IPS:-}" "${DISCORD_IPS:-}" "${X_IPS:-}" "${SIP_IPS:-}" '
+        '"${CUSTOM_IPS:-}" "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" '
+        '"${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"\n')
+    with tempfile.TemporaryDirectory(prefix="zapret-resume-source-") as directory:
+        path = Path(directory) / "zapret.conf"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(config)
+        result = subprocess.run(
+            ["/bin/sh", "-c", script, "zapret-resume-source",
+             str(Path(__file__).parent / "config.sh"), str(path)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            env={"PATH":"/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin",
+                 "LC_ALL":"C"}, check=False)
+    if result.returncode != 0 or result.stderr:
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_TEMPLATE_REFUSED")
+    decode_pipe(result.stdout)
+    return result.stdout
+
+
+def native_resume_running_auto_recovery_bind_fd9(operation: str) -> None:
+    """Resume the SAME saved recovery PREPARED, never build/launch a new ID."""
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_operation import (SharedApplyOperation, _running_auto_recovery_attempt,
+        _running_auto_recovery_selection, native_bound_running_auto_recovery_gate)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation)):
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_FD9_REQUIRED")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (not _running_auto_recovery_attempt(before) or
+            _running_auto_recovery_selection(before) !=
+            "running-auto-recovery-unbound-prepared " + operation + " strategies"):
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_PREPARED_REQUIRED")
+    work = WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != before:
+            raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_OWNER_CHANGED")
+        verify_original_operation_pins(record=before, parent=WORK, owner_uid=0)
+        history = native_bound_running_auto_recovery_gate(operation, transferred=True)
+        xml = _capture_file(work / "candidate.xml", MAX_XML, 0)
+        if (xml != _capture_file(CONFIG_PATH, MAX_XML) or
+                verify_seal(work, owner=0)["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest() or
+                store.read() != before):
+            raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_SAVED_CONFIG_CHANGED")
+        return history, xml
+
+    first = observe()
+    raw = _resume_saved_start_frame(first[1])
+    if observe() != first or store.read() != before:
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_EVIDENCE_CHANGED")
+    native_bind_saved_start_prepared_fd9(operation, raw, resume_staged=True)
+    bound = store.read()
+    if (type(bound) is not dict or
+            {k:v for k,v in bound.items() if k != "manifest"} != before or
+            _running_auto_recovery_selection(bound) !=
+            "running-auto-recovery-bound-prepared " + operation + " strategies"):
+        raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_BOUND_CHANGED")
+    verify_original_operation_pins(record=bound, parent=WORK, owner_uid=0)
+    require_lifecycle_lock()
 
 
 def native_bind_changed_auto_prepared_fd9(operation: str, raw_pipe: bytes) -> None:
     _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=True)
 
 
-def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *, changed: bool) -> None:
+def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *, changed: bool,
+                                            resume_staged: bool = False) -> None:
     """Bind one stopped Auto successor using S10's ONLY root/WAL writer.
 
     No new Config/P1 writer, P2a owner, activation or second compiler.
@@ -1066,6 +1190,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     before = store.read()
     keys = {"schema", "phase", "detail", "previous", "previous_manifest"}
     recovery = _running_auto_recovery_attempt(before)
+    if type(resume_staged) is not bool or (resume_staged and (changed or not recovery)):
+        raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_BIND_SCOPE_REFUSED")
     running_origin = (changed or recovery) and type(before) is dict and "running_auto_origin" in before
     if running_origin:
         keys.add("running_auto_origin")
@@ -1109,7 +1235,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     prior = observe(before)
     if observe(before) != prior:
         raise OriginalSourceGateRefused("S11_SAVED_START_BIND_PREIMAGE_CHANGED")
-    source, receipt = native_bind_original_prepared_fd9(operation, raw_pipe)
+    source, receipt = native_bind_original_prepared_fd9(operation, raw_pipe,
+        **({"resume_staged": True} if resume_staged else {}))
     bound = store.read()
     if (not _saved_start_bound_receipt_qualified(
                 source, receipt, bound, before, operation) or
@@ -3868,6 +3995,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError,RuntimeError,OSError,TypeError,KeyError,IndexError):
             print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_CHANGED_AUTO_BIND_REFUSED",file=sys.stderr)
+            return 70
+    if "--resume-saved-start-bind" in args:
+        if len(args) != 2 or args[-1] != "--resume-saved-start-bind":
+            return 64
+        try:
+            native_resume_running_auto_recovery_bind_fd9(args[0])
+            return 0
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_RUNNING_AUTO_RESUME_BIND_REFUSED", file=sys.stderr)
             return 70
     if "--saved-start-bind" in args:
         if len(args) != 2 or args[-1] != "--saved-start-bind":

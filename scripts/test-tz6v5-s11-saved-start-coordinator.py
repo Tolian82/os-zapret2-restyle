@@ -113,6 +113,21 @@ class Coordinator(unittest.TestCase):
         stack.enter_context(patch.object(sys,'platform','freebsd15'))
         stack.enter_context(patch.object(os,'geteuid',return_value=0))
         self.config=config
+    def test_resume_saved_source_original_shell_frame(self):
+        import shared_apply_render as render
+        template = (b"TRAFFIC_ARGS=$(cat <<'EOF'\n--new\n\nEOF\n)\n"
+                    b"USER_DOMAINS='example.org'\nHOSTLIST_MODE=auto\nDIVERT_PORT=1234\nWAN_IF=wan\n")
+        with patch.object(render,"canonical_rendered_images",return_value={"zapret.conf":template}):
+            frame = source._resume_saved_start_frame(b"<opnsense/>")
+        parsed = source.decode_pipe(frame)
+        self.assertEqual(parsed["strategy"],b"--new")
+        self.assertEqual(parsed["user"],b"example.org")
+        self.assertEqual(parsed["exclude_ipset"],b"")
+        self.assertEqual((parsed["mode"],parsed["port"],parsed["wan"]),(b"auto",b"1234",b"wan"))
+        with patch.object(render,"canonical_rendered_images",return_value={"zapret.conf":b"HOSTLIST_MODE=wrong\n"}):
+            with self.assertRaises(source.OriginalSourceGateRefused):
+                source._resume_saved_start_frame(b"<opnsense/>")
+
     def start(self):
         return ek._native_execute_saved_start_locked(NEW,DIG,config_fd=4,queue_fd=3)
     def test_changed_linked_durable_preimage_and_activated_pins(self):
@@ -850,8 +865,34 @@ class Coordinator(unittest.TestCase):
                              "running-auto-prepared " + NEW + " strategies")
             self.assertEqual(op._running_auto_recovery_selection({**bound, "phase": op.RUNNING_AUTO_RESTORE_REQUIRED}),
                              "running-auto-restore-required " + NEW + " strategies")
-            with self.assertRaises(op.SharedOperationError):
-                op._running_auto_recovery_selection(successor)
+            self.assertEqual(op._running_auto_recovery_selection(successor),
+                             "running-auto-recovery-unbound-prepared " + RETRY + " strategies")
+            self.store._persist_record(successor)
+            resumed = {**successor, "manifest": {**pin(RETRY,NEW_ROOT),
+                "seal_sha256": saved_origin["recovery"]["candidate_seal_sha256"]}}
+            xml = b"<opnsense/>"
+            frame = source.MARKER + b"\0" + b"\0".join([b""] * 10 + [b"auto",b"1234",b"wan"]) + b"\0"
+            def bind_resume(i, raw_pipe, *, resume_staged=False):
+                self.assertEqual((i,raw_pipe,resume_staged),(RETRY,frame,True))
+                self.assertEqual(self.store.read(),successor)
+                self.store._persist_record(resumed)
+            with contextlib.ExitStack() as resume_stack:
+                gate = resume_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_gate",return_value=("retired",)))
+                resume_stack.enter_context(patch.object(origin,"_capture_file",return_value=xml))
+                resume_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                resume_stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=frame))
+                binder = resume_stack.enter_context(patch.object(source,"native_bind_saved_start_prepared_fd9",side_effect=bind_resume))
+                gate.side_effect = [("retired",),("changed",)]
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_not_called()
+                self.assertEqual(self.store.read(),successor)
+                gate.side_effect = None
+                source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                self.assertEqual(self.store.read(),resumed)
+                with self.assertRaises(source.OriginalSourceGateRefused):
+                    source.native_resume_running_auto_recovery_bind_fd9(RETRY)
             # Real saved Start coordinator with the recovery marker, same
             # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
             from dataclasses import replace

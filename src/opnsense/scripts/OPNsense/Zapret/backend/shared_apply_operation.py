@@ -4311,7 +4311,7 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
 
 
 
-def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
+def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool = False) -> tuple:
     """Original old Config + retired full tree and physical archive proof.
 
     Only an exact preactivation abort or already restored old image may
@@ -4339,10 +4339,11 @@ def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    if (type(record) is not dict or
-            record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) or
+    if (type(transferred) is not bool or type(record) is not dict or
             record["detail"]["id"] != operation or "running_auto_origin" not in record or
-            "recovery" in record["running_auto_origin"]):
+            _running_auto_recovery_attempt(record) != transferred or
+            (transferred and (record["phase"] != "prepared" or "manifest" in record)) or
+            (not transferred and record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED))):
         raise SharedOperationError("RUNNING Auto recovery exact stopped obligation required")
     _validate_record(record)
     scope = RetiredRunningAutoScope.from_record(record)
@@ -4360,7 +4361,7 @@ def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
         if (json.loads(raw) != sealed or hashlib.sha256(raw).hexdigest() !=
                 _running_auto_candidate_seal_sha256(record)):
             raise SharedOperationError("RUNNING Auto recovery failed candidate seal changed")
-        if "rebuilt" in marker:
+        if _running_auto_retired_projection(record):
             from auto_detect_origin_map import verify_learning_retired_successor
             verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
                                                marker["retired_tree_sha256"])
@@ -5983,8 +5984,9 @@ def _running_auto_recovery_selection(record: dict) -> str:
     if "running_auto_origin" not in record:
         raise SharedOperationError("RUNNING Auto recovery selection scope refused")
     if _running_auto_recovery_attempt(record):
-        if phase == "prepared" and "manifest" in record:
-            return "running-auto-recovery-bound-prepared " + operation + " strategies"
+        if phase == "prepared":
+            return ("running-auto-recovery-bound-prepared " if "manifest" in record else
+                    "running-auto-recovery-unbound-prepared ") + operation + " strategies"
         raise SharedOperationError("RUNNING Auto recovery attempt requires exact reconciliation")
     if phase == "prepared":
         return "running-auto-prepared " + operation + " strategies"

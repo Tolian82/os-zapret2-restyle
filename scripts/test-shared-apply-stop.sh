@@ -741,6 +741,13 @@ PY
             [ "$FAULT" != bind ] || return 69
         printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
     }
+    shared_apply_running_auto_resume_bind_service() {
+        echo resume-bind >> "$LOG"
+        [ "$1" = "$FRESH" ] &&
+            [ "$(cat "$STATE")" = "running-auto-recovery-unbound-prepared $FRESH strategies" ] &&
+            [ "$FAULT" != resume-bind ] || return 69
+        printf 'running-auto-recovery-bound-prepared %s strategies\n' "$FRESH" > "$STATE"
+    }
     shared_apply_saved_start_join_service() {
         echo launch >> "$LOG"
         [ "$1" = "$FRESH" ] &&
@@ -755,18 +762,21 @@ PY
     }
     shared_apply_status_observe_service() { [ "$FAULT" != status ] && echo ready; }
     STOP_PHASE=cleanup
-    for PHASE in retiring prepared restore-required recovery-bound-prepared; do
+    for PHASE in retiring prepared restore-required recovery-unbound-prepared recovery-bound-prepared; do
         case "$PHASE" in
             retiring) SELECTED="running-auto-retiring $FAILED strategies $PRIOR" ;;
-            recovery-bound-prepared) SELECTED="running-auto-recovery-bound-prepared $FRESH strategies" ;;
+            recovery-unbound-prepared|recovery-bound-prepared) SELECTED="running-auto-$PHASE $FRESH strategies" ;;
             *) SELECTED="running-auto-$PHASE $FAILED strategies" ;;
         esac
         FAULT=none; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
         shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt" || fail "recovery $PHASE"
         [ "$(cat "$ROOT/receipt")" = "native-common-boot=$FRESH" ] || fail "recovery terminal receipt"
         [ "$(grep -c '^launch$' "$LOG")" = 1 ] || fail "recovery duplicate launch"
-        if [ "$PHASE" = recovery-bound-prepared ]; then
-            ! grep -Eq '^(build|bind|retire|common-running-auto-recovery-record)$' "$LOG" || fail "bound recovery rebuilt"
+        if [ "$PHASE" = recovery-bound-prepared ] || [ "$PHASE" = recovery-unbound-prepared ]; then
+            ! grep -Eq '^(build|bind|retire|common-running-auto-recovery-record)$' "$LOG" || fail "transferred recovery rebuilt"
+        fi
+        if [ "$PHASE" = recovery-unbound-prepared ]; then
+            [ "$(grep -c '^resume-bind$' "$LOG")" = 1 ] || fail "resume did not bind same transfer"
         fi
         if [ "$PHASE" = restore-required ]; then
             ! grep -q '^common-running-auto-recovery-abort$' "$LOG" || fail "restored obligation aborted twice"
@@ -801,6 +811,13 @@ PY
         fail "recovery stale selection accepted"
     fi
     [ ! -s "$LOG" ] || fail "stale recovery performed action"
+    SELECTED="running-auto-recovery-unbound-prepared $FRESH strategies"
+    FAULT=resume-bind; : > "$LOG"; printf '%s\n' "$SELECTED" > "$STATE"
+    if shared_apply_running_auto_resume_service "$SELECTED" > "$ROOT/receipt"; then
+        fail "resume bind refusal accepted"
+    fi
+    [ ! -s "$ROOT/receipt" ] || fail "resume bind fabricated success"
+    ! grep -Eq '^(build|bind|retire|launch|common-running-auto-recovery-record)$' "$LOG" || fail "resume refusal fell through"
     printf 'S13_RUNNING_AUTO_SAVED_RECOVERY_JOIN=PASS\n'
 )
 

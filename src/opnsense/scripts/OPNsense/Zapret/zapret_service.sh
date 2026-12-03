@@ -3253,7 +3253,7 @@ shared_apply_run_service()
         fi
         _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
         case "$_shared_existing_pending" in
-            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                 # Reconcile the original obligation only. Do not execute
                 # a second candidate or report the new Apply as successful.
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
@@ -3687,6 +3687,13 @@ shared_apply_saved_start_join_service()
 # Recover the saved ON/Auto owner after original RUNNING replacement was
 # interrupted before activation. One joined Start, no generic rollback,
 # Config save or second physical actuator. Original FD9 remains inherited.
+shared_apply_running_auto_resume_bind_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$1" --resume-saved-start-bind >/dev/null
+}
 shared_apply_running_auto_resume_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -3702,7 +3709,7 @@ EOF_AUTO_RECOVERY
             [ "${#_running_resume_prior}" -eq 32 ] &&
                 [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
                 [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
-        running-auto-prepared|running-auto-restore-required|running-auto-recovery-bound-prepared|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
             [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
         *) return 69 ;;
     esac
@@ -3760,7 +3767,11 @@ EOF_AUTO_RECOVERY
         _running_resume_phase=running-auto-restore-required
     fi
     wan_first_service require || return $?
-    if [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
+    if [ "$_running_resume_phase" = running-auto-recovery-unbound-prepared ]; then
+        # The transferred seal already exists. Bind the SAME ID.
+        _running_resume_new="$_running_resume_failed"
+        shared_apply_running_auto_resume_bind_service "$_running_resume_new" || return 70
+    elif [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
         # PREPARED cannot itself authorize a replay. The joined executor
         # reattests both original locks, immutable roots and absence of
         # candidate process/epoch/rename residue before its first launch.
@@ -6618,7 +6629,7 @@ EOF_FIRST
                             service_api_complete "$?"
                             return $?
                             ;;
-                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
                             shared_apply_running_auto_resume_service "$_shared_owner"
                             service_api_complete "$?"
                             return $?
