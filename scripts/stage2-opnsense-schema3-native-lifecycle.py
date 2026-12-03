@@ -2310,7 +2310,7 @@ def reusable_auto_context(suite="s13-auto-lifecycle"):
     remain separate gates. Never use this as a manual root test entrypoint.
     """
     require(suite in ("s13-auto-lifecycle", "s13-list-lifecycle", "s13-auto-no-change",
-                      "s13-auto-running-diagnostic"),
+                      "s13-auto-running-diagnostic", "s13-auto-running-change"),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = native_root()
     root = Path("/root/zapret2-ci-tools/universal-v1")
@@ -2503,7 +2503,8 @@ def changed_auto_fault_request(request, *, after_save):
 
 
 def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
-                                 g04_runtime, _release_hash, *, diagnostic_context=None):
+                                 g04_runtime, _release_hash, *, diagnostic_context=None,
+                                 reusable_context=None):
     """Genuine schedule-only RUNNING Auto Apply; never Stop to stage the edit."""
     # Use a linked running owner, rather than only the original first owner.
     service_action("stop")
@@ -2542,6 +2543,46 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
         proc = command("/bin/ps", "-p", str(current), "-o", "lstart=", "-o", "command=")
         require(proc.returncode == 0, "S13_RUNNING_DIAGNOSTIC_PROCESS_UNAVAILABLE")
         return (files, proc.stdout, reusable_firewall_image(), schema3_receipts(prior_id, current))
+
+    require(diagnostic_context is None or reusable_context is None,
+            "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
+    learned = None
+    if reusable_context is not None:
+        initial_config, initial_foreign = reusable_context
+        require(foreign_config == initial_config and
+                bool(reusable_firewall_image()[0]) and
+                reusable_firewall_image()[1] == initial_foreign,
+                "S13_RUNNING_CHANGED_AUTO_INITIAL_FOREIGN_DRIFT")
+        # Use the existing C3 source-qualified test append (not real network
+        # discovery). Retirement, P1, ACK, rendering and Config are original.
+        p2c = module("test-tz6v5-s13-c3-real-stopped-owner-native.py")
+        row = p2c.selected_learning_profile(prior_learning)
+        native = Path(row["auto_inbox"])
+        number, selected = row["native_number"], row["hostlist"]
+        require(native == PRODUCERS / ("learning-" + prior_id + "-" + str(number) + ".txt"),
+                "S13_RUNNING_CHANGED_AUTO_LEARNING_SCOPE")
+        managed = ACTIVE / "managed" / ("hostlist-" + selected + ".txt")
+        found = p2c.OWNED / (selected + ".txt")
+        debug = PRODUCERS / "debug.log"
+        for path in (managed, found, debug, native):
+            require(path.is_file() and not path.is_symlink(),
+                    "S13_RUNNING_CHANGED_AUTO_LEARNING_SCOPE")
+        manual_before, owned_before = managed.read_bytes(), found.read_bytes()
+        learned_root = p2c.ROOT.encode("ascii")
+        require(learned_root not in manual_before.splitlines() and
+                learned_root not in owned_before.splitlines() and
+                debug.stat().st_ino == prior_debug and
+                native.stat().st_size == debug.stat().st_size == 0 and
+                p2c.ack_files(prior_id, pristine_ok=True) == {},
+                "S13_RUNNING_CHANGED_AUTO_LEARNING_NOT_PRISTINE")
+        p2c.append_once(native, (p2c.HOST + "\n").encode("ascii"))
+        p2c.append_once(debug, p2c.event(number, p2c.HOST, native))
+        require(check_process(True) == prior_pid and
+                (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == config and
+                (JOURNAL.read_bytes(), config_identity(JOURNAL.lstat())) == wal and
+                _release_hash(ACTIVE, 0) == release and foreign_rules() == foreign,
+                "S13_RUNNING_CHANGED_AUTO_TEST_EVENT_OWNER_DRIFT")
+        learned = (managed, found, manual_before, owned_before, learned_root, p2c)
 
     diagnostic_before = None
     if diagnostic_context is not None:
@@ -2635,6 +2676,20 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
             "S13_NATIVE_RUNNING_CHANGED_AUTO_OUTCOME")
     stopped_receipts(prior_id, prior_learning, prior_debug)
     new_learning, new_debug = schema3_receipts(new_id, new_pid)
+    if learned is not None:
+        managed, found, manual_before, owned_before, learned_root, p2c = learned
+        require(set(managed.read_bytes().splitlines()) ==
+                set(manual_before.splitlines()) | {learned_root} and
+                set(found.read_bytes().splitlines()) ==
+                set(owned_before.splitlines()) | {learned_root} and
+                bool(p2c.ack_files(prior_id)) and
+                reusable_config_projection() == initial_config and
+                reusable_firewall_image()[1] == initial_foreign,
+                "S13_RUNNING_CHANGED_AUTO_RETIRED_P1_NOT_PRESERVED")
+        from shared_apply_seal import WORK
+        require((WORK / new_id / "release" / "managed" / managed.name).read_bytes() ==
+                managed.read_bytes(), "S13_RUNNING_CHANGED_AUTO_P1_NEW_SEAL_CHANGED")
+        print("S13_NATIVE_RUNNING_CHANGED_AUTO_P1_PRESERVED=PASS", flush=True)
     print("S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART=PASS", flush=True)
     service_action("stop")
     check_process(False)
@@ -2643,6 +2698,22 @@ def running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
             foreign_rules() == foreign and
             all(completed_history_snapshot().get(k) == v for k, v in new_history.items()),
             "S13_NATIVE_RUNNING_CHANGED_AUTO_FINAL_STOP")
+    if reusable_context is not None:
+        require(reusable_firewall_image() == ([], initial_foreign) and
+                reusable_config_projection() == initial_config and
+                learned is not None and
+                learned[4] in learned[0].read_bytes().splitlines() and
+                learned[4] in learned[1].read_bytes().splitlines(),
+                "S13_RUNNING_CHANGED_AUTO_REUSABLE_FINAL_DRIFT")
+        print("S13_NATIVE_RUNNING_CHANGED_AUTO_FINAL_STOPPED=PASS", flush=True)
+        return {"status": "PASS_S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART",
+                "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
+                "generation": new_id, "previous_generation": prior_id,
+                "focused_only": True, "product_apply_accepted": True,
+                "retired_p1_preserved": True, "test_injected_native_event": True,
+                "real_network_discovery": False, "terminal_stopped": True,
+                "foreign_config_preserved": True, "foreign_ipfw_preserved": True,
+                "disposable_fault_injection": False, "actual_reboot": False}
     return {"status": "PASS_S13_NATIVE_RUNNING_CHANGED_AUTO_RESTART",
             "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
             "generation": new_id, "previous_generation": prior_id, "focused_only": True}
@@ -3032,8 +3103,10 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             reusable_list: bool = False, retired_disable: bool = False,
             retired_enable: bool = False, retired_enable_saved: bool = False,
             retired_auto_change: bool = False, retired_auto_change_recovery: bool = False,
-            running_auto_change: bool = False, running_auto_diagnostic: bool = False) -> dict:
-    require(not running_auto_diagnostic or running_auto_change,
+            running_auto_change: bool = False, running_auto_diagnostic: bool = False,
+            running_auto_reusable: bool = False) -> dict:
+    require((not (running_auto_diagnostic or running_auto_reusable) or running_auto_change) and
+            not (running_auto_diagnostic and running_auto_reusable),
             "S13_RUNNING_CHANGED_AUTO_MODE_CONFLICT")
     require(not running_auto_change or not any((crash, start_preflight, start_physical,
                 stopped_p2c, stopped_list, first_on, reusable_auto, auto_no_change,
@@ -3049,6 +3122,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                       stopped_p2c, stopped_list, first_on, retired_disable, retired_enable, retired_auto_change))),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = (reusable_auto_context("s13-auto-running-diagnostic") if running_auto_diagnostic else
+            reusable_auto_context("s13-auto-running-change") if running_auto_reusable else
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
             reusable_auto_context("s13-auto-no-change") if auto_no_change else
             reusable_auto_context() if reusable_auto else native_root())
@@ -3116,7 +3190,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 (installed_backend / "shared_apply_seal.py").resolve(),
                 "CANARY_INSTALLED_SEAL_IMPORT_SCOPE")
         _release_hash = native_seal._release_hash
-    if reusable_auto or running_auto_diagnostic:
+    if reusable_auto or running_auto_diagnostic or running_auto_reusable:
         # First clean Config must have the default scheduler Off. A diagnostic
         # deliberately enables daily only via the real subsequent first Apply.
         require(before.findtext("general/autorestart", "off") == "off",
@@ -3238,7 +3312,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     if running_auto_change:
         return running_changed_auto_journey(saved, ident, first_pid, learning, debug_inode,
             g04_runtime, _release_hash, diagnostic_context=(
-                (foreign_config, nce_foreign_rules) if running_auto_diagnostic else None))
+                (foreign_config, nce_foreign_rules) if running_auto_diagnostic else None),
+            reusable_context=((foreign_config, nce_foreign_rules) if running_auto_reusable else None))
 
     if not crash:
         nc_after = verify_auto_no_change(ident, first_pid, saved)
@@ -5111,7 +5186,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -5130,8 +5205,9 @@ def main() -> int:
                          retired_auto_change=sys.argv[1:] in (["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"]),
                          retired_auto_change_recovery=sys.argv[1:] == ["--native-retired-auto-change-recovery"],
                          running_auto_change=sys.argv[1:] in (["--native-running-auto-change"],
-                             ["--native-reusable-running-auto-diagnostic"]),
-                         running_auto_diagnostic=sys.argv[1:] == ["--native-reusable-running-auto-diagnostic"])
+                             ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"]),
+                         running_auto_diagnostic=sys.argv[1:] == ["--native-reusable-running-auto-diagnostic"],
+                         running_auto_reusable=sys.argv[1:] == ["--native-reusable-running-auto-change"])
     except (Refused, OSError, ValueError, KeyError, TypeError,
             ET.ParseError, subprocess.TimeoutExpired) as error:
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED:" + str(error), file=sys.stderr)
