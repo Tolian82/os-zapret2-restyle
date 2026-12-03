@@ -918,7 +918,7 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual((path,uid,limit),(schema_path,0,65536))
                     return schema
                 boot_stack.enter_context(patch.object(source,"_read",side_effect=read_schema))
-                boot_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                seal_check = boot_stack.enter_context(patch.object(source,"verify_seal",return_value={"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
                 render = boot_stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=frame))
                 binder = boot_stack.enter_context(patch.object(source,"native_bind_saved_start_prepared_fd9",side_effect=bind_resume))
                 for drift in (metadata.replace(b"<enabled>1",b"<enabled>0"),
@@ -941,6 +941,45 @@ class Coordinator(unittest.TestCase):
                 render.assert_called_once_with(xml)
                 binder.assert_called_once_with(RETRY,frame,resume_staged=True)
                 self.assertEqual(self.store.read(),resumed)
+                # The actual cold Boot refusal was the strict model-version
+                # gate. Only a previously sealed initial-zero image can
+                # use the existing bounded canonicalizer exception.
+                xml = xml.replace(b'version="2.0.0"', b'version="0.0.0"')
+                seal_check.return_value = {"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}
+                migration_guard = q._safe_empty_directory
+                migrations = self.t / "Migrations"
+                def observe_migrations(path, uid):
+                    self.assertEqual((path, uid), (schema_path.parent / "Migrations", 0))
+                    migration_guard(migrations, migrations.parent.lstat().st_uid)
+                with patch.object(q, "_safe_empty_directory", side_effect=observe_migrations):
+                    self.store._persist_record(successor)
+                    render.reset_mock()
+                    binder.reset_mock()
+                    for drift in (metadata.replace(b"<enabled>1", b"<enabled>0"),
+                                  metadata.replace(b"fixture", b"foreign"),
+                                  metadata.replace(b'version="2.0.0"', b'version="1.0.0"')):
+                        live_reads[:] = [drift]
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                        self.assertEqual(self.store.read(),successor)
+                    migrations.mkdir()
+                    (migrations / "M1.php").write_text("fixture")
+                    live_reads[:] = [metadata]
+                    with self.assertRaises((ValueError, RuntimeError)):
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                    self.assertEqual(self.store.read(),successor)
+                    (migrations / "M1.php").unlink()
+                    render.assert_not_called()
+                    binder.assert_not_called()
+                    for saved_boot in (metadata, metadata.replace(b'version="2.0.0"', b'version="0.0.0"')):
+                        self.store._persist_record(successor)
+                        live_reads[:] = [saved_boot]
+                        render.reset_mock()
+                        binder.reset_mock()
+                        source.native_resume_running_auto_recovery_bind_fd9(RETRY)
+                        render.assert_called_once_with(xml)
+                        binder.assert_called_once_with(RETRY,frame,resume_staged=True)
+                        self.assertEqual(self.store.read(),resumed)
             # Real saved Start coordinator with the recovery marker, same
             # FD9/FD3/FD4 path and fsynced WAL. Only native witnesses doubled.
             from dataclasses import replace

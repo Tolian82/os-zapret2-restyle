@@ -1110,6 +1110,30 @@ def _resume_saved_start_frame(xml: bytes) -> bytes:
     return result.stdout
 
 
+def _transferred_saved_config_identity(xml: bytes, saved: bytes, schema: bytes,
+                                       schema_path: Path) -> bool:
+    """Only called after the original transferred WAL/seal qualification."""
+    from config_projection_opnsense import cold_saved_config_identity, NativeProjectionError
+    from neutral_schema3_quiescent_preimage import _safe_empty_directory
+    try:
+        sealed_identity = cold_saved_config_identity(xml, schema)
+    except NativeProjectionError as error:
+        if str(error) != "COLD_CONFIG_MODEL_METADATA":
+            raise
+        # The sealed image was byte-identical to native saved Config at
+        # transfer. BaseModel can persist its initial 0.0.0 until Boot.
+        # Only that initial version of schema 2.0.0 may use this existing
+        # canonicalization exception; no arbitrary older model or custom
+        # migration. A current sealed version cannot downgrade to zero.
+        _safe_empty_directory(schema_path.parent / "Migrations", 0)
+        sealed_identity = cold_saved_config_identity(xml, schema, pristine_zero_version=True)
+        live_identity = cold_saved_config_identity(saved, schema, pristine_zero_version=True)
+        _safe_empty_directory(schema_path.parent / "Migrations", 0)
+    else:
+        live_identity = cold_saved_config_identity(saved, schema)
+    return sealed_identity == live_identity
+
+
 def native_resume_running_auto_recovery_bind_fd9(operation: str) -> None:
     """Resume the SAME saved recovery PREPARED, never build/launch a new ID."""
     from auto_detect_original_lock_handoff import CONFIG_PATH
@@ -1141,16 +1165,12 @@ def native_resume_running_auto_recovery_bind_fd9(operation: str) -> None:
         saved = _capture_file(CONFIG_PATH, MAX_XML)
         schema = None
         if xml != saved:
-            # OPNsense can update stock metadata at Boot. Reuse the
-            # strict full-Config identity from the original C4 native
-            # owner; no pristine/zero-version exception for this owner.
-            # The sealed XML stays immutable and is the renderer input.
-            # The native PHP preflight has already rechecked the actual
-            # saved model, and both exact byte images are re-read below.
-            from config_projection_opnsense import cold_saved_config_identity
-            schema = _read(Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml"),
-                           0, 65536)
-            if cold_saved_config_identity(xml, schema) != cold_saved_config_identity(saved, schema):
+            # The exact sealed predecessor and native PHP preflight
+            # have already qualified this saved recovery owner. Keep the
+            # sealed renderer input and strict full Config equality.
+            schema_path = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+            schema = _read(schema_path, 0, 65536)
+            if not _transferred_saved_config_identity(xml, saved, schema, schema_path):
                 raise OriginalSourceGateRefused("RUNNING_AUTO_RESUME_SAVED_CONFIG_CHANGED")
         if (verify_seal(work, owner=0)["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest() or
                 store.read() != before or
