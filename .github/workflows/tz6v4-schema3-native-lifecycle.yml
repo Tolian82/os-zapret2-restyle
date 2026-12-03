@@ -62,7 +62,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, work/s13-running-auto-change]
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/native-opnsense-package.py
@@ -263,6 +263,7 @@ jobs:
           grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/tz6v4-native-refusal.log
 
   native:
+    if: github.ref != 'refs/heads/work/s13-running-auto-change'
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -316,7 +317,7 @@ jobs:
             fi
 
   native-stopped-list:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
+    if: ${{ github.ref != 'refs/heads/work/s13-running-auto-change' && !(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/ci/cloud/{0}', github.sha)) }}
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
