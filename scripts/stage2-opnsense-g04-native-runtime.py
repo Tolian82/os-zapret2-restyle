@@ -106,7 +106,13 @@ def setup_upstream():
     g03 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g03)
     need(not ENGINE.exists(), "G04_ENGINE_ALREADY_PRESENT_IN_FRESH_GUEST")
-    result = g03.dispatch_and_poll()
+    try:
+        result = g03.dispatch_and_poll()
+    except (g03.Refusal, OSError, subprocess.TimeoutExpired) as exc:
+        # Keep the existing bounded disposable setup witness when G04 is
+        # composed as the prerequisite, rather than losing the worker cause.
+        g03.bounded_disposable_failure_evidence()
+        raise Refusal("G04_UPSTREAM_SETUP_REFUSED") from exc
     need(result["installed"] == "1" and result["service"] == "stopped" and
          result["version"] == "v1.0.7", "G04_G03_NATIVE_SETUP_NOT_STOPPED_READY")
     need(ENGINE.is_file() and not ENGINE.is_symlink() and

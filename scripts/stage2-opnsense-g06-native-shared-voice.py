@@ -373,6 +373,19 @@ def lab_running_no_action(web, engine_sha, foreign_before, initial):
             time.sleep(1)
         need(finished, "G11_NO_ACTION_NATIVE_LAB_TERMINAL_TIMEOUT")
         stages = report.get("stages", [])
+        # Diagnostic only: fixed stage numbers/statuses, never free-form
+        # target, Config, candidate args, command output or response text.
+        print("G06_NO_ACTION_LAB_TERMINAL=" + json.dumps({
+            "state": report.get("state") if report.get("state") in ("completed", "error") else "unknown",
+            "outcome": report.get("outcome") if report.get("outcome") in ("PASS", "FAIL", "ERROR", "CANCELLED", "INCOMPLETE") else "unknown",
+            "stages": [{"number": str(row.get("number")), "status": row.get("status")}
+                       for row in stages if isinstance(row, dict) and
+                       str(row.get("number")) in ("10","20","30","40","50","60","70","80","90","99") and
+                       row.get("status") in ("PASS","FAIL","ERROR","TIMEOUT","SKIP","CANCELLED","RUNNING")]
+                       if isinstance(stages, list) else [],
+            "restoration_verified": report.get("restoration", {}).get("verified") is True
+                                    if isinstance(report.get("restoration"), dict) else False,
+        }, sort_keys=True), flush=True)
         need(isinstance(stages, list) and any(
             isinstance(row, dict) and str(row.get("number")) == "10"
             and row.get("status") == "PASS" for row in stages

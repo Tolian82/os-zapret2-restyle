@@ -4037,8 +4037,22 @@ shared_apply_restart_service()
     wan_first_service require || return $?
     shared_apply_bundle_service verify "$_ordinary_restart_id" || return 69
     _ordinary_restart_work=$(shared_apply_workspace "$_ordinary_restart_id") || return 69
-    _ordinary_restart_mode=$(shared_apply_json_field \
-        '.candidate.hostlist.mode | select(.=="all" or .=="list" or .=="auto")' \
+    # Saved getNodes() OptionField values retain the selected-option map
+    # when the field was not edited. Accept that same unambiguous model
+    # representation, as well as an explicitly submitted scalar; never
+    # infer a mode from an unknown, missing or multiply selected option.
+    _ordinary_restart_mode=$(shared_apply_json_field '
+        .candidate.hostlist.mode |
+        if type=="string" then .
+        elif type=="object" and length>0 then
+            to_entries |
+            if all(.[]; (.value|type)=="object" and
+                (.value.selected| .==0 or .==1 or .==false or .==true or .=="0" or .=="1")) then
+                map(select(.value.selected| .==1 or .==true or .=="1")) |
+                select(length==1) | .[0].key
+            else empty end
+        else empty end |
+        select(.=="all" or .=="list" or .=="auto")' \
         < "$_ordinary_restart_work/plan.json") || return 69
     case "$_ordinary_restart_mode" in
         all|list)

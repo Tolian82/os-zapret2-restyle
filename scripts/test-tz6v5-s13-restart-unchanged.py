@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """S13: actual unchanged-Restart handoff, inert native adapters only."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,8 +13,57 @@ def extract(source, name):
     assert source.count(marker) == 1, name
     return marker + source.split(marker, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
 
+def restart_mode_contract(source):
+    # Exercise the actual unbound caller, not only its unchanged helper.
+    # getNodes() OptionField is an object with exactly one selected key.
+    # The original scalar-only selector must fail these valid native cases.
+    caller = extract(source, "shared_apply_restart_service")
+    harness = r'''
+preflight_shared_apply_journal() { return 0; }
+shared_apply_inspect_service() { echo "committed $OLD strategies"; }
+shared_apply_status_observe_service() { if [ -f "$ROOT/stopped" ]; then echo stopped; else echo ready; fi; }
+shared_apply_native_config() { printf '{"enabled":"1","result":"committed","snapshot":"%s"}\n' "$DIGEST"; }
+shared_apply_json_field() { jq -er "$1"; }
+wan_first_service() { return 0; }
+shared_apply_bundle_service() { return 0; }
+shared_apply_workspace() { echo "$ROOT"; }
+shared_apply_restart_unchanged_service() {
+    [ "$1:$2:$3" = "committed $OLD strategies:$ROOT/release:$DIGEST" ] || return 99
+    echo inert
+}
+shared_apply_restart_bound_service() { echo forbidden; return 99; }
+shared_apply_stop_service() { : > "$ROOT/stopped"; }
+shared_apply_boot_service() { rm "$ROOT/stopped"; echo auto; }
+shared_apply_restart_service "committed $OLD strategies"
+'''
+    modes = [(mode, "auto" if mode == "auto" else "inert")
+             for mode in ("all", "list", "auto")]
+    for selected in ("all", "list", "auto"):
+        for on, off in ((1, 0), (True, False), ("1", "0")):
+            modes.append(({mode: {"value": mode, "selected": on if mode == selected else off}
+                           for mode in ("all", "list", "auto")},
+                          "auto" if selected == "auto" else "inert"))
+    modes += [(bad, None) for bad in (
+        None, [], {}, "unknown", {"all": {"selected": 0}},
+        {"all": {"selected": 1}, "list": {"selected": True}},
+        {"list": {"selected": 1}, "auto": {"selected": "bogus"}},
+        {"list": {"selected": 1}, "auto": {}},
+        {"foreign": {"selected": 1}}, {"list": "1"})]
+    for mode, expected in modes:
+        with tempfile.TemporaryDirectory(prefix="s13-restart-mode-") as directory:
+            (Path(directory) / "plan.json").write_text(json.dumps({"candidate": {"hostlist": {"mode": mode}}}))
+            env = dict(os.environ, ROOT=directory, OLD="a"*32, DIGEST="c"*64)
+            p = subprocess.run(["/bin/sh"], input=caller+harness, text=True,
+                               capture_output=True, env=env, timeout=8)
+            assert p.returncode == (0 if expected else 69), (mode, p.returncode, p.stderr)
+            assert p.stdout.strip() == (expected or ""), (mode, p.stdout)
+            assert not (Path(directory)/"stopped").exists()
+    print("S13_NATIVE_OPTIONFIELD_RESTART_MODE=PASS")
+
+
 def main():
     source = SOURCE.read_text()
+    restart_mode_contract(source)
     helper = extract(source, "shared_apply_restart_unchanged_service")
     receipt = extract(source, "shared_apply_boot_receipt_verified_service")
     harness = r'''
