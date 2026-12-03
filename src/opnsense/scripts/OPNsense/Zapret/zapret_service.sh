@@ -1417,7 +1417,14 @@ shared_apply_stop_service()
     _shared_stop_operator=0
     _shared_stop_force=0
     _shared_stop_force_result=
-    if [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
+    _shared_stop_pending_auto=
+    if [ "$#" -eq 2 ] && [ "${2#pending-auto:}" != "$2" ]; then
+        # Private joined Apply only, both IDs revalidated against actual WAL.
+        _shared_stop_pending_auto="${2#pending-auto:}"
+        case "$_shared_stop_pending_auto" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_stop_pending_auto}" -eq 32 ] || return 69
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
         _shared_stop_operator=1
         _shared_stop_force=1
         set -- "$1"
@@ -1451,8 +1458,26 @@ shared_apply_stop_service()
     # Only the exact committed journal owner may be stopped. A stale sealed
     # work directory with otherwise identical compiled files is not authority.
     # This is read-only under the original FD9, NOT a new Config writer.
-    _shared_stop_current=$(shared_apply_inspect_service) || return 69
-    [ "$_shared_stop_current" = "$1" ] || return 69
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        _shared_stop_pending_phase=$(preflight_shared_apply_journal common-pending-auto-stop-classify \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 69
+        case "$_shared_stop_pending_phase" in
+            pending-auto-stop=warm|pending-auto-stop=continuation|pending-auto-stop=finalization) ;;
+            pending-auto-stop=cleanup)
+                # No signals, no old sealed-tree equality after P1. The
+                # existing exact suffix/P1/ACK coordinator proves everything.
+                _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-retire \
+                    "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+                [ "$_shared_stop_pending_reply" = pending-auto-stop=retired ] || return 70
+                printf 'pending-auto-retired=%s\n' "$_shared_stop_id"
+                return 0 ;;
+            *) return 69 ;;
+        esac
+    else
+        _shared_stop_current=$(shared_apply_inspect_service) || return 69
+        [ "$_shared_stop_current" = "$1" ] || return 69
+    fi
     # Explicit idempotent operator Stop AFTER genuine original P1 + physical
     # terminal ACK. The old sealed release differs only in proved managed
     # HOSTLIST postimages; never skip full tree, Found, stopped PID/epoch,
@@ -1479,7 +1504,15 @@ shared_apply_stop_service()
     _shared_stop_inert=0
     _shared_stop_inert_callback=0
     _shared_stop_resume=0
-    if [ "$_shared_stop_force" = 1 ] ||
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        _shared_stop_bound=1
+        case "$_shared_stop_pending_phase" in
+            pending-auto-stop=warm) ;;
+            pending-auto-stop=continuation) _shared_stop_resume=1 ;;
+            pending-auto-stop=finalization) _shared_stop_resume=2 ;;
+            *) return 69 ;;
+        esac
+    elif [ "$_shared_stop_force" = 1 ] ||
        ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
         if [ "$#" -eq 3 ]; then
             # Only the original monitor callback may select this scope.
@@ -1586,8 +1619,15 @@ shared_apply_stop_service()
         _shared_stop_grep_status=$?
         [ "$_shared_stop_grep_status" -eq 1 ] || return 69
     fi
-    if [ "$_shared_stop_resume" != 0 ] || [ "$_shared_stop_force" = 1 ]; then
+    if [ "$_shared_stop_resume" != 0 ] || [ "$_shared_stop_force" = 1 ] ||
+       [ -n "$_shared_stop_pending_auto" ]; then
         [ "$_shared_stop_observer:${_apply_native_schema:-}" = 1:3 ] || return 69
+    fi
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        case "$_shared_stop_pending_phase:$_shared_stop_engine:$_shared_stop_monitor" in
+            pending-auto-stop=warm:1:1|pending-auto-stop=continuation:1:0|pending-auto-stop=finalization:0:0) ;;
+            *) return 69 ;;
+        esac
     fi
     # A missing PID file is not evidence of an empty engine inventory.
     # The same exact-binary census already protects common Apply.
@@ -1620,6 +1660,10 @@ shared_apply_stop_service()
             # Already qualified as the original immutable post-monitor
             # child; the RUNNING witness requires a monitor by definition.
             :
+        elif [ -n "$_shared_stop_pending_auto" ]; then
+            # The exact pending warm gate is the original FD9 epoch proof.
+            [ "$(preflight_shared_apply_journal common-pending-auto-stop-warm \
+                "$_shared_stop_pending_auto" "$_shared_stop_id")" = pending-auto-stop=warm ] || return 69
         elif [ "$_shared_stop_observer" = 1 ]; then
             _shared_stop_epoch=$("$PYTHON_RUNTIME" \
                 "$BACKEND_DIR/auto_detect_minute.py" --pre-retire) || return 69
@@ -1643,8 +1687,14 @@ shared_apply_stop_service()
         _shared_stop_old_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 69
     fi
     # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
-    _shared_stop_current=$(shared_apply_inspect_service) || return 69
-    [ "$_shared_stop_current" = "$1" ] || return 69
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        _shared_stop_pending_action="${_shared_stop_pending_phase#pending-auto-stop=}"
+        [ "$(preflight_shared_apply_journal "common-pending-auto-stop-$_shared_stop_pending_action" \
+            "$_shared_stop_pending_auto" "$_shared_stop_id")" = "$_shared_stop_pending_phase" ] || return 69
+    else
+        _shared_stop_current=$(shared_apply_inspect_service) || return 69
+        [ "$_shared_stop_current" = "$1" ] || return 69
+    fi
     # The inert owner uses the same physical Stop pair, not the Auto
     # continuation/retirement path. Re-prove it without reading saved Config.
     if [ "$_shared_stop_inert_callback" = 1 ]; then
@@ -1678,9 +1728,15 @@ shared_apply_stop_service()
     # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
     # and BEFORE normal child TERM.
     if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
-        _shared_stop_continuation=$(preflight_shared_apply_journal \
-            common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
-        [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
+        if [ -n "$_shared_stop_pending_auto" ]; then
+            _shared_stop_continuation=$(preflight_shared_apply_journal common-pending-auto-stop-continuation \
+                "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+            [ "$_shared_stop_continuation" = pending-auto-stop=continuation ] || return 70
+        else
+            _shared_stop_continuation=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+            [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
+        fi
     fi
     if [ -n "$_shared_stop_continuation" ]; then
         if launcher_stop "$CHILD_PIDFILE" 5 classify-timeout; then
@@ -1690,9 +1746,14 @@ shared_apply_stop_service()
             if [ "$_shared_stop_launcher_rc" -eq 2 ]; then
                 # Only the original immutable owner can qualify the observed
                 # timeout. No journal write, force signal, or terminal receipt.
-                _shared_stop_timeout=$(preflight_shared_apply_journal \
-                    common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
-                [ "$_shared_stop_timeout" = native-common-stop-continuation=qualified ] || return 70
+                if [ -n "$_shared_stop_pending_auto" ]; then
+                    [ "$(preflight_shared_apply_journal common-pending-auto-stop-continuation \
+                        "$_shared_stop_pending_auto" "$_shared_stop_id")" = pending-auto-stop=continuation ] || return 70
+                else
+                    _shared_stop_timeout=$(preflight_shared_apply_journal \
+                        common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+                    [ "$_shared_stop_timeout" = native-common-stop-continuation=qualified ] || return 70
+                fi
                 common_error "native common Stop: qualified engine TERM timeout"
             fi
             return 70
@@ -1723,6 +1784,19 @@ shared_apply_stop_service()
     # survived the PID-based stop (or appeared as an orphan).
     _apply_engine=0
     apply_runtime_attest_engine_inventory || return 70
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        # Exactly the existing Stop pair above, followed by the durable
+        # exited intent and original suffix/retirement coordinator. No
+        # ordinary Stop finish may clear the RUNNING Apply obligation.
+        _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-cleanup-begin \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+        [ "$_shared_stop_pending_reply" = pending-auto-stop=cleanup-begin ] || return 70
+        _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-retire \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+        [ "$_shared_stop_pending_reply" = pending-auto-stop=retired ] || return 70
+        printf 'pending-auto-retired=%s\n' "$_shared_stop_id"
+        return 0
+    fi
     if [ "$_shared_stop_resume" = 2 ]; then
         # Re-attest the exited owner immediately before the existing
         # firewall actuator. No signal or PID file removal on this route.
@@ -1801,6 +1875,24 @@ shared_apply_stop_service()
     esac
     [ -z "$_shared_stop_force_result" ] || printf '%s\n' "$_shared_stop_force_result"
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
+}
+# Private joined retirement/handoff; not registered as a public command.
+# Fresh intent is written by the original caller only after detached seal.
+# A resume never rewrites intent or repeats a completed retirement.
+shared_apply_running_auto_retire_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1:$2" in *[!a-f0-9:]*|:*|*:) return 69 ;; esac
+    [ "${#1}" -eq 32 ] && [ "${#2}" -eq 32 ] && [ "$1" != "$2" ] || return 69
+    _running_retire_candidate="$1"
+    _running_retire_previous="$2"
+    _running_retire_receipt=$(shared_apply_stop_service "committed $_running_retire_previous strategies" \
+        "pending-auto:$_running_retire_candidate") || return $?
+    [ "$_running_retire_receipt" = "pending-auto-retired=$_running_retire_previous" ] || return 70
+    _running_retire_handoff=$(preflight_shared_apply_journal common-pending-auto-stop-handoff \
+        "$_running_retire_candidate" "$_running_retire_previous") || return 70
+    [ "$_running_retire_handoff" = pending-auto-stop=prepared ] || return 70
+    printf 'running-auto-prepared=%s\n' "$_running_retire_candidate"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.
 # Every boot must prove the same completed journal, release and native saved

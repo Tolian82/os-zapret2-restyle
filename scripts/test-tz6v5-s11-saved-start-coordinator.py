@@ -532,6 +532,21 @@ class Coordinator(unittest.TestCase):
             ready.assert_not_called()
             self.assertEqual(self.store.read(), checkpoint)
             self.assertIsNone(op.committed_owner(checkpoint))
+            # The shell's private dispatcher checks both IDs and never
+            # replays signals after the durable cleanup checkpoint.
+            with patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,raw,native)), \
+                 patch.object(op, "native_bound_auto_stop_gate") as stop_gate, \
+                 patch.object(op, "native_bound_pending_auto_retire", return_value=checkpoint) as retire_step:
+                step = op.native_bound_pending_auto_stop_step
+                self.assertEqual(step(NEW,OLD,"classify"),"cleanup")
+                for action in ("warm","continuation","finalization","cleanup-begin"):
+                    with self.assertRaises(op.SharedOperationError):
+                        step(NEW,OLD,action)
+                with self.assertRaises(op.SharedOperationError):
+                    step(RETRY,OLD,"retire")
+                self.assertEqual(step(NEW,OLD,"retire"),"retired")
+                retire_step.assert_called_once_with(NEW)
+                stop_gate.assert_not_called()
             self.assertEqual(self.config.read_bytes(),config)
             self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
 

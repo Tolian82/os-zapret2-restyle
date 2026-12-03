@@ -537,6 +537,68 @@ if shared_apply_stop_service "committed /tmp/invalid voice" >/dev/null; then fai
 )
 rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 
+# Exact pending RUNNING Apply uses the same original physical Stop, but
+# only the private scope may proceed to the retired PREPARED handoff.
+(
+    NEW=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    printf '%s\n' '{}' > "$ACTIVE_DIR/auto-detect-generation.json"
+    apply_runtime_observer_preflight() { _apply_native_schema=3; }
+    shared_apply_inspect_service() { fail "pending scope attempted terminal owner projection"; }
+    preflight_shared_apply_journal() {
+        printf 'guard:%s\n' "$1" >> "$LOG"
+        [ "$#" -eq 3 ] && [ "$2" = "$NEW" ] && [ "$3" = "$ID" ] || return 69
+        [ "$1" != "$REFUSE_STEP" ] || return 69
+        case "$1" in
+            common-pending-auto-stop-classify) printf 'pending-auto-stop=%s\n' "$PHASE" ;;
+            common-pending-auto-stop-warm) printf '%s\n' pending-auto-stop=warm ;;
+            common-pending-auto-stop-continuation) printf '%s\n' pending-auto-stop=continuation ;;
+            common-pending-auto-stop-finalization) printf '%s\n' pending-auto-stop=finalization ;;
+            common-pending-auto-stop-cleanup-begin) printf '%s\n' pending-auto-stop=cleanup-begin ;;
+            common-pending-auto-stop-retire) printf '%s\n' pending-auto-stop=retired ;;
+            common-pending-auto-stop-handoff) printf '%s\n' pending-auto-stop=prepared ;;
+            *) return 69 ;;
+        esac
+    }
+    sed -n '/^shared_apply_running_auto_retire_service()$/,/^}$/p' "$SOURCE" > "$ROOT/pending-retire.sh"
+    . "$ROOT/pending-retire.sh"
+    for PHASE in warm continuation finalization cleanup; do
+        reset; REFUSE_STEP=
+        case "$PHASE" in
+            continuation) MONITOR_RUNNING=0 ;;
+            finalization|cleanup) ENGINE_RUNNING=0; MONITOR_RUNNING=0 ;;
+        esac
+        shared_apply_running_auto_retire_service "$NEW" "$ID" > "$ROOT/receipt" || fail "pending $PHASE"
+        [ "$(cat "$ROOT/receipt")" = "running-auto-prepared=$NEW" ] || fail "pending handoff receipt"
+        case "$PHASE" in
+            warm|continuation) grep -Fqx launcher-stop "$LOG" || fail "pending $PHASE missed TERM" ;;
+            *) ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "pending $PHASE repeated signal" ;;
+        esac
+        if [ "$PHASE" = cleanup ]; then
+            ! grep -Fqx guard:common-pending-auto-stop-cleanup-begin "$LOG" || fail "pending cleanup repeated intent"
+        else
+            grep -Fqx guard:common-pending-auto-stop-cleanup-begin "$LOG" || fail "pending cleanup missing intent"
+        fi
+        ! grep -Eq '^ipfw:(install|commit):' "$LOG" || fail "pending used generic kernel actuator"
+        grep -Fqx guard:common-pending-auto-stop-handoff "$LOG" || fail "missing durable handoff"
+    done
+    for REFUSE_STEP in common-pending-auto-stop-classify common-pending-auto-stop-warm \
+                       common-pending-auto-stop-continuation common-pending-auto-stop-cleanup-begin \
+                       common-pending-auto-stop-retire common-pending-auto-stop-handoff; do
+        reset; PHASE=warm
+        if shared_apply_running_auto_retire_service "$NEW" "$ID" > "$ROOT/receipt"; then
+            fail "pending accepted $REFUSE_STEP refusal"
+        fi
+        [ ! -s "$ROOT/receipt" ] || fail "pending fabricated receipt"
+        case "$REFUSE_STEP" in
+            common-pending-auto-stop-classify|common-pending-auto-stop-warm)
+                ! grep -Eq '^(launcher-stop|supervisor-stop)$' "$LOG" || fail "pending signal without warm proof" ;;
+            common-pending-auto-stop-continuation)
+                ! grep -Fqx launcher-stop "$LOG" || fail "pending child TERM without continuation proof" ;;
+        esac
+    done
+    printf 'S13_PENDING_AUTO_ORIGINAL_STOP_HANDOFF=PASS\n'
+)
+rm -f "$ACTIVE_DIR/auto-detect-generation.json"
 echo 'PASS: common native stop validates active release and owned kernel lifecycle'
 # Join-only first ACTIVATED Stop, never a public committed Stop.
 sed -n '/^shared_apply_first_running_base_stop_service()$/,/^}$/p' "$SOURCE" > "$ROOT/first-running-base-stop.sh"

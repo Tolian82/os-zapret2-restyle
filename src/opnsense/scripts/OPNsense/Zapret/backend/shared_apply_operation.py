@@ -4213,6 +4213,114 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
 
 
 
+def native_bound_pending_auto_stop_step(operation: str, previous: str, action: str) -> str:
+    """Private shell bridge to the ONE original Stop/retirement coordinator.
+
+    Both IDs are required and checked against the actual FD9 WAL. Only
+    positive exact warm/partial/exited/cleanup witnesses select a route.
+    Never project a terminal owner, force TERM, or replay a physical Stop
+    after the durable cleanup checkpoint.
+    """
+    from auto_detect_owner import PendingAutoLearningScope
+    from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value)
+                for value in (operation, previous)) or operation == previous or
+            action not in ("intent", "classify", "warm", "continuation", "finalization",
+                           "cleanup-begin", "retire", "handoff")):
+        raise SharedOperationError("pending Auto Stop step scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if action == "intent":
+        if (type(record) is not dict or record.get("phase") != "committed" or
+                record["detail"]["id"] != previous):
+            raise SharedOperationError("pending Auto Stop original owner refused")
+        result = native_bound_running_changed_auto_record_intent(operation)
+        if (result["previous"]["id"] != previous or store.read() != result):
+            raise SharedOperationError("pending Auto Stop intent readback refused")
+        return "intent"
+    if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
+            record["detail"]["id"] != operation or record["previous"]["id"] != previous):
+        raise SharedOperationError("pending Auto Stop exact intent required")
+    _validate_record(record)
+    if action == "retire":
+        if native_bound_pending_auto_retire(operation) != record or store.read() != record:
+            raise SharedOperationError("pending Auto Stop retirement readback refused")
+        return "retired"
+    if action == "handoff":
+        result = native_bound_pending_auto_record_prepared(operation)
+        if (result["previous"]["id"] != previous or store.read() != result):
+            raise SharedOperationError("pending Auto Stop handoff readback refused")
+        return "prepared"
+
+    def detached():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("pending Auto Stop intent changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        work = WORK / operation
+        sealed = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != sealed or
+                hashlib.sha256(raw).hexdigest() !=
+                    record["running_auto_retirement"]["candidate_seal_sha256"]):
+            raise SharedOperationError("pending Auto Stop candidate seal changed")
+        verify_learning_changed_successor(WORK / previous, work,
+            record["detail"]["base"], record["detail"]["candidate"])
+        config = _native_preflight(operation, "strategies")
+        _qualified_config(config, record["detail"], True)
+        if (store.read() != record or verify_seal(work, owner=0) != sealed or
+                _native_preflight(operation, "strategies") != config):
+            raise SharedOperationError("pending Auto Stop candidate preimage raced")
+        return raw, config
+
+    if "stop_cleanup" in record:
+        if action != "classify":
+            raise SharedOperationError("pending Auto Stop cleanup cannot repeat signals")
+        scope = PendingAutoLearningScope.from_record(record)
+        proof = _observe_pending_auto_retirement(store, record, scope)
+        if _observe_pending_auto_retirement(store, record, scope) != proof:
+            raise SharedOperationError("pending Auto Stop cleanup preimage raced")
+        return "cleanup"
+    first = detached()
+
+    def attest(step):
+        args = ({"continuation": True} if step == "continuation" else
+                {"finalization": True} if step == "finalization" else {})
+        return native_bound_auto_stop_gate(previous, _pending_auto_retirement=record, **args)
+
+    if action == "classify":
+        # These are independent read-only exact physical proofs. A failed
+        # witness is never an instruction to signal or mutate the kernel.
+        qualified = []
+        for step in ("warm", "continuation", "finalization"):
+            try:
+                attest(step)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            qualified.append(step)
+        if len(qualified) != 1:
+            raise SharedOperationError("pending Auto Stop physical phase ambiguous")
+        action = qualified[0]
+    step = "finalization" if action == "cleanup-begin" else action
+    proof = attest(step)
+    if detached() != first or attest(step) != proof or store.read() != record:
+        raise SharedOperationError("pending Auto Stop phase changed")
+    if action == "cleanup-begin":
+        native_bound_stop_cleanup(previous, "begin", _pending_auto_retirement=record)
+        current = store.read()
+        if (type(current) is not dict or "stop_cleanup" not in current or
+                {k:v for k,v in current.items() if k != "stop_cleanup"} != record):
+            raise SharedOperationError("pending Auto Stop cleanup readback refused")
+    return action
+
+
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                               stopped_inert: bool = False,
                               retired_disable: bool = False,
@@ -5391,6 +5499,12 @@ def main(argv: list[str]) -> int:
         argv[1] == "native-gate" and argv[2] in (
             "common-bound-retired-disable-build", "common-bound-retired-enable-build") and
         bool(OP_ID.fullmatch(argv[3])))
+    pending_auto_stop_request = (len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-pending-auto-stop-intent", "common-pending-auto-stop-classify",
+                    "common-pending-auto-stop-warm", "common-pending-auto-stop-continuation",
+                    "common-pending-auto-stop-finalization", "common-pending-auto-stop-cleanup-begin",
+                    "common-pending-auto-stop-retire", "common-pending-auto-stop-handoff") and
+        all(OP_ID.fullmatch(value) for value in argv[3:5]))
     bound_changed_auto_request = (len(argv) == 4 and argv[1] == "native-gate" and
         argv[2] in ("common-bound-changed-auto-build", "common-bound-changed-auto-sealed",
                     "common-bound-changed-auto-record") and bool(OP_ID.fullmatch(argv[3])))
@@ -5497,7 +5611,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request):
+            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -5547,6 +5661,9 @@ def main(argv: list[str]) -> int:
             from auto_detect_aborted_first import native_archive_first_restored
             native_archive_first_restored(argv[2])
             print("first-restored-archived=" + argv[2])
+        elif pending_auto_stop_request:
+            action = argv[2][len("common-pending-auto-stop-"):]
+            print("pending-auto-stop=" + native_bound_pending_auto_stop_step(argv[3], argv[4], action))
         elif bound_auto_stop_request:
             native_bound_auto_stop_gate(argv[3])
         elif bound_stop_noop_request:
