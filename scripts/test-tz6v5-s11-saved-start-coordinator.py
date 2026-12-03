@@ -761,6 +761,57 @@ class Coordinator(unittest.TestCase):
                         corrupted["running_auto_origin"]["recovery"]["failed_manifest"] = None
                         with self.assertRaises(op.SharedOperationError):
                             op._validate_record(corrupted)
+            # Rebuild the same exact schedule intention with a fresh ID
+            # after retirement, not by modifying the original seal.
+            self.store._persist_record(result)
+            rebuild = op.native_bound_running_auto_rebuild_record_prepared
+            with contextlib.ExitStack() as rebuild_stack:
+                gate = rebuild_stack.enter_context(patch.object(op,"native_bound_running_auto_rebuild_gate"))
+                rebuild_stack.enter_context(patch.object(origin,"_capture_file",return_value=raw))
+                rebuild_stack.enter_context(patch.object(seal,"verify_seal",return_value=fresh_seal))
+                gate.side_effect = op.SharedOperationError("retired postimage changed")
+                with self.assertRaises(op.SharedOperationError):
+                    rebuild(NEW, RETRY)
+                self.assertEqual(self.store.read(),result)
+                gate.side_effect = None
+                rebuilt = rebuild(NEW,RETRY)
+                self.assertEqual(self.store.read(),rebuilt)
+                self.assertEqual(rebuilt["detail"],{**candidate,"id":RETRY})
+                self.assertEqual(rebuilt["running_auto_origin"]["rebuilt"],{
+                    "schema":1,"original_detail":candidate,
+                    "prepared_wal_sha256":owner.PendingAutoLearningScope._digest(result),
+                    "candidate_seal_sha256":hashlib.sha256(raw).hexdigest()})
+                self.assertIsNone(op.committed_owner(rebuilt))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    rebuild(NEW, RETRY)
+                for bad in (
+                    {**rebuilt,"detail":{**rebuilt["detail"],"candidate":"0"*64}},
+                    {**rebuilt,"running_auto_origin":{**rebuilt["running_auto_origin"],
+                        "rebuilt":{**rebuilt["running_auto_origin"]["rebuilt"],"prepared_wal_sha256":"0"*64}}},
+                    {**rebuilt,"detail":{**rebuilt["detail"],"id":NEW}}):
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(bad)
+                rebuilt_bound = {**rebuilt,"manifest":{**pin(RETRY,NEW_ROOT),
+                    "candidate_sha256":candidate["candidate"],"seal_sha256":hashlib.sha256(raw).hexdigest()}}
+                op._validate_record(rebuilt_bound)
+                rebuilt_failed = {**rebuilt_bound,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED}
+                self.store._persist_record(rebuilt_failed)
+                # A subsequent saved recovery retains BOTH immutable prior
+                # attempts, rather than losing the initial retirement intent.
+                new_recovery = "e"*32
+                saved_seal = {**fresh_seal,"id":new_recovery}
+                saved_raw = json.dumps(saved_seal).encode()
+                with contextlib.ExitStack() as saved_stack:
+                    saved_stack.enter_context(patch.object(op,"native_bound_running_auto_recovery_candidate_gate"))
+                    saved_stack.enter_context(patch.object(origin,"_capture_file",return_value=saved_raw))
+                    saved_stack.enter_context(patch.object(seal,"verify_seal",return_value=saved_seal))
+                    after_rebuild = transfer(RETRY,new_recovery)
+                self.assertEqual(after_rebuild["detail"],detail(new_recovery))
+                self.assertEqual(after_rebuild["running_auto_origin"]["rebuilt"],rebuilt["running_auto_origin"]["rebuilt"])
+                self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_detail"],rebuilt["detail"])
+                self.assertEqual(after_rebuild["running_auto_origin"]["recovery"]["failed_manifest"],rebuilt_bound["manifest"])
+                self.assertEqual(self.store.read(),after_rebuild)
             # Only dedicated recovery selection exposes original pending IDs.
             self.assertEqual(op._running_auto_recovery_selection(bound),
                              "running-auto-prepared " + NEW + " strategies")

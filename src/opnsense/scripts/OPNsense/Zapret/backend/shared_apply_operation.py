@@ -709,8 +709,11 @@ def _validate_running_auto_origin(record: dict) -> None:
     fields = {"schema", "retirement", "cleanup", "wal_sha256",
               "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
     recovery = type(marker) is dict and "recovery" in marker
+    rebuilt = type(marker) is dict and "rebuilt" in marker
     if recovery:
         fields.add("recovery")
+    if rebuilt:
+        fields.add("rebuilt")
     required = {"schema", "phase", "detail", "previous", "previous_manifest",
                 "running_auto_origin"}
     phase = record["phase"]
@@ -746,6 +749,31 @@ def _validate_running_auto_origin(record: dict) -> None:
                 fresh["base"] != record["previous"]["candidate"] or
                 fresh["candidate"] != fresh["base"]):
             raise SharedOperationError("RUNNING Auto recovery successor identity refused")
+    failed_detail = original_detail
+    if rebuilt:
+        transfer = marker["rebuilt"]
+        if (type(transfer) is not dict or set(transfer) != {
+                "schema", "original_detail", "prepared_wal_sha256",
+                "candidate_seal_sha256"} or
+                type(transfer["schema"]) is not int or transfer["schema"] != 1 or
+                any(type(transfer[key]) is not str or not DIGEST.fullmatch(transfer[key])
+                    for key in ("prepared_wal_sha256", "candidate_seal_sha256"))):
+            raise SharedOperationError("RUNNING Auto rebuilt transfer scope refused")
+        original_detail = _validate_detail(transfer["original_detail"])
+        if (failed_detail["id"] in (original_detail["id"], record["previous"]["id"],
+                (marker["retirement"]["previous_record"].get("previous") or {}).get("id")) or
+                {k:v for k,v in failed_detail.items() if k != "id"} !=
+                {k:v for k,v in original_detail.items() if k != "id"}):
+            raise SharedOperationError("RUNNING Auto rebuilt candidate changed intended Config")
+        if recovery and record["detail"]["id"] == original_detail["id"]:
+            raise SharedOperationError("RUNNING Auto recovery reused initial candidate ID")
+        prepared = {"schema": SCHEMA, "phase": "prepared", "detail": original_detail,
+                    "previous": record["previous"], "previous_manifest": record["previous_manifest"],
+                    "running_auto_origin": {key:value for key,value in marker.items()
+                                            if key not in ("rebuilt", "recovery")}}
+        _validate_record(prepared)
+        if PendingAutoLearningScope._digest(prepared) != transfer["prepared_wal_sha256"]:
+            raise SharedOperationError("RUNNING Auto rebuilt original WAL changed")
     pending = {"schema": SCHEMA, "phase": RUNNING_AUTO_RETIRING,
                "detail": original_detail, "previous": record["previous"],
                "previous_manifest": record["previous_manifest"],
@@ -756,7 +784,7 @@ def _validate_running_auto_origin(record: dict) -> None:
         if record["detail"]["id"] == (marker["retirement"]["previous_record"].get("previous") or {}).get("id"):
             raise SharedOperationError("RUNNING Auto recovery predecessor ID reused")
         failed = {"schema": SCHEMA, "phase": RUNNING_AUTO_RESTORE_REQUIRED,
-                  "detail": original_detail, "previous": record["previous"],
+                  "detail": failed_detail, "previous": record["previous"],
                   "previous_manifest": record["previous_manifest"],
                   "running_auto_origin": {key: value for key, value in marker.items()
                                           if key != "recovery"}}
@@ -787,6 +815,8 @@ def _running_auto_candidate_seal_sha256(record: dict) -> str:
     marker = record["running_auto_origin"]
     if "recovery" in marker:
         return marker["recovery"]["candidate_seal_sha256"]
+    if "rebuilt" in marker:
+        return marker["rebuilt"]["candidate_seal_sha256"]
     return marker["retirement"]["candidate_seal_sha256"]
 
 
@@ -4322,9 +4352,14 @@ def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
         sealed = verify_seal(work, owner=0)
         raw = _capture_file(work / SEAL, 1024, 0)
         if (json.loads(raw) != sealed or hashlib.sha256(raw).hexdigest() !=
-                marker["retirement"]["candidate_seal_sha256"]):
+                _running_auto_candidate_seal_sha256(record)):
             raise SharedOperationError("RUNNING Auto recovery failed candidate seal changed")
-        verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
+        if "rebuilt" in marker:
+            from auto_detect_origin_map import verify_learning_retired_successor
+            verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
+                                               marker["retired_tree_sha256"])
+        else:
+            verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
         # Exact native base classification: no save or restoration of Config
         # through a second writer. A candidate-image/foreign image refuses.
         config = _native_preflight(operation, "strategies")
@@ -4404,6 +4439,130 @@ def native_bound_running_auto_abort_prepared(operation: str) -> dict:
     return result
 
 
+def native_bound_running_auto_rebuild_gate(operation: str, fresh: str,
+                                              *, sealed: bool = False) -> None:
+    """Same schedule edit after retirement, preserving the ACK-qualified P1 tree.
+
+    Reuse the original detached PHP stage, renderer and immutable seal;
+    neither the old candidate nor the saved Config is edited by this gate.
+    """
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation, fresh)) or
+            operation == fresh or type(sealed) is not bool):
+        raise SharedOperationError("RUNNING Auto rebuild requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "prepared" or
+            record["detail"]["id"] != operation or "running_auto_origin" not in record or
+            "manifest" in record or
+            {"rebuilt","recovery"} & record["running_auto_origin"].keys() or
+            fresh in (record["previous"]["id"],
+                (record["running_auto_origin"]["retirement"]["previous_record"].get("previous") or {}).get("id"))):
+        raise SharedOperationError("RUNNING Auto rebuild requires exact unbound retired intention")
+    _validate_record(record)
+    detail = record["detail"]
+    old, initial, work = WORK / record["previous"]["id"], WORK / operation, WORK / fresh
+    history = native_bound_running_auto_recovery_gate(operation)
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("RUNNING Auto rebuild journal changed")
+        regular(WORK, 0, directory=True)
+        regular(work, 0, directory=True)
+        if not sealed and set(os.listdir(work)) != {"candidate.xml", "plan.json"}:
+            raise SharedOperationError("RUNNING Auto rebuild requires fresh detached files")
+        plan = _capture_file(work / "plan.json", 65536, 0)
+        xml = _capture_file(work / "candidate.xml", 16777216, 0)
+        if (plan != _capture_file(initial / "plan.json", 65536, 0) or
+                xml != _capture_file(initial / "candidate.xml", 16777216, 0)):
+            raise SharedOperationError("RUNNING Auto rebuild intended Config changed")
+        _changed_auto_plan_scope(json.loads(plan), detail["base"])
+        config = _native_preflight(fresh, "strategies")
+        _qualified_config(config, detail, True)
+        if config != history[5]:
+            raise SharedOperationError("RUNNING Auto rebuild original Config observation changed")
+        signature = None
+        if sealed:
+            signature = verify_seal(work, owner=0)
+            if (verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
+                                                  history[1]) != history[4] or
+                    verify_seal(work, owner=0) != signature):
+                raise SharedOperationError("RUNNING Auto rebuild lost retired postimages")
+        if (_capture_file(work / "plan.json", 65536, 0) != plan or
+                _capture_file(work / "candidate.xml", 16777216, 0) != xml or
+                _capture_file(initial / "plan.json", 65536, 0) != plan or
+                _capture_file(initial / "candidate.xml", 16777216, 0) != xml or
+                _native_preflight(fresh, "strategies") != config or store.read() != record):
+            raise SharedOperationError("RUNNING Auto rebuild source raced")
+        return plan, xml, config, signature
+
+    first = observe()
+    if (observe() != first or native_bound_running_auto_recovery_gate(operation) != history or
+            store.read() != record):
+        raise SharedOperationError("RUNNING Auto rebuild evidence raced")
+
+
+def native_bound_running_auto_rebuild_record_prepared(operation: str, fresh: str) -> dict:
+    """Transfer the exact unbound original intention after P1; one WAL CAS."""
+    from auto_detect_origin_map import _capture_file
+    from auto_detect_owner import PendingAutoLearningScope
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation, fresh)) or
+            operation == fresh):
+        raise SharedOperationError("RUNNING Auto rebuild transfer requires original FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "prepared" or
+            before["detail"]["id"] != operation or "running_auto_origin" not in before or
+            "manifest" in before or {"rebuilt","recovery"} & before["running_auto_origin"].keys()):
+        raise SharedOperationError("RUNNING Auto rebuild transfer requires original unbound intention")
+    _validate_record(before)
+    work = WORK / fresh
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != before:
+            raise SharedOperationError("RUNNING Auto rebuild transfer journal changed")
+        native_bound_running_auto_rebuild_gate(operation, fresh, sealed=True)
+        sealed = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != sealed or sealed.get("id") != fresh or
+                verify_seal(work, owner=0) != sealed or store.read() != before):
+            raise SharedOperationError("RUNNING Auto rebuild transfer seal changed")
+        return hashlib.sha256(raw).hexdigest()
+
+    first = observe()
+    if observe() != first or store.read() != before:
+        raise SharedOperationError("RUNNING Auto rebuild transfer evidence raced")
+    result = {**before, "detail": {**before["detail"], "id": fresh},
+              "running_auto_origin": {**before["running_auto_origin"],
+                  "rebuilt": {"schema": 1, "original_detail": before["detail"],
+                              "prepared_wal_sha256": PendingAutoLearningScope._digest(before),
+                              "candidate_seal_sha256": first}}}
+    _validate_record(result)
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    require_lifecycle_lock()
+    if store.read() != before:
+        raise SharedOperationError("RUNNING Auto rebuild transfer pre-fsync race")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto rebuild transfer readback refused")
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    return result
+
+
 def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str,
                                                        *, sealed: bool = False) -> None:
     """Original saved-unchanged detached recovery build, no WAL transition.
@@ -4429,6 +4588,7 @@ def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str
             record["detail"]["id"] != operation or "running_auto_origin" not in record or
             "recovery" in record["running_auto_origin"] or
             fresh == record["previous"]["id"] or
+            fresh == record["running_auto_origin"].get("rebuilt", {}).get("original_detail", {}).get("id") or
             fresh == (record["running_auto_origin"]["retirement"]["previous_record"].get("previous") or {}).get("id")):
         raise SharedOperationError("RUNNING Auto recovery candidate requires exact restore obligation")
     _validate_record(record)
