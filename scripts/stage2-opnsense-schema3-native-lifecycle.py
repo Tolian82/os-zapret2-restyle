@@ -191,6 +191,14 @@ def render_changed_auto_exit(original: bytes, *, after_save: bool) -> bytes:
 
 
 def self_test() -> None:
+    for label in ("before", "after"):
+        script = render_reboot_observer(label)
+        require(subprocess.run(["/bin/sh", "-n"], input=script, capture_output=True,
+                               timeout=15, check=False).returncode == 0 and
+                script.index(b".entered") < script.index(b"sysctl") <
+                script.index(b".wal.rc") < script.index(b".done") and
+                b"set -e" not in script and b"configctl" not in script,
+                "S13_REBOOT_PASSIVE_DIAGNOSTIC_SELFTEST")
     # Reusable TNAS and the disposable reboot mode must never coexist.
     for scope in ({"running_auto_reusable": True}, {"running_auto_diagnostic": True}):
         try:
@@ -2831,6 +2839,69 @@ def reboot_preflight():
     return head
 
 
+def render_reboot_observer(label):
+    require(label in ("before", "after"), "S13_REBOOT_OBSERVER_LABEL")
+    prefix = REBOOT_ROOT / label
+    # Observe entry independently of every subsequent probe. A missing
+    # hash/IPFW command must not hide that the startup hook actually ran.
+    # No production mutation; an incomplete probe still refuses acceptance.
+    return (
+        "#!/bin/sh\numask 077\nset -C\n"
+        f"printf 'entered\\n' > '{prefix}.entered' || exit 1\n"
+        f"/sbin/sysctl -n kern.boottime > '{prefix}.boot' 2>/dev/null\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.boot.rc'\n"
+        f"/sbin/sha256 -q '{JOURNAL}' > '{prefix}.wal' 2>/dev/null\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.wal.rc'\n"
+        f"/sbin/sha256 -q '{CONFIG}' > '{prefix}.config' 2>/dev/null\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.config.rc'\n"
+        f"/sbin/ipfw -q list > '{prefix}.ipfw' 2>/dev/null\n"
+        f"printf '%s\\n' \"$?\" > '{prefix}.ipfw.rc'\n"
+        f"printf 'done\\n' > '{prefix}.done'\n"
+        "exit 0\n"
+    ).encode("ascii")
+
+
+def reboot_observer_diagnostic(witness, boot, current):
+    # Fixed bounded predicates only. Do not output XML, WAL, rules,
+    # raw process arguments or any host-specific identity.
+    report = {"kernel_changed": current != witness["boot"], "observers": {}}
+    for slot, label in ((19, "before"), (21, "after")):
+        path = REBOOT_BOOT.parent / f"{slot}-zapret-s13-auto-reboot-observer"
+        item = {}
+        try:
+            item["installed_exact"] = (boot.qualified_file(path, 0o755) ==
+                                       render_reboot_observer(label))
+        except (OSError, RuntimeError, ValueError):
+            item["installed_exact"] = False
+        for field in ("entered", "done"):
+            try:
+                raw = boot.qualified_file(REBOOT_ROOT / (label + "." + field), 0o600)
+                item[field] = raw == (field + "\n").encode()
+            except (OSError, RuntimeError, ValueError):
+                item[field] = False
+        for field in ("boot", "wal", "config", "ipfw"):
+            try:
+                raw = boot.qualified_file(REBOOT_ROOT / (label + "." + field + ".rc"), 0o600)
+                item[field + "_rc"] = int(raw) if raw.strip().isdigit() and len(raw) <= 4 else "invalid"
+            except (OSError, RuntimeError, ValueError):
+                item[field + "_rc"] = "missing"
+        report["observers"][label] = item
+    try:
+        wal = json.loads(JOURNAL.read_bytes())
+        report["wal_phase"] = (wal.get("phase") if wal.get("phase") in
+            ("prepared", "activating", "activated", "epoch-finalizing", "committed",
+             "running-auto-restore-required", "restored") else "other")
+        report["same_generation"] = wal.get("detail", {}).get("id") == witness["pending"]["detail"]["id"]
+        report["wal_unchanged"] = reboot_sha(JOURNAL) == witness["wal_sha"]
+        report["config_projection_same"] = reboot_config_projection() == witness["config_projection"]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        report["durable_readback"] = "unavailable"
+    status = command(str(SERVICE), "status", timeout=60)
+    report["runtime"] = _running_status_failure_diagnostic(status)
+    print("S13_NATIVE_RUNNING_AUTO_REBOOT_DIAGNOSTIC=" +
+          json.dumps(report, sort_keys=True), flush=True)
+
+
 def capture_running_auto_boot_checkpoint(pending, work, managed, found, p2c, owned):
     head = reboot_preflight()
     boot = module("stage0-opnsense-real-boot-pkg-recovery.py")
@@ -2865,14 +2936,10 @@ def capture_running_auto_boot_checkpoint(pending, work, managed, found, p2c, own
     # No service invocation, Config write, WAL write, lock or IPFW mutation.
     for slot, label in ((19, "before"), (21, "after")):
         path = REBOOT_BOOT.parent / f"{slot}-zapret-s13-auto-reboot-observer"
-        prefix = REBOOT_ROOT / label
-        contents = (
-            "#!/bin/sh\nset -eu\numask 077\nset -C\n"
-            f"/sbin/sha256 -q '{JOURNAL}' > '{prefix}.wal'\n"
-            f"/sbin/sha256 -q '{CONFIG}' > '{prefix}.config'\n"
-            f"/sbin/ipfw -q list > '{prefix}.ipfw'\n"
-            f"/sbin/sysctl -n kern.boottime > '{prefix}.boot'\n"
-        ).encode("ascii")
+        contents = render_reboot_observer(label)
+        require(subprocess.run(["/bin/sh", "-n"], input=contents, capture_output=True,
+                               timeout=15, check=False).returncode == 0,
+                "S13_REBOOT_OBSERVER_SYNTAX")
         boot.write_exclusive(path, contents, 0o755)
         require(boot.qualified_file(path, 0o755) == contents,
                 "S13_REBOOT_PASSIVE_OBSERVER_INSTALL")
@@ -2892,7 +2959,7 @@ def verify_running_auto_reboot():
     require(w["source"] == head, "S13_REBOOT_WITNESS_SOURCE")
     # SSH can become ready before the official startup hooks have completed.
     # Await a passive hint only. No retry or manual Start is permitted.
-    after = REBOOT_ROOT / "after.boot"
+    after = REBOOT_ROOT / "after.done"
     deadline = time.monotonic() + 180
     while not os.path.lexists(after) and time.monotonic() < deadline:
         time.sleep(2)
@@ -2901,8 +2968,16 @@ def verify_running_auto_reboot():
         return boot.qualified_file(REBOOT_ROOT / (label + "." + item), 0o600).decode().strip()
 
     current = boot.boot_id()
-    boot.verify_boot_transition(w["boot"], current, observation("before", "boot"))
-    boot.verify_boot_transition(w["boot"], current, observation("after", "boot"))
+    reboot_observer_diagnostic(w, boot, current)
+    require(current != w["boot"], "S13_REBOOT_KERNEL_UNCHANGED")
+    for label in ("before", "after"):
+        require(observation(label, "entered") == "entered" and
+                observation(label, "done") == "done",
+                "S13_REBOOT_PASSIVE_OBSERVER_INCOMPLETE")
+        for field in ("boot", "wal", "config", "ipfw"):
+            require(observation(label, field + ".rc") == "0",
+                    "S13_REBOOT_PASSIVE_PROBE_FAILED:" + label + ":" + field)
+        boot.verify_boot_transition(w["boot"], current, observation(label, "boot"))
     print("S13_NATIVE_RUNNING_AUTO_REAL_REBOOT=PASS", flush=True)
     require(observation("before", "wal") == w["wal_sha"] and
             observation("after", "wal") == reboot_sha(JOURNAL) and
