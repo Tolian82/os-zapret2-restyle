@@ -703,9 +703,9 @@ def _validate_running_auto_origin(record: dict) -> None:
     phase = record["phase"]
     if phase in ("activating", "activated", "epoch-finalizing"):
         required |= {"manifest", "linked_learning"}
-    elif phase == RUNNING_AUTO_RESTORE_REQUIRED:
-        required.add("manifest")
-    allowed = required | ({"manifest"} if phase == "prepared" else set())
+    # A refusal before root binding still owes the original RUNNING.
+    # An unbound failed candidate keeps its exact original detached seal.
+    allowed = required | ({"manifest"} if phase in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) else set())
     if (phase not in ("prepared", "activating", "activated", "epoch-finalizing",
                       RUNNING_AUTO_RESTORE_REQUIRED) or
             not required <= set(record) or set(record) - allowed or
@@ -835,7 +835,8 @@ def _validate_record(record: object) -> dict:
                 (record["phase"] != "prepared" and "manifest" not in record)):
             raise SharedOperationError("pinned found cannot mutate before candidate binding")
         if ("manifest" not in record and
-                record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING)):
+                record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING,
+                                        RUNNING_AUTO_RESTORE_REQUIRED)):
             raise SharedOperationError("unbound successor of immutable root")
     if "found" in record and "manifest" in record:
         if record["phase"] in FOUND_RUNTIME_PHASES:
@@ -3445,7 +3446,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
 
 def _native_bound_terminal_acked_tree(
         operation: str, candidate_sha256: str, old_work: Path,
-        active: Path, owner_uid: int, *, _pending_auto_scope=None) -> str:
+        active: Path, owner_uid: int, *, _pending_auto_scope=None,
+        _retired_auto_scope=None) -> str:
     """Original FD9-only terminal ACK/Found/managed full tree readback.
 
     A legitimate original STOPPED P1 changes only two sealed managed
@@ -3454,7 +3456,8 @@ def _native_bound_terminal_acked_tree(
     treating the old sealed release as though P1 never happened. No writer,
     Config operation, ACK, Start, second journal or implicit recovery.
     """
-    from auto_detect_owner import attest_retiring_learning_predecessor, PendingAutoLearningScope
+    from auto_detect_owner import (attest_retiring_learning_predecessor, PendingAutoLearningScope,
+                                   RetiredRunningAutoScope)
     from auto_detect_queue import DurableInbox
     from auto_detect_storage import ROOT as QUEUE_ROOT, ENGINE_USER
     from auto_detect_epoch_receipts import EpochReceipts
@@ -3480,8 +3483,15 @@ def _native_bound_terminal_acked_tree(
             type(_pending_auto_scope) is not PendingAutoLearningScope or
             _pending_auto_scope.generation != operation):
         raise SharedOperationError("pending terminal ACK scope refused")
+    if _retired_auto_scope is not None and (
+            _pending_auto_scope is not None or
+            type(_retired_auto_scope) is not RetiredRunningAutoScope or
+            _retired_auto_scope.generation != operation):
+        raise SharedOperationError("retired terminal ACK scope refused")
     attest = (attest_retiring_learning_predecessor if _pending_auto_scope is None
               else _pending_auto_scope.require_empty_ipfw)
+    if _retired_auto_scope is not None:
+        attest = _retired_auto_scope.require_empty_ipfw
     proof = attest()
     if (proof.generation != operation or proof.operation_id != operation or
             proof.owner_candidate_sha256 != candidate_sha256):
@@ -4211,6 +4221,134 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         raise SharedOperationError("RUNNING Auto handoff durable readback refused")
     return result
 
+
+
+def native_bound_running_auto_recovery_gate(operation: str) -> tuple:
+    """Original old Config + retired full tree and physical archive proof.
+
+    Only an exact preactivation abort or already restored old image may
+    reach this gate. No candidate process/epoch/rename residue is ignored.
+    Returns the actual preserved managed postimage hashes for a *fresh*
+    recovery candidate; does not modify any seal or authorize a launcher.
+    """
+    from auto_detect_owner import RetiredRunningAutoScope
+    from auto_detect_origin_map import _capture_file, verify_learning_changed_successor
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_learning_retirement import retired_learning_stopped
+    from auto_detect_fd import _probe_original_inode
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, PRODUCER_ROOT, _retired_ready_digest, _verify_idle_producer,
+        _verify_retired_history, _present, _reject_cold_recovery_residue)
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_seal import WORK, SEAL, MAX_BYTES, verify_seal, _release_hash
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise SharedOperationError("RUNNING Auto recovery requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or
+            record["phase"] not in ("prepared", RUNNING_AUTO_RESTORE_REQUIRED) or
+            record["detail"]["id"] != operation or "running_auto_origin" not in record):
+        raise SharedOperationError("RUNNING Auto recovery exact stopped obligation required")
+    _validate_record(record)
+    scope = RetiredRunningAutoScope.from_record(record)
+    marker = record["running_auto_origin"]
+    prior, detail = record["previous"], record["detail"]
+    old, work = WORK / prior["id"], WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        if scope.read_record() != record or store.read() != record:
+            raise SharedOperationError("RUNNING Auto recovery WAL changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        sealed = verify_seal(work, owner=0)
+        raw = _capture_file(work / SEAL, 1024, 0)
+        if (json.loads(raw) != sealed or hashlib.sha256(raw).hexdigest() !=
+                marker["retirement"]["candidate_seal_sha256"]):
+            raise SharedOperationError("RUNNING Auto recovery failed candidate seal changed")
+        verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
+        # Exact native base classification: no save or restoration of Config
+        # through a second writer. A candidate-image/foreign image refuses.
+        config = _native_preflight(operation, "strategies")
+        _qualified_config(config, detail, True)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        name = COMMON_ACTIVE.name
+        if any(_present(item) for item in (
+                EPOCH_ROOT / operation,
+                COMMON_ACTIVE.parent / f".{name}.stage.{operation}",
+                COMMON_ACTIVE.parent / f".{name}.old.{operation}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}")):
+            raise SharedOperationError("RUNNING Auto recovery candidate residue")
+        proof = scope.require_empty_ipfw()
+        tree = _native_bound_terminal_acked_tree(
+            prior["id"], prior["candidate"], old, COMMON_ACTIVE, 0,
+            _retired_auto_scope=scope)
+        if tree != marker["retired_tree_sha256"]:
+            raise SharedOperationError("RUNNING Auto recovery retired tree changed")
+        # A future fresh immutable successor must preserve these exact two
+        # managed postimages, including legitimate P1 updates. Full-tree
+        # equality to the ACK-qualified digest prevents a subset bypass.
+        postimages = tuple((path, hashlib.sha256(
+            _capture_file(COMMON_ACTIVE / path, MAX_BYTES, 0)).hexdigest())
+            for path in ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt"))
+        if _release_hash(COMMON_ACTIVE, 0) != tree:
+            raise SharedOperationError("RUNNING Auto recovery managed tree raced")
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise SharedOperationError("RUNNING Auto recovery queue scope refused")
+        with queue.exclusive(existing_only=True):
+            def inspect(path, device, inode, *, owner, writer_gid):
+                return _probe_original_inode(path, device, inode, owner=owner,
+                    writer_gid=writer_gid, attest_owner=lambda: scope.require_empty_ipfw().owner == owner)
+            ready = _retired_ready_digest(EPOCH_ROOT, prior["id"], 0)
+            idle = _verify_idle_producer(queue, receipts)
+            _verify_retired_history(record, queue, receipts, ready)
+            if (ready != marker["retired_ready_sha256"] or
+                    idle != tuple(tuple(row) for row in marker["idle_producer"]) or
+                    not retired_learning_stopped(receipts, queue, proof, old,
+                        attest=scope.require_empty_ipfw, inspect=inspect, repair=False) or
+                    _retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != ready or
+                    _verify_idle_producer(queue, receipts) != idle):
+                raise SharedOperationError("RUNNING Auto recovery retirement changed")
+        if (scope.require_empty_ipfw() != proof or store.read() != record or
+                verify_seal(work, owner=0) != sealed or
+                _native_preflight(operation, "strategies") != config or
+                _release_hash(COMMON_ACTIVE, 0) != tree):
+            raise SharedOperationError("RUNNING Auto recovery preimage raced")
+        return proof, tree, ready, idle, postimages, config
+
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("RUNNING Auto recovery evidence changed")
+    return first
+
+
+def native_bound_running_auto_abort_prepared(operation: str) -> dict:
+    """Keep the original RUNNING obligation on a preactivation refusal."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record["phase"] != "prepared" or
+            "running_auto_origin" not in record or record["detail"]["id"] != operation):
+        raise SharedOperationError("RUNNING Auto preactivation abort scope refused")
+    first = native_bound_running_auto_recovery_gate(operation)
+    if native_bound_running_auto_recovery_gate(operation) != first or store.read() != record:
+        raise SharedOperationError("RUNNING Auto preactivation abort raced")
+    result = {**record, "phase": RUNNING_AUTO_RESTORE_REQUIRED}
+    _validate_record(result)
+    require_lifecycle_lock()
+    if store.read() != record:
+        raise SharedOperationError("RUNNING Auto preactivation abort journal changed")
+    store._persist_record(result)
+    if store.read() != result:
+        raise SharedOperationError("RUNNING Auto preactivation abort readback refused")
+    return result
 
 
 def native_bound_pending_auto_stop_step(operation: str, previous: str, action: str) -> str:

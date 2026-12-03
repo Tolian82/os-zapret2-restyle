@@ -620,6 +620,23 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(marker["idle_producer"], [list(row) for row in idle])
             self.assertEqual(self.store.read(), result)
             self.assertIsNone(op.committed_owner(result))
+            # Both unbound and bound preactivation refusals must retain
+            # original RUNNING intent; no generic restored owner is visible.
+            from unittest.mock import Mock
+            with patch.object(op, "native_bound_running_auto_recovery_gate") as recover:
+                recover.side_effect = [(proof,TREE), (proof,NEW_TREE)]
+                with self.assertRaises(op.SharedOperationError):
+                    op.native_bound_running_auto_abort_prepared(NEW)
+                self.assertEqual(self.store.read(),result)
+                recover.side_effect = None
+                recover.return_value = (proof,TREE)
+                aborted = op.native_bound_running_auto_abort_prepared(NEW)
+                self.assertEqual(aborted, {**result,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED})
+                self.assertIsNone(op.committed_owner(aborted))
+                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                with self.assertRaises(op.SharedOperationError):
+                    op.native_bound_running_auto_abort_prepared(NEW)
+                self.store._persist_record(result)
             self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
             with self.assertRaises(op.SharedOperationError):
                 self.store.recover_prepared(NEW, lambda: True)
