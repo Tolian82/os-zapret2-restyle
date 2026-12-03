@@ -482,7 +482,7 @@ class Coordinator(unittest.TestCase):
                 with self.assertRaises(op.SharedOperationError):
                     run(NEW)
             preflight.return_value = {**native, "base":"0"*64}
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(wan.SavedWanPreimageRefused):
                 run(NEW)
             preflight.return_value = native
             retire.assert_not_called()
