@@ -366,6 +366,64 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), original_config)
                 self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
 
+    def test_pending_auto_cleanup_preserves_running_intent(self):
+        import auto_detect_owner as owner
+        from auto_detect_epoch_receipts import EpochReceipts
+        import hashlib
+        previous = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                    "manifest": pin(OLD, OLD_ROOT),
+                    "first_running_sha256": "1"*64, "first_pretraffic_sha256": "2"*64}
+        candidate = {**detail(NEW), "candidate": "9"*64, "changed_fields": ["general.autorestart"]}
+        pending = {"schema": 1, "phase": op.RUNNING_AUTO_RETIRING,
+            "detail": candidate, "previous": previous["detail"],
+            "previous_manifest": previous["manifest"],
+            "running_auto_retirement": {"schema": 1, "previous_record": previous,
+                "candidate_seal_sha256": "8"*64, "running_proof_sha256": "7"*64}}
+        self.store._persist_record(pending)
+        proof = owner.StopFinalizationProof(OLD, DIG, 123, "Mon Dec  1 01:00:00 2025",
+                                             "3"*64, "4"*64)
+        config = self.config.read_bytes()
+        manifest = {"rule_base":19000, "rule_max":19099, "rules":{19000:"rule"}, "tables":{}}
+        def resume(adapter, observed):
+            checkpoint = self.store.read()
+            self.assertEqual(checkpoint["phase"], op.RUNNING_AUTO_RETIRING)
+            self.assertEqual(checkpoint["running_auto_retirement"], pending["running_auto_retirement"])
+            self.assertEqual(checkpoint["stop_cleanup"]["pid"], proof.pid)
+            self.assertEqual(observed, manifest)
+        with patch.object(op, "native_bound_auto_stop_gate", return_value=proof) as gate, \
+             patch.object(ipfw, "shared_release_manifest", return_value=manifest), \
+             patch.object(fw, "resume_original_stop_cleanup", side_effect=resume) as actuator, \
+             patch.object(fw, "verify_prior_state") as verify:
+            cleanup = op.native_bound_stop_cleanup
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "begin")
+            gate.assert_not_called()
+            cleanup(OLD, "begin", _pending_auto_retirement=pending)
+            checkpoint = self.store.read()
+            self.assertEqual({k:v for k,v in checkpoint.items() if k != "stop_cleanup"}, pending)
+            self.assertEqual(checkpoint["stop_cleanup"]["operation_id"], OLD)
+            self.assertEqual(checkpoint["stop_cleanup"]["seal_sha256"], previous["manifest"]["seal_sha256"])
+            self.assertIsNone(op.committed_owner(checkpoint))
+            actuator.assert_not_called()
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "resume", _pending_auto_retirement=pending)
+            with self.assertRaises(op.SharedOperationError):
+                cleanup(OLD, "finish", _pending_auto_retirement=checkpoint)
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_running_auto_cancel_intent(NEW)
+            for key, value in (("operation_id", NEW), ("seal_sha256", "0"*64)):
+                bad = {**checkpoint, "stop_cleanup": {**checkpoint["stop_cleanup"], key:value}}
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record(bad)
+            cleanup(OLD, "inspect", _pending_auto_retirement=checkpoint)
+            actuator.assert_not_called()
+            cleanup(OLD, "resume", _pending_auto_retirement=checkpoint)
+            actuator.assert_called_once()
+            verify.assert_called_once()
+            self.assertEqual(self.store.read(), checkpoint)
+            self.assertEqual(self.config.read_bytes(), config)
+            self.assertEqual(list(self.store.root.iterdir()), [self.store.root / op.RECORD])
+
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
         record = {"detail":{"base":DIG,"candidate":image}}

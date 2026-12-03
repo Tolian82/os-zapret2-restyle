@@ -652,7 +652,7 @@ def _validate_running_auto_retirement(record: dict) -> None:
     The new candidate is sealed but not yet bound to an immutable root.
     """
     marker = record["running_auto_retirement"]
-    if (set(record) != {"schema", "phase", "detail", "previous",
+    if (set(record) - {"stop_cleanup"} != {"schema", "phase", "detail", "previous",
                         "previous_manifest", "running_auto_retirement"} or
             record["phase"] != RUNNING_AUTO_RETIRING or
             type(marker) is not dict or set(marker) != {
@@ -770,7 +770,9 @@ def _validate_record(record: object) -> dict:
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
     if "stop_cleanup" in record:
-        _validate_stop_cleanup(record["stop_cleanup"], record)
+        cleanup_owner = (record["running_auto_retirement"]["previous_record"]
+                         if record["phase"] == RUNNING_AUTO_RETIRING else record)
+        _validate_stop_cleanup(record["stop_cleanup"], cleanup_owner)
     if "failure" in record:
         failure = record["failure"]
         late_restored = _restored_inert_shape(record)
@@ -3075,7 +3077,8 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
             # Status, Start, Stop, worker, Lab or Config writer selection.
             if (force or _retirement_only or _inert_stop_only or
                     type(actual) is not dict or actual != _running_auto_retirement or
-                    actual.get("phase") != RUNNING_AUTO_RETIRING):
+                    actual.get("phase") != RUNNING_AUTO_RETIRING or
+                    "stop_cleanup" in actual):
                 raise SharedOperationError("RUNNING Auto retirement scope refused")
             _validate_record(actual)
             record = actual["running_auto_retirement"]["previous_record"]
@@ -3526,11 +3529,13 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         # Private admission only: never convert the actual WAL into a
         # globally committed record, never enable force/cleanup here.
         if (type(actual) is not dict or actual != _pending_auto_retirement or
-                actual.get("phase") != RUNNING_AUTO_RETIRING or
-                allow_force_intent or cleanup):
+                actual.get("phase") != RUNNING_AUTO_RETIRING or allow_force_intent or
+                ("stop_cleanup" in actual) != cleanup):
             raise SharedOperationError("RUNNING Auto pending Stop scope refused")
         _validate_record(actual)
         record = actual["running_auto_retirement"]["previous_record"]
+        if cleanup:
+            record = {**record, "stop_cleanup": actual["stop_cleanup"]}
     if (type(record) is not dict or record.get("phase") != "committed" or
             "found" in record or "failure" in record or
             type(record.get("manifest")) is not dict or
@@ -3564,6 +3569,10 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         # equality. It STILL proves the entire tree and original full ACK;
         # a forged, interrupted or foreign terminal always refuses.
         if finalization and cleanup and _exists(terminal_ready):
+            if pending:
+                # The pending retirement P1/ACK continuation is a separate
+                # unfinished integration. Never borrow the terminal route.
+                raise SharedOperationError("pending RUNNING Auto terminal retirement requires dedicated proof")
             physical = _native_bound_terminal_acked_tree(
                 operation, detail["candidate"], old_work, COMMON_ACTIVE, 0)
         else:
@@ -3571,7 +3580,7 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
             try:
                 physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
             except PreviousPhysicalRefused as exc:
-                if (not finalization or not cleanup or
+                if (pending or not finalization or not cleanup or
                         str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
                     raise
                 # Only a journaled exited owner with an already EMPTY kernel
@@ -3788,7 +3797,8 @@ def native_bound_stop_force(operation: str, action: str) -> str:
     return "killed"
 
 
-def native_bound_stop_cleanup(operation: str, action: str) -> None:
+def native_bound_stop_cleanup(operation: str, action: str, *,
+        _pending_auto_retirement: dict | None = None) -> None:
     """One original FD9 journal and existing firewall install/commit/retire.
 
     begin: fsync exact exited owner before the first IPFW deletion.
@@ -3807,18 +3817,33 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    if (type(before) is not dict or before.get("detail", {}).get("id") != operation or
+    pending = _pending_auto_retirement is not None
+    if pending:
+        if (type(before) is not dict or before != _pending_auto_retirement or
+                before.get("phase") != RUNNING_AUTO_RETIRING or action == "finish"):
+            raise SharedOperationError("pending RUNNING Auto cleanup scope refused")
+        _validate_record(before)
+        owner = before["running_auto_retirement"]["previous_record"]
+    else:
+        owner = before
+    if (type(before) is not dict or type(owner) is not dict or
+            owner.get("detail", {}).get("id") != operation or
             ("stop_cleanup" in before) != (action != "begin")):
         raise SharedOperationError("original Stop cleanup checkpoint mismatch")
-    proof = native_bound_auto_stop_gate(operation, finalization=True, cleanup=action != "begin")
+    scope = {"_pending_auto_retirement": before} if pending else {}
+    proof = native_bound_auto_stop_gate(operation, finalization=True,
+                                        cleanup=action != "begin", **scope)
     if type(proof) is not StopFinalizationProof or store.read() != before:
         raise SharedOperationError("original Stop cleanup owner raced")
     if action == "begin":
         value = {key: getattr(proof, key) for key in (
             "operation_id", "candidate_sha256", "pid", "started", "argv_sha256", "epoch_sha256")}
-        value.update(schema=1, stage="cleanup", seal_sha256=before["manifest"]["seal_sha256"],
+        value.update(schema=1, stage="cleanup", seal_sha256=owner["manifest"]["seal_sha256"],
                      observed_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-        store._persist_record({**before, "stop_cleanup": value})
+        written = {**before, "stop_cleanup": value}
+        store._persist_record(written)
+        if store.read() != written:
+            raise SharedOperationError("original Stop cleanup durable readback refused")
         return
     if action == "inspect":
         return
@@ -3832,7 +3857,8 @@ def native_bound_stop_cleanup(operation: str, action: str) -> None:
         raise SharedOperationError("original Stop cleanup journal changed")
     if action == "resume":
         resume_original_stop_cleanup(adapter, manifest)
-        if native_bound_auto_stop_gate(operation, finalization=True, cleanup=True) != proof:
+        if (native_bound_auto_stop_gate(operation, finalization=True, cleanup=True, **scope) != proof or
+                store.read() != before):
             raise SharedOperationError("original Stop cleanup owner changed after IPFW")
         verify_prior_state(adapter, empty, empty)
         return
@@ -4459,7 +4485,7 @@ def native_bound_running_auto_cancel_intent(operation: str) -> dict:
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if (type(record) is not dict or record.get("phase") != RUNNING_AUTO_RETIRING or
-            record["detail"]["id"] != operation):
+            record["detail"]["id"] != operation or "stop_cleanup" in record):
         raise SharedOperationError("RUNNING Auto cancellation intent mismatch")
     _validate_record(record)
     marker = record["running_auto_retirement"]
