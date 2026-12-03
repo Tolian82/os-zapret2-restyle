@@ -893,5 +893,62 @@ class DurableTests(unittest.TestCase):
             with self.assertRaises(DurableError):
                 self.store.capture('automated',job,self.source)
 
+class BoundInertLabAdmissionTests(unittest.TestCase):
+    def test_exact_native_state_and_scope(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import strategy_lab_durable as d
+        owner = {'id': '1' * 32, 'page': 'strategies', 'candidate': '2' * 64}
+        record = {'phase': 'committed', 'detail': owner, 'manifest': {'schema': 1}}
+        model = {'hostlist': {'mode': 'list'}, 'general': {'enabled': '1'}}
+        class ProjectionError(ValueError):
+            pass
+        start = Mock(return_value='running')
+        stopped = Mock(return_value=1)
+        legacy = Mock(return_value={'safe_to_mutate': True})
+        modules = {
+            'config_projection_opnsense': SimpleNamespace(xml_snapshot=lambda _: model,
+                NativeProjectionError=ProjectionError),
+            'shared_apply_operation': SimpleNamespace(
+                committed_owner=lambda r: r['detail'],
+                committed_manifest=lambda r: r.get('manifest'),
+                native_lifecycle_gate=legacy, native_bound_start_preflight=start,
+                native_bound_stopped_gui_gate=stopped),
+        }
+        with patch.dict(sys.modules, modules), patch.object(d, '_native_cold_scope'):
+            self.assertEqual(d._native_nonauto_preflight(record, b'saved', expected='either'), owner)
+            self.assertEqual(d._native_nonauto_preflight(record, b'saved', expected='running'), owner)
+            self.assertTrue(d._nonauto_running_scope(record, owner, b'saved'))
+            with self.assertRaisesRegex(DurableError, 'nonauto-enabled-preflight'):
+                d._native_nonauto_preflight(record, b'saved')
+            start.return_value = 'stopped'
+            self.assertEqual(d._native_nonauto_preflight(record, b'saved'), owner)
+            with self.assertRaisesRegex(DurableError, 'nonauto-enabled-preflight'):
+                d._native_nonauto_preflight(record, b'saved', expected='running')
+            start.return_value = 'unknown'
+            with self.assertRaises(DurableError):
+                d._native_nonauto_preflight(record, b'saved', expected='either')
+            start.return_value = 'running'
+            owner['page'] = 'voice'
+            self.assertFalse(d._nonauto_running_scope(record, owner, b'saved'))
+            with self.assertRaises(DurableError):
+                d._native_nonauto_preflight(record, b'saved', expected='either')
+            owner['page'] = 'strategies'
+            model['general']['enabled'] = '0'
+            self.assertFalse(d._nonauto_running_scope(record, owner, b'saved'))
+            self.assertEqual(d._native_nonauto_preflight(record, b'saved'), owner)
+            with self.assertRaises(DurableError):
+                d._native_nonauto_preflight(record, b'saved', expected='running')
+            model['general']['enabled'] = '1'
+            record['failure'] = {}
+            with self.assertRaises(DurableError):
+                d._native_nonauto_preflight(record, b'saved', expected='either')
+            record.pop('failure')
+            record['manifest']['schema'] = 2
+            with self.assertRaises(DurableError):
+                d._native_nonauto_preflight(record, b'saved', expected='either')
+            legacy.assert_not_called()
+
+
 if __name__=='__main__':
     unittest.main()

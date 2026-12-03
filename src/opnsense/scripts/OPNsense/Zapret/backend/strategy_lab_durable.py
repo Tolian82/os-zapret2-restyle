@@ -561,21 +561,35 @@ def _nonauto_stopped_owner(record, saved):
     return owner
 
 
-def _native_nonauto_preflight(record, saved):
-    """Before FD4: reuse existing bound physical admission or legacy policy."""
+def _nonauto_running_scope(record, owner, saved):
+    """Only enabled historical or exact inert Strategies schema1 owners."""
+    from config_projection_opnsense import xml_snapshot
+    from shared_apply_operation import committed_manifest
+    pin = committed_manifest(record)
+    return (xml_snapshot(saved)['general']['enabled'] == '1' and
+            (pin is None or (pin.get('schema') == 1 and owner['page'] == 'strategies')))
+
+
+def _native_nonauto_preflight(record, saved, *, expected='stopped'):
+    """Before FD4: reuse exact bound physical admission, never a fallback."""
     from config_projection_opnsense import xml_snapshot
     from shared_apply_operation import (committed_manifest, native_lifecycle_gate,
         native_bound_stopped_gui_gate, native_bound_start_preflight)
     _native_cold_scope()
     owner = _nonauto_stopped_owner(record, saved)
     require(owner is not None, 'nonauto-stopped-owner-required')
+    require(expected in ('running', 'stopped', 'either'), 'nonauto-expected-state')
     if committed_manifest(record) is None:
         require(native_lifecycle_gate('strategy-lab-native').get('safe_to_mutate') is True,
                 'nonauto-original-gate')
     elif xml_snapshot(saved)['general']['enabled'] == '0':
-        require(native_bound_stopped_gui_gate() == 1, 'nonauto-disabled-preflight')
+        require(expected != 'running' and native_bound_stopped_gui_gate() == 1,
+                'nonauto-disabled-preflight')
     else:
-        require(native_bound_start_preflight(owner['id'], owner['page']) == 'stopped',
+        observed = native_bound_start_preflight(owner['id'], owner['page'])
+        require(observed in ('running', 'stopped') and
+                (expected == 'either' or observed == expected) and
+                (observed != 'running' or _nonauto_running_scope(record, owner, saved)),
                 'nonauto-enabled-preflight')
     return owner
 
@@ -603,9 +617,9 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False,
         return None
     require(not (complete and (running or probe)), 'nonauto-action-scope')
     if running or probe:
-        # Only the existing unbound ordinary Common Start/Stop is qualified.
-        # A schema1 disabled pinned owner must not fall through that executor.
-        require(pin is None and xml_snapshot(before[0])['general']['enabled'] == '1',
+        # No unbound fallback: an ON schema1 Strategies owner must pass
+        # exact bound physical preflight before FD4 and pin checks under FD4.
+        require(_nonauto_running_scope(record, owner, before[0]),
                 'nonauto-running-owner-required')
     durable = DurableStore()
     pending = complete or probe
@@ -615,7 +629,8 @@ def native_nonauto_stopped(kind: str, job: str, *, complete: bool = False,
     if probe:
         require(_object(raw).get('nonauto_owner') == {k: owner[k] for k in ('id', 'page', 'candidate')},
                 'nonauto-probe-owner')
-    require(_native_nonauto_preflight(record, before[0]) == owner and
+    require(_native_nonauto_preflight(record, before[0],
+                expected='running' if running else 'stopped') == owner and
             common.read() == record and _bound_capture_input_images() == before,
             'nonauto-preflight-drift')
     idle = _observe_idle_producer(PRODUCER_ROOT, 0)
@@ -688,7 +703,7 @@ def native_nonauto_stopped_locked(kind: str, job: str, operation: str, config_di
     require(not (complete and (running or probe)), 'nonauto-action-scope')
     witness = {k: owner[k] for k in ('id', 'page', 'candidate')}
     if running or probe:
-        require(committed_manifest(record) is None and xml_snapshot(saved)['general']['enabled'] == '1',
+        require(_nonauto_running_scope(record, owner, saved),
                 'nonauto-running-owner-required')
     work = WORK / operation
     queue, receipts = _original_epoch_queue() if borrowed == '3' else (None, None)

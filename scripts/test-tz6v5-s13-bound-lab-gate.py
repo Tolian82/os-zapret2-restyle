@@ -104,8 +104,18 @@ def main():
           "blocked", [(ID, "strategies")])
     check("INVALID_ATTESTATION_REFUSED", record(), "raised", "strategy-lab-native",
           "error", [(ID, "strategies")])
-    check("BOUND_NON_AUTO_REFUSED", record(manifest={"schema": 1}), "running",
+    check("BOUND_NON_AUTO_RUNNING", record(manifest={"schema": 1}), "running",
+          "strategy-lab-native", "clear", [(ID, "strategies")])
+    check("BOUND_NON_AUTO_STOPPED", record(manifest={"schema": 1}), "stopped",
+          "strategy-lab-native", "clear", [(ID, "strategies")])
+    check("BOUND_NON_AUTO_UNKNOWN", record(manifest={"schema": 1}), "incomplete",
+          "strategy-lab-native", "blocked", [(ID, "strategies")])
+    check("BOUND_NON_AUTO_ATTESTATION_REFUSED", record(manifest={"schema": 1}), "raised",
+          "strategy-lab-native", "error", [(ID, "strategies")])
+    check("BOUND_NON_AUTO_VOICE_NOT_ASSUMED", record(page="voice", manifest={"schema": 1}), "running",
           "strategy-lab-native", "blocked", [])
+    check("BOUND_NON_AUTO_COMMON_APPLY_BLOCKED", record(manifest={"schema": 1}), "running",
+          "common-apply", "blocked", [])
     check("BOUND_VOICE_NOT_ASSUMED", record(page="voice"), "running",
           "strategy-lab-native", "blocked", [])
     check("FORCE_PENDING", record(stop_force={"phase": "sent"}), "running",

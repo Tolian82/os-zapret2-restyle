@@ -280,6 +280,17 @@ def strategies(web, text, first=False):
             "requires_review": reply.get("requires_review") is True,
             "applied": reply.get("applied") is True,
         }), flush=True)
+        stage = Path("/var/run/zapret2-execution.status")
+        if stage.is_file() and not stage.is_symlink() and stage.stat().st_size <= 4096:
+            parts = stage.read_text(errors="replace").strip().split("|", 5)
+            if len(parts) == 6:
+                name, state, reason = parts[2], parts[3], parts[5]
+                print("G06_RUNTIME_BUILD_STAGE=" + json.dumps({
+                    "index": parts[0] if re.fullmatch(r"[0-9]{1,2}", parts[0]) else "unknown",
+                    "stage": name if re.fullmatch(r"[a-z0-9-]{1,40}", name) else "unknown",
+                    "state": state if state in ("ok", "failed", "running", "stopped") else "unknown",
+                    "reason": reason if re.fullmatch(r"[A-Z0-9_]{1,64}", reason) else "redacted",
+                }), flush=True)
         raise Refusal("G06_STRATEGIES_HTTPS_APPLY_NOT_COMMITTED")
 
 
@@ -327,6 +338,12 @@ def lab_running_no_action(web, engine_sha, foreign_before, initial):
     stage10_passed = False
     status_file = None
     saved = CONFIG.read_bytes()
+    before = json.loads(JOURNAL.read_text())
+    manifest = before.get("manifest")
+    print("G06_LAB_INITIAL_OWNER=" + json.dumps({
+        "phase": before.get("phase") if before.get("phase") in ("committed", "restored") else "other",
+        "pin_schema": manifest.get("schema") if isinstance(manifest, dict) and manifest.get("schema") in (1, 2) else None,
+    }), flush=True)
     start = web.api("POST", "/api/zapret/strategy_lab/start", {
         "target": "yandex.ru", "mode": "standard", "language": "ru",
         "enable_quic": "0", "ipv6_enabled": "0",
@@ -386,10 +403,15 @@ def lab_running_no_action(web, engine_sha, foreign_before, initial):
             "restoration_verified": report.get("restoration", {}).get("verified") is True
                                     if isinstance(report.get("restoration"), dict) else False,
         }, sort_keys=True), flush=True)
-        need(isinstance(stages, list) and any(
-            isinstance(row, dict) and str(row.get("number")) == "10"
-            and row.get("status") == "PASS" for row in stages
-        ), "G11_NO_ACTION_STAGE10_FALSE_INCOMPLETE")
+        if not (isinstance(stages, list) and any(
+                isinstance(row, dict) and str(row.get("number")) == "10"
+                and row.get("status") == "PASS" for row in stages)):
+            log = Path("/var/log/zapret2/strategy-lab") / (job + ".log")
+            if log.is_file() and not log.is_symlink() and log.stat().st_size <= 1024 * 1024:
+                codes = [line for line in log.read_text(errors="replace").splitlines()
+                         if re.fullmatch(r"S13_LAB_DURABLE_(?:CAPTURE|AUTHORIZE|COMPLETE)_REFUSED=[a-z0-9-]{1,80}|ERROR: shared Apply operation cannot advance: (?:bound-start-preflight:[a-z-]+|nonauto-[a-z-]+)", line)]
+                print("G06_LAB_FIXED_REFUSALS=" + json.dumps(codes[-12:]), flush=True)
+            raise Refusal("G11_NO_ACTION_STAGE10_FALSE_INCOMPLETE")
         need(any(isinstance(row, dict) and str(row.get("number")) == "90"
                  and row.get("status") == "PASS" for row in stages),
              "G11_NO_ACTION_STAGE90_FAILED")

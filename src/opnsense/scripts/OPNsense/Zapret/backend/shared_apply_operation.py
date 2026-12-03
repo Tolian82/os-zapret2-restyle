@@ -5935,7 +5935,7 @@ def native_lifecycle_gate(action: str | None = None, *,
                 (committed_manifest(record) or {}).get("schema") == 1):
             from strategy_lab_durable import _bound_capture_input_images, _native_nonauto_preflight
             saved, _ = _bound_capture_input_images()
-            _native_nonauto_preflight(record, saved)
+            _native_nonauto_preflight(record, saved, expected="either")
             return {"state": "clear", "safe_to_mutate": True}
         return native_lifecycle_gate("strategy-lab-native", root=root)
     if action == "common-existing-unbound-auto":
@@ -5977,7 +5977,7 @@ def native_lifecycle_gate(action: str | None = None, *,
         if (action == "strategy-lab-native" and root == DEFAULT_ROOT and
                 phase == "committed" and "found" not in record and
                 "failure" not in record and
-                committed_manifest(record)["schema"] == 2):
+                committed_manifest(record)["schema"] in (1, 2)):
             owner = committed_owner(record)
             if (owner is not None and owner["page"] == "strategies" and
                     native_bound_start_preflight(owner["id"], "strategies") in
