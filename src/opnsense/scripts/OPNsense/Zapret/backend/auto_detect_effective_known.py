@@ -1874,7 +1874,10 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
             verify_learning_recovery_successor(before, WORK)
             xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
             from neutral_shared_apply_source_gate import transferred_saved_config_fd4
-            recovery_config = transferred_saved_config_fd4(xml, config_fd)
+            try:
+                recovery_config = transferred_saved_config_fd4(xml, config_fd)
+            except (OSError, ValueError) as error:
+                raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED") from error
         else:
             verify_learning_start_successor(old, new, config_digest)
         print("S11_FD3_FD4_TRACE=04", file=sys.stderr, flush=True)
@@ -1907,8 +1910,12 @@ def _native_saved_start_preimage_locked(operation: str, config_digest: str,
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != before:
             raise EffectiveKnownRefused("S11_NATIVE_ORIGINAL_LOCK_SCOPE_RACED")
-        if recovery and not changed and transferred_saved_config_fd4(xml, config_fd) != recovery_config:
-            raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED")
+        if recovery and not changed:
+            try:
+                if transferred_saved_config_fd4(xml, config_fd) != recovery_config:
+                    raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED")
+            except (OSError, ValueError) as error:
+                raise EffectiveKnownRefused("S13_RECOVERY_SAVED_CONFIG_CHANGED") from error
         return retired_receipt, idle, original, kernel, wan, recovery_config
 
     state = observe()
@@ -2571,7 +2578,10 @@ def native_reconcile_saved_auto_running_locked(operation: str, config_digest: st
         _saved_start_plan_scope(json.loads(plan), config_digest)
         xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
         from neutral_shared_apply_source_gate import transferred_saved_config_fd4
-        evidence = transferred_saved_config_fd4(xml, config_fd)
+        try:
+            evidence = transferred_saved_config_fd4(xml, config_fd)
+        except (OSError, ValueError) as error:
+            raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_CONFIG_CHANGED") from error
         if store.read() != record:
             raise EffectiveKnownRefused("S13_SAVED_RECOVERY_FINISH_CONFIG_CHANGED")
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)

@@ -1133,7 +1133,8 @@ class Coordinator(unittest.TestCase):
                             ek.native_reconcile_saved_auto_running_locked(RETRY,"0"*64,config_fd=4,queue_fd=3)
                         finish.assert_not_called()
                         self.assertEqual(self.store.read(),late)
-                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a: b"{}" if path.name=="plan.json" else b"wrong"):
+                        with patch.object(owner,"_secure_bytes",side_effect=lambda path,*a: b"{}" if path.name=="plan.json" else b"wrong"), \
+                             patch.object(source,"_read",return_value=schema):
                             with self.assertRaises(ek.EffectiveKnownRefused):
                                 ek.native_reconcile_saved_auto_running_locked(RETRY,DIG,config_fd=4,queue_fd=3)
                         finish.assert_not_called()
