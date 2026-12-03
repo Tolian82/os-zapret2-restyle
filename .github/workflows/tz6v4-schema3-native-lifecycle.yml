@@ -308,7 +308,7 @@ jobs:
             /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
             /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
             if [ '${{ github.event_name }}' = workflow_dispatch ] && [ '${{ github.ref }}' = 'refs/heads/ci/cloud/${{ github.sha }}' ]; then
-              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-retired-auto-change
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-retired-auto-change-recovery
             elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
             else
