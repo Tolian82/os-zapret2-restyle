@@ -4169,6 +4169,101 @@ def native_bound_no_change_gate(operation: str | None = None, *, sealed: bool = 
     return prior["id"]
 
 
+def native_bound_running_changed_auto_gate(operation: str, *, sealed: bool = False) -> tuple[str, str]:
+    """Read-only admission of a schedule edit against a healthy RUNNING Auto owner.
+
+    This is detached validation, NOT a Stop or activation permit. A later
+    coordinator must separately persist original running intent and attest
+    retirement. The original PHP Config writer and FD9 remain authoritative.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import verify_learning_changed_successor
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(sealed) is not bool):
+        raise SharedOperationError("RUNNING changed Auto requires original root FD9")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    prior_id = native_bound_no_change_gate()
+    prior = committed_owner(record)
+    if (store.read() != record or prior is None or prior["id"] != prior_id or
+            operation in (prior_id, (record.get("previous") or {}).get("id"))):
+        raise SharedOperationError("RUNNING changed Auto owner or candidate refused")
+    old_work, work = WORK / prior_id, WORK / operation
+
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid, info.st_nlink)
+
+    def image(path, limit, *, live=False):
+        before = path.lstat() if live else regular(path, 0)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+            raise SharedOperationError("RUNNING changed Auto input refused")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if identity(os.fstat(fd)) != identity(before):
+                raise SharedOperationError("RUNNING changed Auto input changed")
+            raw = os.read(fd, before.st_size + 1)
+            if (len(raw) != before.st_size or identity(os.fstat(fd)) != identity(before)
+                    or identity(path.lstat()) != identity(before)):
+                raise SharedOperationError("RUNNING changed Auto input changed")
+            return raw, identity(before)
+        finally:
+            os.close(fd)
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise SharedOperationError("RUNNING changed Auto journal changed")
+        for directory in (WORK, old_work, work):
+            regular(directory, 0, directory=True)
+        if not sealed and set(os.listdir(work)) != {"candidate.xml", "plan.json"}:
+            raise SharedOperationError("RUNNING changed Auto requires detached original files")
+        plan = image(work / "plan.json", 65536)
+        xml = image(work / "candidate.xml", 16777216)
+        old_xml = image(old_work / "candidate.xml", 16777216)
+        live_xml = image(CONFIG_PATH, 16777216, live=True)
+        value = _changed_auto_plan_scope(json.loads(plan[0]), prior["candidate"])
+        _changed_auto_model_scope(old_xml[0], xml[0], value)
+        _changed_auto_model_scope(live_xml[0], xml[0], value)
+        config = _native_preflight(operation, "strategies")
+        if (type(config) is not dict or type(config.get("candidate")) is not str or
+                not DIGEST.fullmatch(config["candidate"]) or
+                config["candidate"] == prior["candidate"]):
+            raise SharedOperationError("RUNNING changed Auto native Config delta refused")
+        _qualified_config(config, {"base": prior["candidate"],
+            "candidate": config["candidate"], "changed_fields": ["general.autorestart"]}, True)
+        signature = None
+        if sealed:
+            signature = verify_seal(work, owner=0)
+            if (signature["sha256"]["plan.json"] != hashlib.sha256(plan[0]).hexdigest()
+                    or signature["sha256"]["candidate.xml"] != hashlib.sha256(xml[0]).hexdigest()):
+                raise SharedOperationError("RUNNING changed Auto seal input drift")
+            verify_learning_changed_successor(old_work, work, prior["candidate"], config["candidate"])
+            if verify_seal(work, owner=0) != signature:
+                raise SharedOperationError("RUNNING changed Auto seal changed")
+        if (image(work / "plan.json", 65536) != plan
+                or image(work / "candidate.xml", 16777216) != xml
+                or image(old_work / "candidate.xml", 16777216) != old_xml
+                or image(CONFIG_PATH, 16777216, live=True) != live_xml
+                or _native_preflight(operation, "strategies") != config
+                or store.read() != record):
+            raise SharedOperationError("RUNNING changed Auto input raced")
+        return plan, xml, old_xml, live_xml, config, signature
+
+    before = observe()
+    if (observe() != before or native_bound_no_change_gate() != prior_id
+            or store.read() != record):
+        raise SharedOperationError("RUNNING changed Auto preimage raced")
+    return prior_id, before[4]["candidate"]
+
+
 def native_bound_saved_start_build_gate(operation: str) -> None:
     """Preserve the exact saved-unchanged public Start build admission."""
     _native_bound_auto_successor_build_gate(operation, changed=False)

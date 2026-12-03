@@ -185,6 +185,90 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(self.store.read(), expected)
 
 
+    def test_running_changed_auto_detached_gate_is_read_only(self):
+        import hashlib
+        import json
+        import shared_apply_render as render
+
+        candidate = "9" * 64
+        previous = {"schema": 1, "phase": "committed",
+                    "detail": detail(OLD), "manifest": pin(OLD, OLD_ROOT)}
+        self.store._persist_record(previous)
+        work = self.t / "work"
+        work.mkdir(mode=0o700)
+        old, new = work / OLD, work / NEW
+        for directory in (old, new):
+            directory.mkdir(mode=0o700)
+        old_xml = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                   b"<waninterface>lo0</waninterface><autorestart>daily</autorestart>"
+                   b"</general><hostlist><mode>auto</mode></hostlist></Zapret></OPNsense></opnsense>")
+        changed_xml = old_xml.replace(b">daily<", b">off<")
+        self.config.write_bytes(old_xml)
+        (old / "candidate.xml").write_bytes(old_xml)
+        (new / "candidate.xml").write_bytes(changed_xml)
+        plan = {"result": "prepared", "page": "strategies", "dependencies": DIG,
+                "changed_fields": ["general.autorestart"],
+                "candidate": {"general": {"enabled": "1", "autorestart": "off"},
+                              "hostlist": {"mode": "auto"}}}
+        def put(value):
+            (new / "plan.json").write_text(json.dumps(value))
+        put(plan)
+        for path in (old / "candidate.xml", new / "candidate.xml", new / "plan.json"):
+            path.chmod(0o600)
+        receipt = {"result": "prepared", "snapshot": candidate, "enabled": "1",
+                   "changes": 1, "base": DIG, "candidate": candidate,
+                   "fields": ["general.autorestart"]}
+        uid = work.stat().st_uid
+        regular = render.regular
+        def signature():
+            return {"sha256": {name: hashlib.sha256((new / name).read_bytes()).hexdigest()
+                               for name in ("plan.json", "candidate.xml")}}
+        with patch.object(render, "regular", side_effect=lambda p, owner, **kw: regular(p, uid, **kw)), \
+             patch.object(op, "native_bound_start_preflight", return_value="running") as running, \
+             patch.object(wan, "_native_preflight", return_value=receipt) as native, \
+             patch.object(seal, "verify_seal", side_effect=lambda *a, **kw: signature()), \
+             patch.object(origin, "verify_learning_changed_successor") as projection:
+            gate = op.native_bound_running_changed_auto_gate
+            self.assertEqual(gate(NEW), (OLD, candidate))
+            projection.assert_not_called()
+            self.assertEqual(gate(NEW, sealed=True), (OLD, candidate))
+            projection.assert_called_with(old, new, DIG, candidate)
+            self.assertEqual(self.store.read(), previous)
+            self.assertEqual(self.config.read_bytes(), old_xml)
+            with self.assertRaises(op.SharedOperationError):
+                op.native_bound_no_change_gate(NEW)
+            for bad in ({**plan, "found_intent": {}},
+                        {**plan, "changed_fields": ["general.waninterface"]},
+                        {**plan, "dependencies": candidate}):
+                put(bad)
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            put(plan)
+            for bad in (changed_xml.replace(b">lo0<", b">em0<"), old_xml):
+                (new / "candidate.xml").write_bytes(bad)
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            (new / "candidate.xml").write_bytes(changed_xml)
+            native.return_value = {**receipt, "candidate": DIG, "snapshot": DIG}
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            native.return_value = receipt
+            self.config.write_bytes(old_xml.replace(b">lo0<", b">em0<"))
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            self.config.write_bytes(old_xml)
+            running.return_value = "stopped"
+            with self.assertRaises(op.SharedOperationError):
+                gate(NEW)
+            running.return_value = "running"
+            with patch.object(sys, "platform", "linux"):
+                with self.assertRaises(op.SharedOperationError):
+                    gate(NEW)
+            self.assertEqual(self.store.read(), previous)
+            self.assertEqual(self.config.read_bytes(), old_xml)
+            self.assertEqual((new / "candidate.xml").read_bytes(), changed_xml)
+
+
     def test_changed_auto_config_finish_never_replays_activation_or_saves(self):
         image = "9" * 64
         record = {"detail":{"base":DIG,"candidate":image}}
