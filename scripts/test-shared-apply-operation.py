@@ -30,6 +30,36 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_voice_detached_refusal_diagnostics_allowlist(self):
+        import neutral_schema3_saved_wan_preimage as native
+        from shared_apply_operation import _voice_detached_refusal_code
+        self.assertEqual(_voice_detached_refusal_code(SharedOperationError(
+            "bound prepare detached plan scope refused")), "plan-scope")
+        self.assertEqual(_voice_detached_refusal_code(ValueError(
+            "ORIGINAL_CONFIG_PREIMAGE_MISMATCH")), "receipt-mismatch")
+        self.assertEqual(_voice_detached_refusal_code(ValueError(
+            "VOICE_PREFLIGHT_model-validation")), "php-model-validation")
+        for raw in (b"secret", b"ERROR: native shared Config refused before save: "
+                    b"Native OPNsense model rejected the shared Apply candidate PRIVATE",
+                    b"ERROR: native shared Config refused before save: "
+                    b"Native changed-field leaf refused\n"
+                    b"ERROR: native shared Config refused before save: "
+                    b"Candidate changes a foreign field\n", b"a"*16385):
+            self.assertEqual(native._voice_preflight_failure(raw), "child-refused")
+        argv = (native._PHP, native._CONFIG, "preflight", "a"*32, "voice")
+        red = subprocess.CompletedProcess(argv, 69, b"", b"ERROR: native shared Config refused before save: "
+                                         b"Native OPNsense model rejected the shared Apply candidate\n")
+        with patch.object(native.subprocess, "run", return_value=red):
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^VOICE_PREFLIGHT_model-validation$"):
+                native._native_call(argv)
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^NATIVE_ORIGINAL_PROBE_REFUSED$"):
+                native._native_call((*argv[:-1],"strategies"))
+        with patch.object(native.subprocess, "run", side_effect=subprocess.TimeoutExpired(argv,12)):
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^VOICE_PREFLIGHT_child-timeout$"):
+                native._native_call(argv)
+        for msg in ("arbitrary user data", "VOICE_PREFLIGHT_model-validation-private"):
+            self.assertEqual(_voice_detached_refusal_code(ValueError(msg)), "unclassified")
+
     def test_published_wal_inode_is_synced_after_rename_and_directory(self):
         import os
         import stat

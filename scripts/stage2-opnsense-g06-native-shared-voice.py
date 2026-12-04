@@ -206,9 +206,13 @@ def fast():
           b"S13_RUNNING_APPLY_REFUSAL=S13_LIST_PRECHECK_SOURCE_DRIFT\n"
           b"S13_RUNNING_APPLY_REFUSAL=S13_LIST_PRECHECK_SOURCE_DRIFT_PRIVATE\n"
           b"S13_VOICE_APPLY_TRACE=source-refused-private\n"
-          b"S13_RUNNING_APPLY_REFUSAL=PRIVATE_USER_DATA") ==
+          b"S13_RUNNING_APPLY_REFUSAL=PRIVATE_USER_DATA\n"
+          b"S13_VOICE_DETACHED_REFUSAL=php-model-validation\n"
+          b"S13_VOICE_DETACHED_REFUSAL=php-model-validation-private\n"
+          b"S13_VOICE_DETACHED_REFUSAL=receipt-mismatch") ==
           ["detached-gate-refused","S13_RUNNING_HANDOFF_PH01",
-           "S10_SEMANTIC_PREPARED_REFUSED","S13_LIST_PRECHECK_SOURCE_DRIFT"],
+           "S10_SEMANTIC_PREPARED_REFUSED","S13_LIST_PRECHECK_SOURCE_DRIFT",
+           "php-model-validation","receipt-mismatch"],
          "G06_REFUSAL_DIAGNOSTIC_VOCABULARY")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
@@ -368,8 +372,11 @@ VOICE_TRACE = re.compile(rb"(?<![A-Za-z0-9_])S13_VOICE_APPLY_TRACE=(stage-refuse
 VOICE_SOURCE = re.compile(rb"(?<![A-Za-z0-9_])S13_RUNNING_APPLY_REFUSAL=(S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4}|OWNER_CHANGED|QUEUE_REQUIRED|IDLE_CHANGED)|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE_DRIFT|SOURCE|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK)|S10_PREPARED_DISPATCH_(?:OWNER_REQUIRED|BIND_CHANGED|WITNESS_CHANGED)|S10_SEMANTIC_PREPARED_REFUSED|S10_MANAGED_HANDOFF_SCOPE_REQUIRED|S13_RUNNING_PUBLIC_(?:CHOICE_CHANGED|IDLE_CHANGED|OUTCOME_UNCERTAIN)|S13_RUNNING_VOICE_(?:RESTART_REQUIRED|OUTCOME_UNCERTAIN)|S13_LIST_APPLY_(?:OUTCOME_UNCERTAIN|RUNNING_UNVERIFIED|PROCESS_CHANGED|REFUSED_OR_UNCERTAIN)|UNCLASSIFIED_PARITY_REFUSAL)(?![A-Za-z0-9_])")
 
 
+VOICE_DETACHED = re.compile(rb"(?<![A-Za-z0-9_])S13_VOICE_DETACHED_REFUSAL=(native-probe-unavailable|php-ipset-normalization|prepare-owner-changed|php-ipset-unavailable|php-child-unavailable|voice-workspace-race|native-probe-refused|php-incomplete-field|php-model-validation|php-ipset-validation|php-unchanged-field|predecessor-before|predecessor-after|php-foreign-field|php-changed-field|php-ipset-receipt|php-child-refused|php-child-timeout|voice-plan-scope|receipt-mismatch|php-enabled-mode|workspace-shape|workspace-race|workspace-path|workspace-size|start-firewall|php-stale-base|php-model-leaf|php-plan-shape|owner-residue|owner-running|owner-changed|prepare-owner|prepare-scope|start-release|start-runtime|php-plan-file|php-plan-page|receipt-json|start-config|start-engine|unclassified|owner-scope|mode-option|found-write|start-owner|start-epoch|prepare-fd|plan-scope|plan-delta|start-wan|owner-fd)(?![A-Za-z0-9_-])")
+
+
 def voice_refusal_codes(raw):
-    return [match.group(1).decode("ascii") for pattern in (VOICE_TRACE, VOICE_SOURCE)
+    return [match.group(1).decode("ascii") for pattern in (VOICE_TRACE, VOICE_SOURCE, VOICE_DETACHED)
             for match in pattern.finditer(raw)][-32:]
 
 
@@ -390,14 +397,21 @@ def voice_failure_image():
     for key, path, limit in (("journal", JOURNAL, 65536), ("config", CONFIG, 16*1024*1024),
                              ("pid", PID, 64)):
         try:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_size > limit:
+            # Native Config is a fixed system path and can be a symlink
+            # or owned by the web service. Observe the actual regular target,
+            # as G06 already does, without granting any new write authority.
+            info = path.stat() if key == "config" else path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > limit or
+                    (key != "config" and info.st_uid != 0)):
                 continue
             with path.open("rb") as stream:
                 current = os.fstat(stream.fileno())
                 if (current.st_dev,current.st_ino) != (info.st_dev,info.st_ino):
                     continue
                 raw = stream.read(limit+1)
+                final = os.fstat(stream.fileno())
+                if (final.st_size,final.st_mtime_ns) != (current.st_size,current.st_mtime_ns):
+                    continue
             if len(raw) > limit:
                 continue
             image[key] = json.loads(raw) if key == "journal" else hashlib.sha256(raw).digest()

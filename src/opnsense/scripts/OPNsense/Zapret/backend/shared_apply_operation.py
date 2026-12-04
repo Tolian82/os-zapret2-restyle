@@ -6128,6 +6128,56 @@ def _running_auto_recovery_selection(record: dict) -> str:
     raise SharedOperationError("RUNNING Auto in-flight recovery requires exact reconciliation")
 
 
+# Fixed diagnostic projection for the EXISTING read-only Voice gate.
+# It has no authority over WAL, Config, engine or IPFW and cannot turn a
+# refusal into a successful stage. Keep all other exception paths unchanged.
+_VOICE_DETACHED_MESSAGES = {
+    "bound List Apply requires original FD9": "owner-fd",
+    "bound List Apply requires ordinary terminal schema1": "owner-scope",
+    "bound List Apply requires closed restored atomic residue": "owner-residue",
+    "bound List Apply requires verified RUNNING": "owner-running",
+    "bound List Apply owner changed": "owner-changed",
+    "bound prepare requires original native FD9": "prepare-fd",
+    "bound prepare requires ordinary terminal owner": "prepare-owner",
+    "bound Voice detached build scope refused": "prepare-scope",
+    "bound Voice detached predecessor refused": "predecessor-before",
+    "bound Voice detached predecessor changed": "predecessor-after",
+    "bound prepare owner changed": "prepare-owner-changed",
+    "bound prepare requires fresh detached work": "workspace-shape",
+    "bound prepare detached source changed": "workspace-race",
+    "unsafe native detached candidate path": "workspace-path",
+    "oversized detached Config": "workspace-size",
+    "bound prepare invalid native mode option": "mode-option",
+    "bound prepare detached plan scope refused": "plan-scope",
+    "bound Voice detached plan scope refused": "voice-plan-scope",
+    "bound Voice return Found write refused": "found-write",
+    "bound Voice detached delta refused": "plan-delta",
+    "bound Voice detached source changed": "voice-workspace-race",
+    "ORIGINAL_CONFIG_RECEIPT_INVALID": "receipt-json",
+    "ORIGINAL_CONFIG_PREIMAGE_MISMATCH": "receipt-mismatch",
+    "NATIVE_ORIGINAL_PROBE_REFUSED": "native-probe-refused",
+    "NATIVE_ORIGINAL_PROBE_UNAVAILABLE": "native-probe-unavailable",
+    "bound-start-preflight:owner": "start-owner",
+    "bound-start-preflight:config": "start-config",
+    "bound-start-preflight:engine": "start-engine",
+    "bound-start-preflight:release": "start-release",
+    "bound-start-preflight:wan": "start-wan",
+    "bound-start-preflight:firewall": "start-firewall",
+    "bound-start-preflight:runtime": "start-runtime",
+    "bound-start-preflight:epoch": "start-epoch",
+}
+
+
+def _voice_detached_refusal_code(error: Exception) -> str:
+    from neutral_schema3_saved_wan_preimage import VOICE_PREFLIGHT_CODES
+    message = str(error)
+    if message.startswith("VOICE_PREFLIGHT_"):
+        token = message.removeprefix("VOICE_PREFLIGHT_")
+        if token in VOICE_PREFLIGHT_CODES:
+            return "php-" + token
+    return _VOICE_DETACHED_MESSAGES.get(message, "unclassified")
+
+
 def main(argv: list[str]) -> int:
     recovery_inspection = argv[1:] == ["inspect", "--running-auto-recovery"]
     inspection = (len(argv) == 2 and argv[1] == "inspect") or recovery_inspection
@@ -6422,8 +6472,19 @@ def main(argv: list[str]) -> int:
         elif bound_list_stage or bound_list_build:
             native_bound_list_running_gate(None if bound_list_stage else argv[3])
         elif bound_voice_stage or bound_voice_build:
-            native_bound_list_running_gate(None if bound_voice_stage else argv[3],
-                page="voice" if argv[-1] == "voice" else "strategies-after-voice")
+            try:
+                native_bound_list_running_gate(None if bound_voice_stage else argv[3],
+                    page="voice" if argv[-1] == "voice" else "strategies-after-voice")
+            except (OSError, ValueError, RuntimeError) as error:
+                # The outer public worker intentionally hides stderr. Log
+                # only this source-owned finite reason at the causal seam.
+                try:
+                    import syslog
+                    syslog.syslog(syslog.LOG_ERR, "S13_VOICE_DETACHED_REFUSAL=" +
+                                  _voice_detached_refusal_code(error))
+                except Exception:
+                    pass  # diagnostic failure never alters gate outcome
+                raise
         elif bound_no_change_stage or bound_no_change_work:
             old_id = native_bound_no_change_gate(None if bound_no_change_stage else argv[3],
                 sealed=bound_no_change_work and argv[2] == "common-bound-no-change-sealed")

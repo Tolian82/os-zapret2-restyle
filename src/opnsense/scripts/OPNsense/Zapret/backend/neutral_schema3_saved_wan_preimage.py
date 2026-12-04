@@ -66,9 +66,47 @@ class SavedWanPreimageReceipt:
     final_original_fd9_reattest_required: bool = True
 
 
+# Exact installed Voice preflight diagnostics, never forward PHP's
+# exception text, Config values, stderr or arbitrary child content.
+_VOICE_PREFLIGHT_MESSAGES = {
+    b"ERROR: native shared Config refused before save: Candidate changes a foreign field": "foreign-field",
+    b"ERROR: native shared Config refused before save: Changed map contains unchanged field": "unchanged-field",
+    b"ERROR: native shared Config refused before save: Malformed shared changed field": "changed-field",
+    b"ERROR: native shared Config refused before save: Incomplete changed field": "incomplete-field",
+    b"ERROR: native shared Config refused before save: Voice or shared Strategies settings changed in another tab. Reload the Voice page.": "stale-base",
+    b"ERROR: native shared Config refused before save: Native changed-field leaf refused": "model-leaf",
+    b"ERROR: native shared Config refused before save: Native OPNsense model rejected the shared Apply candidate": "model-validation",
+    b"ERROR: native shared Config refused before save: Unsafe native common Apply evidence": "plan-file",
+    b"ERROR: native shared Config refused before save: Malformed stored native shared candidate": "plan-shape",
+    b"ERROR: native shared Config refused before save: Stored native Apply page differs from request": "plan-page",
+    b"ERROR: native shared Config refused before save: Native Python IPSET preflight unavailable": "ipset-unavailable",
+    b"ERROR: native shared Config refused before save: Native IPSET preflight refused invalid addresses or networks": "ipset-validation",
+    b"ERROR: native shared Config refused before save: Native IPSET preflight returned invalid evidence": "ipset-receipt",
+    b"ERROR: native shared Config refused before save: Invalid shared candidate runtime mode": "enabled-mode",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: telegramips": "ipset-normalization",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: discordips": "ipset-normalization",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: xips": "ipset-normalization",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: sipips": "ipset-normalization",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: customips": "ipset-normalization",
+    b"ERROR: native shared Config refused before save: Native IPSET candidate requires canonical Python normalization: excludeipset": "ipset-normalization",
+}
+VOICE_PREFLIGHT_CODES = frozenset(_VOICE_PREFLIGHT_MESSAGES.values()) | {
+    "child-refused", "child-timeout", "child-unavailable"}
+
+
+def _voice_preflight_failure(stderr: bytes) -> str:
+    if type(stderr) is not bytes or len(stderr) > 16384:
+        return "child-refused"
+    codes = {_VOICE_PREFLIGHT_MESSAGES[line] for line in stderr.splitlines()
+             if line in _VOICE_PREFLIGHT_MESSAGES}
+    return next(iter(codes)) if len(codes) == 1 else "child-refused"
+
+
 def _native_call(argv: tuple[str, ...]) -> bytes:
     """Fixed production scripts, same original FD9 inherited by child PHP."""
     retired_probe = argv[-1:] == ("--retired-ready",)
+    voice_preflight = (len(argv) == 5 and argv[:3] == (_PHP, _CONFIG, "preflight")
+                       and argv[-1] == "voice")
     try:
         result = subprocess.run(
             argv, capture_output=True, timeout=12, check=False, pass_fds=(9,))
@@ -99,6 +137,9 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
                     for line in result.stderr.decode("ascii", errors="ignore").splitlines():
                         if re.fullmatch(r"(?:auto-detect-retire-refused|S11_RETIRE_CAUSE)=[A-Za-z0-9_:]{1,160}", line):
                             print(line, file=sys.stderr, flush=True)
+            if voice_preflight:
+                raise SavedWanPreimageRefused("VOICE_PREFLIGHT_" +
+                                              _voice_preflight_failure(result.stderr))
             raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_REFUSED")
         return result.stdout
     except SavedWanPreimageRefused:
@@ -111,6 +152,9 @@ def _native_call(argv: tuple[str, ...]) -> bytes:
             print("S11_RETIRE_NATIVE_FAILURE=" + failure, file=sys.stderr, flush=True)
             if os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1":
                 print("S11_RETIRE_NATIVE_EXCEPTION=" + type(exc).__name__, file=sys.stderr, flush=True)
+        if voice_preflight:
+            code = "child-timeout" if isinstance(exc, subprocess.TimeoutExpired) else "child-unavailable"
+            raise SavedWanPreimageRefused("VOICE_PREFLIGHT_" + code) from None
         raise SavedWanPreimageRefused("NATIVE_ORIGINAL_PROBE_UNAVAILABLE") from None
 
 def _native_preflight(generation: str, page: str) -> object:
