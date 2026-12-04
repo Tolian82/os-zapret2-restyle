@@ -3242,17 +3242,62 @@ def _stopped_php_refusal_code(raw: bytes, record) -> str:
     return "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_" + label
 
 
+def _join_original_stopped_bound_php_fd9(activating: dict, physical, *, retired_ready: str | None = None):
+    """The one joined STOPPED physical/Config handoff, with original P2a."""
+    from dataclasses import asdict
+    from neutral_schema3_quiescent_preimage import (_run_bound_restore_joined, _verify_idle_producer,
+        _retired_ready_digest, _verify_retired_history, PRODUCER_ROOT, EPOCH_ROOT)
+    from auto_detect_post_drop import _original_epoch_queue
+    from shared_apply_operation import SharedApplyOperation
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if activating["phase"] != "activating" or store.read() != activating:
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_OWNER_CHANGED")
+    operation = activating["detail"]["id"]
+    wire = (json.dumps(asdict(physical), sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+    if len(wire) > 4096:
+        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_WIRE_TOO_LARGE")
+    command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
+               "stopped-bound-apply", operation, "strategies"]
+    if physical.idle_producer is None:
+        reply = _run_bound_restore_joined(command, pass_fds=(9,), budget=180,
+                                          capture_output=True, input_data=wire)
+    else:
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_QUEUE_REQUIRED")
+        # No Config lock yet. Acquire the original existing P2a after the
+        # exact durable preimage pin and refuse any mismatch before PHP.
+        with queue.exclusive(existing_only=True):
+            def retired_history():
+                if retired_ready is not None:
+                    if _retired_ready_digest(EPOCH_ROOT, activating["previous"]["id"], 0) != retired_ready:
+                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
+                    _verify_retired_history(activating, queue, receipts, retired_ready)
+                    if _retired_ready_digest(EPOCH_ROOT, activating["previous"]["id"], 0) != retired_ready:
+                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
+            retired_history()
+            if (_verify_idle_producer(queue, receipts) != physical.idle_producer or
+                    store.read() != activating):
+                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
+            fd = queue.locked_fd
+            reply = _run_bound_restore_joined(command + [f"--queue-fd={fd}"],
+                pass_fds=(9, fd), budget=180, capture_output=True, input_data=wire)
+            retired_history()
+            if _verify_idle_producer(queue, receipts) != physical.idle_producer:
+                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
+    return reply
+
+
 def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
                                         source: SourceGateReceipt,
                                         semantic: OriginalSemanticReceipt,
                                         retired_ready: str | None = None) -> dict:
     """Private changed STOPPED transaction through the sole original PHP writer."""
-    from dataclasses import asdict
-    from neutral_schema3_quiescent_preimage import (
-        QuiescentPreimage, _run_bound_restore_joined, _verify_idle_producer,
-        _retired_ready_digest, _verify_retired_history, PRODUCER_ROOT, EPOCH_ROOT)
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
     from shared_apply_operation import SharedApplyOperation, _stopped_idle_producer_digest
-    from auto_detect_post_drop import _original_epoch_queue
     from voice_ipfw_adapter import require_lifecycle_lock
 
     require_lifecycle_lock()
@@ -3296,39 +3341,7 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
             **before, "phase":"activating", "stopped_predecessor":marker} or
             store.read() != activating):
         raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_PREIMAGE_CHANGED")
-    wire = (json.dumps(asdict(physical), sort_keys=True, separators=(",", ":"),
-                       ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
-    if len(wire) > 4096:
-        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_WIRE_TOO_LARGE")
-    command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
-               "stopped-bound-apply", operation, "strategies"]
-    if physical.idle_producer is None:
-        reply = _run_bound_restore_joined(command, pass_fds=(9,), budget=180,
-                                          capture_output=True, input_data=wire)
-    else:
-        queue, receipts = _original_epoch_queue()
-        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
-            raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_QUEUE_REQUIRED")
-        # No Config lock yet. Acquire the original existing P2a after the
-        # exact durable preimage pin and refuse any mismatch before PHP.
-        with queue.exclusive(existing_only=True):
-            def retired_history():
-                if retired_ready is not None:
-                    if _retired_ready_digest(EPOCH_ROOT, before["previous"]["id"], 0) != retired_ready:
-                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
-                    _verify_retired_history(activating, queue, receipts, retired_ready)
-                    if _retired_ready_digest(EPOCH_ROOT, before["previous"]["id"], 0) != retired_ready:
-                        raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_RETIRED_CHANGED")
-            retired_history()
-            if (_verify_idle_producer(queue, receipts) != physical.idle_producer or
-                    store.read() != activating):
-                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
-            fd = queue.locked_fd
-            reply = _run_bound_restore_joined(command + [f"--queue-fd={fd}"],
-                pass_fds=(9, fd), budget=180, capture_output=True, input_data=wire)
-            retired_history()
-            if _verify_idle_producer(queue, receipts) != physical.idle_producer:
-                raise OriginalSourceGateRefused("S13_STOPPED_HANDOFF_IDLE_CHANGED")
+    reply = _join_original_stopped_bound_php_fd9(activating, physical, retired_ready=retired_ready)
     expected = {**before, "phase":"committed"}
     receipt = {"result":"saved", "saved":True, "applied":False,
                "snapshot":before["detail"]["candidate"],
@@ -3948,6 +3961,54 @@ def native_begin_inert_remove_activation_fd9(operation: str, raw_pipe: bytes) ->
             store.read() != activating or native_attest_inert_remove_pending(activating) != resource):
         raise OriginalSourceGateRefused("S13_REMOVE_ACTIVATING_OUTCOME_UNCERTAIN")
     return activating, source, physical
+
+
+def native_run_inert_remove_trial_fd9(operation: str, raw_pipe: bytes) -> dict:
+    """One real joined trial; Config unchanged, resource commit still pending.
+
+    Private in-flight entry, NOT a restart/recovery or public dispatch.
+    A failure or lost receipt never replays the actuator.
+    """
+    from shared_apply_operation import (SharedApplyOperation, native_attest_inert_remove_pending,
+        native_remove_rollback_pair, native_bound_inert_saved_state)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    engine = _s10_native_bound_engine_readback()
+    activating, source, physical = native_begin_inert_remove_activation_fd9(operation, raw_pipe)
+    store = SharedApplyOperation(owner=0)
+    pin = activating["stopped_predecessor"]["remove_trial_sha256"]
+    if (store.read() != activating or native_attest_inert_remove_pending(activating) != pin or
+            _s10_native_bound_engine_readback() != engine):
+        raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_PREIMAGE_CHANGED")
+    reply = _join_original_stopped_bound_php_fd9(activating, physical)
+    expected = {k:v for k,v in activating.items() if k != "stopped_predecessor"}
+    expected["phase"] = "committed"
+    receipt = {"result":"unchanged", "saved":False, "applied":False,
+               "snapshot":expected["detail"]["candidate"], "change_count":0}
+    require_lifecycle_lock()
+    try:
+        if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
+                _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
+                store.read() != expected):
+            raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_OUTCOME_UNCERTAIN")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_OUTCOME_UNCERTAIN") from exc
+    # The common WAL now owns the exact new service, not the resource commit.
+    # The resource parent must still prove its pinned candidate and quarantine.
+    old = {key:expected["previous"][key] for key in ("id", "page", "candidate")}
+    if (native_remove_rollback_pair() != {"state":"trial","old":old,"trial":operation} or
+            native_bound_inert_saved_state(operation, "strategies") != "on-running" or
+            _s10_native_bound_engine_readback() != engine or store.read() != expected):
+        raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_RUNTIME_UNVERIFIED")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_quarantined_remove_trial
+    resources = attest_quarantined_remove_trial(
+        Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+    digest = hashlib.sha256(json.dumps(resources, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+    if digest != pin or store.read() != expected:
+        raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_RESOURCE_CHANGED")
+    return expected
 
 
 def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,

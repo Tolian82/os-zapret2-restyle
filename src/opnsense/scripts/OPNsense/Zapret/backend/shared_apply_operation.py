@@ -1588,6 +1588,7 @@ class SharedApplyOperation:
                                 stopped_idle_producer: tuple | None = None,
                                 stopped_retired_ready_sha256: str | None = None,
                                 stopped_remove_sha256: str | None = None,
+                                stopped_remove_config_fd: int | None = None,
                                 linked_learning_preimage=None,
                                 linked_learning_activation: tuple | None = None,
                                 _running_auto_origin: dict | None = None) -> dict:
@@ -1639,11 +1640,19 @@ class SharedApplyOperation:
                 raise SharedOperationError("STOPPED Remove checkpoint scope refused")
             remove_pin = stopped_remove_sha256
         elif remove_pin is not None:
-            # Until the exact no-save completion and resource rollback routes
-            # are installed, only the original staged activation may advance.
+            activation = (before["phase"], phase) == ("activating", "activated")
+            finish = (before["phase"], phase) in (("activated", "config-saved"),
+                                                  ("config-saved", "committed"))
             if (self.root != DEFAULT_ROOT or self.owner != 0 or
-                    before["phase"] != "activating" or phase != "activated"):
+                    not ((activation and stopped_remove_config_fd is None) or
+                         (finish and type(stopped_remove_config_fd) is int and
+                          stopped_remove_config_fd == 4))):
                 raise SharedOperationError("STOPPED Remove requires dedicated completion/recovery")
+        if stopped_remove_config_fd is not None and (remove_pin is None or
+                stopped_remove_sha256 is not None or
+                (before["phase"], phase) not in (("activated", "config-saved"),
+                                                  ("config-saved", "committed"))):
+            raise SharedOperationError("unscoped STOPPED Remove Config lock")
         next_record = {**before, "phase": phase}
         if linked_learning_preimage is not None:
             from neutral_schema3_quiescent_preimage import QuiescentPreimage
@@ -1749,6 +1758,9 @@ class SharedApplyOperation:
 
         def pins():
             require_lifecycle_lock()
+            if stopped_remove_config_fd is not None:
+                from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+                assert_inherited_config_fd(stopped_remove_config_fd, CONFIG_PATH, owner_uid=None)
             verify_original_operation_pins(
                 record=before, parent=parent, owner_uid=self.owner)
             if (remove_pin is not None and

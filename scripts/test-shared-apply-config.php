@@ -339,6 +339,62 @@ must($nativePages->invoke(null, 'found-bound-save', true, false) === ['strategie
 must($nativePages->invoke(null, 'saved-start-locked-execute', false, true) === ['strategies'], 'Voice learning action admitted');
 echo "S13_RUNNING_BOUND_VOICE_CONFIG_SCOPE=PASS\n";
 
+// The actual no-save coordinator holds the same lock through both
+// joined receipts, refuses changed/disabled/foreign models and never saves.
+$removeWorker = new \ReflectionMethod(Worker::class, 'runStoppedRemoveWithoutSave');
+$removePlan = ['result'=>'prepared','page'=>'strategies',
+    'dependencies'=>\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($state),
+    'candidate'=>$state,'changed_fields'=>[]];
+foreach (['ok','changed-plan','found-plan','off','drift-before','drift-after-begin',
+          'drift-after-confirm','begin-refused','confirm-refused'] as $fault) {
+    $fixture = new class {
+        public bool $held = false;
+        public int $locks = 0;
+        public int $saves = 0;
+        public function lock(): void { must(!$this->held,'duplicate Config lock'); $this->held=true; ++$this->locks; }
+        public function unlock(): void { must($this->held,'unowned unlock'); $this->held=false; }
+        public function save(): void { ++$this->saves; throw new \RuntimeException('unexpected Config write'); }
+    };
+    $candidate = $removePlan;
+    if ($fault === 'changed-plan') $candidate['changed_fields'] = ['general.enabled'];
+    if ($fault === 'found-plan') $candidate['found_intent'] = null;
+    $observations=0;
+    $calls=[];
+    $current=$state;
+    if ($fault==='off') {
+        $current['general']['enabled']='0';
+        $candidate['candidate']=$current;
+        $candidate['dependencies']=\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($current);
+    }
+    $read = static function () use ($fixture, &$observations, &$current, $fault): array {
+        must($fixture->held, 'Remove Config read outside lock');
+        ++$observations;
+        if ($fault==='drift-before' && $observations===2) $current['strategy']['trafficargs']='foreign';
+        return $current;
+    };
+    $attest = static function ($mode, $base, $digest, $phase) use ($fixture, &$calls, &$current, $fault): bool {
+        must($fixture->held && $base===$digest,'Remove FD4 witness outside exact Config');
+        $calls[]=$phase;
+        if (($phase==='activated' && $fault==='drift-after-begin') ||
+            ($phase==='committed' && $fault==='drift-after-confirm')) $current['strategy']['trafficargs']='foreign';
+        return !($phase==='activated' && $fault==='begin-refused') &&
+               !($phase==='committed' && $fault==='confirm-refused');
+    };
+    if ($fault==='ok') {
+        $result=$removeWorker->invoke(null,$fixture,$candidate,$read,$attest);
+        must($result===['result'=>'unchanged','saved'=>false,'applied'=>false,
+            'snapshot'=>$candidate['dependencies'],'change_count'=>0],'Remove exact no-save receipt');
+        must($calls===['activated','committed'],'Remove duplicate or missing joined receipt');
+    } else {
+        denies(fn()=>$removeWorker->invoke(null,$fixture,$candidate,$read,$attest));
+        $expected=in_array($fault,['drift-after-confirm','confirm-refused'],true)?['activated','committed']:
+            (in_array($fault,['drift-after-begin','begin-refused'],true)?['activated']:[]);
+        must($calls===$expected,'Remove refusal reached wrong physical checkpoint');
+    }
+    must(!$fixture->held && $fixture->saves===0 && $fixture->locks<=1,'Remove lock or Config save regression');
+}
+echo "S13_REMOVE_ORIGINAL_CONFIG_NO_SAVE=PASS\n";
+
 // Current-format candidate and live Config require the same sealed digest.
 $previousShape = $plan;
 unset($previousShape['candidate']['hostlist']['excludeipset']);

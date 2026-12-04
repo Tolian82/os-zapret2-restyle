@@ -2389,7 +2389,8 @@ def native_write_stopped_bound_handoff_locked(operation: str, witness: str, stre
     return result
 
 
-def _stopped_bound_config_scope(operation: str, witness: str, *, config_fd: int):
+def _stopped_bound_config_scope(operation: str, witness: str, *, config_fd: int,
+                                remove_forward: bool = False):
     import sys
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from shared_apply_operation import OP_ID, DIGEST, _config_observation_witness, _validate_stopped_predecessor
@@ -2411,6 +2412,16 @@ def _stopped_bound_config_scope(operation: str, witness: str, *, config_fd: int)
     plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
     images = [image for image in (detail["base"], detail["candidate"])
               if _config_observation_witness(detail, plan, image) == witness]
+    remove_pin = record["stopped_predecessor"].get("remove_trial_sha256")
+    if remove_pin is not None:
+        from shared_apply_operation import native_attest_inert_remove_pending
+        # Same Config is deliberately ambiguous in generic recovery. Only
+        # the live in-flight Remove confirmation may select the new owner.
+        if (remove_forward is not True or record["phase"] != "activated" or
+                images != [detail["base"], detail["base"]] or
+                native_attest_inert_remove_pending(record) != remove_pin or store.read() != record):
+            raise QuiescentPreimageRefused("S13_REMOVE_CONFIG_FORWARD_REFUSED")
+        return store, record, detail["base"]
     if len(images) != 1 or store.read() != record:
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_IMAGE_REQUIRED")
     return store, record, images[0]
@@ -2524,24 +2535,40 @@ def native_finish_stopped_bound_config_locked(operation: str, witness: str, *,
     """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_firewall_transaction import cleanup_committed
-    store, record, image = _stopped_bound_config_scope(operation, witness, config_fd=config_fd)
+    store, record, image = _stopped_bound_config_scope(operation, witness, config_fd=config_fd,
+                                                        remove_forward=not recovery)
     queue_options = {} if queue_fd is None else {"queue_fd": queue_fd}
     detail = record["detail"]
-    if image == detail["base"]:
+    remove_pin = record["stopped_predecessor"].get("remove_trial_sha256")
+    if remove_pin is not None and (recovery or record["phase"] != "activated" or
+            detail["base"] != detail["candidate"] or image != detail["base"]):
+        raise QuiescentPreimageRefused("S13_REMOVE_CONFIG_FORWARD_REFUSED")
+    if image == detail["base"] and remove_pin is None:
         if not recovery or record["phase"] not in ("activating", "activated"):
             raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_BASE_REFUSED")
         return _finish_stopped_bound_base_locked(store, record, witness, config_fd=config_fd, **queue_options)
     if record["phase"] not in ("activated", "config-saved"):
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_SAVED_PHASE_REQUIRED")
     def observe(current):
-        return _stopped_bound_installed(current, config_fd=config_fd, cold_allowed=recovery, **queue_options)
+        if remove_pin is not None:
+            from shared_apply_operation import native_attest_inert_remove_pending
+            if native_attest_inert_remove_pending(current) != remove_pin:
+                raise QuiescentPreimageRefused("S13_REMOVE_CONFIG_RESOURCE_CHANGED")
+        installed = _stopped_bound_installed(current, config_fd=config_fd, cold_allowed=recovery, **queue_options)
+        if remove_pin is not None:
+            if (installed[1][0] != "running" or
+                    native_attest_inert_remove_pending(current) != remove_pin):
+                raise QuiescentPreimageRefused("S13_REMOVE_CONFIG_LIVE_TRIAL_REQUIRED")
+        return installed
+    finish_options = {} if remove_pin is None else {"stopped_remove_config_fd":config_fd}
     first = observe(record)
     if observe(record) != first:
         raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_PREIMAGE_CHANGED")
     os.fsync(config_fd)
     current = record
     if current["phase"] == "activated":
-        current = store._advance_bound_ordinary("config-saved", record, lambda: observe(record) == first)
+        current = store._advance_bound_ordinary("config-saved", record, lambda: observe(record) == first,
+                                                **finish_options)
         if current != {**record, "phase":"config-saved"} or store.read() != current:
             raise QuiescentPreimageRefused("S13_STOPPED_CONFIG_SAVED_READBACK")
     if observe(current) != first:
@@ -2554,7 +2581,8 @@ def native_finish_stopped_bound_config_locked(operation: str, witness: str, *,
         final = (first[0], ("running", first[1][1], ()))
     else:
         final = first
-    result = store._advance_bound_ordinary("committed", current, lambda: observe(current) == final)
+    result = store._advance_bound_ordinary("committed", current, lambda: observe(current) == final,
+                                          **finish_options)
     expected = {k:v for k,v in current.items() if k != "stopped_predecessor"}
     expected["phase"] = "committed"
     if result != expected or store.read() != result:

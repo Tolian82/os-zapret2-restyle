@@ -2705,6 +2705,78 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         with self.assertRaises(SharedOperationError):
                             _validate_stopped_predecessor(bad)
 
+    def test_remove_same_config_requires_live_forward_and_exact_resource_pin(self):
+        import shared_apply_operation as journal
+        old,op,base,sha,pin = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"activated","previous":{**detail,"id":old},
+                "detail":detail,"previous_manifest":{"schema":1},
+                "manifest":{"schema":1},"stopped_predecessor":{
+                    "enabled":True,"running_sha256":sha,"remove_trial_sha256":pin}}
+        witness=journal._config_observation_witness(detail,sha,base)
+        for case in ("ok","generic-recovery","wrong-witness","pin-drift","saved-replay","no-marker"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=record
+                if case=="saved-replay":
+                    current={**record,"phase":"config-saved"}
+                if case=="no-marker":
+                    current={**record,"stopped_predecessor":{"enabled":True,"running_sha256":sha}}
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"plan.json":sha}}))
+                stack.enter_context(patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64 if case=="pin-drift" else pin))
+                def scope():
+                    return gate._stopped_bound_config_scope(op,"f"*64 if case=="wrong-witness" else witness,
+                                config_fd=4,remove_forward=case!="generic-recovery")
+                if case=="ok":
+                    self.assertEqual(scope(),(store,current,base))
+                else:
+                    with self.assertRaises((SharedOperationError,gate.QuiescentPreimageRefused)):
+                        scope()
+        for case in ("ok","cold","pin-drift","recovery","physical-drift","wrong-phase"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=record if case!="wrong-phase" else {**record,"phase":"config-saved"}
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(gate,"_stopped_bound_config_scope",return_value=(store,current,base)))
+                proof=stack.enter_context(patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64 if case=="pin-drift" else pin))
+                trees=(sha,None,None,sha)
+                running=(trees,("running",sha,()))
+                obs=stack.enter_context(patch.object(gate,"_stopped_bound_installed",return_value=(trees,("cold","empty")) if case=="cold" else running))
+                if case=="physical-drift":
+                    obs.side_effect=[running,(trees,("running","f"*64,()))]
+                stack.enter_context(patch.object(gate.os,"fsync"))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch.object(gate,"_first_inert_staged_manifests",return_value=({},{})))
+                stack.enter_context(patch.object(gate,"FreeBSDIPFWAdapter"))
+                clean=stack.enter_context(patch("voice_firewall_transaction.cleanup_committed"))
+                def advance(phase,before,attest,**options):
+                    self.assertEqual(options,{"stopped_remove_config_fd":4})
+                    self.assertEqual(store.read(),before)
+                    self.assertTrue(attest())
+                    result={**before,"phase":phase}
+                    if phase=="committed": result.pop("stopped_predecessor")
+                    store.read.return_value=result
+                    return result
+                store._advance_bound_ordinary.side_effect=advance
+                def call():
+                    return gate.native_finish_stopped_bound_config_locked(op,witness,config_fd=4,recovery=case=="recovery")
+                if case=="ok":
+                    expected={k:v for k,v in record.items() if k!="stopped_predecessor"}
+                    expected["phase"]="committed"
+                    self.assertEqual(call(),expected)
+                    self.assertEqual(store._advance_bound_ordinary.call_count,2)
+                    clean.assert_called_once()
+                else:
+                    with self.assertRaises(gate.QuiescentPreimageRefused):
+                        call()
+                    store._advance_bound_ordinary.assert_not_called()
+                    clean.assert_not_called()
+
     def test_stopped_saved_config_checkpoint_requires_same_physical_owner(self):
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
         for enabled in (False,True):

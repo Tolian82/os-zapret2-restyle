@@ -959,11 +959,26 @@ class TestJournal(unittest.TestCase):
                 with self.assertRaisesRegex(SharedOperationError,"dedicated completion/recovery"):
                     store._advance_bound_ordinary("config-saved",activated,lambda:True)
                 self.assertEqual(store.read(),activated)
+                for bad_fd in (3,9,True):
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("config-saved",activated,lambda:True,
+                                                      stopped_remove_config_fd=bad_fd)
+                    self.assertEqual(store.read(),activated)
+                with patch("auto_detect_original_lock_handoff.assert_inherited_config_fd") as locked:
+                    saved = store._advance_bound_ordinary("config-saved",activated,lambda:True,
+                                                           stopped_remove_config_fd=4)
+                    self.assertEqual(saved,{**activated,"phase":"config-saved"})
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("committed",saved,lambda:True)
+                    final = store._advance_bound_ordinary("committed",saved,lambda:True,
+                                                           stopped_remove_config_fd=4)
+                    self.assertEqual(final,{**prepared,"phase":"committed"})
+                    self.assertEqual(locked.call_count,4)
                 for marker in ({"enabled":True},{"enabled":False,"remove_trial_sha256":"f"*64},
                                {"enabled":True,"remove_trial_sha256":"invalid"}):
                     with self.assertRaises(SharedOperationError):
                         store._persist_record({**activating,"stopped_predecessor":marker})
-                    self.assertEqual(store.read(),activated)
+                    self.assertEqual(store.read(),final)
 
     def test_bound_remove_recovery_requires_exact_trial_binding(self):
         with tempfile.TemporaryDirectory() as tmp:

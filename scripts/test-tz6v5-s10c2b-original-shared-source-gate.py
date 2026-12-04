@@ -1138,6 +1138,55 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
 
+    def test_s13_remove_joined_trial_exact_unchanged_receipt_no_replay(self):
+        from unittest.mock import Mock
+        from contextlib import ExitStack
+        import shared_apply_operation as journal
+        from neutral_schema3_quiescent_preimage import QuiescentPreimage
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        op,old,base,root,seal="a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        owner={k:prior[k] for k in ("id","page","candidate")}
+        witness={"owner":owner,"journal":{"phase":"restarting","trial_binding":{
+            "owner":{k:detail[k] for k in ("id","page","candidate")},"seal_sha256":seal}},
+            "upstream":{"lua/native.lua":"f"*64}}
+        pin=hashlib.sha256(json.dumps(witness,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False).encode("ascii")).hexdigest()
+        activating={"schema":1,"phase":"activating","detail":detail,"previous":prior,
+            "manifest":{"schema":1},"previous_manifest":{"schema":1},
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin}}
+        final={k:v for k,v in activating.items() if k!="stopped_predecessor"}
+        final["phase"]="committed"
+        source=gate.SourceGateReceipt("list","1"*64,(),generation=op,requested_enabled=True)
+        physical=QuiescentPreimage(op,root,old,"2"*64,base,base,"tun0","committed-stopped",
+                    "native-kernel-absent","inert-no-producer-data")
+        for fault in ("ok","pin","rc","saved-receipt","foreign-receipt","missing-commit","owner","runtime","quarantine"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                store=Mock(read=Mock(return_value=activating))
+                receipt={"result":"unchanged","saved":False,"applied":False,"snapshot":base,"change_count":0}
+                if fault=="saved-receipt": receipt["saved"]=True
+                if fault=="foreign-receipt": receipt["snapshot"]="f"*64
+                def join(record,preimage):
+                    self.assertEqual((record,preimage),(activating,physical))
+                    if fault not in ("rc","missing-commit"): store.read.return_value=final
+                    return Mock(returncode=70 if fault=="rc" else 0,stdout=json.dumps(receipt).encode()+b"\n")
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={"engine_sha256":"3"*64}))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(gate,"native_begin_inert_remove_activation_fd9",return_value=(activating,source,physical)))
+                stack.enter_context(patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64 if fault=="pin" else pin))
+                stack.enter_context(patch.object(journal,"native_remove_rollback_pair",return_value={"state":"trial","old":owner,"trial":"f"*32 if fault=="owner" else op}))
+                stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",return_value="on-stopped" if fault=="runtime" else "on-running"))
+                stack.enter_context(patch.object(resources,"attest_quarantined_remove_trial",return_value={**witness,"upstream":{}} if fault=="quarantine" else witness))
+                joined=stack.enter_context(patch.object(gate,"_join_original_stopped_bound_php_fd9",side_effect=join))
+                if fault=="ok":
+                    self.assertEqual(gate.native_run_inert_remove_trial_fd9(op,b"frame"),final)
+                else:
+                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                        gate.native_run_inert_remove_trial_fd9(op,b"frame")
+                self.assertEqual(joined.call_count,0 if fault=="pin" else 1)
+
     def test_s13_remove_activation_uses_original_quiescent_checkpoint(self):
         from unittest.mock import Mock
         from neutral_schema3_quiescent_preimage import QuiescentPreimage

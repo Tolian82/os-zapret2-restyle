@@ -1113,6 +1113,41 @@ final class SharedApplyConfigWorker
         ]));
     }
 
+    /** Original Config lock across one unchanged STOPPED Remove trial.
+     * The joined FD4 child independently requires the original durable
+     * Remove checkpoint; this method grants no physical authority.
+     */
+    private static function runStoppedRemoveWithoutSave(
+        object $config, array $plan, callable $readCurrent, callable $attest
+    ): array {
+        if (($plan['page'] ?? null) !== 'strategies' ||
+            ($plan['changed_fields'] ?? null) !== [] ||
+            array_key_exists('found_intent', $plan) || array_key_exists('found_batch', $plan)) {
+            throw new \RuntimeException('Original unchanged Remove plan refused');
+        }
+        $config->lock();
+        try {
+            $observe = static fn(): array => self::classifyOrdinaryConfigImage($plan, $readCurrent());
+            $image = $observe();
+            if ($image['image'] !== 'base-equals-candidate' || $image['enabled'] !== '1' ||
+                $observe() !== $image) {
+                throw new \RuntimeException('Original unchanged Remove Config refused');
+            }
+            $digest = $image['snapshot'];
+            if (!$attest('begin-managed-config-save-locked', $digest, $digest, 'activated') ||
+                $observe() !== $image ||
+                !$attest('confirm-managed-config-save-locked', $digest, $digest, 'committed') ||
+                $observe() !== $image) {
+                throw new \RuntimeException('Original unchanged Remove outcome uncertain');
+            }
+            // No SharedConfigCommit::persist, Config::save or Model write.
+            return ['result'=>'unchanged', 'saved'=>false, 'applied'=>false,
+                'snapshot'=>$digest, 'change_count'=>0];
+        } finally {
+            $config->unlock();
+        }
+    }
+
     /** The saved Config cannot be labelled pre-save if output encoding fails. */
     public static function postSaveReceipt(array $result): string
     {
@@ -1772,6 +1807,25 @@ final class SharedApplyConfigWorker
                 return self::originalLockedFileEvidence($config, $id, $mode, $digest) ===
                     ['result'=>$phase, 'id'=>$id];
             };
+            if ($stoppedBound && getenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL') === '1') {
+                if (getenv('EXTRA_RESOURCES_SETUP_LOCK_OWNER') !== '1') {
+                    throw new \RuntimeException('Original Remove setup owner required');
+                }
+                $readCurrent = static function () use ($id, $plan, $planSha, $factory): array {
+                    self::requireReadableConfig();
+                    $sha = null;
+                    if (self::readPlan($id, self::ROOT, 0, $sha) !== $plan || $sha !== $planSha) {
+                        throw new \RuntimeException('Original unchanged Remove plan changed');
+                    }
+                    return $factory()->getNodes();
+                };
+                $result = self::runStoppedRemoveWithoutSave($config, $plan, $readCurrent, $attest);
+                $receipt = self::postSaveReceipt($result);
+                if (fwrite(STDOUT, $receipt) !== strlen($receipt)) {
+                    throw new SharedConfigSaveUncertain('Original unchanged Remove receipt uncertain');
+                }
+                return 0;
+            }
             if ($runningBound && $plan['changed_fields'] === [] &&
                 hash_equals($plan['dependencies'], VoiceSettingsSnapshot::digest($plan['candidate']))) {
                 // Explicit unchanged Restart: the same original physical

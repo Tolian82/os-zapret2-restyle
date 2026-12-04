@@ -28,6 +28,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
       - scripts/test-shared-apply-operation.py
       - scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
+      - scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py
   workflow_dispatch:
 
 permissions:
@@ -95,7 +96,11 @@ jobs:
           fi
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate\.py$|^scripts/test-tz6v5-s10c2b-original-shared-source-gate\.py$)'; then
             python3 -m pip install idna
-            python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_remove_prepared_exact_bound_scope OriginalFd9SourceGate.test_s13_remove_activation_uses_original_quiescent_checkpoint OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner OriginalFd9SourceGate.test_original_prepared_first_enabled_has_one_start_and_no_fallback -v
+            python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_remove_prepared_exact_bound_scope OriginalFd9SourceGate.test_s13_remove_activation_uses_original_quiescent_checkpoint OriginalFd9SourceGate.test_s13_remove_joined_trial_exact_unchanged_receipt_no_replay OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner OriginalFd9SourceGate.test_original_prepared_first_enabled_has_one_start_and_no_fallback -v
+          fi
+          if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage\.py$|^scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage\.py$)'; then
+            python3 -m pip install idna
+            python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests.test_remove_same_config_requires_live_forward_and_exact_resource_pin StoppedBoundPhysicalTests.test_stopped_predecessor_marker_scope StoppedBoundPhysicalTests.test_stopped_saved_config_checkpoint_requires_same_physical_owner StoppedBoundPhysicalTests.test_stopped_bound_install_joins_one_original_actuator_and_pins_backup -v
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then
