@@ -910,6 +910,56 @@ class TestJournal(unittest.TestCase):
             with self.assertRaisesRegex(SharedOperationError,"previous common owner"):
                 native_remove_trial_context(store.root,state)
 
+    def test_bound_remove_recovery_requires_exact_trial_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SharedApplyOperation(root / "shared-apply")
+            old = {**detail("a"*32), "page": "strategies"}
+            trial = {"id":"c"*32, "page":"strategies", "base":old["candidate"],
+                     "candidate":old["candidate"], "changed_fields":[]}
+            def pin(d):
+                return {"schema":1, "generation":d["id"], "root_sha256":"d"*64,
+                        "seal_sha256":"e"*64, "candidate_sha256":d["candidate"]}
+            state = root / "extra-resources"
+            (state / "transaction").mkdir(parents=True)
+            journal = state / "transaction/journal.json"
+            resource = {"schema":1, "mode":"remove", "phase":"restarting",
+                        "previous":{"lua/extra.lua":"f"*64}, "incoming":{},
+                        "source_commit":"d"*40, "native_owner": {
+                            k:old[k] for k in ("id", "page", "candidate")}}
+            binding = {"owner": {k:trial[k] for k in ("id", "page", "candidate")},
+                       "seal_sha256":"e"*64}
+            record = {"schema":1, "phase":"prepared", "detail":trial,
+                      "previous":old, "previous_manifest":pin(old), "manifest":pin(trial)}
+            for phase in ("prepared", "committed"):
+                record["phase"] = phase
+                store._persist_record(record)
+                check = native_remove_prepared_trial if phase == "prepared" else native_remove_rollback_pair
+                journal.write_text(json.dumps(resource))
+                with self.assertRaisesRegex(SharedOperationError, "requires exact resource binding"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":{
+                    **binding, "owner":{**binding["owner"], "id":"b"*32}}}))
+                with self.assertRaisesRegex(SharedOperationError, "foreign native Remove trial"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":{
+                    **binding, "seal_sha256":"f"*64}}))
+                with self.assertRaisesRegex(SharedOperationError, "foreign native Remove trial"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":binding}))
+                result = check(store.root, state)
+                self.assertEqual(result["id" if phase == "prepared" else "trial"], trial["id"])
+                self.assertEqual(store.read(), record)
+
+    def test_remove_binding_cli_refuses_non_native_owner(self):
+        for command in (["remove-pin-trial", "a"*32],
+                        ["remove-verify-committed", "a"*32, "b"*64]):
+            result = subprocess.run([sys.executable, str(BACKEND / "shared_apply_operation.py"),
+                                     *command], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 69)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Traceback", result.stderr)
+
     def test_exact_committed_remove_rollback_reinstates_predecessor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

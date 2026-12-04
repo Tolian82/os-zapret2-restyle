@@ -5016,6 +5016,10 @@ extra_resources_native_trial_service()
     [ "$_extra_trial_fields" = 0 ] &&
     [ "$_extra_trial_mode" = 1 ] || return 69
     apply_runtime_probe "$_extra_trial_root/release" 1 || return 69
+    # Correlate this exact verified sealed candidate before the sole native
+    # WAL records PREPARED. Same-Config foreign generations never qualify.
+    [ "$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+        remove-pin-trial "$_extra_trial_id")" = "remove-trial-bound=$_extra_trial_id" ] || return 69
     # Only the original Apply's single durable journal can own new dvtws2.
     shared_apply_record_service prepared "$_extra_trial_id" strategies \
         "$_extra_trial_base" "$_extra_trial_candidate" - || return 69

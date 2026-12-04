@@ -2671,6 +2671,23 @@ class SharedApplyOperation:
         }
 
 
+def _remove_trial_binding(resource: dict, trial: dict, *, bound: bool,
+                          manifest: dict | None = None, native: bool = False) -> dict | None:
+    """Check correlation, not physical authority; legacy unbound history remains readable."""
+    from extra_resources_transaction import _validate_native_owner, _validate_trial_binding
+    old = _validate_native_owner(resource.get("native_owner"))
+    if "trial_binding" not in resource:
+        if bound:
+            raise SharedOperationError("bound Remove trial requires exact resource binding")
+        return None
+    binding = _validate_trial_binding(resource["trial_binding"], old)
+    if (binding["owner"] != {key: trial[key] for key in ("id", "page", "candidate")} or
+            (manifest is not None and manifest["seal_sha256"] != binding["seal_sha256"]) or
+            (native and _native_remove_seal_digest(trial["id"]) != binding["seal_sha256"])):
+        raise SharedOperationError("foreign native Remove trial binding")
+    return binding
+
+
 def native_remove_prepared_trial(root: Path = DEFAULT_ROOT,
                                  state: Path = Path("/var/db/zapret2-restyle/extra-resources")) -> dict | None:
     """Bind exact old owner for Remove's pre-save cold rollback phases.
@@ -2707,6 +2724,8 @@ def native_remove_prepared_trial(root: Path = DEFAULT_ROOT,
             trial["base"] != owner["candidate"] or
             trial["candidate"] != owner["candidate"]):
         raise SharedOperationError("foreign or changed native Remove pre-save owner")
+    _remove_trial_binding(resource, trial, bound="previous_manifest" in record,
+                          manifest=record.get("manifest"), native=root == DEFAULT_ROOT)
     return {"id": trial["id"], "phase": record["phase"], "old": owner}
 
 
@@ -2730,6 +2749,8 @@ def native_remove_trial_context(root: Path = DEFAULT_ROOT,
             not resource.get("previous") or resource.get("incoming") != {}):
         raise SharedOperationError("no prepared, quarantined native Remove trial")
     old = _validate_native_owner(resource.get("native_owner"))
+    if "trial_binding" in resource:
+        raise SharedOperationError("native Remove trial already bound; recover before retry")
     record = SharedApplyOperation(root).read()
     current = committed_owner(record) if record and record["phase"] in TERMINAL else None
     if current is None or any(current[k] != old[k] for k in ("id", "page", "candidate")):
@@ -2753,7 +2774,7 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
     _safe_state(state)
     resource = _load_journal(state / "transaction")
     if (resource.get("mode") != "remove" or not resource.get("previous") or
-            resource.get("incoming") != {}):
+            resource.get("incoming") != {} or resource.get("phase") == "committing"):
 
         raise SharedOperationError("no pending Remove resource transaction")
     owner = _validate_native_owner(resource.get("native_owner"))
@@ -2771,7 +2792,91 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
         raise SharedOperationError("Remove common predecessor or unchanged Config mismatch")
     if resource["phase"] not in ("restarting", "completed"):
         raise SharedOperationError("resource transaction did not reach native trial")
+    _remove_trial_binding(resource, trial, bound="previous_manifest" in record,
+                          manifest=record.get("manifest"), native=root == DEFAULT_ROOT)
     return {"state": "trial", "old": owner, "trial": trial["id"]}
+
+
+def _native_remove_seal_digest(operation: str) -> str:
+    """Digest the original verified seal in its canonical publication format."""
+    from shared_apply_seal import SEAL, WORK, verify_seal
+    from auto_detect_owner import _secure_bytes
+    work = WORK / operation
+    seal = verify_seal(work, owner=0)
+    raw = _secure_bytes(work / SEAL, 1024, 0)
+    if (raw != (json.dumps(seal, sort_keys=True, separators=(",", ":")) + "\n").encode() or
+            verify_seal(work, owner=0) != seal):
+        raise SharedOperationError("native Remove seal identity changed")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def native_pin_remove_trial(operation: str) -> None:
+    """Private original FD9 resource correlation before ANY common PREPARED."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"):
+        raise SharedOperationError("original native Remove trial binding required")
+    require_lifecycle_lock()
+    owner = native_remove_trial_context()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (operation == owner["id"] or before is None or
+            native_committed_owner_witness() != owner or
+            operation in (before["detail"]["id"], (before.get("previous") or {}).get("id"))):
+        raise SharedOperationError("native Remove trial reused generation")
+    from extra_resources_transaction import pin_remove_trial
+    detail = {"id": operation, "page": "strategies", "base": owner["candidate"],
+              "candidate": owner["candidate"], "changed_fields": []}
+    digest = _native_remove_seal_digest(operation)
+    def attest():
+        require_lifecycle_lock()
+        return (store.read() == before and
+                bool(_qualified_config(_native_preflight(operation, "strategies"), detail, True)) and
+                _native_remove_seal_digest(operation) == digest and store.read() == before)
+    pin_remove_trial(Path("/usr/local/etc/zapret2"),
+                     Path("/var/db/zapret2-restyle/extra-resources"), owner=owner,
+                     binding={"owner": {key: detail[key] for key in ("id", "page", "candidate")},
+                              "seal_sha256": digest}, attest=attest)
+
+
+def native_verify_remove_committed_binding(operation: str, seal_sha256: str) -> None:
+    """Read-only forward recovery admission; no Start or cleanup authority."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(seal_sha256) is not str or not DIGEST.fullmatch(seal_sha256)):
+        raise SharedOperationError("original native committed Remove binding required")
+    require_lifecycle_lock()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import _load_journal, _validate_native_owner
+    work = Path("/var/db/zapret2-restyle/extra-resources/transaction")
+    if work.is_symlink() or not work.is_dir():
+        raise SharedOperationError("committed Remove journal unavailable")
+    resource = _load_journal(work)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (resource.get("mode") != "remove" or resource.get("phase") != "committing" or
+            resource.get("incoming") or not resource.get("previous") or
+            type(record) is not dict or record.get("phase") != "committed" or
+            record["detail"]["id"] != operation or
+            {"failure", "stop_force", "stop_cleanup"} & record.keys()):
+        raise SharedOperationError("committed Remove original owner required")
+    old, trial = record.get("previous"), record["detail"]
+    if (type(old) is not dict or
+            {k:old[k] for k in ("id", "page", "candidate")} != _validate_native_owner(resource.get("native_owner")) or
+            {k:trial[k] for k in ("id", "page", "candidate")} != _validate_native_owner(resource.get("new_native_owner")) or
+            trial["base"] != old["candidate"] or trial["candidate"] != old["candidate"] or
+            trial["changed_fields"] or trial["page"] != "strategies"):
+        raise SharedOperationError("committed Remove original lineage mismatch")
+    binding = _remove_trial_binding(resource, trial, bound=True,
+                                    manifest=record.get("manifest"), native=True)
+    if (binding["seal_sha256"] != seal_sha256 or store.read() != record or
+            _load_journal(work) != resource):
+        raise SharedOperationError("committed Remove original binding changed")
 
 
 def _restored_inert_shape(record: dict | None) -> bool:
@@ -6300,6 +6405,9 @@ def main(argv: list[str]) -> int:
     owner_witness = len(argv) == 2 and argv[1] == "owner-witness"
     remove_prepared_context = len(argv) == 2 and argv[1] == "remove-prepared-context"
     remove_trial_context = len(argv) == 2 and argv[1] == "remove-trial-context"
+    remove_pin_trial = len(argv) == 3 and argv[1] == "remove-pin-trial" and bool(OP_ID.fullmatch(argv[2]))
+    remove_verify_committed = (len(argv) == 4 and argv[1] == "remove-verify-committed" and
+                               bool(OP_ID.fullmatch(argv[2])) and bool(DIGEST.fullmatch(argv[3])))
     remove_pair = len(argv) == 2 and argv[1] == "remove-rollback-pair"
     remove_revert = len(argv) == 4 and argv[1] == "remove-revert-committed" and all(
         OP_ID.fullmatch(value) for value in argv[2:]
@@ -6335,7 +6443,7 @@ def main(argv: list[str]) -> int:
     cold_restore = (len(argv) == 4 or cold_bound_only) and argv[1] in (
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
-    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
+    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
             bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
@@ -6560,6 +6668,12 @@ def main(argv: list[str]) -> int:
                 raise SharedOperationError("Remove trial original resource owner changed")
             print("remove-trial-owner " + old["id"] + " " + old["page"] +
                   " " + old["candidate"])
+        elif remove_pin_trial:
+            native_pin_remove_trial(argv[2])
+            print("remove-trial-bound=" + argv[2])
+        elif remove_verify_committed:
+            native_verify_remove_committed_binding(argv[2], argv[3])
+            print("remove-committed-bound=" + argv[2])
         elif remove_pair:
             if (os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
                     os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):

@@ -127,7 +127,7 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
                    return_value=SimpleNamespace(returncode=0,
                        stdout="native-remove-applied=" + "a"*32 + "\n",
                        stderr="")) as runner:
-            lifecycle.start_trial_native_common_apply()
+            self.assertEqual(lifecycle.start_trial_native_common_apply(), "a"*32)
             self.assertEqual(runner.call_args.args[0][1], "extra-resources-native-trial")
             self.assertEqual(runner.call_args.kwargs["env"][
                 "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL"], "1")
@@ -143,6 +143,26 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
                                                      stdout=stdout, stderr="")):
                 with self.assertRaisesRegex(NativeTransactionError, "not attested"):
                     lifecycle.start_trial_native_common_apply()
+
+    def test_committed_binding_transport_checks_exact_receipt_and_fd9(self):
+        from extra_resources_operation import NativeLifecycle
+        from extra_resources_transaction import TransactionError as NativeTransactionError
+        lifecycle = NativeLifecycle.__new__(NativeLifecycle)
+        lifecycle.script = Path("/fake-native-service")
+        owner = {"id":"a"*32, "page":"strategies", "candidate":"b"*64}
+        binding = {"owner":owner, "seal_sha256":"e"*64}
+        for rc, stdout in ((0, "remove-committed-bound="+"a"*32+"\n"),
+                           (0, "remove-committed-bound="+"d"*32+"\n"), (69, "")):
+            with patch("extra_resources_operation.subprocess.run",
+                       return_value=SimpleNamespace(returncode=rc,stdout=stdout,stderr="")) as run:
+                if rc == 0 and stdout.startswith("remove-committed-bound="+"a"*32):
+                    lifecycle.verify_remove_committed_binding(owner, binding)
+                else:
+                    with self.assertRaisesRegex(NativeTransactionError, "binding not attested"):
+                        lifecycle.verify_remove_committed_binding(owner, binding)
+                self.assertEqual(run.call_args.args[0][-3:], [
+                    "remove-verify-committed", owner["id"], binding["seal_sha256"]])
+                self.assertEqual(run.call_args.kwargs["pass_fds"], (9,))
 
     def test_exact_native_owner_restore_accepts_normal_common_boot_receipt(self):
         from extra_resources_operation import NativeLifecycle
@@ -366,7 +386,7 @@ class TestExactReconciliation(unittest.TestCase):
 
     def trial_route(self, *, fail=False, crash=False):
         old_owner = {"id": "a"*32, "page": "voice", "candidate": "b"*64}
-        new_owner = {"id": "c"*32, "page": "voice", "candidate": "b"*64}
+        new_owner = {"id": "c"*32, "page": "strategies", "candidate": "b"*64}
         self.lifecycle.current_common_owner = dict(old_owner)
         self.lifecycle.assert_remove_trial_admitted = lambda: None
         self.lifecycle.capture_previous_native_common_apply = (
@@ -379,13 +399,22 @@ class TestExactReconciliation(unittest.TestCase):
             self.assertEqual((self.root / "lua/native.lua").read_bytes(),
                              b"function native() end\n")
             self.assertEqual((self.root / "files/fake/native.bin").read_bytes(), b"native")
+            tx.pin_remove_trial(self.root, self.state, owner=old_owner,
+                                binding={"owner": new_owner, "seal_sha256": "e"*64},
+                                attest=lambda: True)
             if crash:
                 raise KeyboardInterrupt("simulated abrupt interruption")
             if fail:
                 raise RuntimeError("existing GUI Apply candidate failed")
             self.lifecycle.start()
             self.lifecycle.current_common_owner = dict(new_owner)
+            return new_owner["id"]
         self.lifecycle.start_trial_native_common_apply = actual_native_gui_compiler_and_start
+        def verify_committed(owner, binding):
+            if (self.lifecycle.current_common_owner != owner or
+                    binding != {"owner": new_owner, "seal_sha256":"e"*64}):
+                raise tx.TransactionError("foreign committed fixture binding")
+        self.lifecycle.verify_remove_committed_binding = verify_committed
 
         def restore_original_native_common_owner(witness):
             self.assertEqual(witness, old_owner)
@@ -650,6 +679,64 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse(self.lifecycle.running)
         self.assertEqual(self.lifecycle.starts, 0)
 
+    def test_remove_trial_binding_once_and_exact_saved_config(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root, self.state,
+                self.lifecycle, config=config, acceptance_fault="interrupt-after-quarantine")
+        old = self.lifecycle.current_common_owner
+        journal = self.state / "transaction/journal.json"
+        before = journal.read_bytes()
+        binding = {"owner": {"id": "c"*32, "page": "strategies", "candidate": old["candidate"]},
+                   "seal_sha256": "e"*64}
+        for bad in (
+            {**binding, "owner": {**binding["owner"], "id": old["id"]}},
+            {**binding, "owner": {**binding["owner"], "candidate": "f"*64}},
+            {**binding, "owner": {**binding["owner"], "page": "voice"}},
+            {**binding, "seal_sha256": "invalid"},
+        ):
+            with self.assertRaises(tx.TransactionError):
+                tx.pin_remove_trial(self.root, self.state, owner=old, binding=bad,
+                                    attest=lambda: True)
+            self.assertEqual(journal.read_bytes(), before)
+        with self.assertRaisesRegex(tx.TransactionError, "admission refused"):
+            tx.pin_remove_trial(self.root, self.state, owner=old, binding=binding,
+                                attest=lambda: False)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(tx.pin_remove_trial(self.root, self.state, owner=old, binding=binding,
+                                             attest=lambda: True), binding)
+        pinned = journal.read_bytes()
+        for other in (binding, {**binding, "owner": {**binding["owner"], "id": "d"*32}}):
+            with self.assertRaisesRegex(tx.TransactionError, "admission refused"):
+                tx.pin_remove_trial(self.root, self.state, owner=old, binding=other,
+                                    attest=lambda: True)
+            self.assertEqual(journal.read_bytes(), pinned)
+        self.assertEqual(tx.recover(self.root, self.state, self.lifecycle), "RESTORED")
+        self.assertEqual(self.lifecycle.current_common_owner, old)
+
+    def test_remove_foreign_success_receipt_or_owner_never_commits(self):
+        for mismatch in ("receipt", "owner"):
+            with self.subTest(mismatch=mismatch):
+                plan, config = self.removal_plan()
+                self.trial_route()
+                original = self.lifecycle.start_trial_native_common_apply
+                def foreign():
+                    result = original()
+                    if mismatch == "owner":
+                        self.lifecycle.current_common_owner["id"] = "d"*32
+                        return result
+                    return "d"*32
+                self.lifecycle.start_trial_native_common_apply = foreign
+                with self.assertRaisesRegex(tx.TransactionError, "REMOVE_FAILED_RESTORED"):
+                    tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                                                self.root, self.state, self.lifecycle,
+                                                config=config)
+                self.assertEqual(self.lifecycle.current_common_owner["id"], "a"*32)
+                self.assertTrue((self.root / "lua/orphan.lua").is_file())
+                self.assertFalse((self.state / "transaction").exists())
+
     def test_remove_native_trial_exact_upstream_success(self):
         plan, config = self.removal_plan()
         self.state.mkdir(parents=True, exist_ok=True)
@@ -719,6 +806,7 @@ class TestExactReconciliation(unittest.TestCase):
         receipt = json.loads(journal.read_text())
         self.assertEqual(receipt["phase"], "committing")
         self.assertEqual(receipt["new_native_owner"]["id"], "c"*32)
+        self.assertEqual(receipt["trial_binding"]["owner"], receipt["new_native_owner"])
         q = self.root / tx.QUARANTINE_NAME
         self.assertFalse((q / "files/fake/user_dynamic.bin").exists())
         self.assertTrue((q / "lua/orphan.lua").is_file())
@@ -767,6 +855,46 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertTrue(self.lifecycle.running)
         self.assertEqual(self.lifecycle.current_common_owner["id"], "c"*32)
         self.assertFalse(journal.exists())
+
+    def test_remove_committing_write_receipt_lost_finishes_forward_not_rollback(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        write = tx._write_remove_phase
+        def lost_receipt(*args, **kwargs):
+            write(*args, **kwargs)
+            if args[1] == "committing":
+                raise OSError("simulated lost commit receipt after publication")
+        with patch.object(tx, "_write_remove_phase", side_effect=lost_receipt):
+            result = tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                                                 self.root, self.state, self.lifecycle,
+                                                 config=config)
+        self.assertEqual(result["status"], "REMOVED")
+        self.assertEqual(self.lifecycle.current_common_owner["id"], "c"*32)
+        self.assertEqual(getattr(self.lifecycle, "native_restore_calls", 0), 0)
+        self.assertFalse((self.state / "transaction").exists())
+        self.assertFalse((self.root / tx.QUARANTINE_NAME).exists())
+
+    def test_remove_committing_refuses_foreign_stopped_owner_before_start(self):
+        journal = self.committed_remove_cut()
+        self.lifecycle.running = False
+        self.lifecycle.current_common_owner = {"id":"d"*32,"page":"strategies","candidate":"b"*64}
+        starts = self.lifecycle.starts
+        before = journal.read_bytes()
+        with self.assertRaisesRegex(tx.TransactionError, "RESTORE_FAILED"):
+            tx.recover(self.root, self.state, self.lifecycle)
+        self.assertEqual(self.lifecycle.starts, starts)
+        self.assertEqual(journal.read_bytes(), before)
+
+    def test_remove_committing_refuses_corrupt_binding_before_cleanup(self):
+        journal = self.committed_remove_cut()
+        data = json.loads(journal.read_text())
+        data["trial_binding"]["owner"]["id"] = "d"*32
+        journal.write_text(json.dumps(data))
+        before = journal.read_bytes()
+        with self.assertRaisesRegex(tx.TransactionError, "trial owner mismatch"):
+            tx.recover(self.root, self.state, self.lifecycle)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertTrue((self.root / tx.QUARANTINE_NAME / "files/fake/user_dynamic.bin").is_file())
 
     def test_remove_committing_refuses_foreign_owner_without_destroying_evidence(self):
         journal = self.committed_remove_cut()

@@ -11,12 +11,18 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 OLD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 NEW=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 HASH=$(printf '%064d' 0 | tr 0 c)
-export OLD HASH
+export OLD NEW HASH
 cat > "$TMP/fakepython" <<'SH'
 #!/bin/sh
-[ "$2" = remove-trial-context ] || exit 69
-[ "${BAD_CONTEXT:-0}" = 0 ] || exit 69
-printf 'remove-trial-owner %s voice %s\n' "$OLD" "$HASH"
+case "$2" in
+    remove-trial-context)
+        [ "${BAD_CONTEXT:-0}" = 0 ] || exit 69
+        printf 'remove-trial-owner %s voice %s\n' "$OLD" "$HASH" ;;
+    remove-pin-trial)
+        [ "${BAD_PIN:-0}" = 0 ] && [ "$3" = "$NEW" ] || exit 69
+        printf 'remove-trial-bound=%s\n' "$NEW" ;;
+    *) exit 69 ;;
+esac
 SH
 chmod 700 "$TMP/fakepython"
 sed -n '/^extra_resources_native_trial_abort_service()$/,/^}$/p' "$SOURCE" > "$TMP/native.sh"
@@ -107,8 +113,8 @@ reset() {
     : > "$LOG"
     DRIFT=0; ENGINE=0; BAD_RECORD=none; ACTIVATE_FAIL=0
     ATTEST_FAIL=0; COMMIT_FAIL=0; STATUS_FAIL=0
-    BAD_CONTEXT=0; APPLY_PHASE=idle
-    export BAD_CONTEXT
+    BAD_CONTEXT=0; BAD_PIN=0; APPLY_PHASE=idle
+    export BAD_CONTEXT BAD_PIN
 }
 check() {
     expected="$1"; shift
@@ -136,6 +142,10 @@ check 69
 if grep -Fq 'record:' "$LOG" || grep -Fq runtime-activate "$LOG"; then
     fail "saved Config drift reached journal/runtime"
 fi
+reset; BAD_PIN=1
+check 69
+! grep -Fq 'record:' "$LOG" && ! grep -Fq runtime-activate "$LOG" ||
+    fail "unbound resource trial reached WAL or physical actuator"
 reset; ACTIVATE_FAIL=1
 check 69
 grep -Fqx runtime-restore "$LOG" && grep -Fqx record:restored "$LOG" ||

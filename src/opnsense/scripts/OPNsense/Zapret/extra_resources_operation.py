@@ -100,7 +100,7 @@ class NativeLifecycle:
                 reason += ": immutable-root-preflight-required"
             raise TransactionError(reason)
 
-    def start_trial_native_common_apply(self) -> None:
+    def start_trial_native_common_apply(self) -> str:
         """Start the REAL freshly compiled unchanged Strategies+Voice Apply.
 
         The resource journal is already in 'restarting' after exact
@@ -122,6 +122,19 @@ class NativeLifecycle:
                 "native common Remove trial not attested: " +
                 (result.stderr or result.stdout).strip()[:300]
             )
+        return lines[-1].split("=", 1)[1]
+
+    def verify_remove_committed_binding(self, owner: dict, binding: dict) -> None:
+        """Check exact committed WAL and seal before Start or inode deletion."""
+        if owner != binding["owner"]:
+            raise TransactionError("committed native Remove owner mismatch")
+        gate = self.script.parent / "backend" / "shared_apply_operation.py"
+        reply = subprocess.run(
+            [sys.executable, str(gate), "remove-verify-committed", owner["id"], binding["seal_sha256"]],
+            pass_fds=(9,), capture_output=True, text=True, timeout=180, check=False,
+        )
+        if reply.returncode != 0 or reply.stdout != "remove-committed-bound=" + owner["id"] + "\n":
+            raise TransactionError("committed native Remove binding not attested")
 
     def recover_prepared_native_common_apply(self, owner: dict) -> bool:
         """Cold-complete ONLY a proven zero-mutation shared PREPARED trial.

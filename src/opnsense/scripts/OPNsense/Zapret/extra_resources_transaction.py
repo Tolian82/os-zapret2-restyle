@@ -124,6 +124,19 @@ def _validate_native_owner(owner: object) -> dict:
     return dict(owner)
 
 
+def _validate_trial_binding(binding: object, old_owner: dict) -> dict:
+    """Correlation only: never a substitute for the original shared WAL."""
+    if type(binding) is not dict or set(binding) != {"owner", "seal_sha256"}:
+        raise TransactionError("invalid native Remove trial binding")
+    owner = _validate_native_owner(binding["owner"])
+    seal = binding["seal_sha256"]
+    if (owner["id"] == old_owner["id"] or owner["page"] != "strategies" or
+            owner["candidate"] != old_owner["candidate"] or
+            type(seal) is not str or re.fullmatch(r"[a-f0-9]{64}", seal) is None):
+        raise TransactionError("native Remove trial binding changed Config or owner")
+    return {"owner": owner, "seal_sha256": seal}
+
+
 def _remove_inode(path: Path) -> dict:
     """Observe the original filesystem inode, not just its Lua/BIN bytes.
 
@@ -160,7 +173,8 @@ def _validate_remove_inodes(inodes: object, previous: dict) -> dict:
 
 def _write_remove_phase(work: Path, phase: str, previous: dict, head: str,
                         native_owner: dict, inodes: dict,
-                        *, new_owner: dict | None = None) -> None:
+                        *, new_owner: dict | None = None,
+                        trial_binding: dict | None = None) -> None:
     # Single resource journal: verified old-owner rollback until COMMITTING;
     # after COMMITTING, only forward completion of the proven new owner.
     data = {
@@ -169,10 +183,16 @@ def _write_remove_phase(work: Path, phase: str, previous: dict, head: str,
         "native_owner": _validate_native_owner(native_owner),
         "original_inodes": _validate_remove_inodes(inodes, previous),
     }
+    if trial_binding is not None:
+        if phase != "committing":
+            raise TransactionError("native Remove trial binding cannot be rewritten")
+        data["trial_binding"] = _validate_trial_binding(trial_binding, data["native_owner"])
     if phase == "committing":
         new = _validate_native_owner(new_owner)
-        if new["id"] == data["native_owner"]["id"]:
-            raise TransactionError("Remove commit did not replace native common owner")
+        if (new["id"] == data["native_owner"]["id"] or
+                new["page"] != "strategies" or new["candidate"] != data["native_owner"]["candidate"] or
+                (trial_binding is not None and data["trial_binding"]["owner"] != new)):
+            raise TransactionError("Remove commit did not prove exact native trial owner")
         data["new_native_owner"] = new
     elif new_owner is not None:
         raise TransactionError("new owner may only be sealed at Remove commit")
@@ -368,12 +388,14 @@ def attest_quarantined_remove_trial(root: Path, state: Path) -> dict:
             work.is_symlink() or not work.is_dir()):
         raise TransactionError("missing or unsafe Remove trial state")
     journal = _load_journal(work)
-    if (set(journal) != {"schema", "mode", "phase", "previous", "incoming",
+    if (set(journal) - {"trial_binding"} != {"schema", "mode", "phase", "previous", "incoming",
                          "source_commit", "native_owner", "original_inodes"} or
             journal["mode"] != "remove" or journal["phase"] != "restarting" or
             journal["incoming"] or not journal["previous"]):
         raise TransactionError("Remove trial requires complete restarting journal")
     owner = _validate_native_owner(journal["native_owner"])
+    if "trial_binding" in journal:
+        _validate_trial_binding(journal["trial_binding"], owner)
     previous = journal["previous"]
     inodes = _validate_remove_inodes(journal["original_inodes"], previous)
     if _remove_head(root, "git") != journal["source_commit"]:
@@ -397,6 +419,29 @@ def attest_quarantined_remove_trial(root: Path, state: Path) -> dict:
             _inspect_quarantine(root, previous) != q):
         raise TransactionError("Remove trial resource witness changed")
     return {"owner": owner, "journal": journal, "upstream": upstream}
+
+
+def pin_remove_trial(root: Path, state: Path, *, owner: dict,
+                     binding: dict, attest) -> dict:
+    """Record the exact detached sealed candidate once, before native PREPARED.
+
+    The native caller must hold the original setup.lock and FD9 and supply
+    the existing sealed bundle and native Config proof. The resource journal
+    only correlates the trial; the common WAL remains the sole runtime owner.
+    """
+    before = attest_quarantined_remove_trial(root, state)
+    pin = _validate_trial_binding(binding, before["owner"])
+    if (owner != before["owner"] or "trial_binding" in before["journal"] or
+            not callable(attest) or attest() is not True):
+        raise TransactionError("native Remove trial binding admission refused")
+    if attest_quarantined_remove_trial(root, state) != before:
+        raise TransactionError("native Remove trial binding preimage changed")
+    journal = {**before["journal"], "trial_binding": pin}
+    _json_write(state / "transaction/journal.json", journal)
+    if (attest_quarantined_remove_trial(root, state) != {**before, "journal": journal} or
+            attest() is not True):
+        raise TransactionError("native Remove trial binding outcome uncertain")
+    return pin
 
 
 def _attest_prepared_remove(root: Path, state: Path, work: Path,
@@ -452,8 +497,21 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
     inodes = _validate_remove_inodes(journal["original_inodes"], previous)
     new_owner = _validate_native_owner(journal.get("new_native_owner"))
     old_owner = _validate_native_owner(journal.get("native_owner"))
-    if new_owner["id"] == old_owner["id"]:
-        raise TransactionError("committed Remove retained original native owner")
+    if (new_owner["id"] == old_owner["id"] or new_owner["page"] != "strategies" or
+            new_owner["candidate"] != old_owner["candidate"] or
+            ("trial_binding" in journal and
+             _validate_trial_binding(journal["trial_binding"], old_owner)["owner"] != new_owner)):
+        raise TransactionError("committed Remove native trial owner mismatch")
+    # A new bound trial must match the common WAL and its actual seal
+    # BEFORE cold Start or irreversible cleanup. Keep legacy unpinned
+    # transactions readable for recovery; never create a new unpinned one.
+    def verify_binding():
+        if "trial_binding" in journal:
+            verify = getattr(lifecycle, "verify_remove_committed_binding", None)
+            if not callable(verify):
+                raise TransactionError("native Remove committed binding verifier unavailable")
+            verify(new_owner, journal["trial_binding"])
+    verify_binding()
     retired = state / (".retired-remove-" + new_owner["id"])
     if retired.exists() or retired.is_symlink():
         raise TransactionError("retired Remove journal destination already exists")
@@ -492,6 +550,7 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
     capture = getattr(lifecycle, "capture_previous_native_common_apply", None)
     if not callable(capture) or _validate_native_owner(capture()) != new_owner:
         raise TransactionError("committed Remove native owner is not attested")
+    verify_binding()
 
     if installed_file.exists():
         installed_file.unlink()
@@ -519,6 +578,7 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
     lifecycle.assert_started()
     if _validate_native_owner(capture()) != new_owner:
         raise TransactionError("committed native owner drifted during finalization")
+    verify_binding()
 
     # Atomic detachment from the pending journal path is a durable terminal
     # receipt. A crash while deleting retired backups cannot block Start or
@@ -549,6 +609,10 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("invalid remove recovery journal")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
+    if is_remove and "trial_binding" in journal:
+        if journal.get("phase") not in ("restarting", "committing"):
+            raise TransactionError("native Remove trial binding outside its phase")
+        _validate_trial_binding(journal["trial_binding"], native_owner)
     if is_remove and journal.get("phase") == "committing":
         try:
             _finish_committing_remove(root, state, work, journal, lifecycle)
@@ -823,9 +887,13 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
         if acceptance_fault == "interrupt-after-quarantine":
             raise KeyboardInterrupt("OWNER_ACCEPTANCE_INTERRUPTED_AFTER_QUARANTINE")
         resource_witness = attest_quarantined_remove_trial(root, state)
-        lifecycle.start_trial_native_common_apply()
-        if attest_quarantined_remove_trial(root, state) != resource_witness:
-            raise TransactionError("Remove trial resource witness changed during startup")
+        trial_id = lifecycle.start_trial_native_common_apply()
+        after_trial = attest_quarantined_remove_trial(root, state)
+        trial_pin = _validate_trial_binding(after_trial["journal"].get("trial_binding"), old_owner)
+        if (after_trial != {**resource_witness, "journal": {
+                    **resource_witness["journal"], "trial_binding": trial_pin}} or
+                trial_id != trial_pin["owner"]["id"]):
+            raise TransactionError("Remove trial resource or receipt identity changed during startup")
         new_identity = lifecycle.assert_started()
         if not new_identity or new_identity == old_identity:
             raise TransactionError("native trial did not produce a replacement service owner")
@@ -834,10 +902,11 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
         # Commit exact new healthy common owner DURABLY before removing even
         # one original inode. If cut occurs later, recovery finishes forward.
         new_owner = _validate_native_owner(lifecycle.capture_previous_native_common_apply())
-        if new_owner["id"] == old_owner["id"]:
-            raise TransactionError("native Remove trial did not replace common owner")
+        if (new_owner != trial_pin["owner"] or
+                attest_quarantined_remove_trial(root, state) != after_trial):
+            raise TransactionError("native Remove trial did not prove the pinned common owner")
         _write_remove_phase(work, "committing", previous, plan["upstream_head"],
-                            old_owner, inodes, new_owner=new_owner)
+                            old_owner, inodes, new_owner=new_owner, trial_binding=trial_pin)
         committing = True
         _finish_committing_remove(root, state, work, _load_journal(work), lifecycle,
                                   acceptance_fault=acceptance_fault)
@@ -850,7 +919,16 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
             # already be deleted; never claim a previous-owner rollback.
             raise TransactionError("REMOVE_COMMIT_PENDING: " + str(exc)) from exc
         try:
-            recover(root, state, lifecycle)
+            recovered = recover(root, state, lifecycle)
         except Exception as restore_error:
             raise TransactionError("RESTORE_FAILED after native trial: " + str(restore_error)) from restore_error
+        # The resource commit fsync/receipt itself may have been interrupted
+        # after publication. Actual durable phase, not this process's flag,
+        # selects forward recovery; never misreport a successful rollback.
+        if recovered == "REMOVED":
+            return {"status": "REMOVED", "lua": plan["counts"]["lua"],
+                    "bin": plan["counts"]["bin"], "removed": len(previous),
+                    "restarted": True}
+        if recovered != "RESTORED":
+            raise TransactionError("RESTORE_FAILED: no exact Remove recovery receipt") from exc
         raise TransactionError("REMOVE_FAILED_RESTORED: " + str(exc)) from exc

@@ -86,6 +86,7 @@ jobs:
             python3 scripts/test-extra-resources-transaction.py -v
             python3 scripts/test-extra-resources-native-saved-build.py
             sh scripts/test-extra-resources-native-trial.sh
+            python3 scripts/test-shared-apply-operation.py
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then
