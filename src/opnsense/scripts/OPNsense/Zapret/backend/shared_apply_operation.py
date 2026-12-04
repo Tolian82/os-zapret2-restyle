@@ -2933,6 +2933,67 @@ def native_attest_inert_remove_pending(record: dict) -> str:
     return digest
 
 
+def native_attest_inert_remove_rollback(record: dict, *, restored: bool = False) -> dict:
+    """Private read-only rollback witness, never a forward activation permit.
+
+    The original resource rollback intent must already be durable. The
+    pinned old/new lineage survives both pending and committed common WAL
+    phases. A partially returned inode set is legal only on this route.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            type(restored) is not bool):
+        raise SharedOperationError("original native Remove rollback owner required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.read() != record or
+            record.get("phase") not in ("prepared", "activating", "activated", "config-saved",
+                                        "committed", "restored") or
+            record.get("previous_manifest", {}).get("schema") != 1 or
+            ("manifest" in record and record["manifest"].get("schema") != 1) or
+            ("manifest" not in record and record["phase"] not in ("prepared", "restored")) or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["detail"]["base"] != record["detail"]["candidate"] or
+            record["detail"]["changed_fields"] != [] or
+            record["previous"]["candidate"] != record["detail"]["base"] or
+            {"found", "failure", "running_predecessor", "stop_force", "stop_cleanup"} & record.keys()):
+        raise SharedOperationError("original inert Remove rollback lineage required")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_remove_rollback_resources
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+
+    def observe():
+        require_lifecycle_lock()
+        resource = attest_remove_rollback_resources(
+            Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"),
+            restored=restored)
+        old = {key:record["previous"][key] for key in ("id", "page", "candidate")}
+        if resource["owner"] != old or store.read() != record:
+            raise SharedOperationError("original Remove rollback predecessor changed")
+        _remove_trial_binding(resource["journal"], record["detail"], bound=True,
+                              manifest=record.get("manifest"), native=True)
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        # Compare the same original resource pin despite the durable
+        # rollback bit and reverse renames; locations are separately proven.
+        original = {"owner":resource["owner"], "upstream":resource["upstream"],
+                    "journal":{k:v for k,v in resource["journal"].items() if k != "rollback_intent"}}
+        digest = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":"),
+                                ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+        marker = record.get("stopped_predecessor")
+        if marker is not None and marker.get("remove_trial_sha256") != digest:
+            raise SharedOperationError("original Remove rollback durable pin changed")
+        if store.read() != record:
+            raise SharedOperationError("original Remove rollback WAL changed")
+        return {"resource":resource, "sha256":digest}
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("original Remove rollback witness raced")
+    return first
+
+
 def native_verify_remove_committed_binding(operation: str, seal_sha256: str) -> None:
     """Read-only forward recovery admission; no Start or cleanup authority."""
     from voice_ipfw_adapter import require_lifecycle_lock

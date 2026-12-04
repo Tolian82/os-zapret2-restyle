@@ -188,6 +188,9 @@ def _write_remove_phase(work: Path, phase: str, previous: dict, head: str,
             raise TransactionError("native Remove trial binding cannot be rewritten")
         data["trial_binding"] = _validate_trial_binding(trial_binding, data["native_owner"])
     if phase == "committing":
+        current = _load_journal(work)
+        if "rollback_intent" in current:
+            raise TransactionError("Remove rollback already selected")
         new = _validate_native_owner(new_owner)
         if (new["id"] == data["native_owner"]["id"] or
                 new["page"] != "strategies" or new["candidate"] != data["native_owner"]["candidate"] or
@@ -421,6 +424,87 @@ def attest_quarantined_remove_trial(root: Path, state: Path) -> dict:
     return {"owner": owner, "journal": journal, "upstream": upstream}
 
 
+def attest_remove_rollback_resources(root: Path, state: Path, *,
+                                     restored: bool = False) -> dict:
+    """Prove the original inode set across an interrupted reverse rename.
+
+    Only a durably selected rollback can use this witness. The same pinned
+    Git HEAD, bytes, original inode identities and backup copies must
+    remain intact; each extra exists in exactly one of its two locations.
+    No copy reconstruction or irreversible resource deletion.
+    """
+    work = state / "transaction"
+    if (type(restored) is not bool or state.is_symlink() or not state.is_dir() or
+            work.is_symlink() or not work.is_dir()):
+        raise TransactionError("unsafe Remove rollback state")
+
+    def observe():
+        journal = _load_journal(work)
+        if (set(journal) != {"schema", "mode", "phase", "previous", "incoming",
+                            "source_commit", "native_owner", "original_inodes",
+                            "trial_binding", "rollback_intent"} or
+                journal["mode"] != "remove" or journal["phase"] != "restarting" or
+                journal["rollback_intent"] is not True or journal["incoming"] or
+                not journal["previous"]):
+            raise TransactionError("Remove rollback requires durable rollback intent")
+        old = _validate_native_owner(journal["native_owner"])
+        _validate_trial_binding(journal["trial_binding"], old)
+        previous = journal["previous"]
+        inodes = _validate_remove_inodes(journal["original_inodes"], previous)
+        if _remove_head(root, "git") != journal["source_commit"]:
+            raise TransactionError("Remove rollback upstream revision changed")
+        upstream = tracked_resources(root)
+        if set(upstream) & set(previous):
+            raise TransactionError("Remove rollback upstream overlap")
+        q = _inspect_quarantine(root, previous)
+        locations = {}
+        live = dict(upstream)
+        for name, digest in sorted(previous.items()):
+            _verified_staging(work, "backup", name, digest)
+            target = validate_runtime_path(root, name)
+            source = q / name if q is not None else None
+            at_live = target.exists() or target.is_symlink()
+            at_quarantine = source is not None and (source.exists() or source.is_symlink())
+            if at_live == at_quarantine or (restored and not at_live):
+                raise TransactionError("Remove rollback original inode location mismatch")
+            path = target if at_live else source
+            if (path.is_symlink() or not path.is_file() or
+                    _remove_inode(path) != inodes[name] or sha256(path.read_bytes()) != digest or
+                    _remove_inode(path) != inodes[name]):
+                raise TransactionError("Remove rollback original inode changed")
+            locations[name] = "live" if at_live else "quarantine"
+            if at_live:
+                live[name] = digest
+        if installed_resources(root) != live:
+            raise TransactionError("Remove rollback resource set changed")
+        return {"owner": old, "journal": journal, "upstream": upstream,
+                "locations": locations}
+
+    first = observe()
+    if observe() != first:
+        raise TransactionError("Remove rollback resource witness changed")
+    return first
+
+
+def begin_remove_rollback(root: Path, state: Path) -> dict:
+    """Select rollback once in the existing resource journal before mutation."""
+    work = state / "transaction"
+    current = _load_journal(work)
+    if "rollback_intent" in current:
+        return attest_remove_rollback_resources(root, state)
+    before = attest_quarantined_remove_trial(root, state)
+    if "trial_binding" not in before["journal"] or before["journal"] != current:
+        raise TransactionError("Remove rollback trial binding required")
+    journal = {**current, "rollback_intent": True}
+    _json_write(work / "journal.json", journal)
+    result = attest_remove_rollback_resources(root, state)
+    if (result["journal"] != journal or result["upstream"] != before["upstream"] or
+            result["owner"] != before["owner"] or
+            set(result["locations"].values()) != {"quarantine"}):
+        raise TransactionError("Remove rollback intent outcome uncertain")
+    return result
+
+
 def pin_remove_trial(root: Path, state: Path, *, owner: dict,
                      binding: dict, attest) -> dict:
     """Record the exact detached sealed candidate once, before native PREPARED.
@@ -493,6 +577,8 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
     new owner. Even if a cold cut occurs mid-cleanup, old inode restoration is
     never falsely attempted after original inodes may have been unlinked.
     """
+    if "rollback_intent" in journal:
+        raise TransactionError("committed Remove cannot contain rollback intent")
     previous = journal["previous"]
     inodes = _validate_remove_inodes(journal["original_inodes"], previous)
     new_owner = _validate_native_owner(journal.get("new_native_owner"))
@@ -609,6 +695,10 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("invalid remove recovery journal")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
+    if is_remove and "rollback_intent" in journal and (
+            journal.get("phase") != "restarting" or "trial_binding" not in journal or
+            journal["rollback_intent"] is not True):
+        raise TransactionError("invalid native Remove rollback intent")
     if is_remove and "trial_binding" in journal:
         if journal.get("phase") not in ("restarting", "committing"):
             raise TransactionError("native Remove trial binding outside its phase")
@@ -639,6 +729,12 @@ def recover(root: Path, state: Path, lifecycle) -> str:
             if is_remove and not callable(restore_native):
                 raise TransactionError("native Remove rollback route is not available")
             if is_remove:
+                # Select recovery before native Stop or any reverse rename.
+                # A cut after this write cannot reopen the forward trial.
+                rollback = (begin_remove_rollback(root, state)
+                            if "trial_binding" in journal else None)
+                if rollback is not None:
+                    journal = rollback["journal"]
                 # Power-cut after native common PREPARED but before ANY kernel
                 # mutation: existing normal status/Stop refuse the nonterminal
                 # common journal. Only the original FD9 read-only attestation
@@ -660,7 +756,11 @@ def recover(root: Path, state: Path, lifecycle) -> str:
                 lifecycle.stop()
                 lifecycle.assert_stopped()
             if is_remove:
+                if rollback is not None:
+                    attest_remove_rollback_resources(root, state)
                 _restore_remove(root, work, previous, inodes)
+                if rollback is not None:
+                    attest_remove_rollback_resources(root, state, restored=True)
             else:
                 _restore(root, work, previous, incoming)
             _rollback_metadata(state, work)
@@ -669,6 +769,8 @@ def recover(root: Path, state: Path, lifecycle) -> str:
             else:
                 lifecycle.start()
             lifecycle.assert_started()
+            if is_remove and rollback is not None:
+                attest_remove_rollback_resources(root, state, restored=True)
         if is_remove:
             _clear_quarantine(root, previous)
         shutil.rmtree(work)

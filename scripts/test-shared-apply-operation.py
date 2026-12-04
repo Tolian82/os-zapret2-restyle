@@ -910,6 +910,58 @@ class TestJournal(unittest.TestCase):
             with self.assertRaisesRegex(SharedOperationError,"previous common owner"):
                 native_remove_trial_context(store.root,state)
 
+    def test_inert_remove_rollback_witness_requires_original_pin(self):
+        import os
+        import shared_apply_operation as journal
+        from unittest.mock import Mock
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old,op,base,seal="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        owner={k:prior[k] for k in ("id","page","candidate")}
+        resource={"owner":owner,"upstream":{"lua/native.lua":"e"*64},
+                  "journal":{"phase":"restarting","native_owner":owner,"trial_binding":{
+                     "owner":{k:detail[k] for k in ("id","page","candidate")},"seal_sha256":seal}}}
+        digest=hashlib.sha256(json.dumps(resource,sort_keys=True,separators=(",",":"),
+                              ensure_ascii=True,allow_nan=False).encode("ascii")).hexdigest()
+        rollback={**resource,"journal":{**resource["journal"],"rollback_intent":True},
+                  "locations":{"lua/extra.lua":"quarantine"}}
+        record={"schema":1,"phase":"activated","detail":detail,"previous":prior,
+            "manifest":{"schema":1,"seal_sha256":seal},"previous_manifest":{"schema":1},
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":digest,"running_sha256":"f"*64}}
+        for case in ("ok","prepared-unbound","committed","restored","pin-drift","foreign-owner",
+                     "foreign-seal","resource-race","missing-lock","changed-config"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=record
+                observed=rollback
+                if case=="prepared-unbound":
+                    current={k:v for k,v in record.items() if k not in ("manifest","stopped_predecessor")}
+                    current["phase"]="prepared"
+                elif case in ("committed","restored"):
+                    current={k:v for k,v in record.items() if k!="stopped_predecessor"}
+                    current["phase"]=case
+                elif case=="pin-drift":
+                    current={**record,"stopped_predecessor":{**record["stopped_predecessor"],"remove_trial_sha256":"9"*64}}
+                elif case=="foreign-owner": observed={**rollback,"owner":{**owner,"id":"9"*32}}
+                elif case=="changed-config": current={**record,"detail":{**detail,"candidate":"9"*64}}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0" if case=="missing-lock" else "1"}))
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(journal.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=Mock(read=Mock(return_value=current))))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                    return_value=observed,side_effect=[observed,{**observed,"locations":{"lua/extra.lua":"live"}}] if case=="resource-race" else None))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch.object(journal,"_native_remove_seal_digest",return_value="9"*64 if case=="foreign-seal" else seal))
+                if case in ("ok","prepared-unbound","committed","restored"):
+                    self.assertEqual(journal.native_attest_inert_remove_rollback(current),
+                                     {"resource":observed,"sha256":digest})
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_attest_inert_remove_rollback(current)
+
     def test_remove_stopped_checkpoint_exact_proof_and_fences(self):
         import shared_apply_operation as journal
         with tempfile.TemporaryDirectory() as tmp:

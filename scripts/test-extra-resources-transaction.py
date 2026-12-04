@@ -679,6 +679,80 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse(self.lifecycle.running)
         self.assertEqual(self.lifecycle.starts, 0)
 
+    def test_pinned_remove_rollback_resumes_partial_inode_return(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original = tx.attest_quarantined_remove_trial(self.root,self.state)
+        q = self.root / tx.QUARANTINE_NAME
+        journal_path = self.state / "transaction/journal.json"
+        rollback = tx.begin_remove_rollback(self.root,self.state)
+        self.assertEqual(rollback["journal"],{**original["journal"],"rollback_intent":True})
+        self.assertEqual(set(rollback["locations"].values()),{"quarantine"})
+        pinned = journal_path.read_bytes()
+        self.assertEqual(tx.begin_remove_rollback(self.root,self.state),rollback)
+        self.assertEqual(journal_path.read_bytes(),pinned)
+        with self.assertRaisesRegex(tx.TransactionError,"restarting journal"):
+            tx.attest_quarantined_remove_trial(self.root,self.state)
+        data = rollback["journal"]
+        with self.assertRaisesRegex(tx.TransactionError,"rollback already selected"):
+            tx._write_remove_phase(self.state/"transaction","committing",data["previous"],
+                data["source_commit"],data["native_owner"],data["original_inodes"],
+                new_owner=data["trial_binding"]["owner"],trial_binding=data["trial_binding"])
+        self.assertEqual(journal_path.read_bytes(),pinned)
+        # Real reverse rename prefix, with actual original file inode.
+        name="lua/orphan.lua"
+        target=self.root/name
+        inode=(q/name).stat().st_ino
+        os.replace(q/name,target)
+        split=tx.attest_remove_rollback_resources(self.root,self.state)
+        self.assertEqual(split["locations"][name],"live")
+        self.assertEqual(split["locations"]["files/fake/user_dynamic.bin"],"quarantine")
+        with self.assertRaisesRegex(tx.TransactionError,"location mismatch"):
+            tx.attest_remove_rollback_resources(self.root,self.state,restored=True)
+        self.assertEqual(tx.recover(self.root,self.state,self.lifecycle),"RESTORED")
+        self.assertEqual(target.stat().st_ino,inode)
+        self.assertEqual(self.lifecycle.current_common_owner,original["owner"])
+        self.assertFalse(journal_path.exists())
+
+    def test_rollback_rejects_foreign_or_missing_original_before_native_action(self):
+        for fault in ("foreign","missing","copy","duplicate"):
+            with self.subTest(fault=fault):
+                plan,config=self.removal_plan()
+                self.trial_route(crash=True)
+                with self.assertRaises(KeyboardInterrupt):
+                    tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                        self.root,self.state,self.lifecycle,config=config)
+                tx.begin_remove_rollback(self.root,self.state)
+                journal=self.state/"transaction/journal.json"
+                before=journal.read_bytes()
+                q=self.root/tx.QUARANTINE_NAME
+                source=q/"lua/orphan.lua"
+                target=self.root/"lua/orphan.lua"
+                original=source.read_bytes()
+                # Move original inode aside without destroying it so each
+                # negative fixture can then use genuine recovery.
+                hold=self.root/"original-hold"
+                foreign=self.root/"lua/foreign.lua"
+                if fault=="foreign": foreign.write_bytes(b"foreign")
+                elif fault=="duplicate": target.write_bytes(original)
+                else:
+                    os.replace(source,hold)
+                    if fault=="copy": source.write_bytes(original)
+                stops,starts=self.lifecycle.stops,self.lifecycle.starts
+                with self.assertRaisesRegex(tx.TransactionError,"RESTORE_FAILED"):
+                    tx.recover(self.root,self.state,self.lifecycle)
+                self.assertEqual(journal.read_bytes(),before)
+                self.assertEqual((self.lifecycle.stops,self.lifecycle.starts),(stops,starts))
+                if fault=="foreign": foreign.unlink()
+                elif fault=="duplicate": target.unlink()
+                else:
+                    if source.exists(): source.unlink()
+                    os.replace(hold,source)
+                self.assertEqual(tx.recover(self.root,self.state,self.lifecycle),"RESTORED")
+
     def test_remove_trial_binding_once_and_exact_saved_config(self):
         plan, config = self.removal_plan()
         self.trial_route()
