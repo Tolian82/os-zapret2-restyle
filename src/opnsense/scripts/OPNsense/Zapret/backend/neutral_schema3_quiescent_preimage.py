@@ -2161,7 +2161,8 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from neutral_root_stage import _verify_original_pinned_root
     from neutral_schema3_saved_wan_preimage import _native_wan_locked, _DEVICE
-    from shared_apply_operation import OP_ID, DIGEST, _validate_stopped_predecessor
+    from shared_apply_operation import (OP_ID, DIGEST, _validate_stopped_predecessor,
+                                        native_attest_inert_remove_pending)
     from shared_apply_seal import verify_seal
     from auto_detect_owner import _secure_bytes
     from auto_detect_destination_commit import (
@@ -2187,8 +2188,11 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
     _validate_stopped_predecessor(record)
     detail, prior = record["detail"], record["previous"]
     retired = record["previous_manifest"]["schema"] == 2
+    remove_pin = record["stopped_predecessor"].get("remove_trial_sha256")
     if (detail["id"] != operation or detail["candidate"] != candidate or
-            detail["base"] == candidate or not detail["changed_fields"] or
+            (remove_pin is None and (detail["base"] == candidate or not detail["changed_fields"])) or
+            (remove_pin is not None and (detail["base"] != candidate or detail["changed_fields"] != [] or
+                                         enabled != "1" or retired)) or
             prior["id"] == operation or prior["candidate"] != detail["base"] or
             detail["page"] != "strategies" or prior["page"] != "strategies"):
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_CONFIG_REQUIRED")
@@ -2197,7 +2201,8 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
     def observe():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if store.read() != record:
+        if (store.read() != record or
+                (remove_pin is not None and native_attest_inert_remove_pending(record) != remove_pin)):
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
         # Existing complete cold proof: both pins, actual old tree, empty
         # kernel/census, original Config lock and no unowned producer bytes.
@@ -2211,6 +2216,7 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
                 (retired and (roots[0]["service"]["target_mode"] != "auto" or
                               roots[0]["service"]["enabled"] is not True)) or
                 (not retired and roots[0]["service"]["target_mode"] not in ("all", "list")) or
+                (remove_pin is not None and roots[0]["service"]["enabled"] is not True) or
                 roots[1]["service"]["target_mode"] not in ("all", "list") or
                 roots[1]["service"]["enabled"] is not (enabled == "1")):
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_MODE_CHANGED")
@@ -2255,7 +2261,8 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
         if retired_receipt != ((ready, idle) if retired else None):
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_RETIRED_RECEIPT_CHANGED")
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
-        if store.read() != record:
+        if (store.read() != record or
+                (remove_pin is not None and native_attest_inert_remove_pending(record) != remove_pin)):
             raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OWNER_CHANGED")
         return QuiescentPreimage(operation, record["manifest"]["root_sha256"],
             prior["id"], old_hash, detail["base"], candidate, wan, "committed-stopped",

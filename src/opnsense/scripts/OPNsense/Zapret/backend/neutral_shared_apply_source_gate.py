@@ -2924,7 +2924,8 @@ def _stopped_idle_scope(physical, expected_idle: tuple | None, *,
 def native_begin_quiescent_bound_promotion_fd9(
         operation: str, raw_pipe: bytes, *, stopped: bool = False,
         stopped_idle: tuple | None = None,
-        stopped_retired_ready: str | None = None) -> tuple[dict, "QuiescentPreimage"]:
+        stopped_retired_ready: str | None = None,
+        stopped_remove: bool = False) -> tuple[dict, "QuiescentPreimage"]:
     """Durable first ordinary bound checkpoint, under the existing FD9.
 
     Internal coordinator only: no new command or lifecycle action. A
@@ -2936,13 +2937,15 @@ def native_begin_quiescent_bound_promotion_fd9(
     The original physical coordinator must still implement final pre-action
     reattestation, actual promotion and recovery before calling this.
     """
-    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_operation import SharedApplyOperation, native_attest_inert_remove_pending
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     from voice_ipfw_adapter import require_lifecycle_lock
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not _ID.fullmatch(operation)):
         raise OriginalSourceGateRefused("NATIVE_ORIGINAL_FD9_REQUIRED")
+    if type(stopped_remove) is not bool or (stopped_remove and (not stopped or stopped_retired_ready is not None)):
+        raise OriginalSourceGateRefused("S13_REMOVE_PROMOTION_SCOPE_REQUIRED")
     try:
         require_lifecycle_lock()
         inputs = decode_pipe(raw_pipe)
@@ -2953,9 +2956,11 @@ def native_begin_quiescent_bound_promotion_fd9(
                 before["detail"]["id"] != operation):
             raise OriginalSourceGateRefused("S10_BOUND_PROMOTION_PREPARED_REQUIRED")
         digest = before["detail"]["candidate"] if inputs["mode"] == b"auto" else None
+        remove_pin = native_attest_inert_remove_pending(before) if stopped_remove else None
 
         def observe():
-            if store.read() != before:
+            if (store.read() != before or
+                    (stopped_remove and native_attest_inert_remove_pending(before) != remove_pin)):
                 raise OriginalSourceGateRefused("S10_BOUND_PROMOTION_OWNER_CHANGED")
             source = native_original_bound_effective_fd9(
                 operation, raw_pipe, digest, bound_record=before)
@@ -2986,11 +2991,16 @@ def native_begin_quiescent_bound_promotion_fd9(
                         source.requested_enabled, before["detail"]["changed_fields"])) or
                     before["manifest"]["schema"] != 1 or before["detail"]["page"] != "strategies" or
                     before["previous"]["page"] != "strategies" or
-                    before["detail"]["base"] == before["detail"]["candidate"] or
-                    not before["detail"]["changed_fields"] or source.mode not in ("all", "list") or
-                    type(source.requested_enabled) is not bool):
+                    (not stopped_remove and (before["detail"]["base"] == before["detail"]["candidate"] or
+                                             not before["detail"]["changed_fields"])) or
+                    (stopped_remove and (before["detail"]["base"] != before["detail"]["candidate"] or
+                                         before["detail"]["changed_fields"] != [] or
+                                         source.requested_enabled is not True)) or
+                    source.mode not in ("all", "list") or type(source.requested_enabled) is not bool):
                 raise OriginalSourceGateRefused("S13_STOPPED_PROMOTION_SCOPE_REQUIRED")
             options["stopped_enabled"] = source.requested_enabled
+            if stopped_remove:
+                options["stopped_remove_sha256"] = remove_pin
             if stopped_idle is not None:
                 options["stopped_idle_producer"] = stopped_idle
             if stopped_retired_ready is not None:
@@ -3910,6 +3920,34 @@ def native_prepare_inert_remove_trial_fd9(operation: str, raw_pipe: bytes) -> tu
     # Retain this actual PREPARED and semantic receipt. No caller may treat
     # either as a physical permit; the joined coordinator must reattest.
     return bound, bound_source, semantic
+
+
+def native_begin_inert_remove_activation_fd9(operation: str, raw_pipe: bytes) -> tuple:
+    """Original bound PREPARED -> ACTIVATING; retain exact in-flight proof.
+
+    No native process or IPFW mutation here. Only the original joined
+    executor under FD4 may use the resulting preimage, never generic Start.
+    """
+    from shared_apply_operation import SharedApplyOperation, native_attest_inert_remove_pending, _stopped_idle_producer_digest
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    bound, source, semantic = native_prepare_inert_remove_trial_fd9(operation, raw_pipe)
+    store = SharedApplyOperation(owner=0)
+    if store.read() != bound:
+        raise OriginalSourceGateRefused("S13_REMOVE_ACTIVATING_OWNER_CHANGED")
+    resource = native_attest_inert_remove_pending(bound)
+    idle = semantic.previous_physical.idle_producer
+    activating, physical = native_begin_quiescent_bound_promotion_fd9(
+        operation, raw_pipe, stopped=True, stopped_remove=True,
+        **({} if idle is None else {"stopped_idle":idle}))
+    marker = {"enabled":True, "remove_trial_sha256":resource}
+    if idle is not None:
+        marker["idle_producer_sha256"] = _stopped_idle_producer_digest(idle)
+    if (physical != semantic.previous_physical or
+            activating != {**bound, "phase":"activating", "stopped_predecessor":marker} or
+            store.read() != activating or native_attest_inert_remove_pending(activating) != resource):
+        raise OriginalSourceGateRefused("S13_REMOVE_ACTIVATING_OUTCOME_UNCERTAIN")
+    return activating, source, physical
 
 
 def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,

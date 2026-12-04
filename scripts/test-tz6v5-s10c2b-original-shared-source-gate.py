@@ -1138,6 +1138,45 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
 
+    def test_s13_remove_activation_uses_original_quiescent_checkpoint(self):
+        from unittest.mock import Mock
+        from neutral_schema3_quiescent_preimage import QuiescentPreimage
+        import shared_apply_operation as journal
+        op, old, base, root, seal = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail = {"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        pin = {"schema":1,"generation":op,"root_sha256":root,"seal_sha256":seal,"candidate_sha256":base}
+        bound = {"schema":1,"phase":"prepared","detail":detail,"previous":{**detail,"id":old},
+                 "manifest":pin,"previous_manifest":{**pin,"generation":old,"root_sha256":"1"*64}}
+        source = gate.SourceGateReceipt("list","2"*64,(),generation=op,requested_enabled=True,
+                                       original_seal_sha256=seal)
+        physical = QuiescentPreimage(op,root,old,"3"*64,base,base,"tun0",
+                    "committed-stopped","native-kernel-absent","inert-no-producer-data")
+        semantic = gate.OriginalSemanticReceipt(op,old,root,"1"*64,
+                    gate.EffectiveDecision("NO_CHANGE",(),()),physical,lifecycle_proposal="START")
+        for case in ("pass","owner-drift","physical-drift","pin-drift"):
+            with self.subTest(case=case):
+                store = Mock(read=Mock(return_value=bound))
+                activating = {**bound,"phase":"activating","stopped_predecessor":{
+                    "enabled":True,"remove_trial_sha256":"f"*64}}
+                if case=="pin-drift":
+                    activating["stopped_predecessor"]["remove_trial_sha256"]="9"*64
+                def begin(identity, frame, **kw):
+                    self.assertEqual((identity,frame),(op,b"frame"))
+                    self.assertEqual(kw,{"stopped":True,"stopped_remove":True})
+                    store.read.return_value=activating
+                    return activating, replace(physical,verified_wan_device="tun1") if case=="physical-drift" else physical
+                if case=="owner-drift":
+                    store.read.return_value={**bound,"phase":"restored"}
+                with patch("voice_ipfw_adapter.require_lifecycle_lock"), patch.object(journal,"SharedApplyOperation",return_value=store), patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64), patch.object(gate,"native_prepare_inert_remove_trial_fd9",return_value=(bound,source,semantic)), patch.object(gate,"native_begin_quiescent_bound_promotion_fd9",side_effect=begin) as checkpoint, patch.object(gate,"native_run_stopped_bound_apply_fd9") as actuator:
+                    if case=="pass":
+                        self.assertEqual(gate.native_begin_inert_remove_activation_fd9(op,b"frame"),
+                                         (activating,source,physical))
+                    else:
+                        with self.assertRaises(gate.OriginalSourceGateRefused):
+                            gate.native_begin_inert_remove_activation_fd9(op,b"frame")
+                    self.assertEqual(checkpoint.call_count,0 if case=="owner-drift" else 1)
+                    actuator.assert_not_called()
+
     def test_s13_remove_prepared_exact_bound_scope(self):
         from contextlib import ExitStack
         from tempfile import TemporaryDirectory

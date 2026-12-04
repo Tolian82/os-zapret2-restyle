@@ -910,6 +910,61 @@ class TestJournal(unittest.TestCase):
             with self.assertRaisesRegex(SharedOperationError,"previous common owner"):
                 native_remove_trial_context(store.root,state)
 
+    def test_remove_stopped_checkpoint_exact_proof_and_fences(self):
+        import shared_apply_operation as journal
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            import os
+            uid = os.geteuid()
+            store = SharedApplyOperation(root / "wal", owner=0)
+            secure = journal._secure
+            base = "c"*64
+            old = {"id":"a"*32,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+            trial = {**old,"id":"b"*32}
+            def pin(d):
+                return {"schema":1,"generation":d["id"],"root_sha256":"d"*64,
+                        "seal_sha256":"e"*64,"candidate_sha256":base}
+            prepared = {"schema":1,"phase":"prepared","detail":trial,"previous":old,
+                        "manifest":pin(trial),"previous_manifest":pin(old)}
+            with patch.object(journal,"DEFAULT_ROOT",store.root), patch.object(journal,"_secure",side_effect=lambda path,*,directory,owner: secure(path,directory=directory,owner=uid)), patch("voice_ipfw_adapter.require_lifecycle_lock"), patch("neutral_root_stage.verify_original_operation_pins"), patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64) as proof:
+                store._persist_record(prepared)
+                original = (store.root/"operation.json").read_bytes()
+                for options in ({"stopped_enabled":True},
+                                {"stopped_enabled":False,"stopped_remove_sha256":"f"*64},
+                                {"stopped_enabled":True,"stopped_remove_sha256":"9"*64},
+                                {"stopped_enabled":True,"stopped_remove_sha256":"invalid"}):
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("activating",prepared,lambda:True,**options)
+                    self.assertEqual((store.root/"operation.json").read_bytes(),original)
+                proof.side_effect=["f"*64,"9"*64]
+                with self.assertRaisesRegex(SharedOperationError,"resource witness changed"):
+                    store._advance_bound_ordinary("activating",prepared,lambda:True,
+                        stopped_enabled=True,stopped_remove_sha256="f"*64)
+                self.assertEqual((store.root/"operation.json").read_bytes(),original)
+                proof.side_effect=None
+                activating = store._advance_bound_ordinary("activating",prepared,lambda:True,
+                        stopped_enabled=True,stopped_remove_sha256="f"*64)
+                self.assertEqual(activating["stopped_predecessor"],{
+                    "enabled":True,"remove_trial_sha256":"f"*64})
+                self.assertEqual(store.read(),activating)
+                # The marker is not an authority for a generic completion.
+                for phase in ("restored","requires-review","restore-failed"):
+                    with self.assertRaisesRegex(SharedOperationError,"dedicated completion/recovery"):
+                        store._advance_bound_ordinary(phase,activating,lambda:True)
+                    self.assertEqual(store.read(),activating)
+                activated = store._advance_bound_ordinary("activated",activating,lambda:True,
+                                    stopped_running_sha256="1"*64)
+                self.assertEqual(activated["stopped_predecessor"],{
+                    **activating["stopped_predecessor"],"running_sha256":"1"*64})
+                with self.assertRaisesRegex(SharedOperationError,"dedicated completion/recovery"):
+                    store._advance_bound_ordinary("config-saved",activated,lambda:True)
+                self.assertEqual(store.read(),activated)
+                for marker in ({"enabled":True},{"enabled":False,"remove_trial_sha256":"f"*64},
+                               {"enabled":True,"remove_trial_sha256":"invalid"}):
+                    with self.assertRaises(SharedOperationError):
+                        store._persist_record({**activating,"stopped_predecessor":marker})
+                    self.assertEqual(store.read(),activated)
+
     def test_bound_remove_recovery_requires_exact_trial_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

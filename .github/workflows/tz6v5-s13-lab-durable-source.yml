@@ -25,6 +25,8 @@ on:
       - scripts/test-extra-resources-native-saved-build.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
+      - scripts/test-shared-apply-operation.py
       - scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
   workflow_dispatch:
 
@@ -67,7 +69,7 @@ jobs:
           python3 -m py_compile scripts/test-tz6v5-s13-c4-intent-admission.py
           python3 scripts/test-tz6v5-s13-c4-intent-admission.py -v
           # The affected resource caller uses the same inherited original FD9.
-          if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/extra_resources_(operation|transaction)\.py$|^scripts/test-extra-resources-(transaction|native-saved-build)\.py$|^\.github/workflows/tz6v5-s13-lab-durable-source\.yml$)'; then
+          if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/extra_resources_(operation|transaction)\.py$|^scripts/test-extra-resources-(transaction|native-saved-build)\.py$|^src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation\.py$|^scripts/test-shared-apply-operation\.py$|^\.github/workflows/tz6v5-s13-lab-durable-source\.yml$)'; then
             python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/extra_resources_operation.py src/opnsense/scripts/OPNsense/Zapret/extra_resources_transaction.py scripts/test-extra-resources-transaction.py
             # One-time causal RED proof on the previous actual transaction,
             # with the same new fixture and no edits to the candidate tree.
@@ -93,7 +95,7 @@ jobs:
           fi
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate\.py$|^scripts/test-tz6v5-s10c2b-original-shared-source-gate\.py$)'; then
             python3 -m pip install idna
-            python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_remove_prepared_exact_bound_scope OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner OriginalFd9SourceGate.test_original_prepared_first_enabled_has_one_start_and_no_fallback -v
+            python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_remove_prepared_exact_bound_scope OriginalFd9SourceGate.test_s13_remove_activation_uses_original_quiescent_checkpoint OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner OriginalFd9SourceGate.test_original_prepared_first_enabled_has_one_start_and_no_fallback -v
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then

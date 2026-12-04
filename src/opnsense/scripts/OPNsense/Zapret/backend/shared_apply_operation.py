@@ -579,9 +579,15 @@ def _validate_stopped_predecessor(record: dict) -> None:
     phase = record["phase"]
     detail, prior = record["detail"], record.get("previous", {})
     retired = record.get("previous_manifest", {}).get("schema") == 2
+    remove = type(marker) is dict and "remove_trial_sha256" in marker
+    if remove and (retired or marker.get("enabled") is not True or
+            detail["base"] != detail["candidate"] or detail["changed_fields"] != [] or
+            type(marker["remove_trial_sha256"]) is not str or
+            not DIGEST.fullmatch(marker["remove_trial_sha256"])):
+        raise SharedOperationError("invalid original STOPPED Remove checkpoint")
     if (type(marker) is not dict or type(marker.get("enabled")) is not bool or
             phase not in ("activating", "activated", "config-saved") or
-            set(marker) - {"idle_producer_sha256", "retired_ready_sha256"} != ({"enabled", "running_sha256"} if
+            set(marker) - {"idle_producer_sha256", "retired_ready_sha256", "remove_trial_sha256"} != ({"enabled", "running_sha256"} if
                 marker["enabled"] and phase != "activating" else {"enabled"}) or
             ("idle_producer_sha256" in marker and
              (type(marker["idle_producer_sha256"]) is not str or
@@ -598,7 +604,7 @@ def _validate_stopped_predecessor(record: dict) -> None:
             record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] not in (1, 2) or
             detail["page"] != "strategies" or prior.get("page") != "strategies" or
             prior.get("candidate") != detail["base"] or
-            detail["base"] == detail["candidate"] or not detail["changed_fields"]):
+            (not remove and (detail["base"] == detail["candidate"] or not detail["changed_fields"]))):
         raise SharedOperationError("invalid original STOPPED predecessor checkpoint")
 
 
@@ -1581,6 +1587,7 @@ class SharedApplyOperation:
                                 stopped_running_sha256: str | None = None,
                                 stopped_idle_producer: tuple | None = None,
                                 stopped_retired_ready_sha256: str | None = None,
+                                stopped_remove_sha256: str | None = None,
                                 linked_learning_preimage=None,
                                 linked_learning_activation: tuple | None = None,
                                 _running_auto_origin: dict | None = None) -> dict:
@@ -1621,6 +1628,22 @@ class SharedApplyOperation:
                     phase not in ("activating", "activated", "epoch-finalizing", "restored", "committed") or
                     (phase == "committed" and before["phase"] != "epoch-finalizing")):
                 raise SharedOperationError("RUNNING Auto linked transition scope refused")
+        remove_pin = before.get("stopped_predecessor", {}).get("remove_trial_sha256")
+        if stopped_remove_sha256 is not None:
+            if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                    before["phase"] != "prepared" or phase != "activating" or
+                    stopped_enabled is not True or stopped_retired_ready_sha256 is not None or
+                    running_predecessor is not None or linked_learning_preimage is not None or
+                    remove_pin is not None or type(stopped_remove_sha256) is not str or
+                    not DIGEST.fullmatch(stopped_remove_sha256)):
+                raise SharedOperationError("STOPPED Remove checkpoint scope refused")
+            remove_pin = stopped_remove_sha256
+        elif remove_pin is not None:
+            # Until the exact no-save completion and resource rollback routes
+            # are installed, only the original staged activation may advance.
+            if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                    before["phase"] != "activating" or phase != "activated"):
+                raise SharedOperationError("STOPPED Remove requires dedicated completion/recovery")
         next_record = {**before, "phase": phase}
         if linked_learning_preimage is not None:
             from neutral_schema3_quiescent_preimage import QuiescentPreimage
@@ -1691,6 +1714,8 @@ class SharedApplyOperation:
                     "stopped_predecessor" in before):
                 raise SharedOperationError("bound STOPPED predecessor checkpoint scope refused")
             next_record["stopped_predecessor"] = {"enabled": stopped_enabled}
+            if stopped_remove_sha256 is not None:
+                next_record["stopped_predecessor"]["remove_trial_sha256"] = stopped_remove_sha256
             if stopped_idle_producer is not None:
                 next_record["stopped_predecessor"]["idle_producer_sha256"] = (
                     _stopped_idle_producer_digest(stopped_idle_producer))
@@ -1726,6 +1751,9 @@ class SharedApplyOperation:
             require_lifecycle_lock()
             verify_original_operation_pins(
                 record=before, parent=parent, owner_uid=self.owner)
+            if (remove_pin is not None and
+                    native_attest_inert_remove_pending(before) != remove_pin):
+                raise SharedOperationError("STOPPED Remove resource witness changed")
             if self.read() != before:
                 raise SharedOperationError("bound ordinary journal changed")
 
@@ -2840,6 +2868,57 @@ def native_pin_remove_trial(operation: str) -> None:
                      Path("/var/db/zapret2-restyle/extra-resources"), owner=owner,
                      binding={"owner": {key: detail[key] for key in ("id", "page", "candidate")},
                               "seal_sha256": digest}, attest=attest)
+
+
+def native_attest_inert_remove_pending(record: dict) -> str:
+    """Read-only correlation of the exact bound pending trial and quarantine.
+
+    Used across the original FD9/P2a/FD4 promotion. The digest covers the
+    existing resource journal and exact upstream set, not just Config.
+    No phase transition, physical permit, new writer or alternate lock.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"):
+        raise SharedOperationError("original native STOPPED Remove owner required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.read() != record or
+            record.get("phase") not in ("prepared", "activating", "activated", "config-saved") or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1 or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["detail"]["base"] != record["detail"]["candidate"] or
+            record["detail"]["changed_fields"] != [] or
+            record["previous"]["candidate"] != record["detail"]["base"] or
+            {"found", "failure", "running_predecessor", "stop_force", "stop_cleanup"} & record.keys()):
+        raise SharedOperationError("original bound inert Remove trial required")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_quarantined_remove_trial
+    def observe():
+        resource = attest_quarantined_remove_trial(
+            Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+        old = {key:record["previous"][key] for key in ("id", "page", "candidate")}
+        proof = native_remove_prepared_trial()
+        if (resource["owner"] != old or
+                proof != {"id":record["detail"]["id"], "phase":record["phase"], "old":old} or
+                store.read() != record):
+            raise SharedOperationError("original STOPPED Remove resource lineage changed")
+        binding = _remove_trial_binding(resource["journal"], record["detail"], bound=True,
+                                        manifest=record["manifest"], native=True)
+        if binding is None:
+            raise SharedOperationError("original STOPPED Remove trial unbound")
+        return resource
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("original STOPPED Remove resource witness raced")
+    digest = hashlib.sha256(json.dumps(first, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+    marker = record.get("stopped_predecessor")
+    if marker is not None and marker.get("remove_trial_sha256") != digest:
+        raise SharedOperationError("original STOPPED Remove durable witness changed")
+    return digest
 
 
 def native_verify_remove_committed_binding(operation: str, seal_sha256: str) -> None:
