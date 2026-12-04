@@ -962,6 +962,64 @@ class TestJournal(unittest.TestCase):
                     with self.assertRaises(SharedOperationError):
                         journal.native_attest_inert_remove_rollback(current)
 
+    def test_inert_remove_original_fd9_php_join(self):
+        import os
+        from unittest.mock import Mock, MagicMock
+        import shared_apply_operation as journal
+        import auto_detect_effective_known as effective
+        import neutral_schema3_quiescent_preimage as gate
+        old,op,base,pin="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"committed","detail":detail,"previous":{**detail,"id":old},
+                "manifest":{"schema":1},"previous_manifest":{"schema":1}}
+        resource={"sha256":pin,"resource":{}}
+        idle=((1,2,0,"e"*64),(1,3,0,"f"*64))
+        for case in ("cold","idle","pending","wrong-pin","resource-race","queue-race",
+                     "child-error","wrong-receipt","wrong-wal","post-resource-race"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=dict(record)
+                if case in ("pending","wrong-pin"):
+                    current.update(phase="activated",stopped_predecessor={"enabled":True,
+                        "running_sha256":"9"*64,"remove_trial_sha256":pin if case=="pending" else "0"*64})
+                restored={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                restored.update(phase="restored",restored_remove_sha256=pin)
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                proof=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=resource))
+                if case=="resource-race":
+                    proof.side_effect=[resource,{"sha256":"9"*64,"resource":{}}]
+                if case=="post-resource-race":
+                    proof.side_effect=[resource,resource,{"sha256":"9"*64,"resource":{}}]
+                queued=case in ("idle","queue-race")
+                stack.enter_context(patch.object(gate,"_observe_idle_producer",return_value=idle if queued else None))
+                queue=MagicMock(root=gate.PRODUCER_ROOT,uid=0,locked_fd=7)
+                receipts=Mock(root=gate.EPOCH_ROOT)
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                stack.enter_context(patch.object(gate,"_verify_idle_producer",return_value=()
+                    if case=="queue-race" else idle))
+                def child(args,*,budget,pass_fds,capture_output):
+                    self.assertEqual(args[2:5],["inert-remove-recover",op,"strategies"])
+                    self.assertEqual(pass_fds,(9,7) if queued else (9,))
+                    self.assertEqual(args[5:],["--queue-fd=7"] if queued else [])
+                    if case!="wrong-wal": store.read.return_value=restored
+                    return subprocess.CompletedProcess(args,70 if case=="child-error" else 0,
+                        json.dumps({"result":"committed" if case=="wrong-receipt" else "restored","id":op}).encode(),b"")
+                join=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",side_effect=child))
+                if case in ("cold","idle","pending"):
+                    self.assertEqual(effective.native_inert_remove_recover_original_fd9(op),{"result":"restored","id":op})
+                    join.assert_called_once()
+                    self.assertEqual(store.read(),restored)
+                else:
+                    with self.assertRaises(effective.EffectiveKnownRefused):
+                        effective.native_inert_remove_recover_original_fd9(op)
+                    if case in ("wrong-pin","resource-race","queue-race"):
+                        join.assert_not_called()
+                if queued: queue.exclusive.assert_called_once_with(existing_only=True)
+                else: queue.exclusive.assert_not_called()
+
     def test_bound_remove_cold_restore_provenance(self):
         import os
         from unittest.mock import Mock

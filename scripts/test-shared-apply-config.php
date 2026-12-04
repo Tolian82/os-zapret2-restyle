@@ -331,7 +331,7 @@ foreach (['running-bound-apply', 'running-bound-recover'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['voice', 'strategies'],
          'Voice private RUNNING page routing refused');
 }
-foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover'] as $action) {
+foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover','inert-remove-recover'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['strategies'],
          'Voice acquired unrelated private page route');
 }
@@ -394,6 +394,77 @@ foreach (['ok','changed-plan','found-plan','off','drift-before','drift-after-beg
     must(!$fixture->held && $fixture->saves===0 && $fixture->locks<=1,'Remove lock or Config save regression');
 }
 echo "S13_REMOVE_ORIGINAL_CONFIG_NO_SAVE=PASS\n";
+
+// Remove rollback's exact Config observation and joined receipt.
+$removeRecovery = new \ReflectionMethod(Worker::class, 'runInertRemoveRecoveryWithoutSave');
+foreach (['ok','changed-plan','found-plan','off','drift-before','drift-after','child-refused'] as $fault) {
+    $fixture = new class {
+        public bool $held=false;
+        public int $locks=0;
+        public int $saves=0;
+        public function lock(): void { must(!$this->held,'duplicate recovery lock'); $this->held=true; ++$this->locks; }
+        public function unlock(): void { must($this->held,'unowned recovery unlock'); $this->held=false; }
+        public function save(): void { ++$this->saves; throw new \RuntimeException('unexpected recovery save'); }
+    };
+    $candidate=$removePlan;
+    $current=$state;
+    if ($fault==='changed-plan') $candidate['changed_fields']=['general.enabled'];
+    if ($fault==='found-plan') $candidate['found_intent']=null;
+    if ($fault==='off') {
+        $current['general']['enabled']='0';
+        $candidate['candidate']=$current;
+        $candidate['dependencies']=\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($current);
+    }
+    $reads=0;
+    $calls=0;
+    $read=static function() use ($fixture,&$current,&$reads,$fault): array {
+        must($fixture->held,'Remove recovery read outside lock');
+        if (++$reads===2 && $fault==='drift-before') $current['strategy']['trafficargs']='foreign';
+        return $current;
+    };
+    $restore=static function(string $snapshot) use ($fixture,$candidate,&$current,&$calls,$fault): bool {
+        must($fixture->held && $snapshot===$candidate['dependencies'],'Remove recovery wrong Config witness');
+        ++$calls;
+        if ($fault==='drift-after') $current['strategy']['trafficargs']='foreign';
+        return $fault!=='child-refused';
+    };
+    if ($fault==='ok') {
+        must($removeRecovery->invoke(null,$fixture,$candidate,$read,$restore)===
+            ['result'=>'restored','snapshot'=>$candidate['dependencies']], 'Remove recovery receipt');
+    } else {
+        denies(fn()=>$removeRecovery->invoke(null,$fixture,$candidate,$read,$restore));
+    }
+    must($calls===(in_array($fault,['ok','drift-after','child-refused'],true)?1:0),
+        'Remove recovery called wrong child count');
+    must(!$fixture->held && $fixture->saves===0 && $fixture->locks<=1,'Remove recovery lock/save regression');
+}
+$childEnv=new \ReflectionMethod(Worker::class,'originalLockedChildEnvironment');
+$envKeys=['EXTRA_RESOURCES_SETUP_LOCK_OWNER','EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'];
+$originalEnv=[];
+foreach ($envKeys as $key) { $originalEnv[$key]=getenv($key); putenv($key); }
+try {
+    $clean=['LC_ALL'=>'C','PATH'=>'/usr/bin:/bin:/usr/local/bin'];
+    denies(fn()=>$childEnv->invoke(null,'recover-inert-remove-locked'));
+    putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL=1');
+    denies(fn()=>$childEnv->invoke(null,'write-stopped-bound-handoff-locked'));
+    putenv('EXTRA_RESOURCES_SETUP_LOCK_OWNER=1');
+    $trialEnv=$clean+['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL'=>'1'];
+    foreach (['write-stopped-bound-handoff-locked','confirm-stopped-bound-config-locked'] as $mode) {
+        must($childEnv->invoke(null,$mode)===$trialEnv,'Remove trial flags lost at joined child');
+    }
+    must($childEnv->invoke(null,'recover-stopped-bound-config-locked')===$clean,'generic recovery inherited Remove flags');
+    putenv('EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1');
+    denies(fn()=>$childEnv->invoke(null,'recover-inert-remove-locked'));
+    denies(fn()=>$childEnv->invoke(null,'confirm-stopped-bound-config-locked'));
+    putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL');
+    must($childEnv->invoke(null,'recover-inert-remove-locked')===$clean+
+        ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
+        'Remove rollback flags lost at joined child');
+    must($childEnv->invoke(null,'confirm-stopped-bound-config-locked')===$clean,'ordinary STOPPED inherited restore flags');
+} finally {
+    foreach ($originalEnv as $key=>$value) putenv($value===false?$key:$key.'='.$value);
+}
+echo "S13_REMOVE_RECOVERY_CONFIG_JOIN=PASS\n";
 
 // Current-format candidate and live Config require the same sealed digest.
 $previousShape = $plan;

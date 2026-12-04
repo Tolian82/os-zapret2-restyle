@@ -1731,6 +1731,82 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
         return result
 
 
+def native_inert_remove_recover_original_fd9(operation: str) -> dict:
+    """Private cold Remove route; borrow original P2a BEFORE PHP Config.
+
+    This does not stop or start a service. The resource journal must
+    already have selected rollback. For common COMMITTED or PREPARED
+    there may be no stopped marker; qualify the actual idle producer,
+    never create it or guess an absent archived owner.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _run_bound_restore_joined, _observe_idle_producer, _verify_idle_producer,
+        PRODUCER_ROOT, EPOCH_ROOT)
+    from auto_detect_post_drop import _original_epoch_queue
+    from shared_apply_operation import (
+        SharedApplyOperation, OP_ID, _stopped_idle_producer_digest,
+        native_attest_inert_remove_rollback)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation)):
+        raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record["detail"]["id"] != operation or
+            record["phase"] not in ("prepared", "activating", "activated", "config-saved", "committed") or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
+        raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_OWNER_REQUIRED")
+    resource = native_attest_inert_remove_rollback(record)
+    marker = record.get("stopped_predecessor")
+    if record["phase"] in ("activating", "activated", "config-saved") and (
+            marker is None or marker.get("remove_trial_sha256") != resource["sha256"]):
+        raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_PIN_REQUIRED")
+    expected = {k:v for k,v in record.items() if k != "stopped_predecessor"}
+    expected.update(phase="restored", restored_remove_sha256=resource["sha256"])
+    idle = _observe_idle_producer(PRODUCER_ROOT, 0)
+    if marker is not None and marker.get("idle_producer_sha256") != (
+            None if idle is None else _stopped_idle_producer_digest(idle)):
+        raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_IDLE_CHANGED")
+    command = ["/usr/local/bin/php",
+               "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
+               "inert-remove-recover", operation, "strategies"]
+
+    def invoke(fd=None):
+        require_lifecycle_lock()
+        if store.read() != record or native_attest_inert_remove_rollback(record) != resource:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_OWNER_CHANGED")
+        args = command if fd is None else command + [f"--queue-fd={fd}"]
+        result = _run_bound_restore_joined(args, budget=180,
+            pass_fds=(9,) if fd is None else (9, fd), capture_output=True)
+        if result.returncode != 0 or not 0 < len(result.stdout) <= 4096:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_OUTCOME_UNCERTAIN")
+        reply = json.loads(result.stdout)
+        if reply != {"result":"restored", "id":operation}:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_RECEIPT_REQUIRED")
+        require_lifecycle_lock()
+        if store.read() != expected or native_attest_inert_remove_rollback(expected) != resource:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_READBACK_REQUIRED")
+        return reply
+
+    if idle is None:
+        reply = invoke()
+        if _observe_idle_producer(PRODUCER_ROOT, 0) is not None:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_IDLE_CHANGED")
+        return reply
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_QUEUE_REQUIRED")
+    with queue.exclusive(existing_only=True):
+        if _verify_idle_producer(queue, receipts) != idle:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_IDLE_CHANGED")
+        reply = invoke(queue.locked_fd)
+        if _verify_idle_producer(queue, receipts) != idle:
+            raise EffectiveKnownRefused("S13_REMOVE_RECOVERY_IDLE_CHANGED")
+        return reply
+
+
 def native_stopped_recover_original_fd9(operation: str) -> dict:
     return _native_inert_recover_original_fd9(operation, running=False)
 
@@ -2934,6 +3010,18 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError, OSError, KeyError, TypeError) as error:
             _running_trace_refusal(error)
             print("ERROR: original RUNNING bound shell guard refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] == "recover-inert-remove-locked":
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
+            return 64
+        try:
+            from neutral_schema3_quiescent_preimage import native_finish_inert_remove_cold_locked
+            record = native_finish_inert_remove_cold_locked(argv[1], argv[2], config_fd=4,
+                queue_fd=3 if len(argv) == 4 else None)
+            print(json.dumps({"result":record["phase"], "id":record["detail"]["id"]}, separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original inert Remove recovery requires journal review", file=sys.stderr)
             return 69
     if argv and argv[0] in ("write-stopped-bound-handoff-locked", "confirm-stopped-bound-config-locked",
                             "recover-stopped-bound-config-locked", "guard-stopped-bound-restore-shell"):
