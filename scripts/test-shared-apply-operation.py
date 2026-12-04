@@ -1177,6 +1177,89 @@ class TestJournal(unittest.TestCase):
             self.assertEqual(xml.read_bytes(), b"detached XML")
             self.assertEqual(json.loads(plan_file.read_bytes()), plan)
 
+    def test_bound_voice_running_stage_is_page_scoped_read_only(self):
+        import os
+        from shared_apply_operation import native_bound_list_running_gate
+        from shared_apply_render import regular
+        from neutral_schema3_saved_wan_preimage import SavedWanPreimageRefused
+
+        uid = os.geteuid()
+        op = "2" * 32
+        for prior_page in ("strategies", "voice"):
+            with self.subTest(prior_page=prior_page), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                old = detail("1" * 32)
+                if prior_page == "strategies":
+                    old = {**old, "page": prior_page, "changed_fields": ["general.enabled"]}
+                pin = {"schema": 1, "generation": old["id"], "root_sha256": "c" * 64,
+                       "seal_sha256": "d" * 64, "candidate_sha256": old["candidate"]}
+                record = {"schema": 1, "phase": "committed", "detail": old, "manifest": pin}
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir(mode=0o700)
+                candidate = work / op
+                candidate.mkdir(mode=0o700)
+                xml = candidate / "candidate.xml"
+                xml.write_bytes(b"detached XML")
+                xml.chmod(0o600)
+                plan_file = candidate / "plan.json"
+                fields = ["voice.telegram.enabled"]
+                plan = {"result": "prepared", "page": "voice", "dependencies": old["candidate"],
+                        "changed_fields": fields,
+                        "candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "list"}}}
+                plan_file.write_text(json.dumps(plan))
+                plan_file.chmod(0o600)
+                store = SharedApplyOperation(root / "journal", owner=uid)
+                store._persist_record(record)
+                original = (store.root / "operation.json").read_bytes()
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation", return_value=store))
+                stack.enter_context(patch("shared_apply_operation.sys.platform", "freebsd15"))
+                stack.enter_context(patch("shared_apply_operation.os.geteuid", return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("shared_apply_seal.WORK", work))
+                stack.enter_context(patch("shared_apply_render.regular", side_effect=
+                    lambda path, owner, **kw: regular(path, uid, **kw)))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=json.dumps({"service":{"enabled":True,"target_mode":"list"}})))
+                start = stack.enter_context(patch("shared_apply_operation.native_bound_start_preflight",
+                    return_value="running"))
+                receipt = {"result":"prepared", "snapshot":"e"*64, "candidate":"e"*64,
+                           "base":old["candidate"], "enabled":"1", "fields":fields, "changes":1}
+                php = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_preflight",
+                    return_value=receipt))
+                self.assertEqual(native_bound_list_running_gate(op, page="voice"), record)
+                self.assertTrue(all(call.args == (old["id"], prior_page) for call in start.call_args_list))
+                self.assertEqual(php.call_count, 2)
+                self.assertTrue(all(call.args == (op, "voice") for call in php.call_args_list))
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op)  # Existing selector stays Strategies-only.
+                for delta in ({"page":"strategies"}, {"changed_fields":[]}, {"changed_fields":fields*2},
+                              {"found_intent":None}, {"found_batch":{}}, {"dependencies":"0"*64},
+                              {"candidate":{"general":{"enabled":"0"},"hostlist":{"mode":"list"}}},
+                              {"candidate":{"general":{"enabled":"1"},"hostlist":{"mode":"auto"}}}):
+                    with self.subTest(delta=delta):
+                        plan_file.write_text(json.dumps({**plan, **delta}))
+                        with self.assertRaises(SharedOperationError):
+                            native_bound_list_running_gate(op, page="voice")
+                plan_file.write_text(json.dumps(plan))
+                for delta in ({"base":"0"*64}, {"snapshot":"0"*64}, {"fields":["general.enabled"]},
+                              {"enabled":"0"}, {"changes":2}, {"extra":True}):
+                    php.return_value = {**receipt, **delta}
+                    with self.assertRaises(SavedWanPreimageRefused):
+                        native_bound_list_running_gate(op, page="voice")
+                php.return_value = {**receipt, "candidate":old["candidate"]}
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op, page="voice")
+                php.return_value = receipt
+                start.return_value = "stopped"
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op, page="voice")
+                start.return_value = "running"
+                self.assertEqual((store.root / "operation.json").read_bytes(), original)
+                self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+                self.assertEqual(xml.read_bytes(), b"detached XML")
+                self.assertEqual(json.loads(plan_file.read_bytes()), plan)
+
     def test_retired_gui_stage_requires_completed_original_p2a_no_repair(self):
         import os
         from types import SimpleNamespace

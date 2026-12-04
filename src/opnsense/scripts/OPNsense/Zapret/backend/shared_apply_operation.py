@@ -4866,7 +4866,8 @@ def native_bound_pending_auto_stop_step(operation: str, previous: str, action: s
 def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                               stopped_inert: bool = False,
                               retired_disable: bool = False,
-                              retired_enable: bool = False) -> None:
+                              retired_enable: bool = False,
+                              running_voice: bool = False) -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -4889,6 +4890,12 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
     retired = committed_manifest(record)["schema"] == 2
+    if (type(running_voice) is not bool or
+            (running_voice and (retired or running_off or stopped_inert or
+                                retired_disable or retired_enable))):
+        raise SharedOperationError("bound Voice detached build scope refused")
+    if running_voice and native_bound_list_running_gate(page="voice") != record:
+        raise SharedOperationError("bound Voice detached predecessor refused")
     if (type(retired_enable) is not bool or type(retired_disable) is not bool or
             (retired_enable and retired_disable) or
             ((retired_enable or retired_disable) and (not retired or running_off or stopped_inert))):
@@ -4941,12 +4948,34 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                     selected.append(name)
             mode = selected[0] if len(selected) == 1 else None
         if (type(plan) is not dict or plan.get("result") != "prepared" or
-                plan.get("page") != "strategies" or
+                plan.get("page") != ("voice" if running_voice else "strategies") or
                 plan.get("dependencies") != owner["candidate"] or
                 type(general) is not dict or general.get("enabled") not in ("0", "1") or
                 mode not in ("all", "list")):
             raise SharedOperationError("bound prepare detached plan scope refused")
         found_plan = "found_intent" in plan or "found_batch" in plan
+        voice_receipt = None
+        if running_voice:
+            # PHP is still the sole model/field authority: use its existing
+            # locked, page-specific merge and model validation, not a second
+            # Python whitelist. This detached check has no mutation authority.
+            from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+            fields = plan.get("changed_fields")
+            if (general["enabled"] != "1" or found_plan or type(fields) is not list or
+                    not 0 < len(fields) <= 32 or
+                    any(type(field) is not str for field in fields) or
+                    len(set(fields)) != len(fields)):
+                raise SharedOperationError("bound Voice detached plan scope refused")
+            receipt = _native_preflight(operation, "voice")
+            if (type(receipt) is not dict or type(receipt.get("candidate")) is not str or
+                    receipt["candidate"] == owner["candidate"]):
+                raise SharedOperationError("bound Voice detached delta refused")
+            voice_receipt = _qualified_config(receipt, {
+                "base": owner["candidate"], "candidate": receipt["candidate"],
+                "changed_fields": fields}, True)
+            if ((identity(plan_path), identity(xml_path)) != identities or
+                    plan_path.read_bytes() != plan_raw or xml_path.read_bytes() != xml_raw):
+                raise SharedOperationError("bound Voice detached source changed")
         # Disabled ordinary candidates still require the later lifecycle
         # executor. A disabled Found plan is only a detached P1 after-image.
         # Native STOPPED owner/CAS/Config evidence is required before writes.
@@ -4987,7 +5016,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                 raise SharedOperationError("bound prepare detached Found batch refused") from exc
         if store.read() != record:
             raise SharedOperationError("bound prepare owner changed")
-        return identities, plan_raw, xml_raw
+        return identities, plan_raw, xml_raw, voice_receipt
 
     first = observe()
     if observe() != first:
@@ -4999,6 +5028,8 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
             raise SharedOperationError("bound prepare stopped predecessor changed")
     elif restored_inert and native_bound_list_running_gate() != record:
         raise SharedOperationError("bound prepare restored predecessor changed")
+    if running_voice and native_bound_list_running_gate(page="voice") != record:
+        raise SharedOperationError("bound Voice detached predecessor changed")
 
 
 
@@ -5140,7 +5171,7 @@ def native_bound_list_stopped_gate(operation: str | None = None) -> dict:
     return record
 
 
-def native_bound_list_running_gate(operation: str | None = None) -> dict:
+def native_bound_list_running_gate(operation: str | None = None, *, page: str = "strategies") -> dict:
     """Original terminal inert schema1 RUNNING owner; detached build only."""
     from shared_apply_seal import WORK
     from neutral_root_stage import _verify_original_pinned_root
@@ -5157,7 +5188,8 @@ def native_bound_list_running_gate(operation: str | None = None) -> dict:
     if (type(record) is not dict or (record.get("phase") != "committed" and not restored) or
             {"found", "failure", "stop_force", "stop_cleanup"} & record.keys() or
             type(prior) is not dict or type(pin) is not dict or
-            pin.get("schema") != 1 or prior["page"] != "strategies" or
+            pin.get("schema") != 1 or page not in ("strategies", "voice") or
+            prior["page"] not in (("strategies", "voice") if page == "voice" else ("strategies",)) or
             (operation is not None and operation in
              (record["detail"]["id"], prior["id"], (record.get("previous") or {}).get("id")))):
         raise SharedOperationError("bound List Apply requires ordinary terminal schema1")
@@ -5167,11 +5199,14 @@ def native_bound_list_running_gate(operation: str | None = None) -> dict:
         detail=prior, binding=pin, parent=WORK, owner_uid=0))
     if (root["service"]["target_mode"] not in ("all", "list") or
             root["service"]["enabled"] is not True or
-            native_bound_start_preflight(prior["id"], "strategies") != "running" or
+            native_bound_start_preflight(prior["id"], prior["page"]) != "running" or
             store.read() != record):
         raise SharedOperationError("bound List Apply requires verified RUNNING")
     if operation is not None:
-        native_bound_prepare_gate(operation, running_off=True)
+        if page == "voice":
+            native_bound_prepare_gate(operation, running_voice=True)
+        else:
+            native_bound_prepare_gate(operation, running_off=True)
         # Original detached prepare already validates any P1 plan. The
         # final semantic gate may accept only all-three-source unchanged
         # previews, never a physical Found write on this running route.
