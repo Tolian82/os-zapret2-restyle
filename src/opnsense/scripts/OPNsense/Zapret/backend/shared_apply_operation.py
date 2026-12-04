@@ -6553,6 +6553,11 @@ def main(argv: list[str]) -> int:
                     os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"):
                 raise SharedOperationError("missing native Remove trial owner")
             old = native_remove_trial_context()
+            from extra_resources_transaction import attest_quarantined_remove_trial
+            resources = attest_quarantined_remove_trial(
+                Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+            if resources["owner"] != old or native_remove_trial_context() != old:
+                raise SharedOperationError("Remove trial original resource owner changed")
             print("remove-trial-owner " + old["id"] + " " + old["page"] +
                   " " + old["candidate"])
         elif remove_pair:

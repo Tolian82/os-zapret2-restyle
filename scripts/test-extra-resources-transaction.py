@@ -613,6 +613,43 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse((self.state / "transaction").exists())
         self.assertFalse((self.root / tx.QUARANTINE_NAME).exists())
 
+    def test_quarantined_trial_attests_exact_head_and_original_inodes(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root,
+                self.state, self.lifecycle, config=config,
+                acceptance_fault="interrupt-after-quarantine")
+        witness = tx.attest_quarantined_remove_trial(self.root, self.state)
+        self.assertEqual(witness["owner"], self.lifecycle.current_common_owner)
+        self.assertEqual(set(witness["upstream"]), {"lua/native.lua", "files/fake/native.bin"})
+        q = self.root / tx.QUARANTINE_NAME
+        journal_path = self.state / "transaction/journal.json"
+        original = journal_path.read_bytes()
+        source = q / "lua/orphan.lua"
+        foreign = self.root / "lua/foreign.lua"
+        foreign.write_bytes(b"foreign")
+        with self.assertRaisesRegex(tx.TransactionError, "exact upstream"):
+            tx.attest_quarantined_remove_trial(self.root, self.state)
+        foreign.unlink()
+        for phase in ("stopping", "publishing", "committing"):
+            data = json.loads(original)
+            data["phase"] = phase
+            journal_path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(tx.TransactionError, "restarting journal"):
+                tx.attest_quarantined_remove_trial(self.root, self.state)
+        journal_path.write_bytes(original)
+        self.assertEqual(tx.attest_quarantined_remove_trial(self.root, self.state), witness)
+        replacement = source.with_name("replacement.tmp")
+        replacement.write_bytes(source.read_bytes())
+        os.replace(replacement, source)
+        with self.assertRaisesRegex(tx.TransactionError, "quarantine inode changed"):
+            tx.attest_quarantined_remove_trial(self.root, self.state)
+        self.assertTrue(journal_path.exists())
+        self.assertFalse(self.lifecycle.running)
+        self.assertEqual(self.lifecycle.starts, 0)
+
     def test_remove_native_trial_exact_upstream_success(self):
         plan, config = self.removal_plan()
         self.state.mkdir(parents=True, exist_ok=True)

@@ -4827,9 +4827,34 @@ extra_resources_native_audit_service()
 # engine start, Config save, or private activation machinery.
 extra_resources_native_build_saved_service()
 {
+    [ "$#" -eq 0 ] || return 64
     [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
     [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
-    preflight_shared_apply_journal common-apply || return 69
+    # The original resource journal and actual quarantine must already
+    # own the still-selected old release. These are build admissions only.
+    _extra_build_context=$("${PYTHON_RUNTIME}" \
+        "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context) || return 69
+    set -- $_extra_build_context
+    [ "$#" -eq 4 ] && [ "$1" = remove-trial-owner ] || return 69
+    _extra_build_old="$2"
+    _extra_build_page="$3"
+    _extra_build_digest="$4"
+    case "$_extra_build_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    case "$_extra_build_page" in voice|strategies) ;; *) return 69 ;; esac
+    case "$_extra_build_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_extra_build_old}" -eq 32 ] && [ "${#_extra_build_digest}" -eq 64 ] &&
+        [ "$_extra_build_context" = "remove-trial-owner $_extra_build_old $_extra_build_page $_extra_build_digest" ] || return 69
+    _extra_build_route=ordinary
+    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        [ "$_extra_build_page" = strategies ] || return 69
+        if preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
+            _extra_build_route=bound-list-stopped
+        else
+            preflight_shared_apply_journal common-bound-stopped-stage >/dev/null || return 69
+            [ "$(preflight_shared_apply_journal common-bound-start "$_extra_build_old" strategies)" = bound-start=stopped ] || return 69
+            _extra_build_route=bound-auto
+        fi
+    fi
     [ -x /usr/local/bin/php ] || return 69
     _extra_saved_report=$(/usr/local/bin/php \
         "${SCRIPT_DIR}/shared_apply_request.php" saved-unchanged) || return 69
@@ -4838,8 +4863,17 @@ extra_resources_native_build_saved_service()
         *) return 69 ;;
     esac
     case "$_extra_saved_id" in ""|*[!a-f0-9]*) return 69 ;; esac
-    [ "${#_extra_saved_id}" -eq 32 ] || return 69
-    _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $?
+    [ "${#_extra_saved_id}" -eq 32 ] && [ "$_extra_saved_id" != "$_extra_build_old" ] || return 69
+    case "$_extra_build_route" in
+        ordinary)
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $? ;;
+        bound-list-stopped)
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id" bound-list-stopped) || return $? ;;
+        bound-auto)
+            [ "$(preflight_shared_apply_journal common-bound-saved-start-build "$_extra_saved_id")" = bound-saved-start-build=qualified ] || return 69
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $? ;;
+        *) return 69 ;;
+    esac
     _extra_build_last=$(printf '%s\n' "$_extra_build_report" | tail -n 1)
     case "$_extra_build_last" in preflight-rejected=*) return 69 ;; esac
     shared_apply_bundle_service verify "$_extra_saved_id" || return 69
@@ -4847,9 +4881,26 @@ extra_resources_native_build_saved_service()
         "$_extra_saved_id" strategies) || return 69
     _extra_saved_fields=$(printf '%s\n' "$_extra_saved_preflight" | \
         shared_apply_json_field '.changes | select(.==0)') || return 69
+    _extra_saved_empty=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.fields | select(length==0) | length') || return 69
     _extra_saved_mode=$(printf '%s\n' "$_extra_saved_preflight" | \
         shared_apply_json_field '.enabled | select(.=="1")') || return 69
-    [ "$_extra_saved_fields" = 0 ] && [ "$_extra_saved_mode" = 1 ] || return 69
+    _extra_saved_base=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.base | select(test("^[a-f0-9]{64}$"))') || return 69
+    _extra_saved_candidate=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.candidate | select(test("^[a-f0-9]{64}$"))') || return 69
+    [ "$_extra_saved_fields" = 0 ] && [ "$_extra_saved_empty" = 0 ] &&
+        [ "$_extra_saved_mode" = 1 ] && [ "$_extra_saved_base" = "$_extra_build_digest" ] &&
+        [ "$_extra_saved_candidate" = "$_extra_build_digest" ] || return 69
+    case "$_extra_build_route" in
+        ordinary) preflight_shared_apply_journal common-apply || return 69 ;;
+        bound-list-stopped)
+            preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69 ;;
+        bound-auto)
+            [ "$(preflight_shared_apply_journal common-bound-saved-start-sealed "$_extra_saved_id")" = bound-saved-start-sealed=qualified ] || return 69 ;;
+        *) return 69 ;;
+    esac
+    [ "$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context)" = "$_extra_build_context" ] || return 69
     printf 'prepared-id=%s\n' "$_extra_saved_id"
 }
 

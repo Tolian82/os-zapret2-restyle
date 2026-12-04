@@ -356,6 +356,49 @@ def _load_journal(work: Path) -> dict:
     return data
 
 
+def attest_quarantined_remove_trial(root: Path, state: Path) -> dict:
+    """Read-only exact resource boundary of the existing Remove trial.
+
+    All original inodes must still be recoverable, and the active resource
+    directories must contain only the pinned Git HEAD. No new journal,
+    filesystem repair, native owner selection or lifecycle authority.
+    """
+    work = state / "transaction"
+    if (state.is_symlink() or not state.is_dir() or
+            work.is_symlink() or not work.is_dir()):
+        raise TransactionError("missing or unsafe Remove trial state")
+    journal = _load_journal(work)
+    if (set(journal) != {"schema", "mode", "phase", "previous", "incoming",
+                         "source_commit", "native_owner", "original_inodes"} or
+            journal["mode"] != "remove" or journal["phase"] != "restarting" or
+            journal["incoming"] or not journal["previous"]):
+        raise TransactionError("Remove trial requires complete restarting journal")
+    owner = _validate_native_owner(journal["native_owner"])
+    previous = journal["previous"]
+    inodes = _validate_remove_inodes(journal["original_inodes"], previous)
+    if _remove_head(root, "git") != journal["source_commit"]:
+        raise TransactionError("Remove trial upstream revision changed")
+    upstream = tracked_resources(root)
+    if set(upstream) & set(previous) or installed_resources(root) != upstream:
+        raise TransactionError("Remove trial requires exact upstream resource set")
+    q = _inspect_quarantine(root, previous)
+    if q is None:
+        raise TransactionError("Remove trial quarantine is absent")
+    for name, digest in sorted(previous.items()):
+        _verified_staging(work, "backup", name, digest)
+        source = q / name
+        target = validate_runtime_path(root, name)
+        if (target.exists() or target.is_symlink() or source.is_symlink() or
+                not source.is_file() or _remove_inode(source) != inodes[name] or
+                sha256(source.read_bytes()) != digest or _remove_inode(source) != inodes[name]):
+            raise TransactionError("Remove trial original quarantine inode changed")
+    if (_load_journal(work) != journal or _remove_head(root, "git") != journal["source_commit"] or
+            tracked_resources(root) != upstream or installed_resources(root) != upstream or
+            _inspect_quarantine(root, previous) != q):
+        raise TransactionError("Remove trial resource witness changed")
+    return {"owner": owner, "journal": journal, "upstream": upstream}
+
+
 def _attest_prepared_remove(root: Path, state: Path, work: Path,
                             previous: dict, inodes: dict, owner: dict,
                             lifecycle) -> None:
@@ -779,7 +822,10 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
             raise TransactionError("OWNER_ACCEPTANCE_FORCED_ROLLBACK")
         if acceptance_fault == "interrupt-after-quarantine":
             raise KeyboardInterrupt("OWNER_ACCEPTANCE_INTERRUPTED_AFTER_QUARANTINE")
+        resource_witness = attest_quarantined_remove_trial(root, state)
         lifecycle.start_trial_native_common_apply()
+        if attest_quarantined_remove_trial(root, state) != resource_witness:
+            raise TransactionError("Remove trial resource witness changed during startup")
         new_identity = lifecycle.assert_started()
         if not new_identity or new_identity == old_identity:
             raise TransactionError("native trial did not produce a replacement service owner")
