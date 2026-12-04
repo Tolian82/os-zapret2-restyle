@@ -132,17 +132,25 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
         from extra_resources_transaction import TransactionError as NativeTransactionError
         lifecycle = NativeLifecycle.__new__(NativeLifecycle)
         lifecycle.script = Path("/fake-native-service")
-        for code, output, error, expected in (
-            (0, "", "", None),
-            (69, "", "ERROR: shared Apply operation cannot advance: native common "
-             "lifecycle gate blocked: immutable-root-preflight-required",
-             "immutable-root-preflight-required"),
-            (0, "unexpected", "", "not admitted before Stop"),
-            (69, "", "private-value", "not admitted before Stop"),
+        immutable = "ERROR: shared Apply operation cannot advance: native common " \
+                    "lifecycle gate blocked: immutable-root-preflight-required"
+        ok = (0, "", "")
+        refusal = (69, "", immutable)
+        for ordinary, bound, expected in (
+            (ok, None, None),
+            (refusal, ok, None),
+            (refusal, (69, "", "private-value"), "immutable-root-preflight-required"),
+            (refusal, (0, "unexpected", ""), "immutable-root-preflight-required"),
+            (refusal, (0, "", "unexpected"), "immutable-root-preflight-required"),
+            ((0, "unexpected", ""), None, "not admitted before Stop"),
+            ((69, "", "private-value"), None, "not admitted before Stop"),
+            ((70, "", immutable), None, "not admitted before Stop"),
+            ((69, "unexpected", immutable), None, "not admitted before Stop"),
         ):
-            with self.subTest(code=code, output=output, expected=expected), patch(
+            with self.subTest(ordinary=ordinary, bound=bound, expected=expected), patch(
                 "extra_resources_operation.subprocess.run",
-                return_value=SimpleNamespace(returncode=code, stdout=output, stderr=error),
+                side_effect=[SimpleNamespace(returncode=code, stdout=output, stderr=error)
+                             for code, output, error in ([ordinary] if bound is None else [ordinary, bound])],
             ) as runner:
                 if expected is None:
                     lifecycle.assert_remove_trial_admitted()
@@ -150,10 +158,15 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
                     with self.assertRaisesRegex(NativeTransactionError, expected) as refused:
                         lifecycle.assert_remove_trial_admitted()
                     self.assertNotIn("private-value", str(refused.exception))
-                self.assertEqual(runner.call_args.args[0], [
-                    sys.executable, str(lifecycle.script.parent / "backend" / "shared_apply_operation.py"),
-                    "native-gate", "common-apply"])
-                self.assertEqual(runner.call_args.kwargs["pass_fds"], (9,))
+                actions = ["common-apply"] if bound is None else [
+                    "common-apply", "common-bound-list-running-stage"]
+                self.assertEqual(len(runner.call_args_list), len(actions))
+                for call, action in zip(runner.call_args_list, actions):
+                    self.assertEqual(call.args[0], [
+                        sys.executable, str(lifecycle.script.parent / "backend" / "shared_apply_operation.py"),
+                        "native-gate", action])
+                    self.assertEqual(call.kwargs["pass_fds"], (9,))
+                    self.assertEqual(call.kwargs["timeout"], 180)
 
     def test_fresh_native_remove_trial_requires_full_success_receipt(self):
         from extra_resources_operation import NativeLifecycle

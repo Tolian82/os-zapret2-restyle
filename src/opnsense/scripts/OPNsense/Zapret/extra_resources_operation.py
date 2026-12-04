@@ -98,23 +98,32 @@ class NativeLifecycle:
         return {"id": match[1], "page": match[2], "candidate": match[3]}
 
     def assert_remove_trial_admitted(self) -> None:
-        # The old trial and old-owner rollback both require common-apply.
-        # Check that SAME native gate before any Stop or quarantine; this
-        # only observes the existing journal under inherited FD9.
+        # Preserve the ordinary gate; only its exact immutable-owner refusal
+        # can select the already existing read-only RUNNING All/List gate.
+        # Neither gate grants physical authority or changes the shared WAL.
         gate = self.script.parent / "backend" / "shared_apply_operation.py"
-        result = subprocess.run(
-            [sys.executable, str(gate), "native-gate", "common-apply"],
-            pass_fds=(9,), capture_output=True, text=True, timeout=180,
-            check=False,
-        )
-        if result.returncode != 0 or result.stdout:
-            reason = "native Remove trial not admitted before Stop"
-            if result.stderr.strip() == (
-                "ERROR: shared Apply operation cannot advance: native common "
-                "lifecycle gate blocked: immutable-root-preflight-required"
-            ):
-                reason += ": immutable-root-preflight-required"
-            raise TransactionError(reason)
+
+        def observe(action):
+            return subprocess.run(
+                [sys.executable, str(gate), "native-gate", action],
+                pass_fds=(9,), capture_output=True, text=True, timeout=180,
+                check=False,
+            )
+
+        result = observe("common-apply")
+        if result.returncode == 0 and not result.stdout:
+            return
+        reason = "native Remove trial not admitted before Stop"
+        if (result.returncode == 69 and not result.stdout and
+                result.stderr.strip() == (
+                    "ERROR: shared Apply operation cannot advance: native common "
+                    "lifecycle gate blocked: immutable-root-preflight-required"
+                )):
+            reason += ": immutable-root-preflight-required"
+            bound = observe("common-bound-list-running-stage")
+            if bound.returncode == 0 and not bound.stdout and not bound.stderr:
+                return
+        raise TransactionError(reason)
 
     def start_trial_native_common_apply(self) -> str:
         """Start the REAL freshly compiled unchanged Strategies+Voice Apply.
