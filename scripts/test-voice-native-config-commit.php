@@ -220,6 +220,45 @@ namespace {
         $voiceConfig->disk['hostlist']['mode'] === $options['hostlist']['mode'],
         'Voice ON changed foreign InterfaceField/OptionField or did not persist');
 
+    // G06 posts the original /32 again while disabling the last Voice service.
+    // The enabled form has already saved the Python parser's bare host.
+    $voiceOn = $voiceConfig->disk;
+    $voiceOn['hostlist']['telegramips'] = '192.0.2.42';
+    $voiceOn['hostlist']['sipips'] = "2001:0db8::7/128\r\n192.0.2.5/32";
+    $voiceOn['voice']['sip']['args'] = 'unfinished draft';
+    $offFields = ['voice' => array_diff_key($voiceOn['voice'], ['waninterface' => true])];
+    foreach (array_keys($offFields['voice']) as $service) {
+        $key = $service . 'ips';
+        $offFields['hostlist'][$key] = $voiceOn['hostlist'][$key];
+    }
+    $offFields['voice']['telegram']['enabled'] = '0';
+    $offFields['hostlist']['telegramips'] = '192.0.2.42/32';
+    $offPlan = SettingsApply::prepareVoice($voiceOn, $offFields, VoiceSettingsSnapshot::digest($voiceOn));
+    FakeModel::$state = $voiceOn;
+    $offReceipt = \OPNsense\Zapret\Native\SharedApplyConfigWorker::preflight(
+        $offPlan, $voiceOn, 'voice', new FakeModel()
+    );
+    verify($offReceipt['fields'] === ['voice.telegram.enabled'] && $offPlan['enabled_services'] === [],
+        'equivalent /32 or an untouched OFF list introduced an extra change');
+    $offConfig = new FakeConfig($voiceOn);
+    SharedConfigCommit::persist($offPlan, 'voice', $offConfig, static fn()=>new FakeModel());
+    $expectedOff = $voiceOn;
+    $expectedOff['voice']['telegram']['enabled'] = '0';
+    verify($offConfig->disk === $expectedOff && $offConfig->saves === 1,
+        'last Voice OFF must preserve the saved addresses and inactive drafts');
+
+    $offFields['hostlist']['customips'] = "2001:0db8::8/128\r\n2001:db8::8\r\n";
+    $offFields['hostlist']['sipips'] = str_replace("\r\n", "\n", $expectedOff['hostlist']['sipips']);
+    $editPlan = SettingsApply::prepareVoice($expectedOff, $offFields, VoiceSettingsSnapshot::digest($expectedOff));
+    SharedConfigCommit::persist($editPlan, 'voice', $offConfig, static fn()=>new FakeModel());
+    verify($editPlan['changed_fields'] === ['hostlist.customips'] && $editPlan['enabled_services'] === [] &&
+        $offConfig->disk['hostlist']['customips'] === '2001:db8::8' && $offConfig->saves === 2,
+        'an edited OFF IPSET must pass the native writer in canonical form');
+    $offFields['hostlist']['customips'] = '::/0';
+    $invalidOff = SettingsApply::prepareVoice($offConfig->disk, $offFields, VoiceSettingsSnapshot::digest($offConfig->disk));
+    verify($invalidOff['result'] === 'failed' && isset($invalidOff['validations']['zapret.hostlist.customips']),
+        'OFF must still reject full-family input');
+
     $noChange=SettingsApply::prepareStrategies(
         $config->disk, [], $config->disk['hostlist']['telegramips']
     );
