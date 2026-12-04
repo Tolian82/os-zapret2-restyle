@@ -2785,7 +2785,7 @@ def _restored_inert_shape(record: dict | None) -> bool:
         failed, prior = record["detail"], record["previous"]
         return (record["manifest"]["schema"] == 1 and
                 record["previous_manifest"]["schema"] == 1 and
-                failed["page"] == prior["page"] == "strategies" and
+                _running_bound_page_scope(record) and
                 failed["base"] == prior["candidate"] and
                 ((failed["base"] == failed["candidate"]) ==
                  (failed["changed_fields"] == [])) and
@@ -2795,7 +2795,7 @@ def _restored_inert_shape(record: dict | None) -> bool:
 
 
 def restored_inert_owner(record: dict | None) -> bool:
-    """Only a restored pinned Strategies All/List predecessor, not a permit."""
+    """Only a restored pinned All/List predecessor, not a permit."""
     if not _restored_inert_shape(record):
         return False
     try:
@@ -2806,13 +2806,13 @@ def restored_inert_owner(record: dict | None) -> bool:
 
 
 def _bound_inert_failure_scope(record: dict | None) -> bool:
-    """Only late failure on the selected schema1 Strategies owner."""
+    """Only late failure on the selected schema1 ordinary owner."""
     if type(record) is not dict or record.get("phase") not in ("committed", "restored"):
         return False
     if record["phase"] == "restored" and not restored_inert_owner(record):
         return False
     owner, pin = committed_owner(record), committed_manifest(record)
-    return (type(owner) is dict and owner["page"] == "strategies" and
+    return (type(owner) is dict and owner["page"] in ("voice", "strategies") and
             type(pin) is dict and pin["schema"] == 1 and
             not ({"found", "stop_force", "stop_cleanup"} & record.keys()))
 
@@ -3226,7 +3226,7 @@ def native_bound_inert_exit_gate(operation: str, page: str, child: int, monitor:
     from voice_firewall_transaction import verify_prior_state
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
-            page != "strategies" or type(exited) is not bool):
+            page not in ("voice", "strategies") or type(exited) is not bool):
         raise SharedOperationError("bound inert callback native scope")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
@@ -3234,7 +3234,7 @@ def native_bound_inert_exit_gate(operation: str, page: str, child: int, monitor:
     if not _bound_inert_failure_scope(record) or "failure" in record:
         raise SharedOperationError("bound inert callback terminal owner required")
     owner, pin = committed_owner(record), committed_manifest(record)
-    if owner["id"] != operation:
+    if owner["id"] != operation or owner["page"] != page:
         raise SharedOperationError("bound inert callback owner changed")
     work = WORK / operation
     release = work / "release"
@@ -5133,7 +5133,7 @@ def native_bound_inert_saved_state(operation: str, page: str) -> str:
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
-            type(operation) is not str or not OP_ID.fullmatch(operation) or page != "strategies"):
+            type(operation) is not str or not OP_ID.fullmatch(operation) or page not in ("voice", "strategies")):
         raise SharedOperationError("bound inert saved state native scope required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
@@ -5141,7 +5141,7 @@ def native_bound_inert_saved_state(operation: str, page: str) -> str:
     if not _bound_inert_failure_scope(record):
         raise SharedOperationError("bound inert saved state terminal owner required")
     owner, pin = committed_owner(record), committed_manifest(record)
-    if owner["id"] != operation:
+    if owner["id"] != operation or owner["page"] != page:
         raise SharedOperationError("bound inert saved state owner changed")
 
     def observe():
@@ -5184,6 +5184,8 @@ def native_bound_list_stopped_gate(operation: str | None = None) -> dict:
     if not _bound_inert_failure_scope(record) or "failure" in record:
         raise SharedOperationError("bound stopped List Apply terminal owner required")
     prior = committed_owner(record)
+    if prior["page"] != "strategies":
+        raise SharedOperationError("bound stopped List Apply requires Strategies owner")
     if (operation is not None and operation in
             (prior["id"], record["detail"]["id"], (record.get("previous") or {}).get("id"))):
         raise SharedOperationError("bound stopped List Apply reused ID")
@@ -6122,7 +6124,7 @@ def main(argv: list[str]) -> int:
         argv[1:3] == ["native-gate", "common-bound-list-stopped-build"] and bool(OP_ID.fullmatch(argv[3])))
     bound_inert_saved = (len(argv) == 5 and
         argv[1:3] == ["native-gate", "common-bound-inert-saved-state"] and
-        bool(OP_ID.fullmatch(argv[3])) and argv[4] == "strategies")
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("voice", "strategies"))
     bound_list_stage = argv[1:] == ["native-gate", "common-bound-list-running-stage"]
     bound_list_build = (len(argv) == 4 and
                         argv[1:3] == ["native-gate", "common-bound-list-running-build"] and
@@ -6198,7 +6200,7 @@ def main(argv: list[str]) -> int:
     bound_inert_exit_request = (
         len(argv) == 7 and argv[1] == "native-gate" and
         argv[2] in ("common-bound-inert-exit", "common-bound-inert-exited") and
-        bool(OP_ID.fullmatch(argv[3])) and argv[4] == "strategies" and
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("voice", "strategies") and
         all(re.fullmatch(r"[1-9][0-9]{0,9}", value) and
             1 < int(value) < (1 << 31) for value in argv[5:7]) and argv[5] != argv[6])
     bound_inert_stop_request = (
@@ -6286,7 +6288,7 @@ def main(argv: list[str]) -> int:
             if (original is None or
                     (original["phase"] != "committed" and not inert) or
                     committed_owner(original)["id"] != argv[2] or
-                    (inert and native_bound_start_preflight(argv[2], "strategies",
+                    (inert and native_bound_start_preflight(argv[2], committed_owner(original)["page"],
                         _inert_stop_only=runtime_record) != ("stopped" if runtime_record else "running")) or
                     type(observed) is not dict or
                     observed.get("source") != "native-common" or

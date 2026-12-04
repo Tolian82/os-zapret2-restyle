@@ -770,7 +770,8 @@ shared_apply_native_config()
         "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-found-original "$2"
         return $?
     fi
-    if [ "$#" -eq 3 ] && [ "$1" = running-bound-recover ] && [ "$3" = strategies ]; then
+    if [ "$#" -eq 3 ] && [ "$1" = running-bound-recover ]; then
+        case "$3" in voice|strategies) ;; *) return 69 ;; esac
         "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-running-original "$2"
         return $?
     fi
@@ -1250,20 +1251,27 @@ EOF_RUNNING
         linked-learning-activating|linked-learning-activated|linked-learning-epoch-finalizing) _running_recover_action=changed-auto-recover ;;
         *) return 69 ;;
     esac
-    [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
-    [ "$1" = "$_running_phase $_running_id strategies $_running_old strategies" ] || return 69
+    if [ "$_running_recover_action" = running-bound-recover ]; then
+        case "$_running_page:$_running_old_page" in
+            strategies:strategies|voice:strategies|voice:voice|strategies:voice) ;;
+            *) return 69 ;;
+        esac
+    else
+        [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
+    fi
+    [ "$1" = "$_running_phase $_running_id $_running_page $_running_old $_running_old_page" ] || return 69
     case "$_running_id:$_running_old" in *[!a-f0-9:]*) return 69 ;; esac
     [ "${#_running_id}" -eq 32 ] && [ "${#_running_old}" -eq 32 ] &&
         [ "$_running_id" != "$_running_old" ] || return 69
     [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
-    _running_reply=$(shared_apply_native_config "$_running_recover_action" "$_running_id" strategies) || return 70
+    _running_reply=$(shared_apply_native_config "$_running_recover_action" "$_running_id" "$_running_page") || return 70
     case "$_running_reply" in
         "{\"result\":\"restored\",\"id\":\"$_running_id\"}")
             case "$_running_phase" in *-config-saved|linked-learning-epoch-finalizing) return 70 ;; esac
-            _running_expected="committed $_running_old strategies" ;;
+            _running_expected="committed $_running_old $_running_old_page" ;;
         "{\"result\":\"committed\",\"id\":\"$_running_id\"}")
             case "$_running_phase" in *-activating) return 70 ;; esac
-            _running_expected="committed $_running_id strategies" ;;
+            _running_expected="committed $_running_id $_running_page" ;;
         *) return 70 ;;
     esac
     _running_owner=$(shared_apply_inspect_service) || return 70
@@ -1276,7 +1284,10 @@ shared_apply_resume_running_service()
     case "$#:${2:-}" in 2:start|2:reconfigure) ;; *) return 64 ;; esac
     _running_resume_owner=$(shared_apply_recover_running_service "$1") || return $?
     _running_resume_id=$(printf '%s\n' "$_running_resume_owner" | cut -d ' ' -f 2)
-    _running_resume_saved=$(shared_apply_native_config saved "$_running_resume_id" strategies) || return 70
+    _running_resume_page=$(printf '%s\n' "$_running_resume_owner" | cut -d ' ' -f 3)
+    case "$_running_resume_page" in voice|strategies) ;; *) return 70 ;; esac
+    [ "$_running_resume_owner" = "committed $_running_resume_id $_running_resume_page" ] || return 70
+    _running_resume_saved=$(shared_apply_native_config saved "$_running_resume_id" "$_running_resume_page") || return 70
     _running_resume_enabled=$(printf '%s\n' "$_running_resume_saved" | shared_apply_json_field '
         select(keys==["enabled","result","snapshot"] and .result=="committed" and
                (.snapshot|test("^[a-f0-9]{64}$"))) | .enabled | select(.=="0" or .=="1")') || return 70
@@ -1290,9 +1301,9 @@ shared_apply_resume_running_service()
     # Saved OFF is a successful reconciliation, never a successful Start.
     # Require exact physical STOPPED, both saved-model observations and
     # the same terminal owner; no firewall load or launcher action.
-    [ "$(preflight_shared_apply_journal common-bound-inert-stop "$_running_resume_id" strategies)" = bound-inert-stop=stopped ] || return 70
+    [ "$(preflight_shared_apply_journal common-bound-inert-stop "$_running_resume_id" "$_running_resume_page")" = bound-inert-stop=stopped ] || return 70
     [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
-    [ "$(shared_apply_native_config saved "$_running_resume_id" strategies)" = "$_running_resume_saved" ] || return 70
+    [ "$(shared_apply_native_config saved "$_running_resume_id" "$_running_resume_page")" = "$_running_resume_saved" ] || return 70
     [ "$(shared_apply_inspect_service)" = "$_running_resume_owner" ] || return 70
     printf 'native-common-boot-stopped=%s\n' "$_running_resume_id"
     [ "$2" = reconfigure ] || return 69
@@ -1969,7 +1980,6 @@ shared_apply_boot_service()
         if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
             _shared_boot_common_admitted=1
         else
-            [ "$_shared_boot_page" = strategies ] || return 69
             _shared_boot_saved_state=$(preflight_shared_apply_journal common-bound-inert-saved-state \
                 "$_shared_boot_id" "$_shared_boot_page") || return 69
             case "$_shared_boot_saved_state" in

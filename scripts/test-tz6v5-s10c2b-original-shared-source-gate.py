@@ -2415,13 +2415,13 @@ shared_apply_inspect_service() {
 shared_apply_native_config() {
     case "$1" in
         running-bound-recover)
-            [ "$2:$3" = "$NEW:strategies" ] || return 69
+            [ "$2:$3" = "$NEW:$NEW_PAGE" ] || return 69
             printf '%s\n' recover >> "$TEST_TRACE"
             [ "$CASE" != php-refused ] || return 69
             : > "$TEST_DONE"
             printf '%s\n' "$REPLY" ;;
         saved)
-            [ "$2:$3" = "$SELECTED:strategies" ] || return 69
+            [ "$2:$3" = "$SELECTED:$SELECTED_PAGE" ] || return 69
             printf '%s\n' saved >> "$TEST_TRACE"
             printf '{"result":"committed","snapshot":"%064d","enabled":"%s"}\n' 0 "$ENABLED" ;;
         *) return 69 ;;
@@ -2433,7 +2433,7 @@ shared_apply_boot_service() {
     printf '%s\n' boot >> "$TEST_TRACE"
 }
 preflight_shared_apply_journal() {
-    [ "$1:$2:$3" = "common-bound-inert-stop:$SELECTED:strategies" ] || return 69
+    [ "$1:$2:$3" = "common-bound-inert-stop:$SELECTED:$SELECTED_PAGE" ] || return 69
     printf '%s\n' inert-stop >> "$TEST_TRACE"
     printf '%s\n' bound-inert-stop=stopped
 }
@@ -2450,13 +2450,23 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                 ("impossible-restored", "config-saved", "restored", "1", "start", 70, ["recover"]),
                 ("impossible-committed", "activating", "committed", "1", "start", 70, ["recover"]),
                 ("wrong-receipt", "activated", "foreign", "1", "start", 70, ["recover"]),
-                ("wrong-owner", "activated", "committed", "1", "start", 70, ["recover"])):
+                ("wrong-owner", "activated", "committed", "1", "start", 70, ["recover"]),
+                ("voice-restored", "activating", "restored", "1", "start", 0, ["recover","saved","boot"]),
+                ("voice-committed", "config-saved", "committed", "1", "start", 0, ["recover","saved","boot"]),
+                ("voice-to-strategies", "activated", "restored", "1", "start", 0, ["recover","saved","boot"]),
+                ("voice-repeat", "activated", "committed", "1", "start", 0, ["recover","saved","boot"]),
+                ("voice-wrong-owner-page", "activated", "committed", "1", "start", 70, ["recover"])):
             with self.subTest(case=case), TemporaryDirectory() as folder:
+                new_page = "voice" if case.startswith("voice-") and case != "voice-to-strategies" else "strategies"
+                old_page = "voice" if case in ("voice-to-strategies","voice-repeat") else "strategies"
                 selected = old if result == "restored" else new
+                selected_page = old_page if result == "restored" else new_page
                 final = old if case == "wrong-owner" else selected
+                final_page = "strategies" if case == "voice-wrong-owner-page" else selected_page
                 env = {**os.environ, "CASE":case, "NEW":new, "SELECTED":selected,
-                    "PENDING":"running-" + phase + " " + new + " strategies " + old + " strategies",
-                    "FINAL":"committed " + final + " strategies",
+                    "NEW_PAGE":new_page, "SELECTED_PAGE":selected_page,
+                    "PENDING":"running-" + phase + " " + new + " " + new_page + " " + old + " " + old_page,
+                    "FINAL":"committed " + final + " " + final_page,
                     "REPLY":json.dumps({"result":result,"id":new}, separators=(",",":")),
                     "ENABLED":enabled, "VERB":verb,
                     "TEST_DONE":str(Path(folder)/"done"), "TEST_TRACE":str(Path(folder)/"trace")}

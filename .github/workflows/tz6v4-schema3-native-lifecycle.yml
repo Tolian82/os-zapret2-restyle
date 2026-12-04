@@ -222,6 +222,7 @@ jobs:
             OriginalFd9SourceGate.test_s13_running_cutover_joins_original_actuator_once \
             OriginalFd9SourceGate.test_s13_running_config_commit_only_after_saved_proof \
             OriginalFd9SourceGate.test_s13_running_recovery_keeps_original_running_owner \
+            OriginalFd9SourceGate.test_s13_running_recovery_dispatch_exact_receipt \
             OriginalFd9SourceGate.test_s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback \
             OriginalFd9SourceGate.test_s10_managed_handoff_joins_original_config_owner_and_refuses_drift
           php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php

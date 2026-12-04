@@ -162,6 +162,47 @@ class TestJournal(unittest.TestCase):
 
 
 
+    def test_restored_voice_lineage_runtime_failure_and_exact_page(self):
+        import shared_apply_operation as journal
+        import os
+        for page, prior_page in (("voice","strategies"), ("voice","voice"), ("strategies","voice")):
+            with self.subTest(page=page, prior=prior_page), tempfile.TemporaryDirectory() as folder:
+                prior = {"id":"a"*32,"page":prior_page,"base":"b"*64,
+                         "candidate":"c"*64,"changed_fields":["general.enabled"] if prior_page == "strategies"
+                         else ["voice.telegram.enabled"]}
+                failed = {"id":"d"*32,"page":page,"base":prior["candidate"],
+                          "candidate":"e"*64,"changed_fields":["strategy.trafficargs"] if page == "strategies"
+                          else ["voice.telegram.enabled"]}
+                def pin(d):
+                    return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                            "root_sha256":"f"*64,"seal_sha256":"1"*64}
+                restored = {"schema":1,"phase":"restored","detail":failed,"previous":prior,
+                            "manifest":pin(failed),"previous_manifest":pin(prior)}
+                store = SharedApplyOperation(Path(folder)/"journal")
+                store._persist_record(restored)
+                self.assertTrue(journal.restored_inert_owner(restored))
+                self.assertTrue(journal._bound_inert_failure_scope(restored))
+                with self.assertRaises(SharedOperationError):
+                    store.record_runtime_exit(failed["id"])
+                actual = store.record_runtime_exit(prior["id"])
+                self.assertEqual(actual["failure"]["operation_id"],prior["id"])
+                self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+                wrong_page = "strategies" if prior_page == "voice" else "voice"
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                    stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                    stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                    stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                    root = stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root"))
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_saved_state(prior["id"],wrong_page)
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_exit_gate(prior["id"],wrong_page,101,102)
+                    root.assert_not_called()
+                for bad in ({**failed,"candidate":prior["candidate"],"changed_fields":[]},
+                            {**failed,"base":"0"*64}, {**failed,"page":"foreign"}):
+                    self.assertFalse(journal.restored_inert_owner({**restored,"detail":bad}))
+
     def test_found_staged_temp_inode_requires_two_durable_owner_steps(self):
         with tempfile.TemporaryDirectory() as root:
             store = SharedApplyOperation(Path(root) / "journal")
