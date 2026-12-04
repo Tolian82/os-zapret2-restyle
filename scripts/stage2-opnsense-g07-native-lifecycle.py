@@ -177,6 +177,52 @@ def action(web, name):
     return response
 
 
+def verify_stock_configd(web, g06, engine_sha, foreign, current):
+    """Exercise the stock System Services commands, not GUI receipt aliases."""
+    saved = g06.CONFIG.read_bytes()
+
+    def stock(name):
+        need(name in ("start", "stop", "restart", "reconfigure"),
+             "G07_STOCK_ACTION_SCOPE")
+        result = g06.run("/usr/local/sbin/configctl", "zapret", name, timeout=420)
+        need(result.returncode == 0, "G07_STOCK_CONFIGD_" + name.upper() + "_REFUSED")
+        need(g06.CONFIG.read_bytes() == saved, "G07_STOCK_CONFIGD_CHANGED_CONFIG")
+
+    def running():
+        status(web, "started")
+        return g06.running(engine_sha, foreign, voice=0, ordinary=1, page="strategies")
+
+    def stopped():
+        status(web, "stopped")
+        need(g06.rule_sets() == ([], foreign) and not g06.PID.exists() and
+             not g06.PID.is_symlink(), "G07_STOCK_CONFIGD_STOP_LEFT_RUNTIME")
+
+    stock("stop")
+    stopped()
+    stock("start")
+    resumed = running()
+    need(resumed["id"] == current["id"] and resumed["pid"] != current["pid"],
+         "G07_STOCK_CONFIGD_START_OWNER_MISMATCH")
+    stock("restart")
+    restarted = running()
+    need(restarted["id"] != resumed["id"] and restarted["pid"] != resumed["pid"],
+         "G07_STOCK_CONFIGD_RESTART_OWNER_MISMATCH")
+    print("G07_STOCK_SYSTEM_SERVICES=PASS", flush=True)
+
+    journal = g06.JOURNAL.read_bytes()
+    stock("reconfigure")
+    need(running() == restarted and g06.JOURNAL.read_bytes() == journal,
+         "G07_STOCK_RECONFIGURE_RUNNING_MUTATED_OWNER")
+    stock("stop")
+    stopped()
+    stock("reconfigure")
+    final = running()
+    need(final["id"] == restarted["id"] and final["pid"] != restarted["pid"],
+         "G07_STOCK_RECONFIGURE_STOPPED_ON_OWNER_MISMATCH")
+    print("G07_STOCK_RECONFIGURE_RUNNING_STOPPED_ON=PASS", flush=True)
+    return final
+
+
 def execute():
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
          os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
@@ -314,6 +360,7 @@ def execute():
          g06.running(engine_sha, foreign, 0, 1, "strategies") == combined,
          "G07_INVALID_LOWER_APPLY_MUTATED_NATIVE_OWNER")
 
+    combined = verify_stock_configd(web, g06, engine_sha, foreign, combined)
     g06.strategies(web, "")
     cleared = g06.running(engine_sha, foreign, voice=0, ordinary=0,
                           page="strategies")
@@ -333,6 +380,8 @@ def execute():
         "first_https_lower_apply_real_process": True,
         "https_stop_start_restart_real_one_engine": True,
         "common_real_http_start_stop_restart_terminal_receipts": True,
+        "stock_system_services_configd_start_stop_restart": True,
+        "stock_reconfigure_running_noop_stopped_on_start": True,
         "real_wan_ready_held_original_fd9_start_refusal": True,
         "lower_apply_ordinary_add_remove_exact_ipfw": True,
         "invalid_profile_apply_refused_unchanged": True,
