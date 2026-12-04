@@ -4,6 +4,9 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
+      - .github/workflows/tz6v5-s13-lab-durable-source.yml
+      - src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
+      - scripts/test-shared-apply-config.php
       - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
       - scripts/test-strategy-lab-durable.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/config_projection_opnsense.py
@@ -43,6 +46,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           git diff --check HEAD^ HEAD
+          # Config-side changes are independent of a native VM launch.
+          if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/shared_apply_config\.php$|^scripts/test-shared-apply-config\.php$|^\.github/workflows/tz6v5-s13-lab-durable-source\.yml$)'; then
+            php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
+            php scripts/test-shared-apply-config.php
+          fi
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py scripts/test-strategy-lab-durable.py
           python3 scripts/test-strategy-lab-durable.py -v
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/config_projection_opnsense.py scripts/test-s13-c4-cold-config-identity.py
