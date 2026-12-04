@@ -2920,6 +2920,50 @@ def native_remove_rollback_pair(root: Path = DEFAULT_ROOT,
     return {"state": "trial", "old": owner, "trial": trial["id"]}
 
 
+def native_remove_start_pair() -> dict:
+    """Final native rollback Start gate, never an alternative physical owner.
+
+    A bound trial must already have been restored by the original joined
+    recovery. For a selected resource rollback, all original inodes must
+    be live before the shell may enter the existing Start actuator.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
+        raise SharedOperationError("original native Remove Start owner required")
+    require_lifecycle_lock()
+    proof = native_remove_rollback_pair()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import (
+        _load_journal, _safe_state, attest_remove_rollback_resources)
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    runtime = Path("/usr/local/etc/zapret2")
+    _safe_state(state)
+    resource = _load_journal(state / "transaction")
+    if type(record) is not dict:
+        raise SharedOperationError("original Remove Start WAL absent")
+    if proof["state"] == "trial" and (
+            "manifest" in record or "previous_manifest" in record):
+        raise SharedOperationError("bound Remove trial must restore WAL before Start")
+    if "trial_binding" in resource:
+        restored = attest_remove_rollback_resources(runtime, state, restored=True)
+        if restored["owner"] != proof["old"] or restored["journal"] != resource:
+            raise SharedOperationError("original Remove Start resource changed")
+        if "restored_remove_sha256" in record:
+            witness = native_attest_inert_remove_rollback(record, restored=True)
+            if witness["resource"] != restored:
+                raise SharedOperationError("original Remove Start provenance changed")
+        if attest_remove_rollback_resources(runtime, state, restored=True) != restored:
+            raise SharedOperationError("original Remove Start inode witness raced")
+    if store.read() != record or native_remove_rollback_pair() != proof or \
+            _load_journal(state / "transaction") != resource:
+        raise SharedOperationError("original Remove Start owner changed")
+    return proof
+
+
 def _native_remove_seal_digest(operation: str) -> str:
     """Digest the original verified seal in its canonical publication format."""
     from shared_apply_seal import SEAL, WORK, verify_seal
@@ -6928,7 +6972,7 @@ def main(argv: list[str]) -> int:
             if (os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
                     os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
                 raise SharedOperationError("missing native Remove recovery owner")
-            proof = native_remove_rollback_pair()
+            proof = native_remove_start_pair()
             print("remove-rollback " + proof["state"] + " " + proof["old"]["id"] +
                   " " + proof["old"]["page"] + " " + proof["old"]["candidate"] +
                   " " + (proof["trial"] or "-"))

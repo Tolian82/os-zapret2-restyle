@@ -962,6 +962,124 @@ class TestJournal(unittest.TestCase):
                     with self.assertRaises(SharedOperationError):
                         journal.native_attest_inert_remove_rollback(current)
 
+    def test_inert_remove_start_pair_requires_restored_wal_and_inodes(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        owner={"id":"a"*32,"page":"strategies","candidate":"b"*64}
+        resource={"trial_binding":{},"rollback_intent":True}
+        restored={"owner":owner,"journal":resource,"locations":{"lua/extra.lua":"live"}}
+        for case in ("ok","bound-trial","inode-refused","wrong-provenance","race"):
+            with self.subTest(case=case), ExitStack() as stack:
+                record={"phase":"restored","manifest":{"schema":1},"restored_remove_sha256":"c"*64}
+                proof={"state":"trial" if case=="bound-trial" else "old","old":owner,
+                       "trial":"d"*32 if case=="bound-trial" else None}
+                store=Mock(read=Mock(return_value=record))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"native_remove_rollback_pair",return_value=proof))
+                stack.enter_context(patch.object(resources,"_safe_state"))
+                stack.enter_context(patch.object(resources,"_load_journal",return_value=resource))
+                inodes=stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                    return_value=restored))
+                if case=="inode-refused": inodes.side_effect=ValueError("not live")
+                if case=="race": inodes.side_effect=[restored,{**restored,"locations":{}}]
+                witness=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",
+                    return_value={"resource":{} if case=="wrong-provenance" else restored}))
+                if case=="ok":
+                    self.assertEqual(journal.native_remove_start_pair(),proof)
+                    witness.assert_called_once_with(record,restored=True)
+                    self.assertEqual(inodes.call_count,2)
+                else:
+                    with self.assertRaises((ValueError,journal.SharedOperationError)):
+                        journal.native_remove_start_pair()
+                    if case=="bound-trial": inodes.assert_not_called()
+
+    def test_inert_remove_resource_recovery_dispatch(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        import auto_detect_effective_known as effective
+        import neutral_schema3_quiescent_preimage as gate
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old,op,base,pin="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        owner={k:prior[k] for k in ("id","page","candidate")}
+        bound={"schema":1,"phase":"activated","detail":detail,"previous":prior,
+            "manifest":{"schema":1},"previous_manifest":{"schema":1},
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin}}
+        rj={"mode":"remove","phase":"restarting","incoming":{},"previous":{"lua/extra.lua":"e"*64},
+            "native_owner":owner,"trial_binding":{"owner":{k:detail[k] for k in owner},"seal_sha256":"f"*64},
+            "rollback_intent":True}
+        for case in ("pending","committed-live","committed-cold","stop-refused","wrong-receipt",
+                     "old","legacy","unbound-prepared","restored-cold","restored-running","wrong-old"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=dict(bound)
+                if case.startswith("committed") or case=="stop-refused":
+                    current.pop("stopped_predecessor")
+                    current["phase"]="committed"
+                elif case=="old":
+                    current={"schema":1,"phase":"committed","detail":prior,"manifest":{"schema":1}}
+                elif case=="legacy":
+                    current={k:v for k,v in current.items() if k not in ("manifest","previous_manifest","stopped_predecessor")}
+                elif case=="unbound-prepared":
+                    current.pop("manifest")
+                    current.pop("stopped_predecessor")
+                    current["phase"]="prepared"
+                elif case.startswith("restored"):
+                    current.pop("stopped_predecessor")
+                    current.update(phase="restored",restored_remove_sha256=pin)
+                expected={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                expected.update(phase="restored",restored_remove_sha256=pin)
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(resources,"_safe_state"))
+                stack.enter_context(patch.object(resources,"_load_journal",return_value=rj))
+                original={"owner":owner,"locations":{"lua/extra.lua":"live" if case=="restored-running" else "quarantine"}}
+                proof={"resource":original,"sha256":pin}
+                witness=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=proof))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",return_value=original))
+                stack.enter_context(patch.object(journal,"_attest_restored_inert_layout"))
+                stack.enter_context(patch.object(gate,"_empty_kernel"))
+                stack.enter_context(patch.object(gate,"_observe_idle_producer"))
+                zero=stack.enter_context(patch.object(gate,"_zero_processes"))
+                if case=="restored-running": zero.side_effect=gate.QuiescentPreimageRefused("running")
+                physical=stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
+                    return_value="on-running" if case=="restored-running" else "on-stopped"))
+                if case in ("committed-live","stop-refused"):
+                    physical.side_effect=["on-running","on-stopped"]
+                stop=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",
+                    return_value=subprocess.CompletedProcess([],70 if case=="stop-refused" else 0,b"",b"")))
+                def finish(trial):
+                    self.assertEqual(trial,op)
+                    store.read.return_value=expected
+                    return {"result":"committed" if case=="wrong-receipt" else "restored","id":op}
+                joined=stack.enter_context(patch.object(effective,"native_inert_remove_recover_original_fd9",side_effect=finish))
+                def run(): return effective.native_dispatch_inert_remove_recovery_fd9(
+                    "9"*32 if case=="wrong-old" else old,"strategies",base)
+                if case in ("stop-refused","wrong-receipt","unbound-prepared","wrong-old"):
+                    with self.assertRaises(effective.EffectiveKnownRefused): run()
+                    if case!="wrong-receipt": joined.assert_not_called()
+                else:
+                    self.assertEqual(run(),"legacy" if case=="legacy" else "not-needed" if case=="old" else "restored")
+                    self.assertEqual(joined.call_count,int(case in ("pending","committed-live","committed-cold")))
+                    if case=="restored-running":
+                        witness.assert_any_call(current,restored=True)
+                self.assertEqual(stop.call_count,int(case in ("committed-live","stop-refused")))
+
     def test_inert_remove_original_fd9_php_join(self):
         import os
         from unittest.mock import Mock, MagicMock

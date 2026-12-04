@@ -1807,6 +1807,120 @@ def native_inert_remove_recover_original_fd9(operation: str) -> dict:
         return reply
 
 
+def native_dispatch_inert_remove_recovery_fd9(old_id: str, page: str, candidate: str) -> str:
+    """Private resource recovery selection under the already held setup/FD9.
+
+    Legacy, untouched old owner, pending bound trial and completed bound
+    rollback are distinct. Never fall through to a legacy actuator for an
+    immutable trial. The resource worker returns original inodes only
+    after this route has verified the common owner restoration.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, OP_ID, DIGEST, committed_owner,
+        native_attest_inert_remove_rollback, native_bound_inert_saved_state,
+        _attest_restored_inert_layout)
+    from neutral_schema3_quiescent_preimage import (
+        _run_bound_restore_joined, _zero_processes, _empty_kernel,
+        _observe_idle_producer, CHILD_PID, MONITOR_PID, DAEMON_PID,
+        PRODUCER_ROOT)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            not OP_ID.fullmatch(old_id) or page not in ("strategies", "voice") or
+            not DIGEST.fullmatch(candidate) or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import (
+        _load_journal, _safe_state, _validate_native_owner, attest_remove_rollback_resources)
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    runtime = Path("/usr/local/etc/zapret2")
+    _safe_state(state)
+    journal = _load_journal(state / "transaction")
+    old = {"id":old_id, "page":page, "candidate":candidate}
+    if (journal.get("mode") != "remove" or journal.get("phase") != "restarting" or
+            journal.get("incoming") != {} or not journal.get("previous") or
+            _validate_native_owner(journal.get("native_owner")) != old):
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RESOURCE_REQUIRED")
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if type(record) is not dict:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_OWNER_REQUIRED")
+    bound = "manifest" in record or "previous_manifest" in record
+    if not bound:
+        return "legacy"
+    if record.get("phase") == "committed" and all(
+            (committed_owner(record) or {}).get(k) == v for k,v in old.items()):
+        # Binding may precede the common PREPARED write. No common trial
+        # took ownership. The existing resource worker still proves Stop.
+        if record.get("manifest", {}).get("schema") != 1 or page != "strategies":
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_OLD_SCOPE")
+        if "trial_binding" in journal:
+            attest_remove_rollback_resources(runtime, state)
+        if store.read() != record:
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_OWNER_CHANGED")
+        return "not-needed"
+    if page != "strategies" or record.get("previous_manifest", {}).get("schema") != 1:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_BOUND_SCOPE")
+    if record.get("manifest", {}).get("schema") != 1:
+        # A detached PREPARED without its candidate root is not the bound
+        # physical recovery path. Never silently enter legacy recovery.
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_UNBOUND_PREPARED")
+    resource = native_attest_inert_remove_rollback(record)
+    if resource["resource"]["owner"] != old:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_PREDECESSOR_CHANGED")
+    trial = record["detail"]["id"]
+    if record["phase"] == "restored":
+        if record.get("restored_remove_sha256") != resource["sha256"]:
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RESTORED_PIN")
+        # A previous recovery can have restored the old WAL but not yet
+        # returned all inodes. An already-running predecessor is legal only
+        # after the exact original resources have been returned.
+        try:
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        except ValueError:
+            native_attest_inert_remove_rollback(record, restored=True)
+            if native_bound_inert_saved_state(old_id, page) != "on-running":
+                raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RESTORED_RUNTIME")
+        else:
+            _attest_restored_inert_layout(record)
+            _empty_kernel(WORK / old_id / "release")
+            _observe_idle_producer(PRODUCER_ROOT, 0)
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        if store.read() != record or native_attest_inert_remove_rollback(record) != resource:
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RESTORED_CHANGED")
+        return "restored"
+    if record["phase"] == "committed":
+        # The committed trial has its own ordinary terminal Stop route.
+        # Do not signal a pending or partially identified process here.
+        physical = native_bound_inert_saved_state(trial, "strategies")
+        if physical == "on-running":
+            if (set(resource["resource"]["locations"].values()) != {"quarantine"} or
+                    store.read() != record or native_attest_inert_remove_rollback(record) != resource):
+                raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_COMMITTED_CHANGED")
+            reply = _run_bound_restore_joined(
+                ("/bin/sh", "/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh",
+                 "strategy-lab-stop"), pass_fds=(9,), budget=120, capture_output=True)
+            if reply.returncode != 0:
+                raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_COMMITTED_STOP_UNCERTAIN")
+        elif physical != "on-stopped":
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_COMMITTED_RUNTIME")
+        if (native_bound_inert_saved_state(trial, "strategies") != "on-stopped" or
+                store.read() != record or native_attest_inert_remove_rollback(record) != resource):
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_COMMITTED_STOP_CHANGED")
+    elif record["phase"] not in ("prepared", "activating", "activated", "config-saved"):
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_PHASE")
+    if native_inert_remove_recover_original_fd9(trial) != {"result":"restored", "id":trial}:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RECEIPT")
+    expected = {k:v for k,v in record.items() if k != "stopped_predecessor"}
+    expected.update(phase="restored", restored_remove_sha256=resource["sha256"])
+    if store.read() != expected or native_attest_inert_remove_rollback(expected) != resource:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_READBACK")
+    return "restored"
+
+
 def native_stopped_recover_original_fd9(operation: str) -> dict:
     return _native_inert_recover_original_fd9(operation, running=False)
 
@@ -3029,6 +3143,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             print("ERROR: original pending Remove Stop guard refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] == "dispatch-inert-remove-recovery":
+        if len(argv) != 4:
+            return 64
+        try:
+            result = native_dispatch_inert_remove_recovery_fd9(*argv[1:])
+            print("native-remove-bound=" + result)
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original Remove recovery dispatch requires journal review", file=sys.stderr)
             return 69
     if argv and argv[0] == "recover-inert-remove-locked":
         if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):

@@ -2858,6 +2858,7 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                 self.assertEqual(undo.call_count,int(case=="equal-staged"))
 
     def test_remove_pending_live_stop_before_cold_restore(self):
+        import subprocess
         import shared_apply_operation as journal
         old,op,base,plan,pin = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
         detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}

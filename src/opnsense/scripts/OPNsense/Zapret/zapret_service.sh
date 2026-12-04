@@ -5131,6 +5131,20 @@ extra_resources_native_recover_prepared_service()
     case "$_extra_prepared_old_page" in strategies|voice) ;; *) return 69 ;; esac
     case "$_extra_prepared_old_hash" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_extra_prepared_old_hash}" -eq 64 ] || return 69
+    # Bound recovery must never select the legacy prepared actuator.
+    _extra_bound_route=$("${PYTHON_RUNTIME}" \
+        "${BACKEND_DIR}/auto_detect_effective_known.py" dispatch-inert-remove-recovery \
+        "$_extra_prepared_old_id" "$_extra_prepared_old_page" "$_extra_prepared_old_hash") || return 69
+    case "$_extra_bound_route" in
+        native-remove-bound=restored)
+            printf '%s\n' "native-remove-prepared-restored=$_extra_prepared_old_id"
+            return 0 ;;
+        native-remove-bound=not-needed)
+            printf '%s\n' native-remove-prepared=not-needed
+            return 0 ;;
+        native-remove-bound=legacy) ;;
+        *) return 69 ;;
+    esac
     _extra_prepared_probe=$("${PYTHON_RUNTIME}" \
         "${BACKEND_DIR}/shared_apply_operation.py" remove-prepared-context) || return 69
     if [ "$_extra_prepared_probe" = "remove-prepared none" ]; then
@@ -5281,7 +5295,10 @@ extra_resources_native_restore_previous_service()
         # active tree may be brought back using the normal common boot path.
         [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
         atomic_verify_tree "$_extra_restore_work/release" "$ACTIVE_DIR" || return 69
-        shared_apply_boot_service "committed $_extra_restore_id $_extra_restore_page" || return 70
+        # Use the existing explicit bound Start preflight, not the
+        # legacy common-apply gate that intentionally refuses immutable
+        # owners. The resource worker has already returned original inodes.
+        shared_apply_boot_service "committed $_extra_restore_id $_extra_restore_page" start || return 70
     else
         # A completed trial may already have stopped. Verify its exact
         # release BEFORE the existing actuator touches processes or IPFW.
