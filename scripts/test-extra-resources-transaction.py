@@ -90,6 +90,34 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
                 with self.assertRaisesRegex(NativeTransactionError,"RESTORE_FAILED"):
                     lifecycle.recover_prepared_native_common_apply(owner)
 
+    def test_native_remove_preflight_uses_original_read_only_gate(self):
+        from extra_resources_operation import NativeLifecycle
+        from extra_resources_transaction import TransactionError as NativeTransactionError
+        lifecycle = NativeLifecycle.__new__(NativeLifecycle)
+        lifecycle.script = Path("/fake-native-service")
+        for code, output, error, expected in (
+            (0, "", "", None),
+            (69, "", "ERROR: shared Apply operation cannot advance: native common "
+             "lifecycle gate blocked: immutable-root-preflight-required",
+             "immutable-root-preflight-required"),
+            (0, "unexpected", "", "not admitted before Stop"),
+            (69, "", "private-value", "not admitted before Stop"),
+        ):
+            with self.subTest(code=code, output=output, expected=expected), patch(
+                "extra_resources_operation.subprocess.run",
+                return_value=SimpleNamespace(returncode=code, stdout=output, stderr=error),
+            ) as runner:
+                if expected is None:
+                    lifecycle.assert_remove_trial_admitted()
+                else:
+                    with self.assertRaisesRegex(NativeTransactionError, expected) as refused:
+                        lifecycle.assert_remove_trial_admitted()
+                    self.assertNotIn("private-value", str(refused.exception))
+                self.assertEqual(runner.call_args.args[0], [
+                    sys.executable, str(lifecycle.script.parent / "backend" / "shared_apply_operation.py"),
+                    "native-gate", "common-apply"])
+                self.assertEqual(runner.call_args.kwargs["pass_fds"], (9,))
+
     def test_fresh_native_remove_trial_requires_full_success_receipt(self):
         from extra_resources_operation import NativeLifecycle
         from extra_resources_transaction import TransactionError as NativeTransactionError
@@ -340,6 +368,7 @@ class TestExactReconciliation(unittest.TestCase):
         old_owner = {"id": "a"*32, "page": "voice", "candidate": "b"*64}
         new_owner = {"id": "c"*32, "page": "voice", "candidate": "b"*64}
         self.lifecycle.current_common_owner = dict(old_owner)
+        self.lifecycle.assert_remove_trial_admitted = lambda: None
         self.lifecycle.capture_previous_native_common_apply = (
             lambda: dict(self.lifecycle.current_common_owner))
         def actual_native_gui_compiler_and_start():
@@ -511,6 +540,78 @@ class TestExactReconciliation(unittest.TestCase):
                 self.state, self.lifecycle, config=config)
         self.assertEqual(self.lifecycle.stops, 0)
         self.assertFalse((self.state / "transaction").exists())
+
+    def test_remove_bound_owner_refused_before_stop(self):
+        # Actual journal policy, not a stub that pretends common-apply
+        # accepts immutable owners. The resource lifecycle is a fixture.
+        sys.path.insert(0, str(SRC / "backend"))
+        from shared_apply_operation import SharedApplyOperation, native_lifecycle_gate
+        plan, config = self.removal_plan()
+        self.trial_route()
+        owner = self.lifecycle.current_common_owner
+        detail = {**owner, "base": owner["candidate"], "changed_fields": []}
+        pin = {"schema": 1, "generation": owner["id"],
+               "root_sha256": "c" * 64, "seal_sha256": "d" * 64,
+               "candidate_sha256": owner["candidate"]}
+        store = SharedApplyOperation(Path(self.temp.name) / "shared-apply")
+        store._persist_record({"schema": 1, "phase": "committed",
+                               "detail": detail, "manifest": pin})
+        wal = store.root / "operation.json"
+        def exact_image(path):
+            body = path.read_bytes()
+            return body, self.inode_metadata(path), path.stat().st_ctime_ns
+        original_wal = exact_image(wal)
+        originals = {name: exact_image(self.root / name)
+                     for name in ("lua/orphan.lua", "files/fake/user_dynamic.bin")}
+        original_config = exact_image(config)
+        def admission():
+            gate = native_lifecycle_gate("common-apply", root=store.root)
+            self.assertEqual(gate["reason"], "immutable-root-preflight-required")
+            if not gate["safe_to_mutate"]:
+                raise tx.TransactionError(gate["reason"])
+        self.lifecycle.assert_remove_trial_admitted = admission
+        with self.assertRaisesRegex(tx.TransactionError, "immutable-root-preflight-required"):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root,
+                self.state, self.lifecycle, config=config)
+        self.assertEqual((self.lifecycle.stops, self.lifecycle.starts), (0, 0))
+        self.assertTrue(self.lifecycle.running)
+        self.assertEqual(exact_image(wal), original_wal)
+        self.assertEqual(exact_image(config), original_config)
+        self.assertEqual({name: exact_image(self.root / name)
+                          for name in originals}, originals)
+        self.assertFalse((self.state / "transaction").exists())
+        self.assertFalse((self.root / tx.QUARANTINE_NAME).exists())
+
+    def test_remove_refuses_missing_trial_admission_before_stop(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        del self.lifecycle.assert_remove_trial_admitted
+        with self.assertRaisesRegex(tx.TransactionError, "trial admission route"):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root,
+                self.state, self.lifecycle, config=config)
+        self.assertEqual((self.lifecycle.stops, self.lifecycle.starts), (0, 0))
+        self.assertFalse((self.state / "transaction").exists())
+
+    def test_remove_admission_rechecked_before_stop(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        calls = []
+        def admission():
+            calls.append(True)
+            if len(calls) == 2:
+                raise tx.TransactionError("admission changed")
+        self.lifecycle.assert_remove_trial_admitted = admission
+        with self.assertRaisesRegex(tx.TransactionError, "admission changed"):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root,
+                self.state, self.lifecycle, config=config)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((self.lifecycle.stops, self.lifecycle.starts), (0, 0))
+        self.assertTrue(self.lifecycle.running)
+        self.assertFalse((self.state / "transaction").exists())
+        self.assertFalse((self.root / tx.QUARANTINE_NAME).exists())
 
     def test_remove_native_trial_exact_upstream_success(self):
         plan, config = self.removal_plan()

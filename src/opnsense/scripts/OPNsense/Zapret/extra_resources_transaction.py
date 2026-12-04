@@ -672,7 +672,8 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
     restore_previous_native_common_apply(). The first must use the existing
     shared GUI Apply build/activation after quarantine; the second must
     restore the prior common owner without guessing via start()/cached boot.
-    Both missing routes refuse BEFORE Stop or resource mutation. Pin the
+    Both missing routes and a refused read-only trial admission block BEFORE
+    Stop or resource mutation. Pin the
     original sealed common owner ID/page/saved Config digest inside this
     existing resource transaction journal (no second owner database).
     """
@@ -709,8 +710,12 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
 
     if not callable(getattr(lifecycle, "capture_previous_native_common_apply", None)):
         raise TransactionError("native common Apply previous-owner witness route is not available")
+    admission = getattr(lifecycle, "assert_remove_trial_admitted", None)
+    if not callable(admission):
+        raise TransactionError("native common Apply trial admission route is not available")
     old_identity = lifecycle.assert_started()
     old_owner = _validate_native_owner(lifecycle.capture_previous_native_common_apply())
+    admission()
     _safe_state(state)
     work = state / "transaction"
     if work.exists() or work.is_symlink():
@@ -755,6 +760,9 @@ def remove_with_native_trial(expected_witness: str, root: Path, state: Path,
         for name in previous:
             if _remove_inode(validate_runtime_path(root, name)) != inodes[name]:
                 raise TransactionError("original resource inode changed before Stop")
+        # Recheck the same admission alongside the renewed plan/owner.
+        # It never grants authority to bypass the later native trial gate.
+        admission()
         _write_remove_phase(work, "stopping", previous, plan["upstream_head"], old_owner, inodes)
         lifecycle.stop()
         lifecycle.assert_stopped()

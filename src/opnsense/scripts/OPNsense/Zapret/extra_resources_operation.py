@@ -81,6 +81,25 @@ class NativeLifecycle:
             raise TransactionError("malformed previous native common owner witness")
         return {"id": match[1], "page": match[2], "candidate": match[3]}
 
+    def assert_remove_trial_admitted(self) -> None:
+        # The old trial and old-owner rollback both require common-apply.
+        # Check that SAME native gate before any Stop or quarantine; this
+        # only observes the existing journal under inherited FD9.
+        gate = self.script.parent / "backend" / "shared_apply_operation.py"
+        result = subprocess.run(
+            [sys.executable, str(gate), "native-gate", "common-apply"],
+            pass_fds=(9,), capture_output=True, text=True, timeout=180,
+            check=False,
+        )
+        if result.returncode != 0 or result.stdout:
+            reason = "native Remove trial not admitted before Stop"
+            if result.stderr.strip() == (
+                "ERROR: shared Apply operation cannot advance: native common "
+                "lifecycle gate blocked: immutable-root-preflight-required"
+            ):
+                reason += ": immutable-root-preflight-required"
+            raise TransactionError(reason)
+
     def start_trial_native_common_apply(self) -> None:
         """Start the REAL freshly compiled unchanged Strategies+Voice Apply.
 
