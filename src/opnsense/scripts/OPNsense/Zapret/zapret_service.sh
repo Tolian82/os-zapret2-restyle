@@ -3270,7 +3270,7 @@ shared_apply_run_service()
                 shared_apply_running_auto_resume_service "$_shared_existing_pending" >/dev/null || return 70
                 printf 'apply-recovered=%s\n' "$_shared_existing_id"
                 return 0 ;;
-            linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
+            running-activating\ *|running-activated\ *|running-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
                 _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
                 shared_apply_recover_running_service "$_shared_existing_pending" >/dev/null || return 70
                 printf 'apply-recovered=%s\n' "$_shared_existing_id"
@@ -3312,8 +3312,10 @@ shared_apply_run_service()
              preflight_shared_apply_journal common-bound-no-change-stage >/dev/null 2>&1; then
             _shared_run_bound_no_change=bound-no-change
         elif [ "$_shared_run_page" = strategies ] &&
-             preflight_shared_apply_journal common-bound-list-running-stage >/dev/null; then
+             preflight_shared_apply_journal common-bound-list-running-stage >/dev/null 2>&1; then
             _shared_run_bound_list=bound-list
+        elif preflight_shared_apply_journal common-bound-voice-running-stage "$_shared_run_page" >/dev/null; then
+            _shared_run_bound_list="bound-voice:$_shared_run_page"
         else
             return 69
         fi
@@ -3321,7 +3323,7 @@ shared_apply_run_service()
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+bound-list} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+"$_shared_run_bound_list"} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || return $?
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -3404,6 +3406,11 @@ shared_apply_run_service()
             *) return 69 ;;
         esac
         shared_apply_original_source_gate "$_shared_run_id" --bound-list-stopped-apply
+        return $?
+    fi
+    if [ "$_shared_run_bound_list" = "bound-voice:$_shared_run_page" ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        shared_apply_original_source_gate "$_shared_run_id" --bound-voice-lineage-apply "$_shared_run_page"
         return $?
     fi
     if [ "$_shared_run_bound_list" = bound-list ]; then
@@ -4135,7 +4142,7 @@ shared_apply_build_service()
     _shared_retired_disable_build=0
     _shared_retired_enable_build=0
     _shared_prepare_receipt=
-    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-stopped-gui ]; }; } || return 64
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-stopped-gui ] || [ "$2" = bound-voice:voice ] || [ "$2" = bound-voice:strategies ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
@@ -4148,6 +4155,9 @@ shared_apply_build_service()
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-list ]; then
         preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
+        preflight_shared_apply_journal common-bound-voice-running-stage "${2#bound-voice:}" >/dev/null || return 69
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
@@ -4307,6 +4317,7 @@ shared_apply_original_source_gate()
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
         } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
+               [ "${2:-}" = --bound-voice-lineage-apply ] ||
                [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
                [ "${2:-}" = --bound-retired-enable-apply ] ||
                [ "${3:-}" = --first-inert-apply ]; then
@@ -4342,6 +4353,12 @@ shared_apply_original_source_gate()
         elif [ "${2:-}" = --bound-list-restart ]; then
             [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] || return 70
             printf '%s\n' "$_shared_original_gate_output"
+        elif [ "${2:-}" = --bound-voice-lineage-apply ]; then
+            case "$_shared_original_gate_output" in
+                "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
+                    printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
+                *) return 70 ;;
+            esac
         elif [ "${2:-}" = --bound-list-apply ]; then
             if [ "$_shared_original_gate_output" = preflight-rejected=runtime-preflight ]; then
                 printf '%s\n' "$_shared_original_gate_output"
@@ -4373,7 +4390,8 @@ shared_apply_original_source_gate()
                 _shared_original_gate_reason=UNCLASSIFIED_PARITY_REFUSAL
             ;;
     esac
-    if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ]; then
+    if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
+       [ "${2:-}" = --bound-voice-lineage-apply ]; then
         printf '%s\n' "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
     fi
     if [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
@@ -4409,7 +4427,7 @@ shared_apply_prepare_service()
     _shared_running_changed_owner=
     case "${2:-}" in
         "") [ "$#" -eq 1 ] || return 64 ;;
-        first-retry|bound-no-change|bound-list|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto|bound-running-changed-auto) ;;
+        first-retry|bound-no-change|bound-list|bound-voice:voice|bound-voice:strategies|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto|bound-running-changed-auto) ;;
         bound-running-auto-rebuild:*)
             _shared_running_auto_rebuild="${2#bound-running-auto-rebuild:}"
             case "$_shared_running_auto_rebuild" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -4448,6 +4466,8 @@ shared_apply_prepare_service()
         preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-list ]; then
         preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
+        preflight_shared_apply_journal common-bound-voice-running-build "$1" "${2#bound-voice:}" >/dev/null || return 69
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-retired-disable ]; then

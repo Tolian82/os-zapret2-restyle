@@ -1296,6 +1296,17 @@ class TestJournal(unittest.TestCase):
                 with self.assertRaises(SharedOperationError):
                     native_bound_list_running_gate(op, page="voice")
                 start.return_value = "running"
+                return_fields = ["strategy.trafficargs"]
+                return_plan = {**plan, "page":"strategies", "changed_fields":return_fields}
+                plan_file.write_text(json.dumps(return_plan))
+                php.return_value = {**receipt,"fields":return_fields}
+                if prior_page == "voice":
+                    self.assertEqual(native_bound_list_running_gate(op, page="strategies-after-voice"), record)
+                    self.assertEqual(php.call_args.args,(op,"strategies"))
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        native_bound_list_running_gate(op, page="strategies-after-voice")
+                plan_file.write_text(json.dumps(plan))
                 self.assertEqual((store.root / "operation.json").read_bytes(), original)
                 self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
                 self.assertEqual(xml.read_bytes(), b"detached XML")

@@ -4894,7 +4894,8 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                               stopped_inert: bool = False,
                               retired_disable: bool = False,
                               retired_enable: bool = False,
-                              running_voice: bool = False) -> None:
+                              running_voice: bool = False,
+                              running_voice_page: str = "voice") -> None:
     """Only a fresh detached ordinary/Found candidate, never a lifecycle permit."""
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_render import regular
@@ -4908,7 +4909,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
     store = SharedApplyOperation(owner=0)
     record = store.read()
     restored = restored_retired_found_owner(record)
-    restored_inert = (running_off is True or stopped_inert is True) and restored_inert_owner(record)
+    restored_inert = (running_off is True or stopped_inert is True or running_voice is True) and restored_inert_owner(record)
     if (type(record) is not dict or
             (record.get("phase") != "committed" and not restored and not restored_inert) or
             (committed_manifest(record) or {}).get("schema") not in (1, 2) or
@@ -4917,11 +4918,13 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
         raise SharedOperationError("bound prepare requires ordinary terminal owner")
     owner = committed_owner(record)
     retired = committed_manifest(record)["schema"] == 2
-    if (type(running_voice) is not bool or
+    if (type(running_voice) is not bool or running_voice_page not in ("voice", "strategies") or
+            (not running_voice and running_voice_page != "voice") or
             (running_voice and (retired or running_off or stopped_inert or
                                 retired_disable or retired_enable))):
         raise SharedOperationError("bound Voice detached build scope refused")
-    if running_voice and native_bound_list_running_gate(page="voice") != record:
+    selector = "voice" if running_voice_page == "voice" else "strategies-after-voice"
+    if running_voice and native_bound_list_running_gate(page=selector) != record:
         raise SharedOperationError("bound Voice detached predecessor refused")
     if (type(retired_enable) is not bool or type(retired_disable) is not bool or
             (retired_enable and retired_disable) or
@@ -4932,7 +4935,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
     if stopped_inert:
         if native_bound_list_stopped_gate() != record:
             raise SharedOperationError("bound prepare stopped predecessor refused")
-    elif restored_inert and native_bound_list_running_gate() != record:
+    elif restored_inert and not running_voice and native_bound_list_running_gate() != record:
         raise SharedOperationError("bound prepare restored predecessor refused")
     work = WORK / operation
 
@@ -4975,7 +4978,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                     selected.append(name)
             mode = selected[0] if len(selected) == 1 else None
         if (type(plan) is not dict or plan.get("result") != "prepared" or
-                plan.get("page") != ("voice" if running_voice else "strategies") or
+                plan.get("page") != (running_voice_page if running_voice else "strategies") or
                 plan.get("dependencies") != owner["candidate"] or
                 type(general) is not dict or general.get("enabled") not in ("0", "1") or
                 mode not in ("all", "list")):
@@ -4988,12 +4991,19 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
             # Python whitelist. This detached check has no mutation authority.
             from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
             fields = plan.get("changed_fields")
-            if (general["enabled"] != "1" or found_plan or type(fields) is not list or
+            if (general["enabled"] != "1" or (running_voice_page == "voice" and found_plan) or
+                    type(fields) is not list or
                     not 0 < len(fields) <= 32 or
                     any(type(field) is not str for field in fields) or
                     len(set(fields)) != len(fields)):
                 raise SharedOperationError("bound Voice detached plan scope refused")
-            receipt = _native_preflight(operation, "voice")
+            if running_voice_page == "strategies" and found_plan:
+                from auto_detect_destination_commit import DestinationRefused, _managed_unchanged_found_rows
+                try:
+                    _managed_unchanged_found_rows(plan)
+                except DestinationRefused as exc:
+                    raise SharedOperationError("bound Voice return Found write refused") from exc
+            receipt = _native_preflight(operation, running_voice_page)
             if (type(receipt) is not dict or type(receipt.get("candidate")) is not str or
                     receipt["candidate"] == owner["candidate"]):
                 raise SharedOperationError("bound Voice detached delta refused")
@@ -5053,9 +5063,9 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
     if stopped_inert:
         if native_bound_list_stopped_gate() != record:
             raise SharedOperationError("bound prepare stopped predecessor changed")
-    elif restored_inert and native_bound_list_running_gate() != record:
+    elif restored_inert and not running_voice and native_bound_list_running_gate() != record:
         raise SharedOperationError("bound prepare restored predecessor changed")
-    if running_voice and native_bound_list_running_gate(page="voice") != record:
+    if running_voice and native_bound_list_running_gate(page=selector) != record:
         raise SharedOperationError("bound Voice detached predecessor changed")
 
 
@@ -5217,8 +5227,9 @@ def native_bound_list_running_gate(operation: str | None = None, *, page: str = 
     if (type(record) is not dict or (record.get("phase") != "committed" and not restored) or
             {"found", "failure", "stop_force", "stop_cleanup"} & record.keys() or
             type(prior) is not dict or type(pin) is not dict or
-            pin.get("schema") != 1 or page not in ("strategies", "voice") or
-            prior["page"] not in (("strategies", "voice") if page == "voice" else ("strategies",)) or
+            pin.get("schema") != 1 or page not in ("strategies", "voice", "strategies-after-voice") or
+            prior["page"] not in (("strategies", "voice") if page == "voice" else
+                ("voice",) if page == "strategies-after-voice" else ("strategies",)) or
             (operation is not None and operation in
              (record["detail"]["id"], prior["id"], (record.get("previous") or {}).get("id")))):
         raise SharedOperationError("bound List Apply requires ordinary terminal schema1")
@@ -5234,6 +5245,8 @@ def native_bound_list_running_gate(operation: str | None = None, *, page: str = 
     if operation is not None:
         if page == "voice":
             native_bound_prepare_gate(operation, running_voice=True)
+        elif page == "strategies-after-voice":
+            native_bound_prepare_gate(operation, running_voice=True, running_voice_page="strategies")
         else:
             native_bound_prepare_gate(operation, running_off=True)
         # Original detached prepare already validates any P1 plan. The
@@ -6129,6 +6142,12 @@ def main(argv: list[str]) -> int:
     bound_list_build = (len(argv) == 4 and
                         argv[1:3] == ["native-gate", "common-bound-list-running-build"] and
                         bool(OP_ID.fullmatch(argv[3])))
+    bound_voice_stage = (len(argv) == 4 and
+        argv[1:3] == ["native-gate", "common-bound-voice-running-stage"] and
+        argv[3] in ("voice", "strategies"))
+    bound_voice_build = (len(argv) == 5 and
+        argv[1:3] == ["native-gate", "common-bound-voice-running-build"] and
+        bool(OP_ID.fullmatch(argv[3])) and argv[4] in ("voice", "strategies"))
     bound_no_change_stage = argv[1:] == ["native-gate", "common-bound-no-change-stage"]
     bound_no_change_work = (len(argv) == 4 and argv[1] == "native-gate" and
                             argv[2] in ("common-bound-no-change-build",
@@ -6268,7 +6287,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
+            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -6402,6 +6421,9 @@ def main(argv: list[str]) -> int:
             native_bound_list_stopped_gate(None if bound_list_stopped_stage else argv[3])
         elif bound_list_stage or bound_list_build:
             native_bound_list_running_gate(None if bound_list_stage else argv[3])
+        elif bound_voice_stage or bound_voice_build:
+            native_bound_list_running_gate(None if bound_voice_stage else argv[3],
+                page="voice" if argv[-1] == "voice" else "strategies-after-voice")
         elif bound_no_change_stage or bound_no_change_work:
             old_id = native_bound_no_change_gate(None if bound_no_change_stage else argv[3],
                 sealed=bound_no_change_work and argv[2] == "common-bound-no-change-sealed")

@@ -28,6 +28,10 @@ preflight_shared_apply_journal() {
             *) return 69 ;;
         esac
     fi
+    if [ -n "${BOUND_VOICE:-}" ]; then
+        [ "$1" = common-bound-voice-running-stage ] && [ "${2:-}" = "$BOUND_VOICE" ]
+        return $?
+    fi
     if [ "${BOUND_LIST:-0}" = 1 ]; then
         [ "$1" = common-bound-list-running-stage ]
         return $?
@@ -79,6 +83,10 @@ shared_apply_original_source_gate() {
     echo "source:$1:$2" >> "$LOG"
     [ "${LIST_REFUSED:-0}" = 0 ] || return 70
     case "$2" in
+        --bound-voice-lineage-apply)
+            [ "${3:-}" = "$BOUND_VOICE" ] || fail "Voice source page changed"
+            [ "${HOSTLIST_MODE:-}" = list ] || fail "Voice lost original producer"
+            printf 'apply-decision=RESTART\napplied-id=%s\n' "$1" ;;
         --bound-list-apply) printf 'apply-decision=RELOAD\napplied-id=%s\n' "$1" ;;
         --bound-list-stopped-apply) printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
         *) fail "wrong bound List source gate" ;;
@@ -118,7 +126,7 @@ check 0 strategies c2FmZQ
     fail "Strategies used foreign page"
 GUARD_OK=0
 check 69 voice c2FmZQ
-[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage " ] || fail "busy lock mutated"
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-voice-running-stage " ] || fail "busy lock mutated"
 BOUND_NC=1
 check 0 strategies c2FmZQ
 [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage build:c2FmZQ:bound-no-change guard:common-bound-no-change-sealed " ] ||
@@ -143,6 +151,36 @@ check 70 strategies c2FmZQ
 check 69 voice c2FmZQ
 ! grep -q '^build:' "$LOG" || fail "bound List Strategies admission leaked to Voice"
 BOUND_LIST=0; LIST_REFUSED=0
+for BOUND_VOICE in voice strategies; do
+    check 0 "$BOUND_VOICE" c2FmZQ
+    grep -Fqx "build:c2FmZQ:bound-voice:$BOUND_VOICE" "$LOG" || fail "Voice detached build not selected"
+    grep -Fqx "source:$ID:--bound-voice-lineage-apply" "$LOG" || fail "Voice source not selected"
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$ID")" ] || fail "Voice receipt"
+    ! grep -q '^execute:' "$LOG" || fail "Voice fell through to legacy execute"
+    LIST_REFUSED=1
+    check 70 "$BOUND_VOICE" c2FmZQ
+    ! grep -q '^execute:' "$LOG" || fail "Voice refusal fell through"
+    LIST_REFUSED=0
+done
+BOUND_VOICE=
+(
+    shared_apply_has_record_service() { return 0; }
+    shared_apply_pending_found_service() { :; }
+    shared_apply_inspect_service() {
+        printf 'running-activated %s voice %s strategies\n' "$ID" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    }
+    shared_apply_recover_running_service() {
+        [ "$1" = "$(shared_apply_inspect_service)" ] || return 69
+        echo "recover-running:$1" >> "$LOG"
+        [ "${RECOVERY_OK:-1}" = 1 ]
+    }
+    check 0 voice c2FmZQ
+    grep -Fqx "apply-recovered=$ID" "$TMP/response" || fail "Voice recovery receipt missing"
+    [ "$(wc -l < "$LOG" | tr -d ' ')" = 1 ] || fail "Voice recovery dispatched second operation"
+    RECOVERY_OK=0
+    check 70 strategies c2FmZQ
+    [ "$(wc -l < "$LOG" | tr -d ' ')" = 1 ] || fail "uncertain Voice recovery fell through"
+)
 (
     BOUND_STOPPED=1
     mkdir -p "$TMP/stopped"

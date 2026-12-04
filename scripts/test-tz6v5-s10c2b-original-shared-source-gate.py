@@ -846,6 +846,20 @@ class OriginalFd9SourceGate(unittest.TestCase):
                  patch.object(gate.sys, "stdout", StringIO()) as out:
                 self.assertEqual(gate.main(["a"*32, "--bound-list-apply"]), 0)
                 self.assertEqual(out.getvalue(), "preflight-rejected=runtime-preflight\n")
+        from io import BytesIO, StringIO
+        from types import SimpleNamespace
+        op = "a"*32
+        for page in ("voice", "strategies"):
+            with self.subTest(page=page), patch.object(gate, "native_bound_list_gui_apply_fd9",
+                    return_value=("RESTART",op)) as route, \
+                 patch.object(gate.sys, "stdin", SimpleNamespace(buffer=BytesIO(b"frame"))), \
+                 patch.object(gate.sys, "stdout", StringIO()) as out, \
+                 patch.object(gate.sys, "stderr", StringIO()):
+                self.assertEqual(gate.main([op,"--bound-voice-lineage-apply","foreign"]),64)
+                route.assert_not_called()
+                self.assertEqual(gate.main([op,"--bound-voice-lineage-apply",page]),0)
+                route.assert_called_once_with(op,b"frame",voice_lineage_page=page)
+                self.assertEqual(out.getvalue(),"apply-decision=RESTART\napplied-id="+op+"\n")
 
     def test_s13_changed_wan_detached_gate_preserves_both_capture_pins(self):
         from contextlib import ExitStack

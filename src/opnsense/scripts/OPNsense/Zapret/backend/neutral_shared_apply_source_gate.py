@@ -4086,14 +4086,21 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as error:
             print("ORIGINAL_SOURCE_GATE_REFUSAL=" + _stopped_refusal_code(error), file=sys.stderr)
             return 70
-    if "--bound-list-apply" in args or "--bound-list-restart" in args:
-        if len(args) != 2 or args[-1] not in ("--bound-list-apply", "--bound-list-restart"):
+    if "--bound-list-apply" in args or "--bound-list-restart" in args or "--bound-voice-lineage-apply" in args:
+        voice_route = (len(args) == 3 and args[1] == "--bound-voice-lineage-apply" and
+                       args[2] in ("voice", "strategies"))
+        if not voice_route and (len(args) != 2 or args[-1] not in ("--bound-list-apply", "--bound-list-restart")):
             return 64
         try:
             raw = sys.stdin.buffer.read(MAX_PIPE + 1)
-            choice, applied = (native_bound_list_gui_apply_fd9(args[0], raw, explicit_restart=True)
-                               if args[-1] == "--bound-list-restart" else
-                               native_bound_list_gui_apply_fd9(args[0], raw))
+            if voice_route:
+                choice, applied = native_bound_list_gui_apply_fd9(args[0], raw, voice_lineage_page=args[2])
+                if choice != "RESTART" or applied != args[0]:
+                    raise OriginalSourceGateRefused("S13_RUNNING_VOICE_OUTCOME_UNCERTAIN")
+            else:
+                choice, applied = (native_bound_list_gui_apply_fd9(args[0], raw, explicit_restart=True)
+                                   if args[-1] == "--bound-list-restart" else
+                                   native_bound_list_gui_apply_fd9(args[0], raw))
             print("apply-decision=" + choice + "\napplied-id=" + applied)
             return 0
         except BoundListChoiceRefused:
