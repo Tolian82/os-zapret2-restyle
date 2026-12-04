@@ -3242,6 +3242,18 @@ shared_apply_no_change_service()
     printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$_nc_id"
 }
 
+# Diagnostics only, fixed labels, no arguments/paths/Config or new durable
+# operation state. Never change the existing refusal status if syslog fails.
+shared_apply_voice_trace_service()
+{
+    [ "$#" -eq 1 ] || return 0
+    case "$1" in
+        stage-refused|stage-recheck-refused|php-stage-refused|detached-gate-refused|prepare-refused|build-refused|source-refused|source-receipt-refused) ;;
+        *) return 0 ;;
+    esac
+    /usr/bin/logger -p daemon.err -t zapret2-s13-voice "S13_VOICE_APPLY_TRACE=$1" 2>/dev/null || true
+}
+
 shared_apply_run_service()
 {
     [ "$#" -eq 2 ] || return 64
@@ -3317,13 +3329,18 @@ shared_apply_run_service()
         elif preflight_shared_apply_journal common-bound-voice-running-stage "$_shared_run_page" >/dev/null; then
             _shared_run_bound_list="bound-voice:$_shared_run_page"
         else
+            [ "$_shared_run_page" != voice ] || shared_apply_voice_trace_service stage-refused
             return 69
         fi
     fi
     # Do not put the original producer in a command-substitution subshell:
     # its loaded scalars are the same-source input for the final FD9 gate.
     # The build helper returns its bounded receipt separately from stdout.
-    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+"$_shared_run_bound_list"} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || return $?
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+"$_shared_run_bound_list"} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || {
+        _shared_voice_build_rc=$?
+        case "$_shared_run_bound_list" in bound-voice:*) shared_apply_voice_trace_service build-refused ;; esac
+        return "$_shared_voice_build_rc"
+    }
     _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -3410,8 +3427,12 @@ shared_apply_run_service()
     fi
     if [ "$_shared_run_bound_list" = "bound-voice:$_shared_run_page" ]; then
         [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
-        shared_apply_original_source_gate "$_shared_run_id" --bound-voice-lineage-apply "$_shared_run_page"
-        return $?
+        shared_apply_original_source_gate "$_shared_run_id" --bound-voice-lineage-apply "$_shared_run_page" || {
+            _shared_voice_source_rc=$?
+            shared_apply_voice_trace_service source-refused
+            return "$_shared_voice_source_rc"
+        }
+        return 0
     fi
     if [ "$_shared_run_bound_list" = bound-list ]; then
         [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
@@ -4157,7 +4178,10 @@ shared_apply_build_service()
         preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
-        preflight_shared_apply_journal common-bound-voice-running-stage "${2#bound-voice:}" >/dev/null || return 69
+        preflight_shared_apply_journal common-bound-voice-running-stage "${2#bound-voice:}" >/dev/null || {
+            shared_apply_voice_trace_service stage-recheck-refused
+            return 69
+        }
         _shared_stage_action=stage
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
@@ -4172,7 +4196,10 @@ shared_apply_build_service()
     fi
     [ -x /usr/local/bin/php ] || return 69
     _shared_stage_result=$(/usr/local/bin/php \
-        "${SCRIPT_DIR}/shared_apply_request.php" "$_shared_stage_action" "$1") || return 69
+        "${SCRIPT_DIR}/shared_apply_request.php" "$_shared_stage_action" "$1") || {
+        case "${2:-}" in bound-voice:*) shared_apply_voice_trace_service php-stage-refused ;; esac
+        return 69
+    }
     case "$_shared_stage_result" in
         prepared-id=*) _shared_stage_id="${_shared_stage_result#prepared-id=}" ;;
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
@@ -4225,7 +4252,11 @@ shared_apply_build_service()
             return 0
         fi
     else
-        shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || return $?
+        shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || {
+            _shared_voice_prepare_rc=$?
+            case "${2:-}" in bound-voice:*) shared_apply_voice_trace_service prepare-refused ;; esac
+            return "$_shared_voice_prepare_rc"
+        }
     fi
     case "${_shared_prepare_receipt:-}" in
         preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
@@ -4357,7 +4388,7 @@ shared_apply_original_source_gate()
             case "$_shared_original_gate_output" in
                 "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
                     printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
-                *) return 70 ;;
+                *) shared_apply_voice_trace_service source-receipt-refused; return 70 ;;
             esac
         elif [ "${2:-}" = --bound-list-apply ]; then
             if [ "$_shared_original_gate_output" = preflight-rejected=runtime-preflight ]; then
@@ -4393,6 +4424,11 @@ shared_apply_original_source_gate()
     if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
        [ "${2:-}" = --bound-voice-lineage-apply ]; then
         printf '%s\n' "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
+        if [ "${2:-}" = --bound-voice-lineage-apply ]; then
+            # The Python entrypoint emits only its fixed refusal vocabulary.
+            /usr/bin/logger -p daemon.err -t zapret2-s13-voice \
+                "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" 2>/dev/null || true
+        fi
     fi
     if [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
        [ "${2:-}" = --bound-retired-enable-apply ]; then
@@ -4467,7 +4503,10 @@ shared_apply_prepare_service()
     elif [ "${2:-}" = bound-list ]; then
         preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
-        preflight_shared_apply_journal common-bound-voice-running-build "$1" "${2#bound-voice:}" >/dev/null || return 69
+        preflight_shared_apply_journal common-bound-voice-running-build "$1" "${2#bound-voice:}" >/dev/null || {
+            shared_apply_voice_trace_service detached-gate-refused
+            return 69
+        }
     elif [ "${2:-}" = bound-list-stopped ]; then
         preflight_shared_apply_journal common-bound-list-stopped-build "$1" >/dev/null || return 69
     elif [ "${2:-}" = bound-retired-disable ]; then

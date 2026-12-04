@@ -4108,7 +4108,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as error:
             code = str(error) if type(error) is OriginalSourceGateRefused else ""
-            if not re.fullmatch(r"(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE|SOURCE_DRIFT|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK))", code):
+            # Voice needs the original bounded stage, not a generic
+            # review response. No raw exception or user fields are emitted.
+            voice_codes = {
+                "S10_PREPARED_DISPATCH_OWNER_REQUIRED", "S10_PREPARED_DISPATCH_BIND_CHANGED",
+                "S10_PREPARED_DISPATCH_WITNESS_CHANGED", "S10_SEMANTIC_PREPARED_REFUSED",
+                "S10_MANAGED_HANDOFF_SCOPE_REQUIRED", "S13_RUNNING_PUBLIC_CHOICE_CHANGED",
+                "S13_RUNNING_PUBLIC_IDLE_CHANGED", "S13_RUNNING_PUBLIC_OUTCOME_UNCERTAIN",
+                "S13_RUNNING_HANDOFF_OWNER_CHANGED", "S13_RUNNING_HANDOFF_QUEUE_REQUIRED",
+                "S13_RUNNING_HANDOFF_IDLE_CHANGED", "S13_RUNNING_VOICE_RESTART_REQUIRED",
+                "S13_RUNNING_VOICE_OUTCOME_UNCERTAIN", "S13_LIST_APPLY_OUTCOME_UNCERTAIN",
+                "S13_LIST_APPLY_RUNNING_UNVERIFIED", "S13_LIST_APPLY_PROCESS_CHANGED",
+            }
+            if not (voice_route and code in voice_codes) and not re.fullmatch(r"(?:S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE|SOURCE_DRIFT|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK))", code):
                 code = "S13_LIST_APPLY_REFUSED_OR_UNCERTAIN"
             print("ORIGINAL_SOURCE_GATE_REFUSAL=" + code, file=sys.stderr)
             return 70

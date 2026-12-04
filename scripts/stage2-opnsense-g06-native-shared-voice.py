@@ -200,6 +200,16 @@ def fast():
             continue
         raise AssertionError("G06_INVALID_FIXTURE_TARGET_MODE_ACCEPTED")
     need(len(fake.forms) == 2, "G06_INVALID_FIXTURE_MODE_POSTED")
+    need(voice_refusal_codes(b"syslog S13_VOICE_APPLY_TRACE=detached-gate-refused\n"
+          b"S13_RUNNING_APPLY_REFUSAL=S13_RUNNING_HANDOFF_PH01\n"
+          b"S13_RUNNING_APPLY_REFUSAL=S10_SEMANTIC_PREPARED_REFUSED\n"
+          b"S13_RUNNING_APPLY_REFUSAL=S13_LIST_PRECHECK_SOURCE_DRIFT\n"
+          b"S13_RUNNING_APPLY_REFUSAL=S13_LIST_PRECHECK_SOURCE_DRIFT_PRIVATE\n"
+          b"S13_VOICE_APPLY_TRACE=source-refused-private\n"
+          b"S13_RUNNING_APPLY_REFUSAL=PRIVATE_USER_DATA") ==
+          ["detached-gate-refused","S13_RUNNING_HANDOFF_PH01",
+           "S10_SEMANTIC_PREPARED_REFUSED","S13_LIST_PRECHECK_SOURCE_DRIFT"],
+         "G06_REFUSAL_DIAGNOSTIC_VOCABULARY")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
 
@@ -349,8 +359,90 @@ def require_all_target_mode():
          "G06_EXPLICIT_ALL_FIXTURE_MODE_NOT_SAVED")
 
 
+# A failed public request must retain its real phase/cause, not raw system
+# logs, Config, command lines or user content. Read at most 512 KiB per
+# existing root-owned log; compare file identity to exclude pre-request bytes.
+VOICE_LOGS = tuple(Path(p) for p in ("/var/log/system/latest.log",
+    "/var/log/configd/latest.log", "/var/log/system.log", "/var/log/configd.log"))
+VOICE_TRACE = re.compile(rb"(?<![A-Za-z0-9_])S13_VOICE_APPLY_TRACE=(stage-refused|stage-recheck-refused|php-stage-refused|detached-gate-refused|prepare-refused|build-refused|source-refused|source-receipt-refused)(?![A-Za-z0-9_-])")
+VOICE_SOURCE = re.compile(rb"(?<![A-Za-z0-9_])S13_RUNNING_APPLY_REFUSAL=(S13_RUNNING_HANDOFF_(?:UNKNOWN|PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4}|OWNER_CHANGED|QUEUE_REQUIRED|IDLE_CHANGED)|S13_LIST_PRECHECK_(?:OWNER|CONFIG|ENGINE|SOURCE_DRIFT|SOURCE|PRIOR|SEAL|CHOICE|WAN|PROCESS|RECHECK)|S10_PREPARED_DISPATCH_(?:OWNER_REQUIRED|BIND_CHANGED|WITNESS_CHANGED)|S10_SEMANTIC_PREPARED_REFUSED|S10_MANAGED_HANDOFF_SCOPE_REQUIRED|S13_RUNNING_PUBLIC_(?:CHOICE_CHANGED|IDLE_CHANGED|OUTCOME_UNCERTAIN)|S13_RUNNING_VOICE_(?:RESTART_REQUIRED|OUTCOME_UNCERTAIN)|S13_LIST_APPLY_(?:OUTCOME_UNCERTAIN|RUNNING_UNVERIFIED|PROCESS_CHANGED|REFUSED_OR_UNCERTAIN)|UNCLASSIFIED_PARITY_REFUSAL)(?![A-Za-z0-9_])")
+
+
+def voice_refusal_codes(raw):
+    return [match.group(1).decode("ascii") for pattern in (VOICE_TRACE, VOICE_SOURCE)
+            for match in pattern.finditer(raw)][-32:]
+
+
+def voice_log_cursor():
+    cursors = {}
+    for path in VOICE_LOGS:
+        try:
+            info = path.stat()
+            if stat.S_ISREG(info.st_mode) and info.st_uid == 0:
+                cursors[path] = (info.st_dev, info.st_ino, info.st_size)
+        except OSError:
+            pass
+    return cursors
+
+
+def voice_failure_image():
+    image = {}
+    for key, path, limit in (("journal", JOURNAL, 65536), ("config", CONFIG, 16*1024*1024),
+                             ("pid", PID, 64)):
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_size > limit:
+                continue
+            with path.open("rb") as stream:
+                current = os.fstat(stream.fileno())
+                if (current.st_dev,current.st_ino) != (info.st_dev,info.st_ino):
+                    continue
+                raw = stream.read(limit+1)
+            if len(raw) > limit:
+                continue
+            image[key] = json.loads(raw) if key == "journal" else hashlib.sha256(raw).digest()
+        except (OSError, ValueError, UnicodeError):
+            pass
+    return image
+
+
+def voice_failure_report(before, cursors):
+    after = voice_failure_image()
+    journal = after.get("journal")
+    journal = journal if isinstance(journal, dict) else {}
+    detail = journal.get("detail")
+    detail = detail if isinstance(detail, dict) else {}
+    phase = journal.get("phase")
+    pin = journal.get("manifest")
+    codes, reads = [], 0
+    for path in VOICE_LOGS:
+        try:
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+                    continue
+                old = cursors.get(path)
+                offset = max(0,info.st_size-524288)
+                if old is not None and old[:2] == (info.st_dev,info.st_ino) and old[2] <= info.st_size:
+                    offset = max(offset,old[2])
+                stream.seek(offset)
+                codes.extend(voice_refusal_codes(stream.read(524288)))
+            reads += 1
+        except OSError:
+            continue
+    return {"phase": phase if phase in ("prepared","activating","activated","config-saved",
+                    "committed","restored") else "unknown",
+            "page": detail.get("page") if detail.get("page") in ("voice","strategies") else "unknown",
+            "pin_schema": pin.get("schema") if isinstance(pin,dict) and pin.get("schema") in (1,2) else None,
+            "running_predecessor": "running_predecessor" in journal,
+            **{key+"_unchanged": before[key] == after[key] if key in before and key in after else None
+               for key in ("journal","config","pid")},
+            "refusal_log_reads": reads, "refusal_codes": list(dict.fromkeys(codes))[-32:]}
+
+
 def voice(web, enabled):
     loaded = web.api("GET", "/api/zapret/voice/load")
+    before, cursors = voice_failure_image(), voice_log_cursor()
     result = web.api("POST", "/api/zapret/voice/apply",
                      voice_form(loaded, enabled))
     if not (result.get("result") == "saved" and result.get("applied") is True):
@@ -362,6 +454,8 @@ def voice(web, enabled):
             "requires_review": result.get("requires_review") is True,
             "applied": result.get("applied") is True,
         }), flush=True)
+        print("G06_VOICE_NATIVE_DIAGNOSTIC=" +
+              json.dumps(voice_failure_report(before,cursors),sort_keys=True),flush=True)
         raise Refusal("G06_VOICE_HTTPS_APPLY_NOT_COMMITTED")
 
 

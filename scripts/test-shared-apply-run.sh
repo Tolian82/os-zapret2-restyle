@@ -10,6 +10,8 @@ sed -n '/^shared_apply_no_change_service()$/,/^}$/p' "$SOURCE" > "$TMP/runner.sh
 sed -n '/^shared_apply_run_service()$/,/^}$/p' "$SOURCE" >> "$TMP/runner.sh"
 sh -n "$TMP/runner.sh" || fail "native runner syntax"
 . "$TMP/runner.sh"
+# The isolated runner records only the diagnostic stage, without system log I/O.
+shared_apply_voice_trace_service() { printf '%s\n' "$1" >> "$TMP/voice-trace"; }
 LOG="$TMP/log"
 ID=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 preflight_shared_apply_journal() {
@@ -158,9 +160,16 @@ for BOUND_VOICE in voice strategies; do
     [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$ID")" ] || fail "Voice receipt"
     ! grep -q '^execute:' "$LOG" || fail "Voice fell through to legacy execute"
     LIST_REFUSED=1
+    : > "$TMP/voice-trace"
     check 70 "$BOUND_VOICE" c2FmZQ
     ! grep -q '^execute:' "$LOG" || fail "Voice refusal fell through"
-    LIST_REFUSED=0
+    [ "$(cat "$TMP/voice-trace")" = source-refused ] || fail "Voice source stage missing"
+    LIST_REFUSED=0; BUILD_OK=0
+    : > "$TMP/voice-trace"
+    check 69 "$BOUND_VOICE" c2FmZQ
+    [ "$(cat "$TMP/voice-trace")" = build-refused ] || fail "Voice build stage missing"
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "Voice build failure fell through"
+    BUILD_OK=1
 done
 BOUND_VOICE=
 (
