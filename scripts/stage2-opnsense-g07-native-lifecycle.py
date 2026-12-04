@@ -225,7 +225,10 @@ def execute():
          "G07_WAN_ONLY_SAVE_STARTED_SERVICE")
 
     # First real lower GUI Apply with valid saved WAN and enabled=1.
-    g06.strategies(web, "", first=True)
+    # The later ordinary profile is deliberately unscoped by HOSTLIST.
+    # The saved-empty fixture must not rely on implicit default List.
+    g06.strategies(web, "", first=True, target_mode="all")
+    g06.require_all_target_mode()
     foreign = g06.first_foreign_rules(before)
     first = g06.running(engine_sha, foreign, voice=0, ordinary=0,
                         page="strategies")

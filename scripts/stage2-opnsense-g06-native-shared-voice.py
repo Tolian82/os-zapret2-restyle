@@ -179,6 +179,27 @@ def fast():
                  [default, "65534 allow ip from any to any"], [default, "100 allow ip from any to any"],
                  [default, "65535 count ip from any to any nothing"]):
         need(not cold_default_rules(rows), "G06_UNSAFE_COLD_DEFAULT_ACCEPTED")
+    class FormCapture:
+        def __init__(self):
+            self.forms = []
+        def api(self, method, path, form=None):
+            if method == "GET":
+                return {"zapret": {"hostlist": {"telegramips": ""}}}
+            self.forms.append(dict(form))
+            return {"result": "saved", "status": "ok", "applied": True}
+    fake = FormCapture()
+    strategies(fake, "", first=True, target_mode="all")
+    strategies(fake, ORDINARY)
+    need(fake.forms[0].get("zapret[hostlist][mode]") == "all" and
+         "zapret[hostlist][mode]" not in fake.forms[1],
+         "G06_EXPLICIT_TARGET_MODE_FIXTURE_NOT_SCOPED")
+    for first, mode in ((False, "all"), (True, "list"), (True, "auto")):
+        try:
+            strategies(fake, "", first=first, target_mode=mode)
+        except Refusal:
+            continue
+        raise AssertionError("G06_INVALID_FIXTURE_TARGET_MODE_ACCEPTED")
+    need(len(fake.forms) == 2, "G06_INVALID_FIXTURE_MODE_POSTED")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
 
@@ -258,7 +279,9 @@ def running(engine_sha, foreign_before, voice, ordinary, page):
     return {"pid": int(value), "id": owner(page), "rules": rules}
 
 
-def strategies(web, text, first=False):
+def strategies(web, text, first=False, *, target_mode=None):
+    need(target_mode is None or (first and target_mode == "all"),
+         "G06_FIXTURE_TARGET_MODE_SCOPE")
     node = web.api("GET", "/api/zapret/settings/get").get("zapret")
     need(isinstance(node, dict) and
          isinstance(node.get("hostlist", {}).get("telegramips"), str),
@@ -269,6 +292,8 @@ def strategies(web, text, first=False):
     if first:
         form.extend([("zapret[general][enabled]", "1"),
                      ("zapret[general][waninterface]", "lo0")])
+        if target_mode is not None:
+            form.append(("zapret[hostlist][mode]", target_mode))
     reply = web.api("POST", "/api/zapret/settings/apply", form)
     if not (reply.get("result") == "saved" and reply.get("status") == "ok" and
             reply.get("applied") is True):
@@ -318,12 +343,26 @@ def voice_form(document, enabled):
     return fields
 
 
+def require_all_target_mode():
+    need(ET.fromstring(CONFIG.read_bytes()).findtext(
+         "./OPNsense/Zapret/hostlist/mode") == "all",
+         "G06_EXPLICIT_ALL_FIXTURE_MODE_NOT_SAVED")
+
+
 def voice(web, enabled):
     loaded = web.api("GET", "/api/zapret/voice/load")
     result = web.api("POST", "/api/zapret/voice/apply",
                      voice_form(loaded, enabled))
-    need(result.get("result") == "saved" and result.get("applied") is True,
-         "G06_VOICE_HTTPS_APPLY_NOT_COMMITTED")
+    if not (result.get("result") == "saved" and result.get("applied") is True):
+        reason = result.get("reason")
+        print("G06_VOICE_APPLY_REFUSAL=" + json.dumps({
+            "result": result.get("result") if result.get("result") in ("saved", "failed") else "unknown",
+            "reason": reason if isinstance(reason, str) and
+                      re.fullmatch(r"[a-z0-9-]{1,100}", reason) else "unspecified",
+            "requires_review": result.get("requires_review") is True,
+            "applied": result.get("applied") is True,
+        }), flush=True)
+        raise Refusal("G06_VOICE_HTTPS_APPLY_NOT_COMMITTED")
 
 
 def lab_running_no_action(web, engine_sha, foreign_before, initial):
@@ -607,7 +646,11 @@ def execute():
     web = http_mod.GuestHttps()
     http_mod.login(web)
 
-    strategies(web, "", first=True)
+    # This fixture intentionally keeps user HOSTLISTs empty and later adds
+    # a profile without explicit targets. Select All through the real form:
+    # default List would correctly require nonempty registered targets.
+    strategies(web, "", first=True, target_mode="all")
+    require_all_target_mode()
     foreign_before = first_foreign_rules(before)
     empty_initial = running(binary_sha, foreign_before, 0, 0, "strategies")
     lab_empty = lab_running_no_action(web, binary_sha, foreign_before, empty_initial)
