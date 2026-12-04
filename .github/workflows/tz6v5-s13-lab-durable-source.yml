@@ -31,6 +31,9 @@ on:
       - scripts/test-shared-apply-operation.py
       - scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
       - scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py
+      - scripts/stage2-opnsense-schema3-native-lifecycle.py
+      - scripts/native-ci-suites.json
+      - scripts/test-nce-list-remove-source.py
   workflow_dispatch:
 
 permissions:
@@ -58,6 +61,15 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.sha }}"
           git diff --check HEAD^ HEAD
+          # Qualify the exact reusable Remove fixture without launching a VM.
+          if git diff --name-only HEAD^ HEAD | grep -Eq '(^scripts/(stage2-opnsense-schema3-native-lifecycle\.py|native-ci-suites\.json|test-nce-list-remove-source\.py)$|^\.github/workflows/tz6v5-s13-lab-durable-source\.yml$)'; then
+            python3 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py scripts/test-nce-list-remove-source.py
+            python3 scripts/test-nce-list-remove-source.py -v
+            python3 scripts/test-nce-list-lifecycle-source.py -v
+            python3 scripts/test-nce-auto-lifecycle-source.py -v
+            python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+            python3 scripts/stage5-installed-extra-remove-http.py --self-test
+          fi
           # Config-side changes are independent of a native VM launch.
           if [[ "$GITHUB_REF" == refs/heads/work/s13-bound-resource-remove ]] || git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/shared_apply_config\.php$|^scripts/test-shared-apply-config\.php$|^\.github/workflows/tz6v5-s13-lab-durable-source\.yml$)'; then
             php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php

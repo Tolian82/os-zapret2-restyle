@@ -402,6 +402,63 @@
           "S13_NATIVE_RUNNING_CHANGED_AUTO_FINAL_STOPPED=PASS"
         ]
       }
+    },
+    "s13-list-remove": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-reusable-remove"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_S13_NATIVE_ALL_LIST_REMOVE",
+        "source_field": "source_sha",
+        "fields": {
+          "list_remove": true,
+          "all_remove": true,
+          "saved_config_preserved": true,
+          "foreign_ipfw_preserved": true,
+          "foreign_config_preserved": true,
+          "terminal_stopped": true,
+          "foreground_native_worker": true,
+          "authenticated_http_tested": false,
+          "fault_recovery_tested": false,
+          "actual_power_reboot": false
+        },
+        "hex_fields": {
+          "list_generation": 32,
+          "all_generation": 32
+        },
+        "markers": [
+          "S13_NATIVE_REMOVE_LIST_PREIMAGE=PASS",
+          "S13_NATIVE_REMOVE_LIST_COMMITTED=PASS",
+          "S13_NATIVE_REMOVE_ALL_PREIMAGE=PASS",
+          "S13_NATIVE_REMOVE_ALL_COMMITTED=PASS",
+          "S13_NATIVE_REMOVE_FINAL_STOPPED=PASS"
+        ]
+      }
     }
   }
 }

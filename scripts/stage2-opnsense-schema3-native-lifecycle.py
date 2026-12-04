@@ -1047,8 +1047,108 @@ echo "accepted\n";
     return logical, device
 
 
+def native_list_remove_trial(mode: str, prior: dict) -> dict:
+    """One real saved-Config Remove; only an unused, exclusive test Lua file.
+
+    The established reusable context and clean native build precede this
+    call. Use the existing foreground acceptance launcher without faults;
+    it runs the same native worker as confirmed GUI Remove. No credentials,
+    code overlay, new physical executor, or recovery replay on failure.
+    """
+    from shared_apply_seal import verify_seal, _release_hash, WORK
+    fixture = module("stage5-installed-extra-remove-http.py")
+    root, state = fixture.ROOT, fixture.STATE
+    path = root / fixture.RESOURCE
+    launcher = SERVICE.with_name("extra_resources_launcher.sh")
+    require(mode in ("all", "list") and prior["manifest"]["schema"] == 1 and
+            prior["detail"]["id"] == committed_id(), "S13_REMOVE_NATIVE_SCOPE")
+    require(root == ACTIVE.parent and path.parent == root / "lua" and
+            root.is_dir() and not root.is_symlink() and
+            path.parent.is_dir() and not path.parent.is_symlink() and
+            not state.is_symlink() and not any(os.path.lexists(p) for p in
+                (path, state / "transaction", root / ".extra-resources-remove-quarantine",
+                 state / "installed.json")), "S13_REMOVE_NATIVE_RESOURCE_SCOPE")
+    source = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret"
+    for name in ("extra_resources_launcher.sh", "extra_resources_operation.py",
+                 "extra_resources_transaction.py", "extra_resources_reconcile.py"):
+        installed = SERVICE.with_name(name)
+        require(installed.is_file() and not installed.is_symlink() and
+                installed.read_bytes() == (source / name).read_bytes(),
+                "S13_REMOVE_NATIVE_INSTALLED_SOURCE_MISMATCH:" + name)
+    sys.path.insert(0, str(SERVICE.parent))
+    import extra_resources_reconcile as reconcile
+    require(Path(reconcile.__file__).resolve() == SERVICE.with_name(
+        "extra_resources_reconcile.py").resolve(), "S13_REMOVE_NATIVE_PLANNER_SCOPE")
+    saved = CONFIG.read_bytes(), config_identity(CONFIG.lstat())
+    model = ET.fromstring(saved[0]).find("./OPNsense/Zapret")
+    require(model is not None and model.findtext("hostlist/mode") == mode and
+            model.findtext("general/enabled") == "1", "S13_REMOVE_NATIVE_SAVED_SCOPE")
+    old_id = prior["detail"]["id"]
+    old_pid = check_process(True)
+    before_rules = stopped_list_kernel_census()
+    require(old_pid is not None and before_rules is not None and bool(before_rules[0]) and
+            _release_hash(ACTIVE, 0) == verify_seal(WORK / old_id, owner=0)["sha256"]["release"],
+            "S13_REMOVE_NATIVE_OLD_OWNER_SCOPE")
+
+    def plan(total):
+        expected = reconcile.make_remove_plan(root, state / "installed.json", CONFIG)
+        names = [entry["path"] for entry in expected["remove"]]
+        require(names == ([fixture.RESOURCE] if total else []) and
+                expected["counts"] == {"lua": total, "bin": 0, "total": total},
+                "S13_REMOVE_NATIVE_PLAN_SCOPE")
+        answer = command(str(launcher), "plan", timeout=60)
+        prefix = "extra-resources-remove-plan="
+        require(answer.returncode == 0 and answer.stdout.startswith(prefix) and
+                len(answer.stdout.splitlines()) == 1, "S13_REMOVE_NATIVE_PLAN_REFUSED")
+        witness = expected["witness"]["inventory_sha256"]
+        require(re.fullmatch(r"[0-9a-f]{64}", witness) is not None and
+                json.loads(answer.stdout[len(prefix):]) == {"status": "dry_run_only", "ready": False,
+                    "lua": total, "bin": 0, "total": total, "inventory_sha256": witness},
+                "S13_REMOVE_NATIVE_PLAN_RECEIPT")
+        return expected, witness
+
+    baseline, _ = plan(0)
+    upstream = baseline["upstream"]
+    require(bool(upstream) and reconcile.installed_resources(root) == upstream,
+            "S13_REMOVE_NATIVE_UPSTREAM_SCOPE")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(fixture.FIXTURE)
+        stream.flush()
+        os.fsync(stream.fileno())
+    planned, witness = plan(1)
+    require(planned["upstream"] == upstream and path.read_bytes() == fixture.FIXTURE and
+            json.loads(JOURNAL.read_bytes()) == prior and check_process(True) == old_pid and
+            (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
+            stopped_list_kernel_census() == before_rules, "S13_REMOVE_NATIVE_PLAN_MUTATED_OWNER")
+    print("S13_NATIVE_REMOVE_" + mode.upper() + "_PREIMAGE=PASS", flush=True)
+    reply = command(str(launcher), "remove-test", witness, timeout=420)
+    require(reply.returncode == 0, "S13_REMOVE_NATIVE_TRIAL_REFUSED:rc=" + str(reply.returncode))
+    require(json.loads(reply.stdout) == {"status": "REMOVED", "lua": 1, "bin": 0,
+            "removed": 1, "restarted": True}, "S13_REMOVE_NATIVE_TERMINAL_RECEIPT")
+    final_id, final_pid = committed_id(), check_process(True)
+    current = json.loads(JOURNAL.read_bytes())
+    require(final_id != old_id and final_pid is not None and final_pid != old_pid and
+            current["manifest"]["schema"] == 1 and current["manifest"]["generation"] == final_id and
+            current["previous"] == prior["detail"] and current["previous_manifest"] == prior["manifest"] and
+            current["detail"]["base"] == current["detail"]["candidate"] == prior["detail"]["candidate"] and
+            current["detail"]["changed_fields"] == [] and
+            not any(key in current for key in ("found", "failure", "stop_force", "stop_cleanup")) and
+            _release_hash(ACTIVE, 0) == verify_seal(WORK / final_id, owner=0)["sha256"]["release"],
+            "S13_REMOVE_NATIVE_NEW_OWNER_SCOPE")
+    final, _ = plan(0)
+    require(final["upstream"] == upstream and reconcile.installed_resources(root) == upstream and
+            not any(os.path.lexists(p) for p in (path, state / "transaction",
+                root / ".extra-resources-remove-quarantine", state / "installed.json")) and
+            (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
+            stopped_list_kernel_census() == before_rules,
+            "S13_REMOVE_NATIVE_FINAL_STATE")
+    print("S13_NATIVE_REMOVE_" + mode.upper() + "_COMMITTED=PASS", flush=True)
+    return current
+
+
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
-                        reusable: bool = False) -> dict:
+                        reusable: bool = False, remove_trial: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -1059,7 +1159,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
-    require(not reusable or not first_on, "NCE_LIST_MODE_CONFLICT")
+    require((not reusable or not first_on) and (not remove_trial or reusable), "NCE_LIST_MODE_CONFLICT")
     if reusable:
         foreign_config = reusable_config_projection()
         node = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
@@ -1188,6 +1288,33 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    if remove_trial:
+        # One clean installed fixture, both inert modes, no unrelated matrix.
+        apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
+                            "hostlist":{"mode":"list"}}, False, "list")
+        generations = {}
+        for mode in ("list", "all"):
+            apply("REMOVE_" + mode.upper(), {"general":{"enabled":"1"},
+                  "hostlist":{"mode":mode}}, True, mode, stop_after=False)
+            previous = native_list_remove_trial(mode, previous)
+            generations[mode] = previous["detail"]["id"]
+            saved = CONFIG.read_bytes(), config_identity(CONFIG.lstat())
+            wal = JOURNAL.read_bytes()
+            service_action("stop")
+            require(check_process(False) is None and JOURNAL.read_bytes() == wal and
+                    (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved,
+                    "S13_REMOVE_NATIVE_FINAL_STOP_DRIFT")
+            kernel(False)
+        require(reusable_config_projection() == foreign_config,
+                "S13_REMOVE_NATIVE_FOREIGN_CONFIG_DRIFT")
+        print("S13_NATIVE_REMOVE_FINAL_STOPPED=PASS", flush=True)
+        return {"status":"PASS_S13_NATIVE_ALL_LIST_REMOVE", "source_sha":head,
+                "list_generation":generations["list"], "all_generation":generations["all"],
+                "list_remove":True, "all_remove":True, "saved_config_preserved":True,
+                "foreign_ipfw_preserved":True, "foreign_config_preserved":True,
+                "terminal_stopped":True, "foreground_native_worker":True,
+                "authenticated_http_tested":False, "fault_recovery_tested":False,
+                "actual_power_reboot":False}
     if first_on:
         # Distinct unproven first generation: no WAL, active release, PID,
         # or previously committed OFF owner may stand in for genuine cold ON.
@@ -2362,7 +2489,7 @@ def reusable_auto_context(suite="s13-auto-lifecycle"):
     remain separate gates. Never use this as a manual root test entrypoint.
     """
     require(suite in ("s13-auto-lifecycle", "s13-list-lifecycle", "s13-auto-no-change",
-                      "s13-auto-running-diagnostic", "s13-auto-running-change"),
+                      "s13-auto-running-diagnostic", "s13-auto-running-change", "s13-list-remove"),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = native_root()
     root = Path("/root/zapret2-ci-tools/universal-v1")
@@ -3922,7 +4049,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_change: bool = False, running_auto_diagnostic: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
-            running_auto_recovery_reboot: bool = False) -> dict:
+            running_auto_recovery_reboot: bool = False, reusable_remove: bool = False) -> dict:
+    require(not reusable_remove or not any((crash, start_preflight, start_physical, stopped_p2c,
+            stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
+            retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
+            running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
+            running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot)),
+            "NCE_REUSABLE_REMOVE_MODE_CONFLICT")
     require((not (running_auto_diagnostic or running_auto_reusable or running_auto_recovery_fault)
              or running_auto_change) and
             sum((running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault)) <= 1 and
@@ -3942,7 +4075,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
              not any((crash, start_preflight, start_physical,
                       stopped_p2c, stopped_list, first_on, retired_disable, retired_enable, retired_auto_change))),
             "NCE_REUSABLE_MODE_CONFLICT")
-    head = (reusable_auto_context("s13-auto-running-diagnostic") if running_auto_diagnostic else
+    head = (reusable_auto_context("s13-list-remove") if reusable_remove else
+            reusable_auto_context("s13-auto-running-diagnostic") if running_auto_diagnostic else
             reusable_auto_context("s13-auto-running-change") if running_auto_reusable else
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
             reusable_auto_context("s13-auto-no-change") if auto_no_change else
@@ -4002,6 +4136,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
+    if reusable_remove:
+        return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
     if reusable_list:
         return stopped_list_matrix(head, saved, reusable=True)
     if stopped_list or first_on:
@@ -6015,7 +6151,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6032,6 +6168,7 @@ def main() -> int:
                           reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
                          auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],
                          reusable_list=sys.argv[1:] == ["--native-reusable-list"],
+                         reusable_remove=sys.argv[1:] == ["--native-reusable-remove"],
                          retired_disable=sys.argv[1:] == ["--native-retired-disable"],
                          retired_enable=sys.argv[1:] in (["--native-retired-enable"], ["--native-retired-enable-saved"]),
                          retired_enable_saved=sys.argv[1:] == ["--native-retired-enable-saved"],
