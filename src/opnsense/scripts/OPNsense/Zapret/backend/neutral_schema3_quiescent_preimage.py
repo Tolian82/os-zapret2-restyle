@@ -889,6 +889,27 @@ def _cold_locked_producer(record: dict, queue_fd: int | None, *,
         return (ready, idle) if retired else None, idle
 
 
+def _observe_remove_saved_kernel(record: dict, release: Path) -> tuple:
+    """A config-saved trial may have started its original stage cleanup.
+
+    The caller has already attested the exact durable Remove rollback
+    intent, installed candidate and cold process census. Only the original
+    full committed image (possibly with exact remaining empty stages) or
+    the exact original Stop cleanup suffix may be observed.
+    """
+    from voice_firewall_transaction import plan_postcommit_cleanup, plan_original_stop_cleanup
+    if record["phase"] != "config-saved":
+        raise QuiescentPreimageRefused("S13_REMOVE_SAVED_KERNEL_PHASE")
+    empty, desired = _first_inert_staged_manifests(record, release)
+    reader = FreeBSDIPFWAdapter(19000, 19099)
+    try:
+        steps = plan_postcommit_cleanup(reader, empty, desired)
+    except VoiceFirewallError:
+        prior, pending = plan_original_stop_cleanup(reader, desired)
+        return ("stop-suffix", prior, pending)
+    return ("saved-image", tuple((kind, name, tuple(values)) for kind, name, values in steps))
+
+
 def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                                      config_fd: int | None = None,
                                      config_digest: str | None = None,
@@ -1088,10 +1109,13 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                 if (restored or record["phase"] not in ("activating", "activated", "config-saved") or
                         trees != (new_hash, None, None, old_hash)):
                     raise
-                from voice_firewall_transaction import verify_staged_state
-                empty, desired = _first_inert_staged_manifests(record, new_work / "release")
-                verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
-                kernel = "native-managed-kernel-staged"
+                if record["phase"] == "config-saved":
+                    kernel = _observe_remove_saved_kernel(record, new_work / "release")
+                else:
+                    from voice_firewall_transaction import verify_staged_state
+                    empty, desired = _first_inert_staged_manifests(record, new_work / "release")
+                    verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
+                    kernel = "native-managed-kernel-staged"
         if running_cold:
             # Never infer the prior RUNNING kernel from a sealed manifest.
             # Both manifests must observe the full ordinary interval empty.
@@ -2724,10 +2748,98 @@ def _finish_stopped_bound_base_locked(store, record: dict, witness: str, *, conf
     return result
 
 
+def _inert_remove_pending_stop_scope_locked(operation: str, witness: str, *,
+                                            config_fd: int, queue_fd: int | None):
+    """No generic pending Stop: re-prove exact Remove rollback + locked Config."""
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from shared_apply_operation import (
+        OP_ID, DIGEST, _config_observation_witness, native_attest_inert_remove_rollback)
+    from shared_apply_seal import verify_seal
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(witness) is not str or not DIGEST.fullmatch(witness) or
+            type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (4, 9)))):
+        raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") not in ("activated", "config-saved") or
+            record["detail"]["id"] != operation or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
+        raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_OWNER_REQUIRED")
+    detail = record["detail"]
+    base = detail["base"]
+    plan = verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]
+    resource = native_attest_inert_remove_rollback(record)
+    if (detail["changed_fields"] != [] or detail["candidate"] != base or
+            _config_observation_witness(detail, plan, base) != witness or
+            record.get("stopped_predecessor", {}).get("remove_trial_sha256") != resource["sha256"] or
+            store.read() != record):
+        raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_WITNESS_REQUIRED")
+    return store, record, resource
+
+
+def native_guard_inert_remove_pending_stop_locked(operation: str, witness: str, *,
+                                                   config_fd: int = 4,
+                                                   queue_fd: int | None = None) -> tuple[int, int]:
+    """Only the pinned live pending trial may reach the existing Stop helper."""
+    import json
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_previous_physical import _running_native
+    from shared_apply_operation import native_attest_inert_remove_rollback
+    store, record, resource = _inert_remove_pending_stop_scope_locked(
+        operation, witness, config_fd=config_fd, queue_fd=queue_fd)
+    release = WORK / operation / "release"
+
+    def observe():
+        current = _inert_remove_pending_stop_scope_locked(
+            operation, witness, config_fd=config_fd, queue_fd=queue_fd)
+        if current[1:] != (record, resource):
+            raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_CHANGED")
+        roots = [json.loads(_verify_original_pinned_root(detail=record[dk], binding=record[pk],
+                    parent=WORK, owner_uid=0))
+                 for dk, pk in (("previous", "previous_manifest"), ("detail", "manifest"))]
+        if (any(r["service"]["enabled"] is not True or r["service"]["target_mode"] not in ("all", "list")
+                for r in roots) or roots[0]["service"]["target_mode"] != roots[1]["service"]["target_mode"]):
+            raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_MODE_CHANGED")
+        proof = _stopped_bound_installed(record, config_fd=config_fd, cold_allowed=False, queue_fd=queue_fd)
+        if proof[1][0] != "running":
+            raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_RUNNING_REQUIRED")
+        running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                  monitor_pidfile=MONITOR_PID)
+        if (_first_running_digest(release, running, config_fd=config_fd) !=
+                record["stopped_predecessor"]["running_sha256"] or store.read() != record or
+                native_attest_inert_remove_rollback(record) != resource):
+            raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_PROCESS_CHANGED")
+        return proof, running
+    first = observe()
+    if observe() != first:
+        raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_RACED")
+    return first[1].pid, first[1].monitor_pid
+
+
+def native_guard_inert_remove_pending_stopped_locked(operation: str, witness: str, *,
+                                                      config_fd: int = 4,
+                                                      queue_fd: int | None = None) -> None:
+    """Re-attest original pending owner and zero processes after real Stop."""
+    from shared_apply_operation import native_attest_inert_remove_rollback
+    store, record, resource = _inert_remove_pending_stop_scope_locked(
+        operation, witness, config_fd=config_fd, queue_fd=queue_fd)
+    attest_inert_bound_cold_recovery(record, restored=False, config_fd=config_fd,
+        config_digest=record["detail"]["base"], queue_fd=queue_fd, remove_rollback=True)
+    if store.read() != record or native_attest_inert_remove_rollback(record) != resource:
+        raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOPPED_CHANGED")
+    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+
+
 def native_finish_inert_remove_cold_locked(operation: str, witness: str, *,
                                           config_fd: int,
                                           queue_fd: int | None = None) -> dict:
-    """Original cold rollback coordinator; never stop or start a process.
+    """Original Remove rollback coordinator; never start a process.
 
     The private caller must own setup.lock/FD9 and the original PHP FD4.
     Only the durable pre-COMMITTING resource rollback selects the old
@@ -2772,14 +2884,55 @@ def native_finish_inert_remove_cold_locked(operation: str, witness: str, *,
         if store.read() != record or native_attest_inert_remove_rollback(record) != resource:
             raise QuiescentPreimageRefused("S13_REMOVE_COLD_RESOURCE_CHANGED")
 
+    try:
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    except QuiescentPreimageRefused:
+        # Only the exact complete pending live trial may use the existing
+        # process-only Stop boundary. Partial/foreign process census refuses.
+        native_guard_inert_remove_pending_stop_locked(operation, witness,
+            config_fd=config_fd, queue_fd=queue_fd)
+        command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                   "shared-apply-inert-remove-stop-physical", operation, witness)
+        if queue_fd is not None:
+            command += ("--inherited-queue",)
+        inherited = (9, config_fd) if queue_fd is None else (9, config_fd, queue_fd)
+        reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                          budget=120, capture_output=True)
+        if reply.returncode != 0 or reply.stdout != b"inert-remove-pending-physical=stopped\n":
+            raise QuiescentPreimageRefused("S13_REMOVE_PENDING_STOP_OUTCOME_UNCERTAIN")
+        native_guard_inert_remove_pending_stopped_locked(operation, witness,
+            config_fd=config_fd, queue_fd=queue_fd)
     attest(False)
     if record["phase"] != "prepared":
         old_hash = verify_seal(WORK / record["previous"]["id"], owner=0)["sha256"]["release"]
         new_hash = verify_seal(WORK / operation, owner=0)["sha256"]["release"]
         trees = _cold_recovery_trees(COMMON_ACTIVE, operation, old_hash, new_hash,
             phase=record["phase"], restored=False, owner_uid=0)
+        # A saved checkpoint may have already deleted some/all forward
+        # stage tables. Complete ONLY that exact cleanup, then reuse the
+        # original Stop suffix actuator, under the durable Remove intent.
+        if record["phase"] == "config-saved" and trees == (new_hash, None, None, old_hash):
+            release = WORK / operation / "release"
+            try:
+                _empty_kernel(release)
+            except VoiceFirewallError:
+                from voice_firewall_transaction import cleanup_committed, resume_original_stop_cleanup
+                state = _observe_remove_saved_kernel(record, release)
+                attest(False)
+                if _observe_remove_saved_kernel(record, release) != state:
+                    raise QuiescentPreimageRefused("S13_REMOVE_SAVED_KERNEL_CHANGED")
+                empty, desired = _first_inert_staged_manifests(record, release)
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                adapter = FreeBSDIPFWAdapter(19000, 19099, allow_mutations=True)
+                if state[0] == "saved-image":
+                    cleanup_committed(adapter, empty, desired)
+                attest(False)
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                resume_original_stop_cleanup(adapter, desired)
+                _empty_kernel(release)
+                attest(False)
         # Equal release hashes do not mean the kernel was never activated.
-        if old_hash == new_hash and trees == (new_hash, None, None, old_hash):
+        if record["phase"] != "config-saved" and old_hash == new_hash and trees == (new_hash, None, None, old_hash):
             release = WORK / operation / "release"
             try:
                 _empty_kernel(release)

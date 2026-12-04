@@ -5855,6 +5855,12 @@ pkg_update_finish_service()
 shared_apply_first_running_base_stop_service()
 {
     # Private joined child of the original FD9 + native Config FD4 owner.
+    # Both variants share exactly one process-only Stop boundary.
+    _first_stop_scope=first-running-base
+    if [ "${1:-}" = --inert-remove ]; then
+        shift
+        _first_stop_scope=inert-remove-pending
+    fi
     [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
     if [ "$#" -eq 3 ]; then
         [ "$3" = --inherited-queue ] || return 64
@@ -5865,9 +5871,9 @@ shared_apply_first_running_base_stop_service()
     [ "${#2}" -eq 64 ] || return 64
     [ -x "$PYTHON_RUNTIME" ] || return 69
     _first_stop_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-        guard-first-running-base-shell "$@") || return 70
-    case "$_first_stop_guard" in first-running-base-shell=qualified:*:*) ;; *) return 70 ;; esac
-    _first_stop_pids=${_first_stop_guard#first-running-base-shell=qualified:}
+        "guard-$_first_stop_scope-shell" "$@") || return 70
+    case "$_first_stop_guard" in "$_first_stop_scope-shell=qualified:"*:*) ;; *) return 70 ;; esac
+    _first_stop_pids=${_first_stop_guard#"$_first_stop_scope-shell=qualified:"}
     case "$_first_stop_pids" in *:*:*) return 70 ;; esac
     _first_stop_child=${_first_stop_pids%%:*}
     _first_stop_monitor=${_first_stop_pids#*:}
@@ -5880,15 +5886,15 @@ shared_apply_first_running_base_stop_service()
     [ "$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE")" = "$_first_stop_monitor" ] || return 70
     # Close the original guard-to-signal window: reattest birth/argv/kernel.
     _first_stop_immediate=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-        guard-first-running-base-shell "$@") || return 70
+        "guard-$_first_stop_scope-shell" "$@") || return 70
     [ "$_first_stop_immediate" = "$_first_stop_guard" ] || return 70
     # Only the original service Stop helpers send signals, never this Python guard.
     orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
         "$CHILD_PIDFILE" 5 || return 70
     _first_stop_after=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-        guard-first-running-base-stopped "$@") || return 70
-    [ "$_first_stop_after" = first-running-base-stopped=qualified ] || return 70
-    printf '%s\n' first-running-base-physical=stopped
+        "guard-$_first_stop_scope-stopped" "$@") || return 70
+    [ "$_first_stop_after" = "$_first_stop_scope-stopped=qualified" ] || return 70
+    printf '%s\n' "$_first_stop_scope-physical=stopped"
 }
 
 service_dispatch()
@@ -5968,11 +5974,16 @@ service_dispatch()
             shift
             shared_apply_record_service "$@"
             ;;
-        shared-apply-first-running-base-physical)
+        shared-apply-first-running-base-physical|shared-apply-inert-remove-stop-physical)
             # Never acquire a second FD9 or allow unbound public Stop.
             [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 64
+            _first_stop_action="$1"
             shift
-            shared_apply_first_running_base_stop_service "$@"
+            if [ "$_first_stop_action" = shared-apply-inert-remove-stop-physical ]; then
+                shared_apply_first_running_base_stop_service --inert-remove "$@"
+            else
+                shared_apply_first_running_base_stop_service "$@"
+            fi
             ;;
         shared-apply-saved-start-physical|shared-apply-changed-auto-physical)
             # Private inherited FD9/FD3/FD4 only, never acquire another lock.

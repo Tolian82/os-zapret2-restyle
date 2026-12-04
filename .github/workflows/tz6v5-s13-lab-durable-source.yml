@@ -100,7 +100,7 @@ jobs:
           fi
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage\.py$|^scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage\.py$)'; then
             python3 -m pip install idna
-            python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests.test_remove_same_config_requires_live_forward_and_exact_resource_pin StoppedBoundPhysicalTests.test_remove_cold_original_restore_route StoppedBoundPhysicalTests.test_stopped_predecessor_marker_scope StoppedBoundPhysicalTests.test_stopped_saved_config_checkpoint_requires_same_physical_owner StoppedBoundPhysicalTests.test_stopped_bound_install_joins_one_original_actuator_and_pins_backup -v
+            python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests.test_remove_same_config_requires_live_forward_and_exact_resource_pin StoppedBoundPhysicalTests.test_remove_cold_original_restore_route StoppedBoundPhysicalTests.test_remove_pending_live_stop_before_cold_restore StoppedBoundPhysicalTests.test_remove_saved_kernel_cleanup_before_tree_restore StoppedBoundPhysicalTests.test_stopped_predecessor_marker_scope StoppedBoundPhysicalTests.test_stopped_saved_config_checkpoint_requires_same_physical_owner StoppedBoundPhysicalTests.test_stopped_bound_install_joins_one_original_actuator_and_pins_backup -v
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then

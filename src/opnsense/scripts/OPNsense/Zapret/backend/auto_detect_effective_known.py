@@ -3011,6 +3011,25 @@ def main(argv: list[str] | None = None) -> int:
             _running_trace_refusal(error)
             print("ERROR: original RUNNING bound shell guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] in ("guard-inert-remove-pending-shell", "guard-inert-remove-pending-stopped"):
+        if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
+            return 64
+        try:
+            from neutral_schema3_quiescent_preimage import (
+                native_guard_inert_remove_pending_stop_locked,
+                native_guard_inert_remove_pending_stopped_locked)
+            if argv[0] == "guard-inert-remove-pending-shell":
+                pid, monitor = native_guard_inert_remove_pending_stop_locked(
+                    argv[1], argv[2], config_fd=4, queue_fd=3 if len(argv) == 4 else None)
+                print(f"inert-remove-pending-shell=qualified:{pid}:{monitor}")
+            else:
+                native_guard_inert_remove_pending_stopped_locked(
+                    argv[1], argv[2], config_fd=4, queue_fd=3 if len(argv) == 4 else None)
+                print("inert-remove-pending-stopped=qualified")
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original pending Remove Stop guard refused", file=sys.stderr)
+            return 69
     if argv and argv[0] == "recover-inert-remove-locked":
         if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
             return 64

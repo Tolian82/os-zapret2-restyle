@@ -2857,6 +2857,105 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                         else: install.assert_called_once_with(current,**opts)
                 self.assertEqual(undo.call_count,int(case=="equal-staged"))
 
+    def test_remove_pending_live_stop_before_cold_restore(self):
+        import shared_apply_operation as journal
+        old,op,base,plan,pin = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"activated","previous":{**detail,"id":old},
+                "detail":detail,"previous_manifest":{"schema":1},"manifest":{"schema":1},
+                "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin,"running_sha256":"f"*64}}
+        witness=journal._config_observation_witness(detail,plan,base)
+        resource={"resource":{},"sha256":pin}
+        for case in ("ok","guard-refused","child-refused","wrong-receipt","post-stop-refused"):
+            with self.subTest(case=case), ExitStack() as stack:
+                store=Mock(read=Mock(return_value=record))
+                restored={k:v for k,v in record.items() if k!="stopped_predecessor"}
+                restored.update(phase="restored",restored_remove_sha256=pin)
+                store._finish_bound_remove_restore_locked.return_value=restored
+                stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=resource))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",side_effect=lambda path,**kw:
+                    {"sha256":{"plan.json":plan,"release":"1"*64 if path.name==old else "2"*64}}))
+                stack.enter_context(patch.object(gate,"_zero_processes",side_effect=gate.QuiescentPreimageRefused("live")))
+                guard=stack.enter_context(patch.object(gate,"native_guard_inert_remove_pending_stop_locked",
+                    return_value=(101,102)))
+                if case=="guard-refused": guard.side_effect=gate.QuiescentPreimageRefused("foreign")
+                child=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",return_value=
+                    subprocess.CompletedProcess([],70 if case=="child-refused" else 0,
+                        b"wrong\n" if case=="wrong-receipt" else b"inert-remove-pending-physical=stopped\n",b"")))
+                after=stack.enter_context(patch.object(gate,"native_guard_inert_remove_pending_stopped_locked"))
+                if case=="post-stop-refused": after.side_effect=gate.QuiescentPreimageRefused("live")
+                cold=stack.enter_context(patch.object(gate,"attest_inert_bound_cold_recovery"))
+                stack.enter_context(patch.object(gate,"_cold_recovery_trees",return_value=("2"*64,None,None,"1"*64)))
+                stack.enter_context(patch.object(gate,"_restore_bound_parked_cold_locked",return_value=False))
+                install=stack.enter_context(patch.object(gate,"_restore_bound_installed_cold_locked",return_value=True))
+                stack.enter_context(patch.object(gate,"_retire_running_rollback_residue_locked"))
+                def run(): return gate.native_finish_inert_remove_cold_locked(op,witness,config_fd=4)
+                if case=="ok":
+                    self.assertEqual(run(),restored)
+                    child.assert_called_once_with(("/bin/sh",str(gate.SCRIPT/"zapret_service.sh"),
+                        "shared-apply-inert-remove-stop-physical",op,witness),
+                        pass_fds=(9,4),budget=120,capture_output=True)
+                    after.assert_called_once()
+                    install.assert_called_once()
+                else:
+                    with self.assertRaises(gate.QuiescentPreimageRefused): run()
+                    cold.assert_not_called()
+                    install.assert_not_called()
+                    store._finish_bound_remove_restore_locked.assert_not_called()
+                    if case=="guard-refused": child.assert_not_called()
+
+    def test_remove_saved_kernel_cleanup_before_tree_restore(self):
+        import shared_apply_operation as journal
+        old,op,base,plan,pin = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"config-saved","previous":{**detail,"id":old},
+                "detail":detail,"previous_manifest":{"schema":1},"manifest":{"schema":1},
+                "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin,"running_sha256":"f"*64}}
+        witness=journal._config_observation_witness(detail,plan,base)
+        resource={"resource":{},"sha256":pin}
+        for case in ("saved-image","stop-suffix","race","cleanup-failed"):
+            with self.subTest(case=case), ExitStack() as stack:
+                store=Mock(read=Mock(return_value=record))
+                stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=resource))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",side_effect=lambda path,**kw:
+                    {"sha256":{"plan.json":plan,"release":"1"*64 if path.name==old else "2"*64}}))
+                stack.enter_context(patch.object(gate,"_zero_processes"))
+                stack.enter_context(patch.object(gate,"attest_inert_bound_cold_recovery"))
+                stack.enter_context(patch.object(gate,"_cold_recovery_trees",return_value=("2"*64,None,None,"1"*64)))
+                stack.enter_context(patch.object(gate,"_empty_kernel",side_effect=[gate.VoiceFirewallError("not empty"),"empty"]))
+                state=("stop-suffix",{},()) if case=="stop-suffix" else ("saved-image",())
+                obs=stack.enter_context(patch.object(gate,"_observe_remove_saved_kernel",return_value=state))
+                if case=="race": obs.side_effect=[state,("saved-image",("foreign",))]
+                stack.enter_context(patch.object(gate,"_first_inert_staged_manifests",return_value=({},{})))
+                stack.enter_context(patch.object(gate,"FreeBSDIPFWAdapter"))
+                clean=stack.enter_context(patch("voice_firewall_transaction.cleanup_committed"))
+                if case=="cleanup-failed": clean.side_effect=gate.VoiceFirewallError("failed")
+                resume=stack.enter_context(patch("voice_firewall_transaction.resume_original_stop_cleanup"))
+                stack.enter_context(patch.object(gate,"_restore_bound_parked_cold_locked",return_value=False))
+                install=stack.enter_context(patch.object(gate,"_restore_bound_installed_cold_locked",return_value=True))
+                stack.enter_context(patch.object(gate,"_retire_running_rollback_residue_locked"))
+                def run(): return gate.native_finish_inert_remove_cold_locked(op,witness,config_fd=4)
+                if case in ("saved-image","stop-suffix"):
+                    run()
+                    self.assertEqual(clean.call_count,int(case=="saved-image"))
+                    resume.assert_called_once()
+                    install.assert_called_once()
+                else:
+                    with self.assertRaises((gate.QuiescentPreimageRefused,gate.VoiceFirewallError)): run()
+                    resume.assert_not_called()
+                    install.assert_not_called()
+                    store._finish_bound_remove_restore_locked.assert_not_called()
+
     def test_stopped_saved_config_checkpoint_requires_same_physical_owner(self):
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
         for enabled in (False,True):
