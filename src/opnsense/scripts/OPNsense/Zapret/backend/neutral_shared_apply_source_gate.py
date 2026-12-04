@@ -3331,9 +3331,23 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     return expected
 
 
+def _voice_lineage_structural_scope(record: dict, page: str, choice: str, enabled: bool) -> bool:
+    """Explicit changed Voice lineage; never a managed, Stop or restart-noop selector."""
+    from shared_apply_operation import _running_bound_page_scope
+    if type(record) is not dict or page not in ("voice", "strategies"):
+        return False
+    detail, prior = record.get("detail"), record.get("previous")
+    return (type(detail) is dict and type(prior) is dict and
+            detail.get("page") == page and
+            (page == "voice" or prior.get("page") == "voice") and
+            choice == "RESTART" and enabled is True and
+            _running_bound_page_scope(record))
+
+
 def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                                             running_choice: str | None = None,
                                             running_idle: tuple | None = None,
+                                            running_voice_page: str | None = None,
                                             stopped_choice: str | None = None,
                                             stopped_idle: tuple | None = None,
                                             stopped_retired_ready: str | None = None) -> tuple:
@@ -3384,6 +3398,10 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
         raise OriginalSourceGateRefused("S10_PREPARED_DISPATCH_WITNESS_CHANGED")
     if running_idle is not None and running_choice is None:
         raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
+    if running_voice_page is not None and (
+            stopped_choice is not None or not _voice_lineage_structural_scope(
+                bound, running_voice_page, running_choice, source.requested_enabled)):
+        raise OriginalSourceGateRefused("S13_RUNNING_VOICE_CHOICE_CHANGED")
     if (stopped_idle is not None or stopped_retired_ready is not None) and stopped_choice is None:
         raise OriginalSourceGateRefused("S13_STOPPED_PUBLIC_CHOICE_CHANGED")
     if stopped_choice is not None:
@@ -3429,7 +3447,7 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
                 _running_transaction_proposal(bound["detail"], source.requested_enabled, semantic.decision) != running_choice or
                 inputs["mode"] not in (b"all", b"list") or
                 bound["manifest"]["schema"] != 1 or bound.get("previous_manifest", {}).get("schema") != 1 or
-                bound["detail"]["page"] != "strategies" or
+                (running_voice_page is None and bound["detail"]["page"] != "strategies") or
                 unchanged != _unchanged_running_restart(bound["detail"])):
             raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_CHOICE_CHANGED")
         from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _observe_idle_producer
@@ -3563,7 +3581,8 @@ def _bound_list_structural_wan(detail: dict, old_work: Path, work: Path) -> None
 
 
 def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
-                                    explicit_restart: bool = False) -> tuple[str, str]:
+                                    explicit_restart: bool = False,
+                                    voice_lineage_page: str | None = None) -> tuple[str, str]:
     """Select before PREPARED; execute only the existing S10 managed transaction.
 
     The native engine's documented list reread needs no new signal. Never
@@ -3588,9 +3607,21 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             type(operation) is not str or not _ID.fullmatch(operation) or
             decode_pipe(raw_pipe)["mode"] not in (b"all", b"list")):
         raise OriginalSourceGateRefused("S13_LIST_APPLY_NATIVE_REQUIRED")
+    if voice_lineage_page is not None and (
+            voice_lineage_page not in ("strategies", "voice") or explicit_restart):
+        raise OriginalSourceGateRefused("S13_RUNNING_VOICE_CHOICE_CHANGED")
+    page = "strategies" if voice_lineage_page is None else voice_lineage_page
+    # The Voice-aware read-only gate verifies either exact old page. Keep
+    # the existing default Strategies route and managed selector unchanged.
+    def old_owner():
+        return (native_bound_list_running_gate() if voice_lineage_page is None else
+                native_bound_list_running_gate(page="voice"))
+
     store = SharedApplyOperation(owner=0)
-    before = native_bound_list_running_gate()
+    before = old_owner()
     prior, pin = committed_owner(before), committed_manifest(before)
+    if voice_lineage_page == "strategies" and prior["page"] != "voice":
+        raise OriginalSourceGateRefused("S13_RUNNING_VOICE_CHOICE_CHANGED")
     if operation in (before["detail"]["id"], prior["id"], (before.get("previous") or {}).get("id")):
         raise OriginalSourceGateRefused("S13_LIST_APPLY_ID_REUSED")
     old_work, work = WORK / prior["id"], WORK / operation
@@ -3604,9 +3635,10 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             raise OriginalSourceGateRefused("S13_LIST_APPLY_OWNER_CHANGED")
         plan_raw = _read(work / "plan.json", 0, MAX_FILE)
         plan_data = json.loads(plan_raw)
-        if (type(plan_data) is not dict or plan_data.get("page") != "strategies" or
+        if (type(plan_data) is not dict or plan_data.get("page") != page or
                 plan_data.get("result") != "prepared" or
-                plan_data.get("dependencies") != prior["candidate"]):
+                plan_data.get("dependencies") != prior["candidate"] or
+                (page == "voice" and ("found_intent" in plan_data or "found_batch" in plan_data))):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PLAN_REQUIRED")
         try:
             _managed_unchanged_found_rows(plan_data)
@@ -3615,8 +3647,8 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             # path is not a managed-list-only operation.
             raise BoundListChoiceRefused("S13_LIST_APPLY_FOUND_WRITE_REQUIRED") from exc
         point = "CONFIG"
-        config = _native_preflight(operation, "strategies")
-        detail = {"id": operation, "page": "strategies", "base": prior["candidate"],
+        config = _native_preflight(operation, page)
+        detail = {"id": operation, "page": page, "base": prior["candidate"],
                   "candidate": config["candidate"], "changed_fields": plan_data["changed_fields"]}
         if config["enabled"] not in ("0", "1"):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_CONFIG_DELTA_INVALID")
@@ -3662,6 +3694,9 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             if choice != "NO_CHANGE":
                 raise BoundListChoiceRefused("S13_UNCHANGED_RESTART_NOT_UNCHANGED")
             choice = "RESTART"
+        if voice_lineage_page is not None and not _voice_lineage_structural_scope(
+                {"detail": detail, "previous": prior}, page, choice, enabled):
+            raise BoundListChoiceRefused("S13_RUNNING_VOICE_CHOICE_CHANGED")
         point = "WAN"
         idle = None
         if choice in ("RESTART", "STOP"):
@@ -3683,7 +3718,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         executable = _running_executable_identity(
             running.pid, engine["engine_sha256"], executable=Path(CHILD_EXEC), runner=subprocess.run)
         point = "RECHECK"
-        if (native_bound_list_running_gate() != before or
+        if (old_owner() != before or
                 verify_seal(work, owner=0) != new_seal or
                 store.read() != before or _s10_native_bound_engine_readback() != engine):
             raise OriginalSourceGateRefused("S13_LIST_APPLY_PREIMAGE_CHANGED")
@@ -3711,6 +3746,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     if structural:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(
             operation, raw_pipe, running_choice="RESTART_UNCHANGED" if explicit_restart else choice,
+            **({} if voice_lineage_page is None else {"running_voice_page": page}),
             **({} if idle is None else {"running_idle": idle}))
     else:
         route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)
@@ -3726,7 +3762,7 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         if native_bound_start_preflight(operation, "strategies", _inert_stop_only=True) != "stopped":
             raise OriginalSourceGateRefused("S13_LIST_APPLY_STOP_UNVERIFIED")
     else:
-        if native_bound_start_preflight(operation, "strategies") != "running":
+        if native_bound_start_preflight(operation, page) != "running":
             raise OriginalSourceGateRefused("S13_LIST_APPLY_RUNNING_UNVERIFIED")
         current = _running_native(work / "release", owner_uid=0,
             child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)

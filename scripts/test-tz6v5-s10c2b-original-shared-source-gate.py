@@ -935,6 +935,63 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 self.assertEqual(store.read(),bound)
                 managed.assert_not_called()
 
+    def test_s13_voice_structural_dispatch_requires_explicit_page_and_no_fallback(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        op, old_id = "a"*32, "b"*32
+        base, candidate, root, old_root, seal = (c*64 for c in "cdef1")
+        for page, prior_page in (("voice","strategies"), ("voice","voice"), ("strategies","voice")):
+            with self.subTest(page=page, prior=prior_page), ExitStack() as stack:
+                fields = ["voice.telegram.enabled"] if page == "voice" else ["strategy.trafficargs"]
+                detail = {"id":op,"page":page,"base":base,"candidate":candidate,"changed_fields":fields}
+                bound = {"phase":"prepared","detail":detail,
+                         "previous":{"id":old_id,"page":prior_page,"candidate":base},
+                         "manifest":{"schema":1,"root_sha256":root,"seal_sha256":seal},
+                         "previous_manifest":{"schema":1,"root_sha256":old_root}}
+                committed = {**bound,"phase":"committed"}
+                physical = CompletePriorPreimage(op,root,old_id,"2"*64,"2"*64,base,"tun0",
+                                                 101,"old",102,"monitor","3"*64)
+                source = gate.SourceGateReceipt("list","6"*64,(),generation=op,
+                    original_seal_sha256=seal,effective=EffectiveSnapshot("4"*64,"5"*64,(),(),0),
+                    requested_enabled=True)
+                semantic = gate.OriginalSemanticReceipt(op,old_id,root,old_root,
+                    gate.EffectiveDecision("RESTART_REQUIRED",(),()),physical,
+                    lifecycle_proposal="RESTART")
+                store = Mock(read=Mock(return_value=bound))
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer",return_value=None))
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"list"}))
+                src = stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+                stack.enter_context(patch.object(gate,"native_plan_original_prepared_fd9",return_value=semantic))
+                def write(*args, **kwargs):
+                    self.assertEqual(kwargs, {"source":source,"semantic":semantic})
+                    store.read.return_value=committed
+                    return committed
+                writer = stack.enter_context(patch.object(gate,"native_run_running_bound_apply_fd9",side_effect=write))
+                managed = stack.enter_context(patch.object(gate,"native_run_managed_apply_fd9"))
+                other_page = "strategies" if page == "voice" else "voice"
+                for choice, requested in (("RESTART",other_page), ("STOP",page), (None,page),
+                                          ("RESTART_UNCHANGED",page), ("RESTART","foreign")):
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        gate.native_coordinate_original_prepared_fd9(op,b"frame",
+                            running_choice=choice,running_voice_page=requested)
+                src.return_value = replace(source,requested_enabled=False)
+                with self.assertRaises(OriginalSourceGateRefused):
+                    gate.native_coordinate_original_prepared_fd9(op,b"frame",
+                        running_choice="RESTART",running_voice_page=page)
+                src.return_value = source
+                writer.assert_not_called()
+                self.assertEqual(gate.native_coordinate_original_prepared_fd9(op,b"frame",
+                    running_choice="RESTART",running_voice_page=page),
+                    ("running-committed",committed,source,semantic))
+                writer.assert_called_once()
+                managed.assert_not_called()
+
     def test_s13_unchanged_restart_is_not_ordinary_apply(self):
         from contextlib import ExitStack
         from unittest.mock import Mock
@@ -1245,14 +1302,25 @@ class OriginalFd9SourceGate(unittest.TestCase):
                      "restart-wan", "restart-producer", "restart-pid-same", "off-running",
                      "restart-idle", "restart-idle-drift", "restart-idle-after",
                      "restart-uncertain", "explicit-restart", "explicit-pid-same",
-                     "explicit-config-drift", "explicit-tree-drift"):
+                     "explicit-config-drift", "explicit-tree-drift",
+                     "voice-restart", "voice-repeat", "voice-to-strategies",
+                     "voice-nochange", "voice-reload", "voice-uncertain", "voice-off", "voice-wrong-page"):
             with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
-                before = restored if case.startswith("restored-") else normal
+                voice_case = case.startswith("voice-")
+                voice_page = ("strategies" if case == "voice-to-strategies" else "voice") if voice_case else None
+                page = voice_page or "strategies"
+                if case in ("voice-repeat", "voice-to-strategies"):
+                    prior = {**prior, "page":"voice"}
+                    before = {**normal, "detail":prior}
+                else:
+                    prior = {**prior, "page":"strategies"}
+                    before = restored if case.startswith("restored-") else normal
                 saving = case.startswith("save-")
                 explicit = case.startswith("explicit-") or case == "restored-restart"
-                equal = case in ("nochange","restored-nochange") or explicit and case != "explicit-config-drift"
-                structural = case.startswith(("restart", "off")) or explicit
-                enabled = not case.startswith("off")
+                equal = case in ("nochange","restored-nochange","voice-nochange") or explicit and case != "explicit-config-drift"
+                structural = case.startswith(("restart", "off")) or explicit or case in (
+                    "voice-restart","voice-repeat","voice-to-strategies","voice-uncertain","voice-off","voice-wrong-page")
+                enabled = not (case.startswith("off") or case == "voice-off")
                 new = (old if equal else replace(changed, structural_sha256="9"*64) if structural and enabled else
                        inactive if saving else changed)
                 name = "hostlist-exclude.txt" if saving else "ipset-custom.txt"
@@ -1272,9 +1340,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                      [idle,None] if case == "restart-idle-drift" else
                                      [idle,idle,None] if case == "restart-idle-after" else None),
                         return_value=idle))
-                fields = [] if equal else ["general.enabled"] if not enabled else ["hostlist.customips"]
+                fields = ([] if equal else ["general.enabled"] if not enabled else
+                          ["voice.telegram.enabled"] if voice_page == "voice" else ["hostlist.customips"])
                 digest = base if equal else candidate
-                plan = {"page": "strategies", "result": "prepared", "dependencies": base,
+                plan = {"page": "strategies" if case == "voice-wrong-page" else page,
+                        "result": "prepared", "dependencies": base,
                         "changed_fields": fields}
                 if case in ("found-preview", "found-write"):
                     plan["found_intent"] = {"config_revision":base,"commit_authorized":False}
@@ -1291,7 +1361,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     generation=operation, requested_enabled=enabled,
                     original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
                     effective=old if case == "nochange" else new)
-                detail = {"id": operation, "page": "strategies", "base": base,
+                detail = {"id": operation, "page": page, "base": base,
                           "candidate": digest, "changed_fields": fields}
                 committed = {"schema": 1, "phase": "committed", "detail": detail,
                              "previous": prior, "manifest": {"schema": 1},
@@ -1308,13 +1378,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     self.assertEqual(phase, "prepared")
                     state[0] = {"phase": "prepared", "detail": detail}
                 store.advance.side_effect = prepared
-                stack.enter_context(patch.object(journal, "native_bound_list_running_gate", return_value=before))
-                stack.enter_context(patch.object(journal, "native_bound_start_preflight",
+                owner_gate = stack.enter_context(patch.object(journal, "native_bound_list_running_gate", return_value=before))
+                start_gate = stack.enter_context(patch.object(journal, "native_bound_start_preflight",
                     return_value="stopped" if case == "off" else "running"))
                 stack.enter_context(patch.object(seal, "WORK", root))
                 stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode": b"list"}))
                 stack.enter_context(patch.object(gate, "_read", side_effect=lambda path,*a,**kw:path.read_bytes()))
-                stack.enter_context(patch.object(config, "_native_preflight", return_value={
+                config_gate = stack.enter_context(patch.object(config, "_native_preflight", return_value={
                     "result":"prepared", "snapshot":digest, "enabled":"1" if enabled else "0", "changes":len(fields),
                     "base":base, "candidate":digest, "fields":fields}))
                 stack.enter_context(patch.object(gate, "_s10_native_bound_engine_readback", return_value=engine))
@@ -1334,14 +1404,17 @@ class OriginalFd9SourceGate(unittest.TestCase):
                            if structural else {})
                 if idle is not None:
                     options["running_idle"] = idle
+                if voice_case:
+                    options["running_voice_page"] = page
                 def coordinate(*args, **kwargs):
                     self.assertEqual(state[0]["phase"], "prepared")
                     self.assertEqual(kwargs, options)
-                    if case in ("uncertain", "save-uncertain", "restart-uncertain"):
+                    if case in ("uncertain", "save-uncertain", "restart-uncertain", "voice-uncertain"):
                         raise gate.OriginalSourceGateRefused("uncertain")
                     state[0] = committed
                     if case in ("pid-drift", "save-pid-drift", "restart", "explicit-restart","restored-restart",
-                                "restart-idle","restart-idle-after"):
+                                "restart-idle","restart-idle-after",
+                                "voice-restart","voice-repeat","voice-to-strategies"):
                         proc.return_value = SimpleNamespace(pid=456,monitor_pid=457,birth="replacement")
                     return "running-committed" if structural else "managed-committed", committed, source, SimpleNamespace(
                         decision=decision, lifecycle_proposal="RELOAD" if case == "save-wrong-receipt" else proposal)
@@ -1354,15 +1427,21 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     with self.assertRaises(gate.OriginalSourceGateRefused):
                         gate.native_bound_list_gui_apply_fd9(abandoned["id"],b"frame")
                 elif case in ("reload", "found-preview", "save-only", "restart", "off", "explicit-restart",
-                              "restored-reload","restored-restart","restart-idle"):
-                    self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit),
-                                     (proposal,operation))
+                              "restored-reload","restored-restart","restart-idle",
+                              "voice-restart","voice-repeat","voice-to-strategies"):
+                    self.assertEqual(gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit,
+                        **({} if not voice_case else {"voice_lineage_page":page})), (proposal,operation))
+                    if voice_case:
+                        start_gate.assert_called_once_with(operation,page)
+                        self.assertTrue(all(c.args == (operation,page) for c in config_gate.call_args_list))
+                        self.assertTrue(all(c.kwargs == {"page":"voice"} for c in owner_gate.call_args_list))
                 else:
                     with self.assertRaises(gate.OriginalSourceGateRefused):
-                        gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit)
+                        gate.native_bound_list_gui_apply_fd9(operation,b"frame",explicit_restart=explicit,
+                            **({} if not voice_case else {"voice_lineage_page":page}))
                 if case in ("projection","nochange","found-write","save-projection","restart-wan","restart-producer",
                             "explicit-config-drift","explicit-tree-drift","restored-nochange","restored-aborted-id",
-                            "restart-idle-drift"):
+                            "restart-idle-drift","voice-nochange","voice-reload","voice-off","voice-wrong-page"):
                     store.advance.assert_not_called()
                     run.assert_not_called()
                     self.assertEqual(state[0],before)

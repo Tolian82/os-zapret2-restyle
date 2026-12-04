@@ -217,6 +217,7 @@ jobs:
             OriginalFd9SourceGate.test_s13_running_apply_parent_retains_original_idle_queue \
             OriginalFd9SourceGate.test_s13_running_idle_producer_pin_and_inherited_observation \
             OriginalFd9SourceGate.test_s13_running_voice_page_lineage_keeps_original_wal_and_queue \
+            OriginalFd9SourceGate.test_s13_voice_structural_dispatch_requires_explicit_page_and_no_fallback \
             OriginalFd9SourceGate.test_s13_running_cutover_real_observer_changed_and_unchanged_config \
             OriginalFd9SourceGate.test_s13_running_cutover_joins_original_actuator_once \
             OriginalFd9SourceGate.test_s13_running_config_commit_only_after_saved_proof \
