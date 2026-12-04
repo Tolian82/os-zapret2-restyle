@@ -3781,6 +3781,137 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
     return choice, operation
 
 
+def native_prepare_inert_remove_trial_fd9(operation: str, raw_pipe: bytes) -> tuple:
+    """Private Remove PREPARED bind; no physical action or Config save.
+
+    Unlike unchanged public Apply, Remove must stage a fresh sealed owner
+    after quarantine. The resource journal identifies the exact trial, but
+    only the existing common WAL and original root binder own the runtime.
+    Do not call this until the parent has STOPPED the original service.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, committed_owner, committed_manifest,
+        native_bound_list_stopped_gate, native_bound_inert_saved_state,
+        native_pin_remove_trial, native_remove_prepared_trial)
+    from shared_apply_seal import WORK
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    if decode_pipe(raw_pipe)["mode"] not in (b"all", b"list"):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_MODE_REQUIRED")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_quarantined_remove_trial
+    def resources():
+        return attest_quarantined_remove_trial(
+            Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+    store = SharedApplyOperation(owner=0)
+    before = native_bound_list_stopped_gate()
+    prior, pin = committed_owner(before), committed_manifest(before)
+    if (before["phase"] != "committed" or prior["page"] != "strategies" or
+            pin["schema"] != 1 or operation in (
+                prior["id"], (before.get("previous") or {}).get("id")) or
+            native_bound_inert_saved_state(prior["id"], "strategies") != "on-stopped"):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_STOPPED_OWNER_REQUIRED")
+    old = {key:prior[key] for key in ("id", "page", "candidate")}
+    detail = {"id":operation, "page":"strategies", "base":prior["candidate"],
+              "candidate":prior["candidate"], "changed_fields":[]}
+    initial_resources = resources()
+    if (initial_resources["owner"] != old or
+            "trial_binding" in initial_resources["journal"]):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_RESOURCE_OWNER_REQUIRED")
+    work = WORK / operation
+
+    def observe(expected_resources):
+        require_lifecycle_lock()
+        if (store.read() != before or resources() != expected_resources or
+                native_bound_list_stopped_gate() != before or
+                native_bound_inert_saved_state(prior["id"], "strategies") != "on-stopped"):
+            raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_PREDECESSOR_CHANGED")
+        plan_raw = _read(work / "plan.json", 0, MAX_FILE)
+        plan = json.loads(plan_raw)
+        if (type(plan) is not dict or plan.get("page") != "strategies" or
+                plan.get("result") != "prepared" or plan.get("dependencies") != detail["base"] or
+                plan.get("changed_fields") != [] or {"found_intent", "found_batch"} & plan.keys()):
+            raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_PLAN_REQUIRED")
+        config = _native_preflight(operation, "strategies")
+        _qualified_config(config, detail, True)
+        source = native_original_bound_effective_fd9(operation, raw_pipe)
+        seal = verify_seal(work, owner=0)
+        if (type(source) is not SourceGateReceipt or source.generation != operation or
+                source.mode not in ("all", "list") or
+                source.mode != decode_pipe(raw_pipe)["mode"].decode("ascii") or
+                source.requested_enabled is not True or source.authorization != "NONE" or
+                source.physical_transition_allowed or type(source.effective) is not EffectiveSnapshot or
+                source.effective.external_ref_count != 0 or
+                hashlib.sha256(plan_raw).hexdigest() != seal["sha256"]["plan.json"] or
+                hashlib.sha256(_read(work / "bundle-seal.json", 0, 1024)).hexdigest() !=
+                source.original_seal_sha256):
+            raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_SOURCE_REQUIRED")
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            _attest_managed_unchanged_found_locked(work, seal, 0)
+        if (verify_seal(work, owner=0) != seal or resources() != expected_resources or
+                store.read() != before):
+            raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_PREIMAGE_CHANGED")
+        return source, seal, config
+
+    first = observe(initial_resources)
+    if observe(initial_resources) != first:
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_PREIMAGE_RACED")
+    source = first[0]
+    # First durable resource correlation, then the original common writer.
+    # A cut between these writes retains the old owner, never replay the pin.
+    native_pin_remove_trial(operation)
+    trial = {"owner":{key:detail[key] for key in ("id", "page", "candidate")},
+             "seal_sha256":source.original_seal_sha256}
+    pinned = {**initial_resources, "journal": {
+        **initial_resources["journal"], "trial_binding":trial}}
+    if observe(pinned) != first:
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_PIN_CHANGED")
+    prepared = store.advance("prepared", detail)
+    expected = {"schema":before["schema"], "phase":"prepared", "detail":detail,
+                "previous":prior, "previous_manifest":pin}
+    if prepared != expected or store.read() != expected or resources() != pinned:
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_OUTCOME_UNCERTAIN")
+    bound_source, _ = native_bind_original_prepared_fd9(operation, raw_pipe)
+    bound = store.read()
+    proof = native_remove_prepared_trial()
+    if (type(bound) is not dict or {k:v for k,v in bound.items() if k != "manifest"} != expected or
+            bound.get("manifest", {}).get("schema") != 1 or
+            bound["manifest"]["seal_sha256"] != trial["seal_sha256"] or
+            bound_source != source or resources() != pinned or
+            proof != {"id":operation, "phase":"prepared", "old":old}):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_BIND_CHANGED")
+    semantic = native_plan_original_prepared_fd9(bound_source)
+    physical = semantic.previous_physical if type(semantic) is OriginalSemanticReceipt else None
+    if (type(physical) is not QuiescentPreimage or physical.old_state != "committed-stopped" or
+            physical.previous_generation != prior["id"] or physical.generation != operation or
+            physical.root_sha256 != bound["manifest"]["root_sha256"] or
+            physical.config_base_sha256 != detail["base"] or physical.config_candidate_sha256 != detail["candidate"] or
+            physical.retirement_state not in ("inert-no-producer-data", "inert-idle-producer") or
+            not physical.verified_wan_device or
+            semantic.generation != operation or semantic.previous_generation != prior["id"] or
+            semantic.candidate_root_sha256 != bound["manifest"]["root_sha256"] or
+            semantic.previous_root_sha256 != pin["root_sha256"] or semantic.lifecycle_proposal != "START" or
+            semantic.authorization != "NONE" or semantic.physical_transition_allowed or semantic.promotion_allowed or
+            semantic.final_original_fd9_reattest_required is not True or
+            store.read() != bound or resources() != pinned or
+            native_remove_prepared_trial() != proof or
+            native_plan_original_prepared_fd9(bound_source) != semantic):
+        raise OriginalSourceGateRefused("S13_REMOVE_PREPARED_QUIESCENT_REQUIRED")
+    # Retain this actual PREPARED and semantic receipt. No caller may treat
+    # either as a physical permit; the joined coordinator must reattest.
+    return bound, bound_source, semantic
+
+
 def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,
                                       retired_disable: bool = False,
                                       retired_enable: bool = False) -> tuple[str, str]:

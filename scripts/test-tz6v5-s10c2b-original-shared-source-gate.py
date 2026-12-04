@@ -1138,6 +1138,127 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
 
+    def test_s13_remove_prepared_exact_bound_scope(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_schema3_quiescent_preimage import QuiescentPreimage
+        from neutral_schema3_saved_wan_preimage import _qualified_config
+        from unittest.mock import Mock
+        sys.path.insert(0, str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old_id, operation, base = "a"*32, "b"*32, "c"*64
+        prior = {"id":old_id,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        owner = {key:prior[key] for key in ("id","page","candidate")}
+        pin = {"schema":1,"generation":old_id,"root_sha256":"d"*64,
+               "seal_sha256":"e"*64,"candidate_sha256":base}
+        normal = {"schema":1,"phase":"committed","detail":prior,"manifest":pin}
+        cases = ("all","list","missing-lock","off","foreign-owner","reused",
+                 "resource-drift","config-drift","found-drift","external-ref",
+                 "pin-drift","bind-drift","physical-drift","semantic-drift")
+        post_prepare = ("bind-drift","physical-drift","semantic-drift")
+        for case in cases:
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                root = Path(folder)
+                store = SharedApplyOperation(root / "wal")
+                store._persist_record(normal)
+                work = root / operation
+                work.mkdir()
+                plan = {"page":"strategies","result":"prepared","dependencies":base,"changed_fields":[]}
+                raw = json.dumps(plan).encode()
+                seal_raw = b"sealed"
+                (work/"plan.json").write_bytes(raw)
+                (work/"bundle-seal.json").write_bytes(seal_raw)
+                seal_sha = hashlib.sha256(seal_raw).hexdigest()
+                detail = {"id":operation,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+                manifest = {**pin,"generation":operation,"root_sha256":"f"*64,"seal_sha256":seal_sha}
+                mode = "all" if case == "all" else "list"
+                source = gate.SourceGateReceipt(mode,"1"*64,(),generation=operation,
+                    requested_enabled=True,original_seal_sha256=seal_sha,
+                    effective=EffectiveSnapshot("2"*64,"3"*64,(),(),1 if case=="external-ref" else 0))
+                resource = {"owner":owner,"journal":{"phase":"restarting","native_owner":owner},
+                            "upstream":{"lua/native.lua":"4"*64}}
+                if case=="foreign-owner":
+                    resource = {**resource,"owner":{**owner,"id":"9"*32}}
+                if case=="reused":
+                    resource["journal"]["trial_binding"] = {"owner":owner,"seal_sha256":seal_sha}
+                state = {"value":resource,"calls":0}
+                def witness(*args):
+                    state["calls"] += 1
+                    if case=="resource-drift" and state["calls"] == 2:
+                        return {**state["value"],"upstream":{}}
+                    return state["value"]
+                def pin_trial(identity):
+                    self.assertEqual(identity,operation)
+                    self.assertEqual(store.read(),normal)
+                    binding = {"owner":{k:detail[k] for k in ("id","page","candidate")},
+                               "seal_sha256":"9"*64 if case=="pin-drift" else seal_sha}
+                    state["value"] = {**state["value"],"journal":{
+                        **state["value"]["journal"],"trial_binding":binding}}
+                def bind(identity, frame):
+                    current = store.read()
+                    self.assertEqual(current["phase"],"prepared")
+                    self.assertEqual(state["value"]["journal"]["trial_binding"]["seal_sha256"],seal_sha)
+                    store._persist_record({**current,"manifest":manifest})
+                    return (replace(source, original_seal_sha256="9"*64) if case=="bind-drift" else source), None
+                physical = QuiescentPreimage(operation,manifest["root_sha256"],old_id,"5"*64,
+                    base,base,"tun0","committed-stopped","native-kernel-absent","inert-no-producer-data")
+                if case=="physical-drift":
+                    physical = replace(physical, previous_generation="9"*32)
+                semantic = gate.OriginalSemanticReceipt(operation,old_id,manifest["root_sha256"],
+                    pin["root_sha256"],gate.EffectiveDecision("NO_CHANGE",(),()),physical,
+                    lifecycle_proposal="START")
+                semantic_again = replace(semantic,lifecycle_proposal="SAVE_ONLY") if case=="semantic-drift" else semantic
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0" if case=="missing-lock" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(journal,"native_bound_list_stopped_gate",return_value=normal))
+                stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
+                    return_value="off-stopped" if case=="off" else "on-stopped"))
+                stack.enter_context(patch.object(journal,"native_pin_remove_trial",side_effect=pin_trial))
+                stack.enter_context(patch.object(journal,"native_remove_prepared_trial",
+                    return_value={"id":operation,"phase":"prepared","old":owner}))
+                stack.enter_context(patch.object(resources,"attest_quarantined_remove_trial",side_effect=witness))
+                stack.enter_context(patch.object(seal,"WORK",root))
+                stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":mode.encode()}))
+                stack.enter_context(patch.object(gate,"_read",side_effect=lambda path,*a,**kw:path.read_bytes()))
+                stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_preflight",return_value={
+                    "result":"prepared","snapshot":"9"*64 if case=="config-drift" else base,
+                    "enabled":"1","changes":0,"base":base,"candidate":base,"fields":[]}))
+                stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+                stack.enter_context(patch.object(gate,"verify_seal",return_value={
+                    "sha256":{"plan.json":hashlib.sha256(raw).hexdigest()}}))
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
+                stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked",
+                    side_effect=ValueError("Found drift") if case=="found-drift" else None))
+                binder = stack.enter_context(patch.object(gate,"native_bind_original_prepared_fd9",side_effect=bind))
+                stack.enter_context(patch.object(gate,"native_plan_original_prepared_fd9",side_effect=[semantic,semantic_again]))
+                actuator = stack.enter_context(patch.object(gate,"native_run_stopped_bound_apply_fd9"))
+                original = (store.root/"operation.json").read_bytes()
+                if case in ("all","list"):
+                    result, actual, proposal = gate.native_prepare_inert_remove_trial_fd9(operation,b"frame")
+                    self.assertEqual(result["manifest"],manifest)
+                    self.assertEqual(result["phase"],"prepared")
+                    self.assertEqual(result,store.read())
+                    self.assertEqual(actual,source)
+                    self.assertEqual(proposal,semantic)
+                    binder.assert_called_once()
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        gate.native_prepare_inert_remove_trial_fd9(operation,b"frame")
+                    if case not in post_prepare:
+                        self.assertEqual((store.root/"operation.json").read_bytes(),original)
+                        binder.assert_not_called()
+                    else:
+                        self.assertEqual(store.read()["phase"],"prepared")
+                actuator.assert_not_called()
+
     def test_s13_stopped_unchanged_choice_retains_original_owner(self):
         from unittest.mock import Mock
         from contextlib import ExitStack

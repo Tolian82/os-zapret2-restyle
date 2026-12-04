@@ -24,6 +24,8 @@ on:
       - scripts/test-extra-resources-transaction.py
       - scripts/test-extra-resources-native-saved-build.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
   workflow_dispatch:
 
 permissions:
@@ -88,6 +90,10 @@ jobs:
             sh scripts/test-extra-resources-native-trial.sh
             python3 -m pip install idna
             python3 scripts/test-shared-apply-operation.py
+          fi
+          if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate\.py$|^scripts/test-tz6v5-s10c2b-original-shared-source-gate\.py$)'; then
+            python3 -m pip install idna
+            python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_remove_prepared_exact_bound_scope OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner OriginalFd9SourceGate.test_original_prepared_first_enabled_has_one_start_and_no_fallback -v
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then
