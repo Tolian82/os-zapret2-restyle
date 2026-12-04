@@ -537,9 +537,11 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
     """
     from neutral_schema3_quiescent_preimage import (
         _safe_empty_directory, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
-    from shared_apply_operation import _running_idle_producer_digest, DIGEST
+    from shared_apply_operation import _running_idle_producer_digest, _running_bound_page_scope, DIGEST
     from auto_detect_post_drop import _original_epoch_queue
 
+    if not _running_bound_page_scope(record):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PAGE_SCOPE")
     marker = record["running_predecessor"].get("idle_producer_sha256")
     if marker is None:
         if queue_fd is not None:
@@ -549,9 +551,7 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
     if (type(marker) is not str or not DIGEST.fullmatch(marker) or
             type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
             record.get("manifest", {}).get("schema") != 1 or
-            record.get("previous_manifest", {}).get("schema") != 1 or
-            record.get("detail", {}).get("page") != "strategies" or
-            record.get("previous", {}).get("page") != "strategies"):
+            record.get("previous_manifest", {}).get("schema") != 1):
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
@@ -631,6 +631,8 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
         if (type(enabled) is not bool or old_root["service"]["enabled"] is not True or
                 old_root["service"]["target_mode"] not in ("all", "list") or
                 root["service"]["target_mode"] not in ("all", "list") or
+                (detail["page"] == "voice" and (enabled is not True or
+                    root["service"]["target_mode"] != old_root["service"]["target_mode"])) or
                 inspect_inert_release(old_release, owner_uid=0) != "inactive" or
                 inspect_inert_release(release, owner_uid=0) != "inactive"):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_INERT_REQUIRED")

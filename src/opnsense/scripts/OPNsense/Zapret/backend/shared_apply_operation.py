@@ -431,6 +431,34 @@ def _validate_stop_cleanup(value: object, record: dict) -> None:
     _validate_stop_force_intent(projected, record)
 
 
+def _running_bound_page_scope(record: dict) -> bool:
+    """Page lineage only; never a Config, physical or Found permit.
+
+    The ordinary Strategies lineage keeps its existing scope. A lineage
+    involving Voice is restricted to a genuine changed Config image.
+    Actual page-owned field authority remains the original locked PHP
+    merge and exact sealed plan, not a second Python whitelist.
+    """
+    if type(record) is not dict:
+        return False
+    detail, prior = record.get("detail"), record.get("previous")
+    if type(detail) is not dict or type(prior) is not dict:
+        return False
+    if detail.get("page") == prior.get("page") == "strategies":
+        return True
+    if (type(detail.get("page")) is not str or type(prior.get("page")) is not str or
+            detail["page"] not in PAGES or prior["page"] not in PAGES or "found" in record):
+        return False
+    fields = detail.get("changed_fields")
+    base, candidate = detail.get("base"), detail.get("candidate")
+    return (type(fields) is list and 0 < len(fields) <= 32 and
+            all(type(field) is str and FIELD.fullmatch(field) for field in fields) and
+            len(set(fields)) == len(fields) and
+            type(base) is str and DIGEST.fullmatch(base) is not None and
+            type(candidate) is str and DIGEST.fullmatch(candidate) is not None and
+            candidate != base and prior.get("candidate") == base)
+
+
 def _validate_running_predecessor(record: dict) -> None:
     """Durable RUNNING preimage in the original WAL, never a launch permit."""
     value = record["running_predecessor"]
@@ -440,12 +468,11 @@ def _validate_running_predecessor(record: dict) -> None:
               "config_sha256", "proof_sha256"}
     if record["phase"] in ("activated", "config-saved"):
         fields.add("activated_sha256")
-    if (type(value) is not dict or set(value) - {"idle_producer_sha256"} != fields or
+    if (not _running_bound_page_scope(record) or
+            type(value) is not dict or set(value) - {"idle_producer_sha256"} != fields or
             ("idle_producer_sha256" in value and
              (type(value["idle_producer_sha256"]) is not str or
-              not DIGEST.fullmatch(value["idle_producer_sha256"]) or
-              record.get("detail", {}).get("page") != "strategies" or
-              type(prior) is not dict or prior.get("page") != "strategies")) or
+              not DIGEST.fullmatch(value["idle_producer_sha256"]))) or
             type(value["schema"]) is not int or value["schema"] != 1 or
             value["state"] != "running" or record["phase"] not in ("activating", "activated", "config-saved") or
             ("activated_sha256" in value and
@@ -471,7 +498,8 @@ def _running_predecessor_pin(record: dict, proof, *, idle_producer: tuple | None
     prior = record.get("previous", {})
     old_pin = record.get("previous_manifest", {})
     token = getattr(proof, "running", None)
-    if (type(proof) is not LockedRunningPredecessor or
+    if (not _running_bound_page_scope(record) or
+            type(proof) is not LockedRunningPredecessor or
             proof.generation != record["detail"]["id"] or
             proof.previous_generation != prior.get("id") or
             proof.previous_root_sha256 != old_pin.get("root_sha256") or
@@ -496,8 +524,7 @@ def _running_predecessor_pin(record: dict, proof, *, idle_producer: tuple | None
              "proof_sha256": hashlib.sha256(json.dumps(asdict(proof), sort_keys=True,
                  separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()}
     if idle_producer is not None:
-        if (record.get("manifest", {}).get("schema") != 1 or old_pin.get("schema") != 1 or
-                record["detail"].get("page") != "strategies" or prior.get("page") != "strategies"):
+        if record.get("manifest", {}).get("schema") != 1 or old_pin.get("schema") != 1:
             raise SharedOperationError("unscoped RUNNING idle producer witness")
         value["idle_producer_sha256"] = _running_idle_producer_digest(idle_producer)
     return value

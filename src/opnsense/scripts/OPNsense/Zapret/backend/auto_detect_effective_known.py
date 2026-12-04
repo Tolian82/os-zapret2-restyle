@@ -1681,7 +1681,8 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
     retired_ready = marker.get("retired_ready_sha256") if not running else None
     command = ["/usr/local/bin/php",
                "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
-               "running-bound-recover" if running else "stopped-bound-recover", operation, "strategies"]
+               "running-bound-recover" if running else "stopped-bound-recover", operation,
+               record["detail"]["page"] if running else "strategies"]
 
     def invoke(fd=None):
         require_lifecycle_lock()

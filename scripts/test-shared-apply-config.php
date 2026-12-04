@@ -326,6 +326,17 @@ $voiceOptions['dependencies'] = \OPNsense\Zapret\Api\VoiceSettingsSnapshot::dige
 $voiceOptions['candidate']['hostlist']['mode'] = $voiceOptionsBase['hostlist']['mode'];
 must(Worker::classifyRunningBoundConfigImage($voiceOptions, $voiceOptionsBase)['image'] === 'base-image',
      'Voice OptionField running plan refused');
+$nativePages = new \ReflectionMethod(Worker::class, 'nativeConfigActionPages');
+foreach (['running-bound-apply', 'running-bound-recover'] as $action) {
+    must($nativePages->invoke(null, $action, false, false) === ['voice', 'strategies'],
+         'Voice private RUNNING page routing refused');
+}
+foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover'] as $action) {
+    must($nativePages->invoke(null, $action, false, false) === ['strategies'],
+         'Voice acquired unrelated private page route');
+}
+must($nativePages->invoke(null, 'found-bound-save', true, false) === ['strategies'], 'Voice Found action admitted');
+must($nativePages->invoke(null, 'saved-start-locked-execute', false, true) === ['strategies'], 'Voice learning action admitted');
 echo "S13_RUNNING_BOUND_VOICE_CONFIG_SCOPE=PASS\n";
 
 // Current-format candidate and live Config require the same sealed digest.

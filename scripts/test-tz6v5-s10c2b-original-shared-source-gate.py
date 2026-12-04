@@ -1635,10 +1635,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
         pin = journal._running_idle_producer_digest(rows)
         wire = gate._managed_handoff_wire(source,semantic,b"frame",running=True,idle_pin=pin)
         self.assertEqual(json.loads(wire.split(b"\n",1)[0])["idle_producer_sha256"],pin)
-        for fault in ("ok","drift","after","wrong-wal"):
+        for fault in ("ok","voice","drift","after","wrong-wal"):
             with self.subTest(fault=fault), ExitStack() as stack:
                 events = []
-                store = Mock(read=Mock(return_value=record))
+                current = record if fault != "voice" else {**record,"detail":{
+                    **detail,"page":"voice","changed_fields":["voice.telegram.enabled"]}}
+                expected = {**current,"phase":"committed"}
+                store = Mock(read=Mock(return_value=current))
                 queue = Mock(root=cold.PRODUCER_ROOT,uid=0,locked_fd=7)
                 receipts = Mock(root=cold.EPOCH_ROOT)
 
@@ -1662,11 +1665,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 def php(command,**kwargs):
                     self.assertEqual(events,["lock"])
                     events.append("php")
-                    self.assertEqual(command[-4:],["running-bound-apply",op,"strategies","--queue-fd=7"])
+                    self.assertEqual(command[-4:],["running-bound-apply",op,current["detail"]["page"],"--queue-fd=7"])
                     self.assertEqual(kwargs["pass_fds"],(9,7))
                     self.assertEqual(kwargs["input_data"],wire)
                     if fault!="wrong-wal":
-                        store.read.return_value=terminal
+                        store.read.return_value=expected
                     return subprocess.CompletedProcess(command,0,json.dumps({
                         "result":"saved","saved":True,"applied":False,
                         "snapshot":candidate,"change_count":1}).encode(),b"")
@@ -1676,9 +1679,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
                 stack.enter_context(patch.object(cold,"_verify_idle_producer",side_effect=observe))
                 child = stack.enter_context(patch.object(cold,"_run_bound_restore_joined",side_effect=php))
-                if fault=="ok":
+                if fault in ("ok","voice"):
                     self.assertEqual(gate.native_run_running_bound_apply_fd9(op,b"frame",
-                        source=source,semantic=semantic,idle=rows),terminal)
+                        source=source,semantic=semantic,idle=rows),expected)
                 else:
                     with self.assertRaises(OriginalSourceGateRefused):
                         gate.native_run_running_bound_apply_fd9(op,b"frame",
@@ -1891,6 +1894,61 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 observe(marked,config_fd=4,queue_fd=3)
             self.assertEqual(empty_check.call_count,1)
             queue.exclusive.assert_not_called()
+
+    def test_s13_running_voice_page_lineage_keeps_original_wal_and_queue(self):
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        import neutral_schema3_previous_physical as physical
+        import neutral_schema3_quiescent_preimage as cold
+
+        op, old_id = "a"*32, "b"*32
+        base, candidate, root, old_root, release = (c*64 for c in "cdef1")
+        running = physical.PriorRunningToken(101,"old",102,"monitor","2"*64)
+        proof = physical.LockedRunningPredecessor(op,old_id,old_root,base,release,
+            running,None,executable_identity=(1,2,33261,0,0,1,100,4,5,"3"*64))
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((7,11,0,empty),(7,12,0,empty))
+        for page, prior_page in (("voice","strategies"), ("voice","voice"), ("strategies","voice")):
+            with self.subTest(page=page, prior=prior_page), ExitStack() as stack:
+                fields = ["voice.telegram.enabled"] if page == "voice" else ["strategy.trafficargs"]
+                detail = {"id":op,"page":page,"base":base,"candidate":candidate,"changed_fields":fields}
+                prior = {"id":old_id,"page":prior_page,"candidate":base}
+                record = {"schema":1,"phase":"activating","detail":detail,"previous":prior,
+                          "manifest":{"schema":1,"root_sha256":root},
+                          "previous_manifest":{"schema":1,"root_sha256":old_root}}
+                marker = journal._running_predecessor_pin(record,proof,idle_producer=rows)
+                marked = {**record,"running_predecessor":marker}
+                journal._validate_running_predecessor(marked)
+                for phase in ("activated","config-saved"):
+                    journal._validate_running_predecessor({**marked,"phase":phase,
+                        "running_predecessor":{**marker,"activated_sha256":"4"*64}})
+                self.assertEqual(gate._managed_handoff_scope({**record,"phase":"prepared"},op,running=True),detail)
+                if page == "voice":
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        gate._managed_handoff_scope({**record,"phase":"prepared"},op)
+                for bad in ({**detail,"page":"foreign"}, {**detail,"candidate":base},
+                            {**detail,"changed_fields":[]}, {**detail,"changed_fields":fields*2},
+                            {**detail,"base":"0"*64}):
+                    with self.assertRaises(journal.SharedOperationError):
+                        journal._validate_running_predecessor({**marked,"detail":bad})
+                for bad in ({**marked,"previous":{**prior,"page":"foreign"}},
+                            {**marked,"previous":{**prior,"candidate":"0"*64}},
+                            {**marked,"found":{}}):
+                    with self.assertRaises(journal.SharedOperationError):
+                        journal._validate_running_predecessor(bad)
+                queue = Mock(root=cold.PRODUCER_ROOT,uid=0)
+                queue.inherited_exclusive.side_effect = lambda fd: nullcontext()
+                receipts = Mock(root=cold.EPOCH_ROOT)
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",
+                    return_value=(queue,receipts)))
+                stack.enter_context(patch.object(cold,"_verify_idle_producer",return_value=rows))
+                self.assertEqual(physical._attest_running_cutover_producer_locked(
+                    marked,config_fd=4,queue_fd=3),rows)
+                self.assertEqual(cold._cold_locked_producer(marked,3,config_fd=4),(None,rows))
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical._attest_running_cutover_producer_locked(marked,config_fd=4,queue_fd=None)
+                queue.exclusive.assert_not_called()
 
     def test_s13_running_cutover_real_observer_changed_and_unchanged_config(self):
         # Exercise the actual observer, not a mock of the function under test.

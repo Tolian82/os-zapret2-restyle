@@ -1093,6 +1093,18 @@ final class SharedApplyConfigWorker
         return ['result'=>'committed','snapshot'=>$actual,'enabled'=>$enabled];
     }
 
+    /** Keep Found, managed and STOPPED/learning actions Strategies-only.
+     * The private RUNNING actions still require exact native FD9, page-bound
+     * sealed plan, locked Config image and original Python WAL/FD4 proof.
+     */
+    private static function nativeConfigActionPages(string $action, bool $found, bool $savedStart): array
+    {
+        return $found || $savedStart || in_array($action, [
+            'managed-save', 'managed-save-recover', 'managed-apply',
+            'stopped-bound-apply', 'stopped-bound-recover',
+        ], true) ? ['strategies'] : ['voice', 'strategies'];
+    }
+
     private static function configSaveWitness(array $plan, string $planSha,
                                               string $base, string $candidate): string
     {
@@ -1308,9 +1320,7 @@ final class SharedApplyConfigWorker
             !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover',
                 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'managed-save-recover',
                 'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile', 'changed-auto-apply','changed-auto-recover', ...$foundActions], true) ||
-            !in_array($argv[3], $found || in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover'], true)
-                ? ['strategies'] : ($savedStart
-                    ? ['strategies'] : ['voice', 'strategies']), true)) {
+            !in_array($argv[3], self::nativeConfigActionPages($action, $found, $savedStart), true)) {
             fwrite(STDERR, "usage: shared_apply_config.php preflight|save ID voice|strategies\n");
             return 64;
         }

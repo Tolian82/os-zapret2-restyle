@@ -2047,7 +2047,7 @@ def native_begin_running_bound_promotion_fd9(
     Until its matching rollback and commit are implemented, no public caller
     may select it. The durable marker fences every older cold restore route.
     """
-    from shared_apply_operation import SharedApplyOperation, _running_predecessor_pin
+    from shared_apply_operation import SharedApplyOperation, _running_predecessor_pin, _running_bound_page_scope
     from neutral_schema3_previous_physical import (LockedRunningPredecessor, CompletePriorPreimage,
         _attest_running_cutover_producer_locked)
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
@@ -2073,6 +2073,9 @@ def native_begin_running_bound_promotion_fd9(
             before.get("manifest", {}).get("schema") != 1 or
             before.get("previous_manifest", {}).get("schema") != 1 or
             before["detail"]["id"] != operation or before["detail"]["base"] != config_digest or
+            not _running_bound_page_scope(before) or
+            (before["detail"]["page"] == "voice" and (source.requested_enabled is not True or
+                semantic.lifecycle_proposal != "RESTART")) or
             ((before["detail"]["base"] == before["detail"]["candidate"]) !=
              (before["detail"]["changed_fields"] == [])) or
             _running_transaction_proposal(before["detail"], source.requested_enabled,
@@ -2306,11 +2309,14 @@ def _managed_handoff_digest(value) -> str:
 
 
 def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> dict:
+    from shared_apply_operation import _running_bound_page_scope
+
     if (type(record) is not dict or record.get("phase") != "prepared" or
             "found" in record or record.get("manifest", {}).get("schema") != 1 or
             record.get("previous_manifest", {}).get("schema") != 1 or
             record["detail"]["id"] != operation or
-            record["detail"]["page"] != "strategies" or
+            (not _running_bound_page_scope(record) if running else
+                record["detail"]["page"] != "strategies") or
             ((record["detail"]["base"] == record["detail"]["candidate"]) !=
              (record["detail"]["changed_fields"] == [])) or
             (not running and not record["detail"]["changed_fields"]) or
@@ -2574,7 +2580,8 @@ def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: s
 
 def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: int):
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
-    from shared_apply_operation import SharedApplyOperation, DIGEST, _config_observation_witness
+    from shared_apply_operation import (
+        SharedApplyOperation, DIGEST, _config_observation_witness, _running_bound_page_scope)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -2590,7 +2597,7 @@ def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: in
     if (type(record) is not dict or record.get("phase") not in
             ("activating", "activated", "config-saved") or
             "running_predecessor" not in record or
-            record["detail"]["id"] != operation or record["detail"]["page"] != "strategies"):
+            record["detail"]["id"] != operation or not _running_bound_page_scope(record)):
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER")
     detail = record["detail"]
     base, candidate = detail["base"], detail["candidate"]
@@ -2799,6 +2806,9 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     store = SharedApplyOperation(owner=0)
     before = store.read()
     detail = _managed_handoff_scope(before, operation, running=True)
+    if detail["page"] == "voice" and (source.requested_enabled is not True or
+            semantic.lifecycle_proposal != "RESTART"):
+        raise OriginalSourceGateRefused("S13_RUNNING_VOICE_RESTART_REQUIRED")
     unchanged = _unchanged_running_restart(detail)
     _attest_unchanged_restart_releases(before)
     idle_pin = None if idle is None else _running_idle_producer_digest(idle)
@@ -2810,7 +2820,7 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
             store.read() != before):
         raise OriginalSourceGateRefused("S13_RUNNING_HANDOFF_OWNER_CHANGED")
     command = ["/usr/local/bin/php", str(Path(__file__).parent.parent / "shared_apply_config.php"),
-               "running-bound-apply", operation, "strategies"]
+               "running-bound-apply", operation, detail["page"]]
     if idle is None:
         reply = _run_bound_restore_joined(command, budget=180, capture_output=True,
                                           pass_fds=(9,), input_data=wire)
