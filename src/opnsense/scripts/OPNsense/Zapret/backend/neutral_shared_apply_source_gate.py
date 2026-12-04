@@ -3234,7 +3234,7 @@ def _stopped_refusal_code(error: BaseException) -> str:
     if isinstance(error, (OriginalSourceGateRefused, QuiescentPreimageRefused,
                           SavedWanPreimageRefused, OriginalPredecessorRefused, RootStageRefused)):
         code = str(error)
-        if re.fullmatch(r"(?:S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
+        if re.fullmatch(r"(?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
             return code
     # Fixed file IDs and line numbers locate an internal failure without
     # relaying an exception string, local data, paths or stack contents.
@@ -4018,8 +4018,10 @@ def native_run_inert_remove_trial_fd9(operation: str, raw_pipe: bytes) -> dict:
     receipt = {"result":"unchanged", "saved":False, "applied":False,
                "snapshot":expected["detail"]["candidate"], "change_count":0}
     require_lifecycle_lock()
+    if reply.returncode != 0:
+        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, store.read()))
     try:
-        if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
+        if (not 0 < len(reply.stdout) <= 4096 or
                 _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
                 store.read() != expected):
             raise OriginalSourceGateRefused("S13_REMOVE_HANDOFF_OUTCOME_UNCERTAIN")
@@ -4465,8 +4467,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise OriginalSourceGateRefused("S13_REMOVE_SEALED_OUTCOME")
             print("native-remove-applied=" + args[0])
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
-            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_REMOVE_TRIAL_REFUSED", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError) as error:
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=" + _stopped_refusal_code(error), file=sys.stderr)
             return 70
     stopped_routes = {"--bound-list-stopped-apply", "--bound-retired-disable-apply",
                       "--bound-retired-enable-apply"}

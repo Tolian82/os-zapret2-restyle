@@ -58,6 +58,7 @@ class RemoveFixture(unittest.TestCase):
         self.calls = []
         self.mode = "list"
         self.fault = None
+        self.failure_report = None
         self.config.write_text("<root><OPNsense><Zapret><general><enabled>1</enabled></general>"
                                "<hostlist><mode>list</mode></hostlist></Zapret></OPNsense></root>")
         reconcile = SimpleNamespace(__file__=str(service.with_name("extra_resources_reconcile.py")),
@@ -71,7 +72,8 @@ class RemoveFixture(unittest.TestCase):
                    require=self.require, committed_id=lambda: json.loads(self.wal.read_text())["detail"]["id"],
                    config_identity=lambda st: (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
                    check_process=lambda enabled: self.pid if enabled else None,
-                   stopped_list_kernel_census=lambda: self.rules, command=self.command)
+                   stopped_list_kernel_census=lambda: self.rules, command=self.command,
+                   Refused=RuntimeError, _running_status_failure_diagnostic=lambda reply: {"state":"incomplete"})
         exec(compile(ast.Module(body=[TRIAL], type_ignores=[]), str(SOURCE), "exec"), env)
         self.trial = env["native_list_remove_trial"]
 
@@ -92,6 +94,8 @@ class RemoveFixture(unittest.TestCase):
     def command(self, *argv, timeout):
         action = argv[1]
         self.calls.append(action)
+        if action == "status":
+            return SimpleNamespace(returncode=2, stdout="zapret is in an incomplete runtime state\n")
         if action == "plan":
             plan = self.plan()
             report = {"status":"dry_run_only", "ready":False, **plan["counts"], **plan["witness"]}
@@ -100,8 +104,12 @@ class RemoveFixture(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout="extra-resources-remove-plan=" + json.dumps(report) + "\n")
         self.assertEqual(argv[1:], ("remove-test", "1" * 64))
         self.assertEqual(self.path.read_bytes(), self.fixture.FIXTURE)
-        if self.fault == "refused":
-            return SimpleNamespace(returncode=69, stdout="")
+        if self.fault in ("refused", "private"):
+            message = ("EXTRA_RESOURCES_FAILED: REMOVE_FAILED_RESTORED: native common Remove trial not attested: "
+                       "ORIGINAL_SOURCE_GATE_REFUSAL=S13_STOPPED_ACTIVATING_SX21\n")
+            if self.fault == "private":
+                message = "private /conf/config.xml value\n"
+            return SimpleNamespace(returncode=1, stdout="", stderr=message)
         self.path.unlink()
         self.wal.write_text(json.dumps(self.next))
         if self.fault != "pid":
@@ -141,6 +149,25 @@ class RemoveFixture(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "S13_REMOVE_NATIVE_TRIAL_REFUSED"):
             self.invoke()
         self.assertEqual(self.calls.count("remove-test"), 1)
+        self.assertEqual(self.calls[-1], "status")
+
+    def test_failure_diagnostic_does_not_replay_or_leak(self):
+        for fault, expected in (("refused", "S13_STOPPED_ACTIVATING_SX21"),
+                                ("private", "UNCLASSIFIED")):
+            with self.subTest(fault=fault):
+                if self.path.exists():
+                    self.path.unlink()
+                self.fault = fault
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaisesRegex(
+                        RuntimeError, "S13_REMOVE_NATIVE_TRIAL_REFUSED"):
+                    self.trial(self.mode, self.prior)
+                line = next(x for x in out.getvalue().splitlines()
+                            if x.startswith("S13_NATIVE_REMOVE_FAILURE="))
+                report = json.loads(line.split("=", 1)[1])
+                self.assertEqual(report, {"worker_rc":1, "checkpoint":expected,
+                                          "status":{"state":"incomplete"}})
+                self.assertNotIn("/conf", out.getvalue())
 
     def test_same_process_not_success(self):
         self.fault = "pid"

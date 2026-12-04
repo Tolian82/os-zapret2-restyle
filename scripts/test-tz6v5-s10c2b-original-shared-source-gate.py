@@ -1111,6 +1111,31 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         store.advance.assert_not_called()
                         store._persist_record.assert_not_called()
 
+    def test_s13_remove_cli_reports_only_bounded_refusal(self):
+        import contextlib
+        import io
+        for error, expected in (
+                (OriginalSourceGateRefused("S13_REMOVE_PREPARED_SOURCE_REQUIRED"),
+                 "S13_REMOVE_PREPARED_SOURCE_REQUIRED"),
+                (OriginalSourceGateRefused("S13_STOPPED_ACTIVATING_SX21"),
+                 "S13_STOPPED_ACTIVATING_SX21"),
+                (OriginalSourceGateRefused("private /conf/config.xml value"), None),
+                (ValueError("S13_REMOVE_PREPARED_SOURCE_REQUIRED"), None)):
+            with self.subTest(error=error), patch.object(
+                    gate, "native_run_inert_remove_sealed_fd9", side_effect=error) as run:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(gate.main(["a"*32, "--inert-remove-trial"]), 70)
+                self.assertEqual(out.getvalue(), "")
+                line = err.getvalue()
+                if expected is not None:
+                    self.assertEqual(line, "ORIGINAL_SOURCE_GATE_REFUSAL=" + expected + "\n")
+                else:
+                    self.assertRegex(line, r"^ORIGINAL_SOURCE_GATE_REFUSAL=S13_STOPPED_(?:REFUSED_[A-Z]+_L[0-9]+|APPLY_REFUSED)\n$")
+                self.assertNotIn("private", line)
+                self.assertNotIn("/conf", line)
+                run.assert_called_once_with("a"*32)
+
     def test_s13_stopped_refusal_diagnostics_only_bounded_codes(self):
         for error, expected in (
                 (gate.OriginalSourceGateRefused("S13_STOPPED_APPLY_PREIMAGE_CHANGED"),
@@ -1301,7 +1326,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 def join(record,preimage):
                     self.assertEqual((record,preimage),(activating,physical))
                     if fault not in ("rc","missing-commit"): store.read.return_value=final
-                    return Mock(returncode=70 if fault=="rc" else 0,stdout=json.dumps(receipt).encode()+b"\n")
+                    return Mock(returncode=70 if fault=="rc" else 0,stdout=json.dumps(receipt).encode()+b"\n",
+                                stderr=b"S13_STOPPED_TRACE=SX21\nprivate path\n")
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
                 stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",return_value={"engine_sha256":"3"*64}))
                 stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
@@ -1314,8 +1340,10 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 if fault=="ok":
                     self.assertEqual(gate.native_run_inert_remove_trial_fd9(op,b"frame"),final)
                 else:
-                    with self.assertRaises(gate.OriginalSourceGateRefused):
+                    with self.assertRaises(gate.OriginalSourceGateRefused) as refused:
                         gate.native_run_inert_remove_trial_fd9(op,b"frame")
+                    if fault == "rc":
+                        self.assertEqual(str(refused.exception), "S13_STOPPED_ACTIVATING_SX21")
                 self.assertEqual(joined.call_count,0 if fault=="pin" else 1)
 
     def test_s13_remove_activation_uses_original_quiescent_checkpoint(self):

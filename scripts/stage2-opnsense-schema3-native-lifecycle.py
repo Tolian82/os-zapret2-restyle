@@ -1123,7 +1123,20 @@ def native_list_remove_trial(mode: str, prior: dict) -> dict:
             stopped_list_kernel_census() == before_rules, "S13_REMOVE_NATIVE_PLAN_MUTATED_OWNER")
     print("S13_NATIVE_REMOVE_" + mode.upper() + "_PREIMAGE=PASS", flush=True)
     reply = command(str(launcher), "remove-test", witness, timeout=420)
-    require(reply.returncode == 0, "S13_REMOVE_NATIVE_TRIAL_REFUSED:rc=" + str(reply.returncode))
+    if reply.returncode != 0:
+        # Preserve only finite diagnostic tokens and an independent physical
+        # snapshot, never arbitrary worker stderr, Config, argv or raw WAL.
+        raw = reply.stderr if isinstance(reply.stderr, str) else ""
+        codes = re.findall(r"(?m)^EXTRA_RESOURCES_(?:FAILED|RESTORE_FAILED|RECOVERY_REQUIRED): "
+                           r"(?:REMOVE_FAILED_RESTORED: )?native common Remove trial not attested: "
+                           r"ORIGINAL_SOURCE_GATE_REFUSAL=((?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43})$",
+                           raw) if len(raw) <= 8192 else []
+        code = codes[0] if len(codes) == 1 else "UNCLASSIFIED"
+        status = command(str(SERVICE), "status", timeout=60)
+        print("S13_NATIVE_REMOVE_FAILURE=" + json.dumps({
+            "worker_rc": reply.returncode, "checkpoint": code,
+            "status": _running_status_failure_diagnostic(status)}, sort_keys=True), flush=True)
+        raise Refused("S13_REMOVE_NATIVE_TRIAL_REFUSED:rc=" + str(reply.returncode))
     require(json.loads(reply.stdout) == {"status": "REMOVED", "lua": 1, "bin": 0,
             "removed": 1, "restarted": True}, "S13_REMOVE_NATIVE_TERMINAL_RECEIPT")
     final_id, final_pid = committed_id(), check_process(True)
