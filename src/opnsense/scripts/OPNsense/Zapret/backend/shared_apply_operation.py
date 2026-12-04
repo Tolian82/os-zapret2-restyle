@@ -905,7 +905,7 @@ def _validate_record(record: object) -> dict:
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
-                     "running_auto_retirement", "running_auto_origin"}) not in allowed or
+                     "running_auto_retirement", "running_auto_origin", "restored_remove_sha256"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -977,6 +977,8 @@ def _validate_record(record: object) -> dict:
         _validate_stopped_predecessor(record)
     if "linked_learning" in record:
         _validate_linked_learning(record)
+    if "restored_remove_sha256" in record and not _restored_inert_shape(record):
+        raise SharedOperationError("invalid original restored Remove provenance")
     if "stop_force" in record:
         _validate_stop_force_intent(record["stop_force"], record)
     if "stop_cleanup" in record:
@@ -2167,6 +2169,87 @@ class SharedApplyOperation:
         restored["phase"] = "restored"
         return self._persist_record(restored)
 
+    def _finish_bound_remove_restore_locked(self, record: dict, *, config_fd: int,
+                                            config_digest: str, queue_fd: int | None = None) -> dict:
+        """Close a proved cold bound Remove rollback in the original WAL.
+
+        Import-only endpoint for the original PHP-locked coordinator. No
+        process/rename/firewall action here. The original owner must have
+        already restored the cold sealed predecessor and closed its atomic
+        residue. The resource journal may still hold original inodes in
+        quarantine; their return and verified Start remain owed by Remove.
+        Retain the original resource pin in RESTORED after resource cleanup.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from neutral_schema3_quiescent_preimage import (
+            _zero_processes, _empty_kernel, _cold_locked_producer,
+            CHILD_PID, MONITOR_PID, DAEMON_PID)
+        from neutral_schema3_previous_physical import _full_prior_tree
+        from shared_apply_seal import WORK, verify_seal
+        from voice_live_inspect import COMMON_ACTIVE
+        from auto_detect_destination_commit import (
+            exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+        from auto_detect_gui_hostlist import AUTO_LOCK
+
+        if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(config_fd) is not int or config_fd != 4 or
+                (queue_fd is not None and (type(queue_fd) is not int or
+                    queue_fd < 3 or queue_fd in (4, 9))) or
+                type(record) is not dict or self.read() != record or
+                record.get("phase") not in ("prepared", "activating", "activated",
+                                            "config-saved", "committed") or
+                set(record) - {"stopped_predecessor"} != {
+                    "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+                record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+                config_digest != record["detail"]["base"] or
+                config_digest != record["detail"]["candidate"] or
+                config_digest != record["previous"]["candidate"] or
+                (record["phase"] in ("activating", "activated", "config-saved") and
+                 "remove_trial_sha256" not in record.get("stopped_predecessor", {}))):
+            raise SharedOperationError("original bound Remove restore scope refused")
+        _validate_record(record)
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        resource = native_attest_inert_remove_rollback(record)
+        result = {k:v for k,v in record.items() if k != "stopped_predecessor"}
+        result.update(phase="restored", restored_remove_sha256=resource["sha256"])
+        _validate_record(result)
+        old_work = WORK / record["previous"]["id"]
+        new_work = WORK / record["detail"]["id"]
+
+        def observe():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if self.read() != record or native_attest_inert_remove_rollback(record) != resource:
+                raise SharedOperationError("original bound Remove rollback witness changed")
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            layout = _attest_restored_inert_layout(result)
+            old_hash = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+            if layout[0] != old_hash:
+                raise SharedOperationError("original bound Remove old tree changed")
+            kernel = (_empty_kernel(old_work / "release"), _empty_kernel(new_work / "release"))
+            producer = _cold_locked_producer(record, queue_fd, config_fd=config_fd)
+            with exclusive_destination_lock(AUTO_LOCK, 0):
+                _attest_managed_unchanged_found_locked(new_work, verify_seal(new_work, owner=0), 0)
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            if self.read() != record or native_attest_inert_remove_rollback(record) != resource:
+                raise SharedOperationError("original bound Remove rollback witness changed")
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            return layout, old_hash, kernel, producer
+
+        first = observe()
+        if observe() != first:
+            raise SharedOperationError("original bound Remove restored state raced")
+        os.fsync(config_fd)
+        if observe() != first:
+            raise SharedOperationError("original bound Remove restored state raced")
+        self._persist_record(result)
+        if self.read() != result:
+            raise SharedOperationError("original bound Remove restored readback refused")
+        return result
+
     def record_early_start_failure(self, operation_id: str, cause: str) -> dict:
         """Original FD9 Apply only: the real launcher could not prove readiness.
 
@@ -2983,7 +3066,8 @@ def native_attest_inert_remove_rollback(record: dict, *, restored: bool = False)
         digest = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":"),
                                 ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
         marker = record.get("stopped_predecessor")
-        if marker is not None and marker.get("remove_trial_sha256") != digest:
+        if ((marker is not None and marker.get("remove_trial_sha256") != digest) or
+                ("restored_remove_sha256" in record and record["restored_remove_sha256"] != digest)):
             raise SharedOperationError("original Remove rollback durable pin changed")
         if store.read() != record:
             raise SharedOperationError("original Remove rollback WAL changed")
@@ -3036,10 +3120,16 @@ def _restored_inert_shape(record: dict | None) -> bool:
     if type(record) is not dict or record.get("phase") != "restored":
         return False
     try:
-        if set(record) - {"failure"} != {"schema", "phase", "detail", "previous",
+        if set(record) - {"failure", "restored_remove_sha256"} != {"schema", "phase", "detail", "previous",
                                         "manifest", "previous_manifest"}:
             return False
         failed, prior = record["detail"], record["previous"]
+        if "restored_remove_sha256" in record and (
+                type(record["restored_remove_sha256"]) is not str or
+                not DIGEST.fullmatch(record["restored_remove_sha256"]) or
+                failed["page"] != "strategies" or prior["page"] != "strategies" or
+                failed["base"] != failed["candidate"] or failed["changed_fields"] != []):
+            return False
         return (record["manifest"]["schema"] == 1 and
                 record["previous_manifest"]["schema"] == 1 and
                 _running_bound_page_scope(record) and
@@ -3088,7 +3178,8 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
     if not restored_inert_owner(record):
         raise SharedOperationError("restored inert owner required")
     old, new = record["previous"], record["detail"]
-    hashes = []
+    hashes, modes = [], []
+    remove = "restored_remove_sha256" in record
     for detail, pin in ((old, record["previous_manifest"]), (new, record["manifest"])):
         root = json.loads(_verify_original_pinned_root(
             detail=detail, binding=pin, parent=WORK, owner_uid=0))
@@ -3098,8 +3189,13 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
                 inspect_inert_release(work / "release", owner_uid=0) != "inactive" or
                 _present(EPOCH_ROOT / detail["id"])):
             raise SharedOperationError("restored inert sealed owner changed")
+        if remove and root["service"]["enabled"] is not True:
+            raise SharedOperationError("restored Remove enabled lineage changed")
+        modes.append(root["service"]["target_mode"])
         hashes.append(verify_seal(work, owner=0)["sha256"]["release"])
-    if new["base"] == new["candidate"] and hashes[0] != hashes[1]:
+    if remove and modes[0] != modes[1]:
+        raise SharedOperationError("restored Remove target mode changed")
+    if not remove and new["base"] == new["candidate"] and hashes[0] != hashes[1]:
         raise SharedOperationError("restored unchanged Restart release changed")
     _reject_cold_recovery_residue(COMMON_ACTIVE)
     name = COMMON_ACTIVE.name
@@ -3114,6 +3210,8 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
     archived = COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{new['id']}-aborted-stage"
     if _present(archived) and (_release_hash(archived, 0) != hashes[1] or trees[1] is not None):
         raise SharedOperationError("restored inert archived stage changed")
+    if remove and trees[1:3] != (None, None):
+        raise SharedOperationError("restored Remove atomic residue not closed")
     return trees
 
 

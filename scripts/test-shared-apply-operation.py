@@ -962,6 +962,129 @@ class TestJournal(unittest.TestCase):
                     with self.assertRaises(SharedOperationError):
                         journal.native_attest_inert_remove_rollback(current)
 
+    def test_bound_remove_cold_restore_provenance(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        trial = {"id":"d"*32,"page":"strategies","base":prior["candidate"],
+                 "candidate":prior["candidate"],"changed_fields":[]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
+        bound = {"schema":1,"phase":"committed","detail":trial,"previous":prior,
+                 "manifest":pin(trial),"previous_manifest":pin(prior)}
+        proof = {"resource":{"locations":{"lua/extra.lua":"quarantine"}},"sha256":"8"*64}
+        restored = {**bound,"phase":"restored","restored_remove_sha256":proof["sha256"]}
+        for case in ("prepared","activating","activated","config-saved","committed",
+                     "wrong-config","missing-pin","resource-race","foreign-tree","kernel-refused"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                store = SharedApplyOperation(Path(folder)/"wal", owner=0)
+                uid, secure = os.geteuid(), journal._secure
+                stack.enter_context(patch.object(journal,"DEFAULT_ROOT",store.root))
+                stack.enter_context(patch.object(journal,"_secure",side_effect=lambda path,*,directory,owner:
+                    secure(path,directory=directory,owner=uid)))
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(journal.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                witness = stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=proof))
+                layout = stack.enter_context(patch.object(journal,"_attest_restored_inert_layout",
+                    return_value=("1"*64,None,None,"1"*64)))
+                stack.enter_context(patch("neutral_schema3_previous_physical._full_prior_tree",
+                    return_value="9"*64 if case=="foreign-tree" else "1"*64))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._zero_processes"))
+                kernel = stack.enter_context(patch("neutral_schema3_quiescent_preimage._empty_kernel",return_value="empty"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._cold_locked_producer",return_value=(None,None)))
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
+                stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"release":"2"*64}}))
+                # Mock only the inherited Config fsync, not the actual WAL writer.
+                real_sync = os.fsync
+                config_sync = False
+                def sync(fd):
+                    nonlocal config_sync
+                    if fd == 4 and not config_sync:
+                        config_sync = True
+                    else:
+                        real_sync(fd)
+                current = dict(bound)
+                if case in ("prepared","activating","activated","config-saved"):
+                    current["phase"] = case
+                    if case != "prepared":
+                        current["stopped_predecessor"] = {"enabled":True,"remove_trial_sha256":proof["sha256"]}
+                        if case != "activating":
+                            current["stopped_predecessor"]["running_sha256"] = "7"*64
+                if case=="missing-pin":
+                    current["phase"]="activated"
+                store._persist_record(current)
+                original = (store.root/"operation.json").read_bytes()
+                if case=="resource-race":
+                    witness.side_effect=[proof,{**proof,"sha256":"9"*64}]
+                if case=="kernel-refused":
+                    kernel.side_effect=SharedOperationError("foreign kernel")
+                with patch.object(journal.os,"fsync",side_effect=sync):
+                    if case in ("prepared","activating","activated","config-saved","committed"):
+                        self.assertEqual(store._finish_bound_remove_restore_locked(current,config_fd=4,
+                            config_digest=trial["base"]),restored)
+                        self.assertTrue(config_sync)
+                        self.assertEqual(store.read(),restored)
+                        self.assertEqual(committed_owner(restored),prior)
+                        self.assertTrue(journal.restored_inert_owner(restored))
+                        layout.assert_called_with(restored)
+                    else:
+                        with self.assertRaises(SharedOperationError):
+                            store._finish_bound_remove_restore_locked(current,config_fd=4,
+                                config_digest="9"*64 if case=="wrong-config" else trial["base"])
+                        self.assertEqual((store.root/"operation.json").read_bytes(),original)
+        with tempfile.TemporaryDirectory() as folder:
+            store = SharedApplyOperation(Path(folder)/"wal")
+            for bad in ({**restored,"phase":"committed"},
+                        {**restored,"restored_remove_sha256":"invalid"},
+                        {**restored,"detail":{**trial,"candidate":"9"*64,"changed_fields":["general.enabled"]},
+                         "manifest":pin({**trial,"candidate":"9"*64})}):
+                with self.assertRaises(SharedOperationError):
+                    store._persist_record(bad)
+            store._persist_record(restored)
+            failure = store.record_runtime_exit(prior["id"])
+            self.assertEqual(failure["restored_remove_sha256"],proof["sha256"])
+            self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+
+    def test_restored_remove_layout_distinct_release_only_with_provenance(self):
+        import shared_apply_operation as journal
+        from voice_live_inspect import COMMON_ACTIVE
+        from unittest.mock import Mock
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        trial = {**prior,"id":"d"*32,"base":prior["candidate"],"changed_fields":[]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
+        ordinary = {"schema":1,"phase":"restored","detail":trial,"previous":prior,
+                    "manifest":pin(trial),"previous_manifest":pin(prior)}
+        remove = {**ordinary,"restored_remove_sha256":"8"*64}
+        for case in ("ordinary","remove","disabled","mode-drift","residue"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                active = Path(folder)/"active"
+                stack.enter_context(patch("voice_live_inspect.COMMON_ACTIVE",active))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                roots = [{"service":{"enabled":True,"target_mode":"list"}},
+                         {"service":{"enabled":case!="disabled","target_mode":"all" if case=="mode-drift" else "list"}}]
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    side_effect=[json.dumps(root) for root in roots]))
+                stack.enter_context(patch("auto_detect_minute.inspect_inert_release",return_value="inactive"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._present",return_value=False))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",
+                    side_effect=[{"sha256":{"release":x*64}} for x in ("1","2")]))
+                trees = ("1"*64,"2"*64 if case=="residue" else None,None,"1"*64)
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._cold_recovery_trees",return_value=trees))
+                if case=="remove":
+                    self.assertEqual(journal._attest_restored_inert_layout(remove),trees)
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal._attest_restored_inert_layout(ordinary if case=="ordinary" else remove)
+
     def test_remove_stopped_checkpoint_exact_proof_and_fences(self):
         import shared_apply_operation as journal
         with tempfile.TemporaryDirectory() as tmp:
