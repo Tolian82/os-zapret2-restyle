@@ -2777,6 +2777,86 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                     store._advance_bound_ordinary.assert_not_called()
                     clean.assert_not_called()
 
+    def test_remove_cold_original_restore_route(self):
+        import shared_apply_operation as journal
+        old,op,base,plan,pin = "a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"activated","previous":{**detail,"id":old},
+                "detail":detail,"previous_manifest":{"schema":1},"manifest":{"schema":1},
+                "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin,"running_sha256":"f"*64}}
+        witness=journal._config_observation_witness(detail,plan,base)
+        resource={"resource":{},"sha256":pin}
+        for case in ("prepared","parked","installed","committed","config-saved","bad-witness",
+                     "resource-race","live-or-foreign","install-failure","equal-staged"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=dict(record)
+                if case in ("prepared","committed","config-saved"):
+                    current["phase"]=case
+                    if case != "config-saved":
+                        current.pop("stopped_predecessor")
+                elif case=="parked":
+                    current["phase"]="activating"
+                    current["stopped_predecessor"]={"enabled":True,"remove_trial_sha256":pin}
+                old_hash,new_hash="1"*64,"1"*64 if case=="equal-staged" else "2"*64
+                restored={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                restored.update(phase="restored",restored_remove_sha256=pin)
+                store=Mock(read=Mock(return_value=current))
+                store._finish_bound_remove_restore_locked.return_value=restored
+                stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+                stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                proof=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=resource))
+                if case=="resource-race":
+                    proof.side_effect=[resource,{**resource,"sha256":"9"*64}]
+                stack.enter_context(patch("shared_apply_seal.verify_seal",side_effect=lambda path,**kw:
+                    {"sha256":{"plan.json":plan,"release":old_hash if path.name==old else new_hash}}))
+                trees=(None,new_hash,old_hash,None) if case=="parked" else (new_hash,None,None,old_hash)
+                stack.enter_context(patch.object(gate,"_cold_recovery_trees",return_value=trees))
+                cold=stack.enter_context(patch.object(gate,"attest_inert_bound_cold_recovery"))
+                if case=="live-or-foreign":
+                    cold.side_effect=gate.QuiescentPreimageRefused("unsafe kernel")
+                parked=stack.enter_context(patch.object(gate,"_restore_bound_parked_cold_locked",return_value=case=="parked"))
+                install=stack.enter_context(patch.object(gate,"_restore_bound_installed_cold_locked",return_value=True))
+                if case=="install-failure":
+                    install.side_effect=gate.QuiescentPreimageRefused("restore failed")
+                retire=stack.enter_context(patch.object(gate,"_retire_running_rollback_residue_locked"))
+                empty=stack.enter_context(patch.object(gate,"_empty_kernel",return_value="empty"))
+                if case=="equal-staged":
+                    empty.side_effect=[gate.VoiceFirewallError("staged"),"empty"]
+                stack.enter_context(patch.object(gate,"_first_inert_staged_manifests",return_value=({},{})))
+                stack.enter_context(patch.object(gate,"_zero_processes"))
+                stack.enter_context(patch.object(gate,"FreeBSDIPFWAdapter"))
+                stack.enter_context(patch("voice_firewall_transaction.verify_staged_state"))
+                undo=stack.enter_context(patch("voice_firewall_transaction.rollback_uncommitted"))
+                def run():
+                    return gate.native_finish_inert_remove_cold_locked(op,
+                        "9"*64 if case=="bad-witness" else witness,config_fd=4)
+                if case in ("bad-witness","resource-race","live-or-foreign","install-failure"):
+                    with self.assertRaises(gate.QuiescentPreimageRefused):
+                        run()
+                    store._finish_bound_remove_restore_locked.assert_not_called()
+                    retire.assert_not_called()
+                    if case!="install-failure":
+                        parked.assert_not_called()
+                        install.assert_not_called()
+                else:
+                    self.assertEqual(run(),restored)
+                    store._finish_bound_remove_restore_locked.assert_called_once_with(
+                        current,config_fd=4,config_digest=base,queue_fd=None)
+                    if case=="prepared":
+                        parked.assert_not_called()
+                        install.assert_not_called()
+                        retire.assert_not_called()
+                    else:
+                        opts=dict(config_fd=4,config_digest=base,queue_fd=None,remove_rollback=True)
+                        parked.assert_called_once_with(current,**opts)
+                        retire.assert_called_once_with(current,stopped=True,**opts)
+                        if case=="parked": install.assert_not_called()
+                        else: install.assert_called_once_with(current,**opts)
+                self.assertEqual(undo.call_count,int(case=="equal-staged"))
+
     def test_stopped_saved_config_checkpoint_requires_same_physical_owner(self):
         old, op, base, candidate, digest = "a"*32, "b"*32, "c"*64, "d"*64, "e"*64
         for enabled in (False,True):
