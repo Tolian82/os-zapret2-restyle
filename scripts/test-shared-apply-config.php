@@ -264,6 +264,70 @@ foreach ([$changedPreview, $partialPreview, $foreignPreview] as $untrustedPrevie
 }
 echo "S13_MANAGED_MODEL_PLAN_UNCHANGED_FOUND_PREVIEW=PASS\n";
 
+// S13: prepare the existing locked RUNNING Config boundary for a real
+// Voice owner, without admitting it to the physical executor yet.
+$voiceBase = $state;
+$voiceCandidate = $voiceBase;
+$voiceCandidate['voice']['telegram']['enabled'] = '1';
+$voiceCandidate['voice']['telegram']['args'] = '--filter-udp=3478';
+$voiceCandidate['hostlist']['telegramips'] = '192.0.2.42/32';
+$voicePlan = [
+    'result'=>'prepared', 'page'=>'voice',
+    'dependencies'=>\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($voiceBase),
+    'candidate'=>$voiceCandidate,
+    'changed_fields'=>['voice.telegram.enabled','voice.telegram.args','hostlist.telegramips'],
+];
+$projectRunning = new \ReflectionMethod(Worker::class, 'runningBoundModelPlan');
+must($projectRunning->invoke(null, $voicePlan) === $voicePlan, 'Voice running plan changed');
+must($projectRunning->invoke(null, $preview) === $plan, 'Strategies running plan regression');
+foreach ([[$voiceBase,'base-image'],[$voiceCandidate,'candidate-image']] as [$image,$kind]) {
+    $observed = Worker::classifyRunningBoundConfigImage($voicePlan, $image);
+    must($observed['image'] === $kind && $observed['enabled'] === '1', 'Voice RUNNING image mismatch');
+    foreach (['commit_authorized','restore_authorized','save_attested','runtime_attested'] as $flag) {
+        must($observed[$flag] === false, 'Voice image granted authority');
+    }
+}
+foreach (['general.enabled','general.waninterface','strategy.trafficargs',
+          'hostlist.mode','hostlist.youtubedomains','hostlist.userdomains',
+          'voice.waninterface','strategylab.enablequic','voice.telegram.enabled',
+          'voice.unknown.enabled','hostlist.unknownips'] as $field) {
+    $bad = $voicePlan;
+    $bad['changed_fields'][] = $field;
+    denies(fn()=>$projectRunning->invoke(null, $bad));
+}
+$bad = $voicePlan;
+$bad['candidate']['strategy']['trafficargs'] = '--filter-tcp=81';
+denies(fn()=>Worker::classifyRunningBoundConfigImage($bad, $voiceBase));
+$bad = $voicePlan;
+$bad['candidate']['general']['enabled'] = '0';
+denies(fn()=>$projectRunning->invoke(null, $bad));
+$bad = $voicePlan;
+$bad['candidate']['hostlist']['mode'] = 'auto';
+denies(fn()=>$projectRunning->invoke(null, $bad));
+$bad = $voicePlan;
+$bad['candidate']['hostlist']['mode'] = [
+    'all'=>['selected'=>1,'value'=>'All'], 'list'=>['selected'=>1,'value'=>'List']];
+denies(fn()=>$projectRunning->invoke(null, $bad));
+denies(fn()=>$projectRunning->invoke(null, $voicePlan + ['found_intent'=>null]));
+denies(fn()=>$projectRunning->invoke(null, $voicePlan + ['found_batch'=>[]]));
+denies(fn()=>$projectRunning->invoke(null, array_replace($voicePlan,['changed_fields'=>[]])));
+denies(fn()=>$projectRunning->invoke(null, array_replace($voicePlan,[
+    'dependencies'=>\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($voiceCandidate)])));
+$foreign = $voiceCandidate;
+$foreign['hostlist']['userdomains'] = 'unexpected.example';
+denies(fn()=>Worker::classifyRunningBoundConfigImage($voicePlan, $foreign));
+// Native OptionField representation must not force a string conversion of
+// an untouched mode or change the Config snapshot identity.
+$voiceOptionsBase = $voiceBase;
+$voiceOptionsBase['hostlist']['mode'] = [
+    'all'=>['selected'=>0,'value'=>'All'], 'list'=>['selected'=>1,'value'=>'List']];
+$voiceOptions = $voicePlan;
+$voiceOptions['dependencies'] = \OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($voiceOptionsBase);
+$voiceOptions['candidate']['hostlist']['mode'] = $voiceOptionsBase['hostlist']['mode'];
+must(Worker::classifyRunningBoundConfigImage($voiceOptions, $voiceOptionsBase)['image'] === 'base-image',
+     'Voice OptionField running plan refused');
+echo "S13_RUNNING_BOUND_VOICE_CONFIG_SCOPE=PASS\n";
+
 // Current-format candidate and live Config require the same sealed digest.
 $previousShape = $plan;
 unset($previousShape['candidate']['hostlist']['excludeipset']);

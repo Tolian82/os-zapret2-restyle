@@ -20,6 +20,8 @@ require_once __DIR__ . '/shared_apply_lock.php';
 
 use OPNsense\Zapret\Api\SettingsApply;
 use OPNsense\Zapret\Api\VoiceSettingsSnapshot;
+use OPNsense\Zapret\Api\VoiceSettingsPayload;
+use OPNsense\Zapret\Api\VoiceModelValues;
 
 final class SharedApplyConfigWorker
 {
@@ -999,6 +1001,84 @@ final class SharedApplyConfigWorker
         return $plan;
     }
 
+    /**
+     * Original RUNNING handoff, scoped to the page whose sealed plan owns
+     * the transaction. This is a model-only validation, NOT an admission
+     * grant. Keep the existing Strategies/Found projection unchanged.
+     *
+     * Voice must not acquire Strategies, Found, or Enabled/WAN authority.
+     * Reuse the production Voice overlay rather than a second whitelist.
+     */
+    private static function runningBoundModelPlan(array $plan): array
+    {
+        if (($plan['page'] ?? null) !== 'voice') {
+            return self::managedModelPlan($plan);
+        }
+        $candidate = $plan['candidate'] ?? null;
+        $fields = $plan['changed_fields'] ?? null;
+        $base = $plan['dependencies'] ?? null;
+        if (($plan['result'] ?? null) !== 'prepared' ||
+            !is_array($candidate) || !is_array($fields) || !array_is_list($fields) ||
+            $fields === [] || count($fields) > 32 ||
+            !is_string($base) || !preg_match('/^[a-f0-9]{64}$/D', $base) ||
+            array_key_exists('found_intent', $plan) || array_key_exists('found_batch', $plan) ||
+            ($candidate['general']['enabled'] ?? null) !== '1' ||
+            !in_array(VoiceModelValues::text($candidate['hostlist']['mode'] ?? ''), ['all', 'list'], true) ||
+            hash_equals($base, VoiceSettingsSnapshot::digest($candidate))) {
+            throw new \RuntimeException('Unqualified RUNNING bound Voice plan');
+        }
+        $submitted = [];
+        $seen = [];
+        foreach ($fields as $field) {
+            if (!is_string($field) || !preg_match('/^[a-z]+(?:\.[a-z]+){1,2}$/D', $field) ||
+                isset($seen[$field])) {
+                throw new \RuntimeException('Malformed RUNNING bound Voice field');
+            }
+            $seen[$field] = true;
+            $value = $candidate;
+            $entry = &$submitted;
+            foreach (explode('.', $field) as $part) {
+                if (!is_array($value) || !array_key_exists($part, $value)) {
+                    throw new \RuntimeException('Missing RUNNING bound Voice field');
+                }
+                $value = $value[$part];
+                if (!isset($entry[$part])) {
+                    $entry[$part] = [];
+                }
+                $entry = &$entry[$part];
+            }
+            if (!is_string($value) || $entry !== []) {
+                throw new \RuntimeException('Noncanonical RUNNING bound Voice field');
+            }
+            $entry = $value;
+            unset($entry);
+        }
+        if (VoiceSettingsPayload::overlay($candidate, $submitted) !== $candidate) {
+            throw new \RuntimeException('RUNNING bound Voice projection changed');
+        }
+        return $plan;
+    }
+
+    /** Read-only classification of the exact old/new image; no save or restore authority. */
+    public static function classifyRunningBoundConfigImage(array $plan, array $current): array
+    {
+        $modelPlan = self::runningBoundModelPlan($plan);
+        $image = self::classifyOrdinaryConfigImage($modelPlan, $current);
+        if (($modelPlan['page'] ?? null) === 'voice') {
+            if ($image['enabled'] !== '1' || !in_array($image['image'], ['base-image', 'candidate-image'], true)) {
+                throw new \RuntimeException('Unqualified RUNNING bound Voice image');
+            }
+            if ($image['image'] === 'base-image') {
+                // With the original preimage still available, independently
+                // prove all actual deltas are precisely the declared Voice
+                // fields. The candidate image remains subject to the same
+                // sealed plan, page-bound witness and original locked child.
+                SettingsApply::mergeForCommit($current, $modelPlan, 'voice');
+            }
+        }
+        return $image;
+    }
+
     public static function saved(array $plan, array $current): array
     {
         $expected = VoiceSettingsSnapshot::digest($plan['candidate']);
@@ -1450,16 +1530,19 @@ final class SharedApplyConfigWorker
                 $stoppedRecovery = $action === 'stopped-bound-recover';
                 // Observe actual saved Config under the original lock, never
                 // call Config::save again. Keep the full sealed P1 plan.
+                $classify = $stoppedRecovery
+                    ? static fn(array $p, array $m): array => self::classifyManagedConfigImage($p, $m)
+                    : static fn(array $p, array $m): array => self::classifyRunningBoundConfigImage($p, $m);
                 $config->lock();
                 try {
                     self::requireReadableConfig();
-                    $image = self::classifyManagedConfigImage($plan, $factory()->getNodes());
+                    $image = $classify($plan, $factory()->getNodes());
                     $sha = null;
                     $unchanged = !$stoppedRecovery && $image['image'] === 'base-equals-candidate' &&
                         $image['enabled'] === '1' && $plan['changed_fields'] === [];
                     if ((!$unchanged && !in_array($image['image'], ['base-image', 'candidate-image'], true)) ||
                         self::readPlan($argv[2], self::ROOT, 0, $sha) !== $plan || $sha !== $planSha ||
-                        self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image) {
+                        $classify($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original RUNNING recovery Config changed');
                     }
                     $digest = self::configSaveWitness($plan, $planSha, $image['base'], $image['candidate']);
@@ -1472,7 +1555,7 @@ final class SharedApplyConfigWorker
                             ? !in_array($reply, [['result'=>'committed', 'id'=>$argv[2]],
                                                 ['result'=>'restored', 'id'=>$argv[2]]], true)
                             : $reply !== ['result'=>$expected, 'id'=>$argv[2]]) ||
-                        self::classifyManagedConfigImage($plan, $factory()->getNodes()) !== $image) {
+                        $classify($plan, $factory()->getNodes()) !== $image) {
                         throw new \RuntimeException('Original RUNNING recovery receipt changed');
                     }
                     self::requireReadableConfig();
@@ -1715,7 +1798,8 @@ final class SharedApplyConfigWorker
             $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
             if ($firstEnabled) { @fwrite(STDERR, "S10_FIRST_TRACE=D00\n"); }
             if ($stoppedBound) { @fwrite(STDERR, "S13_STOPPED_TRACE=PH00\n"); }
-            $modelPlan = ($managedApply || $runningBound || $stoppedBound) ? self::managedModelPlan($plan) : $plan;
+            $modelPlan = $runningBound ? self::runningBoundModelPlan($plan)
+                : (($managedApply || $stoppedBound) ? self::managedModelPlan($plan) : $plan);
             $result = SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
                 $managed
                     ? static fn(string $base, string $candidate): bool => $attest(
