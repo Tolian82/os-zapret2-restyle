@@ -1013,9 +1013,12 @@ class TestJournal(unittest.TestCase):
         detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
         prior={**detail,"id":old}
         owner={k:prior[k] for k in ("id","page","candidate")}
+        def manifest(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
         bound={"schema":1,"phase":"activated","detail":detail,"previous":prior,
-            "manifest":{"schema":1},"previous_manifest":{"schema":1},
-            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin}}
+            "manifest":manifest(detail),"previous_manifest":manifest(prior),
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin,"running_sha256":"9"*64}}
         rj={"mode":"remove","phase":"restarting","incoming":{},"previous":{"lua/extra.lua":"e"*64},
             "native_owner":owner,"trial_binding":{"owner":{k:detail[k] for k in owner},"seal_sha256":"f"*64},
             "rollback_intent":True}
@@ -1027,7 +1030,7 @@ class TestJournal(unittest.TestCase):
                     current.pop("stopped_predecessor")
                     current["phase"]="committed"
                 elif case=="old":
-                    current={"schema":1,"phase":"committed","detail":prior,"manifest":{"schema":1}}
+                    current={"schema":1,"phase":"committed","detail":prior,"manifest":manifest(prior)}
                 elif case=="legacy":
                     current={k:v for k,v in current.items() if k not in ("manifest","previous_manifest","stopped_predecessor")}
                 elif case=="unbound-prepared":
@@ -1039,6 +1042,7 @@ class TestJournal(unittest.TestCase):
                     current.update(phase="restored",restored_remove_sha256=pin)
                 expected={k:v for k,v in current.items() if k!="stopped_predecessor"}
                 expected.update(phase="restored",restored_remove_sha256=pin)
+                journal._validate_record(current)
                 store=Mock(read=Mock(return_value=current))
                 stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
                 stack.enter_context(patch.object(sys,"platform","freebsd15"))
