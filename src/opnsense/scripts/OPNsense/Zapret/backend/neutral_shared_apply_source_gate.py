@@ -508,6 +508,21 @@ def _owned_under_original_p2(work: Path, uid: int, *, mode: bytes) -> dict[str, 
             name: known[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
 
 
+def _attest_unbound_remove_prepared(record: dict) -> dict:
+    """Private rollback-only admission, never an activation or replay permit."""
+    from shared_apply_operation import native_attest_inert_remove_rollback
+    if (type(record) is not dict or set(record) != {
+            "schema", "phase", "detail", "previous", "previous_manifest"} or
+            record["phase"] != "prepared" or
+            record["previous_manifest"].get("schema") != 1 or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") == "1"):
+        raise OriginalSourceGateRefused("S13_REMOVE_UNBOUND_PREPARED_SCOPE")
+    resource = native_attest_inert_remove_rollback(record)
+    if set(resource["resource"]["locations"].values()) != {"quarantine"}:
+        raise OriginalSourceGateRefused("S13_REMOVE_UNBOUND_RESOURCE_LOCATION")
+    return resource
+
+
 def native_original_fd9(operation: str, raw_pipe: bytes,
                         candidate_sha256: str | None = None,
                         *, sealed: bool = False,
@@ -529,10 +544,14 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
         from neutral_root_stage import verify_original_operation_pins
         store = SharedApplyOperation(owner=0)
         if (bound_record is not None or not sealed or
-                not _running_auto_recovery_attempt(staged_record) or
                 store.read() != staged_record or staged_record.get("phase") != "prepared" or
                 "manifest" in staged_record or staged_record["detail"]["id"] != operation):
             raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_REQUIRED")
+        staged_remove = None
+        if not _running_auto_recovery_attempt(staged_record):
+            if inputs["mode"] not in (b"all", b"list"):
+                raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_REQUIRED")
+            staged_remove = _attest_unbound_remove_prepared(staged_record)
         verify_original_operation_pins(record=staged_record, parent=WORK, owner_uid=0)
         sibling = work / "manifest.json"
         if os.path.lexists(sibling):
@@ -571,7 +590,9 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
     if staged_record is not None:
         verify_original_operation_pins(record=staged_record, parent=WORK, owner_uid=0)
         _check_original_source_root(work, 0, root_sha)
-        if store.read() != staged_record:
+        if (store.read() != staged_record or
+                (staged_remove is not None and
+                 _attest_unbound_remove_prepared(staged_record) != staged_remove)):
             raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_CHANGED")
     return receipt
 
@@ -933,12 +954,22 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     if schema3 != (source.mode == "auto" and enabled):
         raise OriginalSourceGateRefused("S10_ORIGINAL_PROMOTION_MISMATCH")
 
+    remove_resume = None
+    if resume_staged and not schema3:
+        if not enabled or source.mode not in ("all", "list"):
+            raise OriginalSourceGateRefused("S13_REMOVE_STAGED_BIND_SCOPE")
+        remove_resume = _attest_unbound_remove_prepared(before)
+
     def recheck_config(expected_record):
         require_lifecycle_lock()
         if (store.read() != expected_record or
                 _qualified_config(read_config(), detail, enabled) != identity or
                 store.read() != expected_record):
             raise OriginalSourceGateRefused("S10_PREPARED_CONFIG_CHANGED")
+        if remove_resume is not None:
+            from shared_apply_operation import native_attest_inert_remove_rollback
+            if native_attest_inert_remove_rollback(expected_record) != remove_resume:
+                raise OriginalSourceGateRefused("S13_REMOVE_STAGED_RESOURCE_CHANGED")
 
     # Original S10a compiler authenticates exact original plan/XML/seal and
     # actual S08c/S08d bytes, not a caller-created root or extra receipt file.
@@ -953,7 +984,8 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     if resume_staged:
         from shared_apply_operation import _running_auto_recovery_attempt
         from neutral_root_stage import attest_staged_candidate
-        if not (_running_auto_recovery_attempt(before) and schema3 and enabled):
+        if (remove_resume is None and
+                not (_running_auto_recovery_attempt(before) and schema3 and enabled)):
             raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_BIND_SCOPE_REFUSED")
         sibling = parent / generation / "manifest.json"
         if os.path.lexists(sibling):
@@ -4011,6 +4043,139 @@ def native_run_inert_remove_trial_fd9(operation: str, raw_pipe: bytes) -> dict:
     return expected
 
 
+def native_resume_inert_remove_prepared_fd9(operation: str) -> dict:
+    """Complete only the immutable PREPARED binding, then return to rollback.
+
+    No new trial, no forward phase, no signal, no Config save. A complete
+    sibling may be reattested by the existing root writer. The existing
+    incomplete-pending-root refusal remains in force.
+    """
+    from shared_apply_operation import SharedApplyOperation, native_attest_inert_remove_rollback
+    from neutral_root_stage import _verify_original_pinned_root, _original_plan_matches
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, _empty_kernel, _cold_recovery_trees, _reject_cold_recovery_residue,
+        _observe_idle_producer, _present, CHILD_PID, MONITOR_PID, DAEMON_PID,
+        PRODUCER_ROOT, EPOCH_ROOT)
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from auto_detect_minute import inspect_inert_release
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation)):
+        raise OriginalSourceGateRefused("S13_REMOVE_RESUME_NATIVE_REQUIRED")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    resource = _attest_unbound_remove_prepared(before)
+    detail, prior = before["detail"], before["previous"]
+    if detail["id"] != operation:
+        raise OriginalSourceGateRefused("S13_REMOVE_RESUME_OWNER_REQUIRED")
+    old, new = WORK / prior["id"], WORK / operation
+    old_pin = before["previous_manifest"]
+    trial_seal = resource["resource"]["journal"]["trial_binding"]["seal_sha256"]
+
+    def observe(record):
+        require_lifecycle_lock()
+        if store.read() != record or native_attest_inert_remove_rollback(record) != resource:
+            raise OriginalSourceGateRefused("S13_REMOVE_RESUME_RESOURCE_CHANGED")
+        old_root = json.loads(_verify_original_pinned_root(
+            detail=prior, binding=old_pin, parent=WORK, owner_uid=0))
+        mode = old_root["service"]["target_mode"]
+        if mode not in ("all", "list") or old_root["service"]["enabled"] is not True:
+            raise OriginalSourceGateRefused("S13_REMOVE_RESUME_MODE_REQUIRED")
+        if "manifest" in record:
+            new_root = json.loads(_verify_original_pinned_root(
+                detail=detail, binding=record["manifest"], parent=WORK, owner_uid=0))
+            if (new_root["service"]["target_mode"] != mode or
+                    new_root["service"]["enabled"] is not True):
+                raise OriginalSourceGateRefused("S13_REMOVE_RESUME_MODE_CHANGED")
+        seals = tuple(verify_seal(work, owner=0) for work in (old, new))
+        for item, work in ((prior, old), (detail, new)):
+            if (not _original_plan_matches(parent=WORK, generation=item["id"],
+                        journal={"detail": item}, owner_uid=0) or
+                    inspect_inert_release(work / "release", owner_uid=0) != "inactive" or
+                    _present(EPOCH_ROOT / item["id"])):
+                raise OriginalSourceGateRefused("S13_REMOVE_RESUME_SOURCE_CHANGED")
+        old_hash, new_hash = (seal["sha256"]["release"] for seal in seals)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        name = COMMON_ACTIVE.name
+        if (any(item.name.startswith((f".{name}.stage.", f".{name}.old.", f"{name}.rollback-old."))
+                for item in COMMON_ACTIVE.parent.iterdir()) or
+                _present(COMMON_ACTIVE.with_name("runtime-v2-backups") / f"{name}-{operation}-aborted-stage") or
+                _cold_recovery_trees(COMMON_ACTIVE, operation, old_hash, new_hash,
+                    phase="prepared", restored=False, owner_uid=0) != (old_hash, None, None, None) or
+                _full_prior_tree(old, COMMON_ACTIVE, 0) != old_hash):
+            raise OriginalSourceGateRefused("S13_REMOVE_RESUME_PRISTINE_REQUIRED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        kernel = tuple(_empty_kernel(work / "release") for work in (old, new))
+        idle = _observe_idle_producer(PRODUCER_ROOT, 0)
+        config = _qualified_config(_native_preflight(operation, "strategies"), detail, True)
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            _attest_managed_unchanged_found_locked(new, seals[1], 0)
+        xml = _read(new / "candidate.xml", 0, MAX_XML)
+        if (hashlib.sha256(xml).hexdigest() != seals[1]["sha256"]["candidate.xml"] or
+                store.read() != record or native_attest_inert_remove_rollback(record) != resource):
+            raise OriginalSourceGateRefused("S13_REMOVE_RESUME_PREIMAGE_CHANGED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        return mode, seals, kernel, idle, config, xml
+
+    first = observe(before)
+    raw = _resume_saved_start_frame(first[-1])
+    if decode_pipe(raw)["mode"] != first[0].encode("ascii") or observe(before) != first:
+        raise OriginalSourceGateRefused("S13_REMOVE_RESUME_FRAME_CHANGED")
+    native_bind_original_prepared_fd9(operation, raw, resume_staged=True)
+    bound = store.read()
+    if (type(bound) is not dict or {k:v for k,v in bound.items() if k != "manifest"} != before or
+            bound.get("manifest", {}).get("schema") != 1 or
+            bound["manifest"]["seal_sha256"] != trial_seal or observe(bound) != first):
+        raise OriginalSourceGateRefused("S13_REMOVE_RESUME_BOUND_CHANGED")
+    return bound
+
+
+def native_run_inert_remove_sealed_fd9(operation: str) -> dict:
+    """Recreate the exact original shell frame from the sealed candidate.
+
+    The detached builder runs in a shell subshell. Do not reuse its lost
+    shell variables or load the active (old) template. No new Config parser,
+    writer, owner or physical actuator is introduced.
+    """
+    from shared_apply_operation import SharedApplyOperation, native_remove_trial_context
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") == "1"):
+        raise OriginalSourceGateRefused("S13_REMOVE_SEALED_ENTRY_SCOPE")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    old = native_remove_trial_context()
+    if (type(before) is not dict or before.get("phase") != "committed" or
+            before.get("manifest", {}).get("schema") != 1 or old["page"] != "strategies" or
+            any(before["detail"][k] != v for k,v in old.items()) or operation == old["id"]):
+        raise OriginalSourceGateRefused("S13_REMOVE_SEALED_OWNER_SCOPE")
+    work = WORK / operation
+    seal = verify_seal(work, owner=0)
+    xml = _read(work / "candidate.xml", 0, MAX_XML)
+    if (seal["id"] != operation or
+            seal["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest()):
+        raise OriginalSourceGateRefused("S13_REMOVE_SEALED_XML_SCOPE")
+    raw = _resume_saved_start_frame(xml)
+    if (decode_pipe(raw)["mode"] not in (b"all", b"list") or
+            verify_seal(work, owner=0) != seal or
+            _read(work / "candidate.xml", 0, MAX_XML) != xml or
+            store.read() != before or native_remove_trial_context() != old):
+        raise OriginalSourceGateRefused("S13_REMOVE_SEALED_FRAME_CHANGED")
+    return native_run_inert_remove_trial_fd9(operation, raw)
+
+
 def native_bound_list_stopped_gui_fd9(operation: str, raw_pipe: bytes, *,
                                       retired_disable: bool = False,
                                       retired_enable: bool = False) -> tuple[str, str]:
@@ -4291,6 +4456,18 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if "--inert-remove-trial" in args:
+        if len(args) != 2 or args[1] != "--inert-remove-trial":
+            return 64
+        try:
+            result = native_run_inert_remove_sealed_fd9(args[0])
+            if result["phase"] != "committed" or result["detail"]["id"] != args[0]:
+                raise OriginalSourceGateRefused("S13_REMOVE_SEALED_OUTCOME")
+            print("native-remove-applied=" + args[0])
+            return 0
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_REMOVE_TRIAL_REFUSED", file=sys.stderr)
+            return 70
     stopped_routes = {"--bound-list-stopped-apply", "--bound-retired-disable-apply",
                       "--bound-retired-enable-apply"}
     if stopped_routes.intersection(args):

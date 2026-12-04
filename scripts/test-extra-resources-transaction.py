@@ -65,6 +65,43 @@ class Lifecycle:
 
 
 class TestNativeRecoveryReceipt(unittest.TestCase):
+    def test_native_mutation_join_holds_parent_until_child_completion(self):
+        import subprocess
+        from extra_resources_operation import NativeLifecycle
+        backend = str(SRC / "backend")
+        sys.path.insert(0, backend)
+        try:
+            from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (root / "lock").open("w+") as held:
+                ready, finished = root / "ready", root / "finished"
+                # Run a genuine shell parent and nested shell worker, not
+                # an emulated timeout. The worker must inherit the lock FD.
+                command = ["/bin/sh", "-c",
+                    '(printf "%s" "$MARKER" >&"$3"; touch "$1"; sleep 2; touch "$2") & wait',
+                    "joined", str(ready), str(finished), str(held.fileno())]
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    _run_bound_restore_joined(command, pass_fds=(held.fileno(),),
+                        budget=0.5, capture_output=True,
+                        environment={**os.environ, "MARKER":"inherited"}, text_mode=True)
+                self.assertTrue(ready.is_file())
+                self.assertTrue(finished.is_file(), "deadline returned before joined worker")
+                held.seek(0)
+                self.assertEqual(held.read(), "inherited")
+        lifecycle = NativeLifecycle.__new__(NativeLifecycle)
+        lifecycle.script = Path("/fake-native-service")
+        with patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",
+                   return_value=SimpleNamespace(returncode=0, stdout="ok", stderr="")) as transport:
+            self.assertEqual(lifecycle._invoke("strategy-lab-stop"), 0)
+            self.assertEqual(transport.call_args.kwargs["pass_fds"], (9,))
+            self.assertEqual(transport.call_args.kwargs["budget"], 180)
+            self.assertTrue(transport.call_args.kwargs["text_mode"])
+            self.assertEqual(lifecycle._invoke("strategy-lab-start"), 0)
+            self.assertEqual(transport.call_count, 2)
+
     def test_cold_prepared_native_recovery_receipt_is_exact(self):
         from extra_resources_operation import NativeLifecycle
         from extra_resources_transaction import TransactionError as NativeTransactionError
@@ -75,16 +112,16 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
             ("native-remove-prepared=not-needed\n",False),
             ("native-remove-prepared-restored="+"a"*32+"\n",True),
         ):
-            with patch("extra_resources_operation.subprocess.run",
+            with patch.object(NativeLifecycle, "_run_joined_native",
                        return_value=SimpleNamespace(returncode=0,stdout=message,
                                                      stderr="")) as runner:
                 self.assertIs(lifecycle.recover_prepared_native_common_apply(owner), expected)
-                self.assertEqual(runner.call_args.kwargs["pass_fds"], (9,))
-                self.assertEqual(runner.call_args.kwargs["env"][
+                self.assertEqual(runner.call_args.kwargs["budget"], 180)
+                self.assertEqual(runner.call_args.kwargs["environment"][
                     "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"],"1")
         for returncode,stdout in ((70,""),(0,""),(0,"fake-success\n"),
                                   (0,"native-remove-prepared-restored="+"c"*32+"\n")):
-            with patch("extra_resources_operation.subprocess.run",
+            with patch.object(NativeLifecycle, "_run_joined_native",
                        return_value=SimpleNamespace(returncode=returncode,
                                                      stdout=stdout,stderr="")):
                 with self.assertRaisesRegex(NativeTransactionError,"RESTORE_FAILED"):
@@ -123,22 +160,22 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
         from extra_resources_transaction import TransactionError as NativeTransactionError
         lifecycle = NativeLifecycle.__new__(NativeLifecycle)
         lifecycle.script = Path("/fake-native-service")
-        with patch("extra_resources_operation.subprocess.run",
+        with patch.object(NativeLifecycle, "_run_joined_native",
                    return_value=SimpleNamespace(returncode=0,
                        stdout="native-remove-applied=" + "a"*32 + "\n",
                        stderr="")) as runner:
             self.assertEqual(lifecycle.start_trial_native_common_apply(), "a"*32)
             self.assertEqual(runner.call_args.args[0][1], "extra-resources-native-trial")
-            self.assertEqual(runner.call_args.kwargs["env"][
+            self.assertEqual(runner.call_args.kwargs["environment"][
                 "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL"], "1")
-            self.assertEqual(runner.call_args.kwargs["pass_fds"], (9,))
+            self.assertEqual(runner.call_args.kwargs["budget"], 300)
         for status, stdout in (
             (70, "native-remove-applied=" + "a"*32 + "\n"),
             (0, "prepared-id=" + "a"*32 + "\n"),
             (0, "native-remove-applied=" + "b"*31 + "\n"),
             (0, ""),
         ):
-            with patch("extra_resources_operation.subprocess.run",
+            with patch.object(NativeLifecycle, "_run_joined_native",
                        return_value=SimpleNamespace(returncode=status,
                                                      stdout=stdout, stderr="")):
                 with self.assertRaisesRegex(NativeTransactionError, "not attested"):
@@ -173,18 +210,19 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
         for prefix in ("native-common-boot=" + owner["id"] + "\n",
                        "remove-owner-restored\n"):
             output = prefix + "native-owner-restored=" + owner["id"] + "\n"
-            with patch("extra_resources_operation.subprocess.run",
+            with patch.object(NativeLifecycle, "_run_joined_native",
                        return_value=SimpleNamespace(returncode=0, stdout=output,
                                                      stderr="")) as runner:
                 lifecycle.restore_previous_native_common_apply(owner)
                 self.assertEqual(runner.call_args.args[0][-3:],
                                  [owner["id"], owner["page"], owner["candidate"]])
-                self.assertEqual(runner.call_args.kwargs["env"][
+                self.assertEqual(runner.call_args.kwargs["environment"][
                     "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"], "1")
+                self.assertEqual(runner.call_args.kwargs["budget"], 180)
         for output, code in (("", 0), ("native-common-boot=" + owner["id"] + "\n", 0),
                              ("native-owner-restored=" + "c"*32 + "\n", 0),
                              ("native-owner-restored=" + owner["id"] + "\n", 70)):
-            with patch("extra_resources_operation.subprocess.run",
+            with patch.object(NativeLifecycle, "_run_joined_native",
                        return_value=SimpleNamespace(returncode=code, stdout=output,
                                                      stderr="")):
                 with self.assertRaisesRegex(NativeTransactionError, "RESTORE_FAILED"):

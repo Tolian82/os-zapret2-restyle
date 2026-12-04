@@ -1023,7 +1023,7 @@ class TestJournal(unittest.TestCase):
             "native_owner":owner,"trial_binding":{"owner":{k:detail[k] for k in owner},"seal_sha256":"f"*64},
             "rollback_intent":True}
         for case in ("pending","committed-live","committed-cold","stop-refused","wrong-receipt",
-                     "old","legacy","unbound-prepared","restored-cold","restored-running","wrong-old"):
+                     "old","legacy","unbound-prepared","unbound-refused","restored-cold","restored-running","wrong-old"):
             with self.subTest(case=case), ExitStack() as stack:
                 current=dict(bound)
                 if case.startswith("committed") or case=="stop-refused":
@@ -1033,7 +1033,7 @@ class TestJournal(unittest.TestCase):
                     current={"schema":1,"phase":"committed","detail":prior,"manifest":manifest(prior)}
                 elif case=="legacy":
                     current={k:v for k,v in current.items() if k not in ("manifest","previous_manifest","stopped_predecessor")}
-                elif case=="unbound-prepared":
+                elif case in ("unbound-prepared", "unbound-refused"):
                     current.pop("manifest")
                     current.pop("stopped_predecessor")
                     current["phase"]="prepared"
@@ -1042,6 +1042,7 @@ class TestJournal(unittest.TestCase):
                     current.update(phase="restored",restored_remove_sha256=pin)
                 expected={k:v for k,v in current.items() if k!="stopped_predecessor"}
                 expected.update(phase="restored",restored_remove_sha256=pin)
+                if case=="unbound-prepared": expected["manifest"]=manifest(detail)
                 journal._validate_record(current)
                 store=Mock(read=Mock(return_value=current))
                 stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
@@ -1067,6 +1068,15 @@ class TestJournal(unittest.TestCase):
                     physical.side_effect=["on-running","on-stopped"]
                 stop=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",
                     return_value=subprocess.CompletedProcess([],70 if case=="stop-refused" else 0,b"",b"")))
+                def rebind(trial):
+                    self.assertEqual(trial,op)
+                    if case=="unbound-refused":
+                        raise effective.EffectiveKnownRefused("incomplete root")
+                    resumed={**current,"manifest":manifest(detail)}
+                    store.read.return_value=resumed
+                    return resumed
+                resume=stack.enter_context(patch("neutral_shared_apply_source_gate.native_resume_inert_remove_prepared_fd9",
+                    side_effect=rebind))
                 def finish(trial):
                     self.assertEqual(trial,op)
                     store.read.return_value=expected
@@ -1074,15 +1084,16 @@ class TestJournal(unittest.TestCase):
                 joined=stack.enter_context(patch.object(effective,"native_inert_remove_recover_original_fd9",side_effect=finish))
                 def run(): return effective.native_dispatch_inert_remove_recovery_fd9(
                     "9"*32 if case=="wrong-old" else old,"strategies",base)
-                if case in ("stop-refused","wrong-receipt","unbound-prepared","wrong-old"):
+                if case in ("stop-refused","wrong-receipt","unbound-refused","wrong-old"):
                     with self.assertRaises(effective.EffectiveKnownRefused): run()
                     if case!="wrong-receipt": joined.assert_not_called()
                 else:
                     self.assertEqual(run(),"legacy" if case=="legacy" else "not-needed" if case=="old" else "restored")
-                    self.assertEqual(joined.call_count,int(case in ("pending","committed-live","committed-cold")))
+                    self.assertEqual(joined.call_count,int(case in ("pending","committed-live","committed-cold","unbound-prepared")))
                     if case=="restored-running":
                         witness.assert_any_call(current,restored=True)
                 self.assertEqual(stop.call_count,int(case in ("committed-live","stop-refused")))
+                self.assertEqual(resume.call_count,int(case in ("unbound-prepared","unbound-refused")))
 
     def test_inert_remove_original_fd9_php_join(self):
         import os

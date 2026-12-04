@@ -1864,13 +1864,21 @@ def native_dispatch_inert_remove_recovery_fd9(old_id: str, page: str, candidate:
         return "not-needed"
     if page != "strategies" or record.get("previous_manifest", {}).get("schema") != 1:
         raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_BOUND_SCOPE")
-    if record.get("manifest", {}).get("schema") != 1:
-        # A detached PREPARED without its candidate root is not the bound
-        # physical recovery path. Never silently enter legacy recovery.
-        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_UNBOUND_PREPARED")
     resource = native_attest_inert_remove_rollback(record)
     if resource["resource"]["owner"] != old:
         raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_PREDECESSOR_CHANGED")
+    if "manifest" not in record:
+        if record["phase"] != "prepared":
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_UNBOUND_PREPARED")
+        from neutral_shared_apply_source_gate import native_resume_inert_remove_prepared_fd9
+        bound = native_resume_inert_remove_prepared_fd9(record["detail"]["id"])
+        if (type(bound) is not dict or {k:v for k,v in bound.items() if k != "manifest"} != record or
+                bound.get("manifest", {}).get("schema") != 1 or store.read() != bound or
+                native_attest_inert_remove_rollback(bound) != resource):
+            raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_RESUME_CHANGED")
+        record = bound
+    elif record["manifest"].get("schema") != 1:
+        raise EffectiveKnownRefused("S13_REMOVE_DISPATCH_BOUND_SCOPE")
     trial = record["detail"]["id"]
     if record["phase"] == "restored":
         if record.get("restored_remove_sha256") != resource["sha256"]:

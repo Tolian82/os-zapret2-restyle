@@ -1145,20 +1145,26 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
 
 
 def _run_bound_restore_joined(command, *, budget: float, capture_output: bool = False,
-                              pass_fds: tuple[int, ...], input_data: bytes | None = None) -> subprocess.CompletedProcess:
+                              pass_fds: tuple[int, ...], input_data: bytes | None = None,
+                              environment: dict[str, str] | None = None,
+                              text_mode: bool = False) -> subprocess.CompletedProcess:
     """Deadline refuses success but cannot kill a physical shell/PHP parent.
 
     Both commands are synchronous, with no detached descendants. Wait for
     their completion even after timeout or interrupted receipt; never use
     subprocess.run(timeout=...), which kills only the direct child. This
-    protects the original parent-owned P2a/Config lock on managed failures.
+    protects the original parent-owned FD9/P2a/Config locks on managed failures.
     """
     import time
 
+    if text_mode and input_data is not None:
+        raise ValueError("joined native byte input cannot use text mode")
     started = time.monotonic()
     output = subprocess.PIPE if capture_output else subprocess.DEVNULL
     with subprocess.Popen(command, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL, stdout=output,
-                          stderr=output, pass_fds=pass_fds, close_fds=True) as child:
+                          stderr=output, pass_fds=pass_fds, close_fds=True,
+                          **({"env": environment} if environment is not None else {}),
+                          **({"text": True} if text_mode else {})) as child:
         try:
             stdout, stderr = child.communicate(input=input_data, timeout=budget)
         except BaseException:

@@ -4948,7 +4948,11 @@ extra_resources_native_trial_service()
     [ "$#" -eq 0 ] || return 64
     [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
     [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
-    preflight_shared_apply_journal common-apply || return 69
+    _extra_trial_route=ordinary
+    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
+        _extra_trial_route=bound-list-stopped
+    fi
     shared_apply_require_tools || return 69
     _extra_trial_context=$("${PYTHON_RUNTIME}" \
         "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context) || return 69
@@ -5016,6 +5020,20 @@ extra_resources_native_trial_service()
     [ "$_extra_trial_fields" = 0 ] &&
     [ "$_extra_trial_mode" = 1 ] || return 69
     apply_runtime_probe "$_extra_trial_root/release" 1 || return 69
+    if [ "$_extra_trial_route" = bound-list-stopped ]; then
+        # The joined coordinator owns the resource pin, PREPARED, FD4 and
+        # original activation. A refused or lost receipt belongs to the
+        # existing resource rollback, never the legacy abort actuator.
+        [ "$_extra_trial_old_page" = strategies ] || return 69
+        _extra_trial_bound_reply=$("${PYTHON_RUNTIME}" \
+            "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" \
+            "$_extra_trial_id" --inert-remove-trial) || return 70
+        [ "$_extra_trial_bound_reply" = "native-remove-applied=$_extra_trial_id" ] || return 70
+        [ "$(shared_apply_inspect_service)" = "committed $_extra_trial_id strategies" ] || return 70
+        [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+        printf '%s\n' "$_extra_trial_bound_reply"
+        return 0
+    fi
     # Correlate this exact verified sealed candidate before the sole native
     # WAL records PREPARED. Same-Config foreign generations never qualify.
     [ "$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \

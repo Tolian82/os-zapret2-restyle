@@ -51,10 +51,26 @@ class NativeLifecycle:
         self.child = child
         self.monitor = monitor
 
+    def _run_joined_native(self, command, *, budget: float, environment=None):
+        # Reuse the original joined transport. No new lock, signal, writer or
+        # runtime executor: the resource parent owns FD9 until the actual
+        # native shell completes, even after a deadline refusal.
+        backend = str(Path(__file__).resolve().parent / "backend")
+        sys.path.insert(0, backend)
+        try:
+            from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+            return _run_bound_restore_joined(command, pass_fds=(9,), budget=budget,
+                capture_output=True, environment=environment, text_mode=True)
+        finally:
+            sys.path.pop(0)
+
     def _invoke(self, operation: str) -> int:
-        result = subprocess.run([str(self.script), operation], pass_fds=(9,),
-                                capture_output=True, text=True, timeout=180,
-                                check=False)
+        command = [str(self.script), operation]
+        if operation == "strategy-lab-status":
+            result = subprocess.run(command, pass_fds=(9,), capture_output=True,
+                                    text=True, timeout=180, check=False)
+        else:
+            result = self._run_joined_native(command, budget=180)
         if result.returncode not in (0, 1):
             raise TransactionError(
                 f"native service {operation} returned {result.returncode}: "
@@ -109,10 +125,9 @@ class NativeLifecycle:
         """
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-trial"],
-            env=environment, pass_fds=(9,),
-            capture_output=True, text=True, timeout=300, check=False,
+            environment=environment, budget=300,
         )
         lines = result.stdout.strip().splitlines()
         if result.returncode != 0 or not lines or not re.fullmatch(
@@ -147,11 +162,10 @@ class NativeLifecycle:
         old = _validate_native_owner(owner)
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-recover-prepared",
              old["id"], old["page"], old["candidate"]],
-            env=environment, pass_fds=(9,), capture_output=True,
-            text=True, timeout=180, check=False,
+            environment=environment, budget=180,
         )
         if result.returncode != 0:
             raise TransactionError("RESTORE_FAILED: prepared native trial not qualified")
@@ -175,11 +189,10 @@ class NativeLifecycle:
         old = _validate_native_owner(owner)
         environment = dict(os.environ)
         environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
-        result = subprocess.run(
+        result = self._run_joined_native(
             [str(self.script), "extra-resources-native-restore-previous",
              old["id"], old["page"], old["candidate"]],
-            env=environment, pass_fds=(9,),
-            capture_output=True, text=True, timeout=180, check=False,
+            environment=environment, budget=180,
         )
         # The existing common boot prints its own receipt; so does the
         # shared journal rewind. The LAST line is the native verified owner.

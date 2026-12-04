@@ -1138,6 +1138,137 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
 
+    def test_s13_remove_unbound_prepared_resume_no_activation(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock, MagicMock
+        import shared_apply_operation as journal
+        import neutral_root_stage as roots
+        import neutral_schema3_quiescent_preimage as cold
+        import neutral_schema3_saved_wan_preimage as config
+        import shared_apply_seal as sealmod
+        import neutral_schema3_previous_physical as previous
+        import auto_detect_minute as minute
+        import auto_detect_destination_commit as destination
+        op,old,base,root,seal="a"*32,"b"*32,"c"*64,"d"*64,"e"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        def manifest(item):
+            return {"schema":1,"generation":item["id"],"root_sha256":root,
+                    "seal_sha256":seal,"candidate_sha256":base}
+        before={"schema":1,"phase":"prepared","detail":detail,"previous":prior,
+                "previous_manifest":manifest(prior)}
+        bound={**before,"manifest":manifest(detail)}
+        xml=b"sealed candidate"
+        old_hash,new_hash="1"*64,"2"*64
+        resource={"resource":{"journal":{"trial_binding":{"seal_sha256":seal}},
+                    "locations":{"lua/extra.lua":"quarantine"}},"sha256":"f"*64}
+        old_root={"service":{"enabled":True,"target_mode":"list"}}
+        frame=gate.MARKER+b"\0"+b"\0".join(original_input(STRATEGY,mode="list",exclude="",exclude_ipset="")[k] for k in gate.FIELDS)+b"\0"
+        receipt={"result":"prepared","snapshot":base,"base":base,"candidate":base,
+                 "enabled":"1","changes":0,"fields":[]}
+        for case in ("ok","wrong-phase","foreign-id","trial-context","inode-returned","auto",
+                     "live","dirty-tree","config-drift","wrong-frame","pending-root","post-bind-race"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current={**before,"phase":"activating"} if case=="wrong-phase" else before
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1","EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1" if case=="trial-context" else "0"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                proof={**resource,"resource":{**resource["resource"],"locations":{"lua/extra.lua":"live"}}} if case=="inode-returned" else resource
+                stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=proof))
+                stack.enter_context(patch.object(roots,"_verify_original_pinned_root",return_value=json.dumps(
+                    {"service":{"enabled":True,"target_mode":"auto"}} if case=="auto" else old_root).encode()))
+                stack.enter_context(patch.object(roots,"_original_plan_matches",return_value=True))
+                stack.enter_context(patch.object(gate,"verify_seal",side_effect=lambda work,**kw:{"sha256":{
+                    "release":old_hash if work.name==old else new_hash,"candidate.xml":hashlib.sha256(xml).hexdigest()}}))
+                stack.enter_context(patch.object(minute,"inspect_inert_release",return_value="inactive"))
+                stack.enter_context(patch.object(cold,"_present",return_value=False))
+                stack.enter_context(patch.object(cold,"_reject_cold_recovery_residue"))
+                active=MagicMock(); active.name="runtime-v2"; active.parent.iterdir.return_value=[]
+                stack.enter_context(patch("voice_live_inspect.COMMON_ACTIVE",active))
+                stack.enter_context(patch.object(cold,"_cold_recovery_trees",return_value=(new_hash if case=="dirty-tree" else old_hash,None,None,None)))
+                stack.enter_context(patch.object(previous,"_full_prior_tree",return_value=old_hash))
+                zero=stack.enter_context(patch.object(cold,"_zero_processes"))
+                if case=="live": zero.side_effect=cold.QuiescentPreimageRefused("live")
+                stack.enter_context(patch.object(cold,"_empty_kernel",return_value="empty"))
+                stack.enter_context(patch.object(cold,"_observe_idle_producer",return_value=None))
+                stack.enter_context(patch.object(config,"_native_preflight",return_value={**receipt,"enabled":"0"} if case=="config-drift" else receipt))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",return_value=MagicMock()))
+                stack.enter_context(patch.object(destination,"_attest_managed_unchanged_found_locked"))
+                stack.enter_context(patch.object(gate,"_read",return_value=xml))
+                stack.enter_context(patch.object(gate,"_resume_saved_start_frame",return_value=frame.replace(b"\0list\0",b"\0all\0") if case=="wrong-frame" else frame))
+                def bind(operation,raw,*,resume_staged):
+                    self.assertEqual((operation,raw,resume_staged),(op,frame,True))
+                    if case=="pending-root": raise roots.RootStageRefused("STAGED_ROOT_INCOMPLETE")
+                    store.read.return_value={**bound,"phase":"activating"} if case=="post-bind-race" else bound
+                binder=stack.enter_context(patch.object(gate,"native_bind_original_prepared_fd9",side_effect=bind))
+                forward=stack.enter_context(patch.object(gate,"native_run_inert_remove_trial_fd9"))
+                if case=="ok":
+                    self.assertEqual(gate.native_resume_inert_remove_prepared_fd9(op),bound)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        gate.native_resume_inert_remove_prepared_fd9("9"*32 if case=="foreign-id" else op)
+                self.assertEqual(binder.call_count,int(case in ("ok","pending-root","post-bind-race")))
+                forward.assert_not_called()
+
+    def test_s13_remove_sealed_forward_entry(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        old,op,base="a"*32,"b"*32,"c"*64
+        owner={"id":old,"page":"strategies","candidate":base}
+        record={"schema":1,"phase":"committed","detail":{**owner,"base":base,"changed_fields":[]},
+                "manifest":{"schema":1,"generation":old,"candidate_sha256":base,
+                            "root_sha256":"d"*64,"seal_sha256":"e"*64}}
+        xml=b"<opnsense/>"
+        seal={"id":op,"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}
+        final={"phase":"committed","detail":{"id":op}}
+        cases=("ok-list","ok-all","linux","not-root","missing-setup","missing-trial","rollback",
+               "old-id","foreign-owner","pending","schema2","bad-seal","bad-hash","auto",
+               "seal-race","xml-race","wal-race","owner-race","join-refused")
+        for fault in cases:
+            with self.subTest(fault=fault), ExitStack() as stack:
+                current=dict(record)
+                if fault=="pending": current["phase"]="prepared"
+                if fault=="schema2": current["manifest"]={**record["manifest"],"schema":2}
+                store=Mock(read=Mock(return_value=current))
+                if fault=="wal-race": store.read.side_effect=[current,{**current,"phase":"prepared"}]
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                witness=stack.enter_context(patch.object(journal,"native_remove_trial_context",
+                    return_value={**owner,"id":"9"*32} if fault=="foreign-owner" else owner))
+                if fault=="owner-race": witness.side_effect=[owner,{**owner,"candidate":"9"*64}]
+                stack.enter_context(patch.object(sys,"platform","linux" if fault=="linux" else "freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=1000 if fault=="not-root" else 0))
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0" if fault=="missing-setup" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"0" if fault=="missing-trial" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1" if fault=="rollback" else "0"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                sealed=stack.enter_context(patch.object(gate,"verify_seal",return_value=seal))
+                if fault=="bad-seal": sealed.return_value={**seal,"id":"9"*32}
+                if fault=="bad-hash": sealed.return_value={**seal,"sha256":{"candidate.xml":"9"*64}}
+                if fault=="seal-race": sealed.side_effect=[seal,{**seal,"id":"9"*32}]
+                reader=stack.enter_context(patch.object(gate,"_read",return_value=xml))
+                if fault=="xml-race": reader.side_effect=[xml,b"<other/>"]
+                inputs=original_input(STRATEGY,mode="auto" if fault=="auto" else
+                    "all" if fault=="ok-all" else "list",exclude="",exclude_ipset="")
+                frame=MARKER+b"\0"+b"\0".join(inputs[k] for k in FIELDS)+b"\0"
+                stack.enter_context(patch.object(gate,"_resume_saved_start_frame",return_value=frame))
+                joined=stack.enter_context(patch.object(gate,"native_run_inert_remove_trial_fd9",return_value=final))
+                if fault=="join-refused": joined.side_effect=OriginalSourceGateRefused("refused")
+                if fault.startswith("ok-"):
+                    self.assertEqual(gate.native_run_inert_remove_sealed_fd9(op),final)
+                else:
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        gate.native_run_inert_remove_sealed_fd9(old if fault=="old-id" else op)
+                if fault.startswith("ok-") or fault=="join-refused":
+                    joined.assert_called_once_with(op,frame)
+                else:
+                    joined.assert_not_called()
+
     def test_s13_remove_joined_trial_exact_unchanged_receipt_no_replay(self):
         from unittest.mock import Mock
         from contextlib import ExitStack

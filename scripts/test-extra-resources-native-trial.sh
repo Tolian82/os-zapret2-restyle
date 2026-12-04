@@ -17,7 +17,15 @@ cat > "$TMP/fakepython" <<'SH'
 case "$2" in
     remove-trial-context)
         [ "${BAD_CONTEXT:-0}" = 0 ] || exit 69
-        printf 'remove-trial-owner %s voice %s\n' "$OLD" "$HASH" ;;
+        printf 'remove-trial-owner %s %s %s\n' "$OLD" "$OLD_PAGE" "$HASH" ;;
+    "$NEW")
+        [ "$3" = --inert-remove-trial ] || exit 69
+        printf '%s\n' joined-bound-trial >> "$LOG"
+        case "$BOUND_REPLY" in
+            ok) printf 'native-remove-applied=%s\n' "$NEW" ;;
+            foreign) printf 'native-remove-applied=%s\n' "$OLD" ;;
+            *) exit 70 ;;
+        esac ;;
     remove-pin-trial)
         [ "${BAD_PIN:-0}" = 0 ] && [ "$3" = "$NEW" ] || exit 69
         printf 'remove-trial-bound=%s\n' "$NEW" ;;
@@ -42,7 +50,16 @@ mkdir -p "$TMP/old/release" "$TMP/new/release" "$ACTIVE_DIR"
 shared_apply_workspace() {
     case "$1" in "$OLD") echo "$TMP/old" ;; "$NEW") echo "$TMP/new" ;; *) return 69 ;; esac
 }
-preflight_shared_apply_journal() { [ "$1" = common-apply ]; }
+preflight_shared_apply_journal() {
+    case "$BOUND_ROUTE:$1" in
+        0:common-apply|1:common-bound-list-stopped-stage) return 0 ;;
+        *) return 69 ;;
+    esac
+}
+shared_apply_inspect_service() {
+    [ "$BOUND_INSPECT" = 1 ] || return 69
+    printf 'committed %s strategies\n' "$NEW"
+}
 shared_apply_require_tools() { return 0; }
 shared_apply_bundle_service() { echo "bundle:$1:$2" >> "$LOG"; return 0; }
 shared_apply_native_config() {
@@ -114,7 +131,8 @@ reset() {
     DRIFT=0; ENGINE=0; BAD_RECORD=none; ACTIVATE_FAIL=0
     ATTEST_FAIL=0; COMMIT_FAIL=0; STATUS_FAIL=0
     BAD_CONTEXT=0; BAD_PIN=0; APPLY_PHASE=idle
-    export BAD_CONTEXT BAD_PIN
+    BOUND_ROUTE=0; BOUND_REPLY=ok; BOUND_INSPECT=1; OLD_PAGE=voice
+    export BAD_CONTEXT BAD_PIN BOUND_REPLY OLD_PAGE LOG
 }
 check() {
     expected="$1"; shift
@@ -166,4 +184,30 @@ grep -Fqx record:committed "$LOG" || fail "lost completed trial evidence"
 reset; BAD_CONTEXT=1
 check 69
 [ ! -s "$LOG" ] || fail "missing journal witness reached service operation"
+# Bound Remove is a distinct original joined route. On every refusal the
+# resource parent, not the legacy shell abort, owns subsequent recovery.
+for fault in ok failed foreign status inspect drift unsupported; do
+    reset; BOUND_ROUTE=1; OLD_PAGE=strategies
+    case "$fault" in
+        failed) BOUND_REPLY=failed ;;
+        foreign) BOUND_REPLY=foreign ;;
+        status) STATUS_FAIL=1 ;;
+        inspect) BOUND_INSPECT=0 ;;
+        drift) DRIFT=1 ;;
+        unsupported) BOUND_ROUTE=2 ;;
+    esac
+    case "$fault" in
+        ok) check 0; grep -Fqx "native-remove-applied=$NEW" "$TMP/output" || fail "bound receipt missing" ;;
+        drift|unsupported) check 69 ;;
+        *) check 70 ;;
+    esac
+    if grep -Eq '^(record:|runtime-activate|runtime-restore|runtime-commit)' "$LOG"; then
+        fail "bound trial fell back to the legacy actuator: $fault"
+    fi
+    case "$fault" in
+        drift|unsupported) ! grep -Fqx joined-bound-trial "$LOG" || fail "unadmitted trial joined" ;;
+        *) [ "$(grep -Fxc joined-bound-trial "$LOG")" = 1 ] || fail "bound trial replay or omission" ;;
+    esac
+    [ "$fault" = ok ] || [ ! -s "$TMP/output" ] || fail "refused trial produced receipt"
+done
 echo 'PASS: real saved common trial shell stages, native runtime, exact commit/rollback and refusal'
