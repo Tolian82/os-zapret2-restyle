@@ -2037,7 +2037,7 @@ def _managed_refusal_trace(error: BaseException) -> None:
 
 def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest: str,
                                                   *, config_fd: int, queue_fd: int,
-                                                  activating: bool = False) -> tuple:
+                                                  activating: bool = False, failed: bool = False) -> tuple:
     """Nonauthorizing S11 preimage of the exact bound cold Remove successor.
 
     Original FD9, inherited P2a FD3 and Config FD4 only. The historical
@@ -2062,12 +2062,16 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
             type(config_fd) is not int or config_fd != 4 or
-            type(queue_fd) is not int or queue_fd != 3 or type(activating) is not bool):
+            type(queue_fd) is not int or queue_fd != 3 or type(activating) is not bool or
+            type(failed) is not bool or (failed and activating)):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_LOCK_SCOPE")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     def read_pristine():
+        if failed:
+            return _native_read_auto_remove_cold_prepared_fd9(
+                operation,config_digest=config_digest,failed=True)
         if activating:
             return _native_read_auto_remove_cold_prepared_fd9(
                 operation,config_digest=config_digest,activating=True)
@@ -2124,7 +2128,7 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
         tree, config_digest, config_digest, wan, "auto-remove-cold-stopped", kernel,
         "original-auto-remove-cold-epoch-retired",
         retired_ready_sha256=retired[0], idle_producer=idle)
-    if activating and _auto_remove_cold_preimage(before) != preimage:
+    if (activating or failed) and _auto_remove_cold_preimage(before) != preimage:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_DURABLE_PREIMAGE_CHANGED")
     return before,preimage
 
@@ -2396,13 +2400,69 @@ def _native_claim_auto_remove_recovery_start_locked(operation: str, config_diges
     return result,preimage
 
 
+def _native_auto_remove_cold_failed_launch_locked(record: dict, preimage, *,
+                                                   config_fd: int, queue_fd: int) -> dict:
+    """Only a joined explicit failure with exact drained STOPPED preimage.
+
+    Preserve the consumed claim and resource correlation. Never grant a
+    repeat physical attempt, promote the old owner, or finish resources.
+    """
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_COLD_ACTIVATING,
+        AUTO_REMOVE_COLD_FAILED, _auto_remove_cold_preimage,
+        _native_read_auto_remove_recovery_handoff_fd9, _validate_record)
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present, _reject_cold_recovery_residue
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import native_discard_linked_zero_cut_locked
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(config_fd) is not int or config_fd != 4 or type(queue_fd) is not int or queue_fd != 3:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILURE_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_COLD_ACTIVATING or
+            record["auto_remove_cold_activation"].get("launch_claimed") is not True or
+            store.read() != record or _auto_remove_cold_preimage(record) != preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILURE_SCOPE")
+    detail = record["detail"]
+    def lineage():
+        return _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=detail["candidate"],config_fd=config_fd,cold_prepared=True)
+    first = lineage()
+    if first[0] != record or "auto_remove_cold_handoff" in first[2]["journal"]:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILURE_LINEAGE")
+    if _present(EPOCH_ROOT/detail["id"]):
+        native_discard_linked_zero_cut_locked(record,preimage,config_fd=config_fd,queue_fd=queue_fd)
+    def observe(expected, *, failed=False):
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        current = lineage()
+        if (current != (expected,*first[1:]) or
+                _native_auto_remove_cold_start_preimage_locked(detail["id"],detail["candidate"],
+                    config_fd=config_fd,queue_fd=queue_fd,
+                    **({"failed":True} if failed else {"activating":True})) != (expected,preimage) or
+                store.read() != expected or lineage() != current):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILURE_PREIMAGE_CHANGED")
+    observe(record)
+    result = {**record,"phase":AUTO_REMOVE_COLD_FAILED}
+    _validate_record(result)
+    os.fsync(config_fd)
+    observe(record)
+    if store._persist_record(result) != result or store.read() != result:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILURE_WRITE_UNCERTAIN")
+    observe(result,failed=True)
+    return result
+
+
 def _native_execute_auto_remove_cold_start_locked(operation: str, config_digest: str, *,
                                                        config_fd: int, queue_fd: int) -> tuple:
     """Join the one original actuator; return only a private ACTIVATED proof.
 
     The shell guard consumes the claim under borrowed FD9/FD3/FD4.
-    A nonzero, malformed, missing or timed-out receipt never authorizes
-    replay, cleanup, RESTORED, resource completion, or ordinary Start.
+    A malformed, missing or timed-out receipt never authorizes cleanup.
+    Only an exact joined failure permits drained zero-cut recovery; no
+    receipt authorizes replay, RESTORED, resource completion or ordinary Start.
     The original resource coordinator is not admitted until epoch/terminal
     reconciliation and failed-attempt recovery are complete.
     """
@@ -2440,6 +2500,13 @@ def _native_execute_auto_remove_cold_start_locked(operation: str, config_digest:
         preimage.verified_wan_device,"--inherited-queue")
     reply = _run_bound_restore_joined(command,pass_fds=(9,config_fd,queue_fd),
         budget=120,capture_output=True)
+    if reply.returncode == 70 and store.read() == claimed and (
+            re.fullmatch(rb"saved-start-physical=failed:D16:(1|70):(no-live-pid|stability-unverified)\n",reply.stdout) or
+            re.fullmatch(rb"saved-start-physical=failed:D17:1:rule-add-rejected\n",reply.stdout) or
+            reply.stdout == b"saved-start-physical=failed\n"):
+        _native_auto_remove_cold_failed_launch_locked(claimed,preimage,
+            config_fd=config_fd,queue_fd=queue_fd)
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_FAILED_RETAINED")
     if (reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n" or
             store.read() != claimed):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_PHYSICAL_OUTCOME_PENDING")

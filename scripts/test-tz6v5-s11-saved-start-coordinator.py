@@ -2534,19 +2534,22 @@ class Coordinator(unittest.TestCase):
         good=replace(self.staged,generation=RETRY,root_sha256="8"*64,backup_sha256=NEW_TREE)
         expected={**claimed,"phase":op.AUTO_REMOVE_COLD_ACTIVATED,
             "auto_remove_cold_staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}
+        failed={**claimed,"phase":op.AUTO_REMOVE_COLD_FAILED}
+        witness={"journal":{"auto_remove_cold_successor":selected}}
         for fault in ("ok","refused","typed-failure","ambiguous","timeout","no-claim",
-                      "preimage","staged","replay","activated-replay"):
+                      "preimage","staged","replay","activated-replay","failed-replay",
+                      "failure-seed","failure-foreign","failure-preimage","failure-postwrite"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
-                start=claimed if fault=="replay" else expected if fault=="activated-replay" else record
+                start=claimed if fault=="replay" else expected if fault=="activated-replay" else failed if fault=="failed-replay" else record
                 self.store._persist_record(start)
                 calls=[]
                 def observe(operation,digest,**kw):
-                    self.assertEqual((operation,digest,kw),(RETRY,DIG,
-                        {"config_fd":4,"queue_fd":3,"activating":True}))
                     actual=self.store.read()
-                    if actual["phase"]!=op.AUTO_REMOVE_COLD_ACTIVATING:
+                    self.assertEqual((operation,digest,kw),(RETRY,DIG,
+                        {"config_fd":4,"queue_fd":3,**({"failed":True} if actual==failed else {"activating":True})}))
+                    if actual["phase"] not in (op.AUTO_REMOVE_COLD_ACTIVATING,op.AUTO_REMOVE_COLD_FAILED):
                         raise ValueError("not pristine")
-                    if fault=="preimage":
+                    if fault=="preimage" or (fault=="failure-preimage" and actual==claimed and calls==["launch","claim"]) or (fault=="failure-postwrite" and actual==failed):
                         raise ValueError("preimage changed")
                     return actual,preimage
                 stack.enter_context(patch.object(ek,"_native_auto_remove_cold_start_preimage_locked",
@@ -2564,7 +2567,8 @@ class Coordinator(unittest.TestCase):
                             RETRY,DIG,"lo0",config_fd=4,queue_fd=3),(claimed,preimage))
                     if fault=="timeout":
                         raise subprocess.TimeoutExpired(command,120)
-                    if fault=="typed-failure":
+                    calls.append("claim")
+                    if fault=="typed-failure" or fault.startswith("failure-"):
                         return subprocess.CompletedProcess(command,70,
                             b"saved-start-physical=failed:D16:70:no-live-pid\n",b"")
                     if fault=="ambiguous":
@@ -2575,7 +2579,11 @@ class Coordinator(unittest.TestCase):
                     return_value=replace(good,pretraffic_sha256=None) if fault=="staged" else good))
                 stack.enter_context(patch.object(q,"_first_running_digest",return_value="9"*64))
                 stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
-                    side_effect=lambda **kw:(self.store.read(),None,None)))
+                    side_effect=lambda **kw:(self.store.read(),None,{"journal":{**witness["journal"],"auto_remove_cold_handoff":{}}} if fault=="failure-foreign" else witness)))
+                stack.enter_context(patch.object(q,"_reject_cold_recovery_residue",return_value=None))
+                stack.enter_context(patch.object(q,"_present",return_value=fault=="failure-seed"))
+                discard=stack.enter_context(patch.object(post,"native_discard_linked_zero_cut_locked",
+                    side_effect=ValueError("nonempty seed") if fault=="failure-seed" else AssertionError("unexpected cleanup")))
                 def execute():
                     return ek._native_execute_auto_remove_cold_start_locked(
                         RETRY,DIG,config_fd=4,queue_fd=3)
@@ -2588,8 +2596,11 @@ class Coordinator(unittest.TestCase):
                     with self.assertRaises((ValueError,RuntimeError,subprocess.TimeoutExpired)):
                         execute()
                     self.assertEqual(self.store.read(),expected if fault=="activated-replay" else
+                        failed if fault in ("typed-failure","failure-postwrite","failed-replay") else
                         record if fault in ("refused","no-claim","preimage") else claimed)
-                self.assertEqual(calls,[] if fault in ("preimage","replay","activated-replay") else ["launch"])
+                self.assertEqual(calls,[] if fault in ("preimage","replay","activated-replay","failed-replay") else
+                    ["launch"] if fault in ("refused","timeout") else ["launch","claim"])
+                self.assertEqual(discard.call_count,1 if fault=="failure-seed" else 0)
                 self.assertIsNone(op.committed_owner(self.store.read()))
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])

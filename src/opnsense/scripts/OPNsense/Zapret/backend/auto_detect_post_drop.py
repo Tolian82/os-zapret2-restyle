@@ -160,7 +160,9 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
             type(record) is not dict or type(seed_raw) is not bytes or
             record.get('manifest', {}).get('schema') != 2):
         refuse()
-    from shared_apply_operation import _running_auto_recovery_attempt
+    from shared_apply_operation import (_running_auto_recovery_attempt, _validate_record,
+        AUTO_REMOVE_COLD_ACTIVATING)
+    cold = linked_start and record.get("phase") == AUTO_REMOVE_COLD_ACTIVATING
     linked = linked_start and "linked_learning" in record
     changed = linked and not _running_auto_recovery_attempt(record)
     if linked:
@@ -169,6 +171,10 @@ def match_zero_cut(record, sources, producer, seed_raw, provenance, *,
         if (historical or record["phase"] not in ("activating", "activated") or
                 (record["phase"] == "activated" and hashlib.sha256(seed_raw).hexdigest() !=
                  record["linked_learning"]["pretraffic_sha256"])):
+            refuse()
+    elif cold:
+        _validate_record(record)
+        if historical or record["auto_remove_cold_activation"].get("launch_claimed") is not True:
             refuse()
     elif linked_start:
         # Only the joined failure coordinator may use this exact scope. The
@@ -1015,7 +1021,7 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     from auto_detect_fd import FDState, _probe_attested_original_inode
     from auto_detect_learning_retirement import _image
     from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,
-        verify_learning_recovery_successor)
+        verify_learning_recovery_successor, verify_learning_retired_successor)
     from auto_detect_owner import _secure_bytes
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_previous_physical import _full_prior_tree, _recovery_prior_tree
@@ -1025,11 +1031,14 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (SharedApplyOperation, OP_ID, DIGEST,
         _linked_learning_preimage, _changed_auto_plan_scope, _changed_auto_model_scope,
-        _running_auto_recovery_attempt, _running_auto_retired_projection)
-    from shared_apply_seal import WORK
+        _running_auto_recovery_attempt, _running_auto_retired_projection,
+        AUTO_REMOVE_COLD_ACTIVATING, _auto_remove_cold_preimage,
+        _native_read_auto_remove_recovery_handoff_fd9)
+    from shared_apply_seal import WORK, _release_hash
     from voice_ipfw_adapter import require_lifecycle_lock
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
 
+    cold = type(record) is dict and record.get("phase") == AUTO_REMOVE_COLD_ACTIVATING
     linked = type(record) is dict and "linked_learning" in record
     recovery = _running_auto_recovery_attempt(record)
     changed = linked and not recovery
@@ -1038,12 +1047,15 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         keys.add("linked_learning")
         if "running_auto_origin" in record:
             keys.add("running_auto_origin")
+    if cold:
+        keys.update(("auto_remove_cold_successor","auto_remove_cold_activation"))
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
             type(preimage) is not QuiescentPreimage or type(record) is not dict or
             set(record) != keys or
-            record["phase"] not in (("activating","activated") if changed else ("activating",)) or
+            record["phase"] not in ((AUTO_REMOVE_COLD_ACTIVATING,) if cold else
+                ("activating","activated") if changed else ("activating",)) or
             record["manifest"].get("schema") != 2 or
             record["previous_manifest"].get("schema") != 2):
         raise PostDropRefused("linked_zero_cleanup_scope_required")
@@ -1054,13 +1066,16 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
             not DIGEST.fullmatch(candidate) or prior["candidate"] != detail["base"] or
             detail["page"] != "strategies" or
             (linked and _linked_learning_preimage(record) != preimage) or
+            (cold and (record["auto_remove_cold_activation"].get("launch_claimed") is not True or
+                       _auto_remove_cold_preimage(record) != preimage)) or
             (not changed and (detail["base"] != candidate or detail["changed_fields"] != [])) or
             type(retired) is not str or not DIGEST.fullmatch(retired) or
             type(idle) is not tuple or len(idle) != 2 or
             any(type(row) is not tuple or len(row) != 4 for row in idle) or
             preimage != QuiescentPreimage(op, record["manifest"]["root_sha256"], previous,
                 preimage.previous_release_sha256, detail["base"], candidate, preimage.verified_wan_device,
-                "committed-stopped", preimage.kernel_state, "original-epoch-ack-retired",
+                "auto-remove-cold-stopped" if cold else "committed-stopped", preimage.kernel_state,
+                "original-auto-remove-cold-epoch-retired" if cold else "original-epoch-ack-retired",
                 retired_ready_sha256=retired, idle_producer=idle)):
         raise PostDropRefused("linked_zero_cleanup_preimage_required")
     store = SharedApplyOperation(owner=0)
@@ -1084,7 +1099,16 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
         owner()
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
         xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
-        if changed:
+        if cold:
+            from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+            if (_native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate,
+                    config_fd=config_fd,cold_prepared=True)[0] != record or
+                    verify_learning_retired_successor(old,work,detail["base"],candidate,
+                        preimage.previous_release_sha256) != tuple(tuple(row) for row in
+                            record["auto_remove_cold_successor"]["managed"]) or
+                    transferred_saved_config_fd4(xml,config_fd)[0] != xml):
+                raise PostDropRefused("cold_zero_cleanup_lineage_changed")
+        elif changed:
             import json
             if _running_auto_retired_projection(record):
                 verify_learning_recovery_successor(record, WORK)
@@ -1115,7 +1139,8 @@ def native_discard_linked_zero_cut_locked(record: dict, preimage, *,
                     raise PostDropRefused("linked_zero_cleanup_config_changed")
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         if (any(_present(path) for path in artifacts) or
-                (_recovery_prior_tree(record, old, COMMON_ACTIVE, 0) if _running_auto_retired_projection(record)
+                (_release_hash(COMMON_ACTIVE,0) if cold else
+                 _recovery_prior_tree(record, old, COMMON_ACTIVE, 0) if _running_auto_retired_projection(record)
                  else _full_prior_tree(old, COMMON_ACTIVE, 0)) != preimage.previous_release_sha256 or
                 _empty_kernel(old / "release") != preimage.kernel_state or
                 _empty_kernel(work / "release") != preimage.kernel_state or

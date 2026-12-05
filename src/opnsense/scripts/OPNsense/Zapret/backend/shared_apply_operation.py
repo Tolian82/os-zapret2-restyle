@@ -54,7 +54,8 @@ AUTO_REMOVE_COLD_ACTIVATED = "auto-remove-cold-activated"
 AUTO_REMOVE_COLD_EPOCH_FINALIZING = "auto-remove-cold-epoch-finalizing"
 AUTO_REMOVE_COLD_STAGED_PHASES = frozenset((AUTO_REMOVE_COLD_ACTIVATED,AUTO_REMOVE_COLD_EPOCH_FINALIZING))
 AUTO_REMOVE_COLD_POSTINSTALL_PHASES = frozenset((AUTO_REMOVE_COLD_ACTIVATING,*AUTO_REMOVE_COLD_STAGED_PHASES))
-AUTO_REMOVE_COLD_PHASES = frozenset((AUTO_REMOVE_COLD_PREPARED,*AUTO_REMOVE_COLD_POSTINSTALL_PHASES))
+AUTO_REMOVE_COLD_FAILED = "auto-remove-cold-failed"
+AUTO_REMOVE_COLD_PHASES = frozenset((AUTO_REMOVE_COLD_PREPARED,AUTO_REMOVE_COLD_FAILED,*AUTO_REMOVE_COLD_POSTINSTALL_PHASES))
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_S10_PREPARED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_COLD_PREPARED))
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
@@ -1102,7 +1103,7 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
             [row[0] for row in managed] !=
                 ["managed/hostlist-youtube.txt","managed/hostlist-user.txt"]):
         raise SharedOperationError("invalid Auto Remove cold PREPARED managed pins")
-    if (record["phase"] in AUTO_REMOVE_COLD_POSTINSTALL_PHASES) != ("auto_remove_cold_activation" in record):
+    if (record["phase"] in (*AUTO_REMOVE_COLD_POSTINSTALL_PHASES,AUTO_REMOVE_COLD_FAILED)) != ("auto_remove_cold_activation" in record):
         raise SharedOperationError("invalid Auto Remove cold activation obligation")
     if "auto_remove_cold_activation" in record:
         activation = record["auto_remove_cold_activation"]
@@ -1119,6 +1120,8 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
                 any(type(row) is not list for row in activation["idle_producer"])):
             raise SharedOperationError("invalid Auto Remove cold activation pins")
         _stopped_idle_producer_digest(tuple(tuple(row) for row in activation["idle_producer"]))
+    if record["phase"] == AUTO_REMOVE_COLD_FAILED and activation.get("launch_claimed") is not True:
+        raise SharedOperationError("Auto Remove cold failed claim required")
     if (record["phase"] in AUTO_REMOVE_COLD_STAGED_PHASES) != ("auto_remove_cold_staged" in record):
         raise SharedOperationError("invalid Auto Remove cold staged obligation")
     if "auto_remove_cold_staged" in record:
@@ -1133,7 +1136,7 @@ def _auto_remove_cold_preimage(record: dict):
     """Reconstruct only the private S11 cold activation receipt."""
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     _validate_record(record)
-    if record["phase"] not in AUTO_REMOVE_COLD_POSTINSTALL_PHASES:
+    if record["phase"] not in (*AUTO_REMOVE_COLD_POSTINSTALL_PHASES,AUTO_REMOVE_COLD_FAILED):
         raise SharedOperationError("Auto Remove cold activation required")
     detail, activation = record["detail"],record["auto_remove_cold_activation"]
     return QuiescentPreimage(
@@ -1242,7 +1245,7 @@ def _validate_record(record: object) -> dict:
     if "auto_remove_recovery" in record:
         _validate_auto_remove_recovery_prepared(record)
     if (record["phase"] in AUTO_REMOVE_COLD_PHASES) != ("auto_remove_cold_successor" in record) or (
-            "auto_remove_cold_activation" in record and record["phase"] not in AUTO_REMOVE_COLD_POSTINSTALL_PHASES) or (
+            "auto_remove_cold_activation" in record and record["phase"] not in (*AUTO_REMOVE_COLD_POSTINSTALL_PHASES,AUTO_REMOVE_COLD_FAILED)) or (
             "auto_remove_cold_staged" in record and record["phase"] not in AUTO_REMOVE_COLD_STAGED_PHASES):
         raise SharedOperationError("Auto Remove cold PREPARED lacks exact obligation")
     if "auto_remove_cold_successor" in record:
@@ -6782,7 +6785,7 @@ def _native_pin_auto_remove_cold_successor_fd9(fresh: str, *, config_digest: str
 
 
 def _native_read_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str,
-                                               activating: bool = False) -> dict:
+                                               activating: bool = False, failed: bool = False) -> dict:
     """Strict private readback; original resource obligation still present."""
     from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
     from neutral_root_stage import verify_original_operation_pins
@@ -6791,7 +6794,8 @@ def _native_read_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
     from neutral_schema3_quiescent_preimage import DAEMON_PID
     from voice_ipfw_adapter import require_lifecycle_lock
-    if type(fresh) is not str or not OP_ID.fullmatch(fresh) or type(activating) is not bool:
+    if (type(fresh) is not str or not OP_ID.fullmatch(fresh) or type(activating) is not bool or
+            type(failed) is not bool or (failed and activating)):
         raise SharedOperationError("Auto Remove cold PREPARED identity refused")
     def lineage():
         return _native_read_auto_remove_recovery_handoff_fd9(
@@ -6799,7 +6803,7 @@ def _native_read_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str
     first = lineage()
     record,pending,_ = first
     if (record["detail"]["id"] != fresh or record["phase"] !=
-            (AUTO_REMOVE_COLD_ACTIVATING if activating else AUTO_REMOVE_COLD_PREPARED)):
+            (AUTO_REMOVE_COLD_FAILED if failed else AUTO_REMOVE_COLD_ACTIVATING if activating else AUTO_REMOVE_COLD_PREPARED)):
         raise SharedOperationError("Auto Remove cold PREPARED owner refused")
     pin = record["auto_remove_cold_successor"]
     work,old = WORK/fresh,WORK/record["previous"]["id"]
