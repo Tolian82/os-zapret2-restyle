@@ -2633,9 +2633,11 @@ class Coordinator(unittest.TestCase):
                        ["managed/hostlist-user.txt","2"*64]]}
         prepared=op._auto_remove_cold_prepared_projection(terminal,selected)
         pinned={**prepared,"manifest":pin(fresh,"8"*64)}
+        import hashlib
+        idle=((1,2,0,hashlib.sha256(b"").hexdigest()),(1,3,0,hashlib.sha256(b"").hexdigest()))
         config_image=(b"<config/>",("fixture-inode",),None)
         for fault in ("ok","unbound","foreign","wrong-fd","config","retirement",
-                      "tree","kernel","wan","race"):
+                      "tree","kernel","wan","race","activate","claim-lost"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 start=prepared if fault=="unbound" else pinned
                 self.store._persist_record(start)
@@ -2643,6 +2645,10 @@ class Coordinator(unittest.TestCase):
                 def read_cold(operation):
                     if operation!=fresh:
                         raise ValueError("foreign cold generation")
+                    return self.store.read()
+                def read_activating(operation,*,config_digest,activating):
+                    self.assertEqual((operation,config_digest,activating),(fresh,DIG,True))
+                    self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_COLD_ACTIVATING)
                     return self.store.read()
                 observed=[]
                 def read_tree(path,uid):
@@ -2653,15 +2659,65 @@ class Coordinator(unittest.TestCase):
                     return "native-kernel-absent" if fault=="kernel" and path==seal.WORK/fresh/"release" else "native-managed-kernel-empty"
                 for mod,name,fn in (
                     (op,"native_read_auto_remove_cold_prepared",read_cold),
+                    (op,"_native_read_auto_remove_cold_prepared_fd9",read_activating),
                     (owner,"_secure_bytes",lambda *a:b"<config/>"),
                     (source,"transferred_saved_config_fd4",lambda *a:
                         (b"<foreign/>",(),None) if fault=="config" else config_image),
                     (q,"_cold_locked_producer",lambda *a:
-                        ((READY,()),self.idle) if fault=="retirement" else ((READY,self.idle),self.idle)),
+                        ((READY,()),idle) if fault=="retirement" else ((READY,idle),idle)),
                     (seal,"_release_hash",read_tree),
                     (q,"_empty_kernel",kernel),
                     (q,"_sealed_candidate_wan",lambda *a,**kw:"em0" if fault=="wan" else "lo0")):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
+                if fault in ("activate","claim-lost"):
+                    with patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                        def begin():
+                            return ek._native_begin_auto_remove_cold_start_locked(fresh,DIG,config_fd=4,queue_fd=3)
+                        def claim(wan_device="lo0"):
+                            return ek._native_claim_auto_remove_cold_start_locked(fresh,DIG,wan_device,config_fd=4,queue_fd=3)
+                        active,proof=begin()
+                        self.assertEqual(active["phase"],op.AUTO_REMOVE_COLD_ACTIVATING)
+                        self.assertEqual(active["auto_remove_cold_successor"],selected)
+                        self.assertEqual(op._auto_remove_cold_preimage(active),proof)
+                        self.assertEqual(begin(),(active,proof))
+                        self.assertEqual(persist.call_count,1)
+                        for bad in ({**active,"phase":op.AUTO_REMOVE_COLD_PREPARED},
+                                    {**active,"auto_remove_cold_activation":{**active["auto_remove_cold_activation"],"launch_claimed":False}},
+                                    {**active,"auto_remove_cold_activation":{**active["auto_remove_cold_activation"],"idle_producer":[]}}):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                op._validate_record(bad)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            claim("em0")
+                        self.assertEqual(persist.call_count,1)
+                        if fault=="claim-lost":
+                            original=ek._native_auto_remove_cold_start_preimage_locked
+                            def lost(*a,**kw):
+                                if self.store.read()["auto_remove_cold_activation"].get("launch_claimed"):
+                                    raise ValueError("lost post-claim proof")
+                                return original(*a,**kw)
+                            with patch.object(ek,"_native_auto_remove_cold_start_preimage_locked",side_effect=lost):
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    claim()
+                        else:
+                            claimed,receipt=claim()
+                            self.assertEqual(receipt,proof)
+                            self.assertEqual(claimed,self.store.read())
+                        claimed=self.store.read()
+                        self.assertTrue(claimed["auto_remove_cold_activation"]["launch_claimed"])
+                        self.assertEqual(claimed["auto_remove_cold_successor"],selected)
+                        raw_claimed=(self.store.root/"operation.json").read_bytes()
+                        for retry in (begin,claim):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                retry()
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            self.store.advance("activated",detail(fresh))
+                        self.assertEqual(persist.call_count,2)
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw_claimed)
+                        self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                        self.assertIsNone(op.committed_owner(claimed))
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
                     def check():
                         return ek._native_auto_remove_cold_start_preimage_locked(
@@ -2673,7 +2729,7 @@ class Coordinator(unittest.TestCase):
                         self.assertEqual(proof,q.QuiescentPreimage(fresh,"8"*64,NEW,NEW_TREE,
                             DIG,DIG,"lo0","auto-remove-cold-stopped",
                             "native-managed-kernel-empty","original-auto-remove-cold-epoch-retired",
-                            retired_ready_sha256=READY,idle_producer=self.idle))
+                            retired_ready_sha256=READY,idle_producer=idle))
                         self.assertEqual(check(),(record,proof))
                     else:
                         with self.assertRaises((ValueError,RuntimeError)):

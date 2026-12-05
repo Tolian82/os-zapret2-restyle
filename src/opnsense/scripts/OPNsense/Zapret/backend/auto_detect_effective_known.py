@@ -2036,7 +2036,8 @@ def _managed_refusal_trace(error: BaseException) -> None:
 
 
 def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest: str,
-                                                  *, config_fd: int, queue_fd: int) -> tuple:
+                                                  *, config_fd: int, queue_fd: int,
+                                                  activating: bool = False) -> tuple:
     """Nonauthorizing S11 preimage of the exact bound cold Remove successor.
 
     Original FD9, inherited P2a FD3 and Config FD4 only. The historical
@@ -2051,7 +2052,8 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
         _sealed_candidate_wan, CHILD_PID, MONITOR_PID, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (
-        SharedApplyOperation, OP_ID, DIGEST, native_read_auto_remove_cold_prepared)
+        SharedApplyOperation, OP_ID, DIGEST, native_read_auto_remove_cold_prepared,
+        _native_read_auto_remove_cold_prepared_fd9, _auto_remove_cold_preimage)
     from shared_apply_seal import WORK, _release_hash
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -2060,12 +2062,18 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
             type(config_fd) is not int or config_fd != 4 or
-            type(queue_fd) is not int or queue_fd != 3):
+            type(queue_fd) is not int or queue_fd != 3 or type(activating) is not bool):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_LOCK_SCOPE")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
-    before = native_read_auto_remove_cold_prepared(operation)
+    def read_pristine():
+        if activating:
+            return _native_read_auto_remove_cold_prepared_fd9(
+                operation,config_digest=config_digest,activating=True)
+        return native_read_auto_remove_cold_prepared(operation)
+
+    before = read_pristine()
     if (before["detail"]["base"] != config_digest or
             before["detail"]["candidate"] != config_digest or
             before.get("manifest", {}).get("schema") != 2 or store.read() != before):
@@ -2076,7 +2084,7 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
     def observe():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if native_read_auto_remove_cold_prepared(operation) != before:
+        if read_pristine() != before:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_WAL_CHANGED")
         xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
         config = transferred_saved_config_fd4(xml, config_fd)
@@ -2100,7 +2108,7 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
                 _sealed_candidate_wan(before, parent=WORK, owner_uid=0,
                     config_fd=config_fd, inert=False) != wan):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_WAN_CHANGED")
-        if (native_read_auto_remove_cold_prepared(operation) != before or
+        if (read_pristine() != before or
                 _secure_bytes(new / "candidate.xml", 16777216, 0) != xml or
                 transferred_saved_config_fd4(xml, config_fd) != config or
                 _release_hash(COMMON_ACTIVE, 0) != tree or store.read() != before):
@@ -2111,11 +2119,84 @@ def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest
     if observe() != first:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_PREIMAGE_CHANGED")
     _, retired, idle, tree, kernel, wan = first
-    return before, QuiescentPreimage(
+    preimage = QuiescentPreimage(
         operation, before["manifest"]["root_sha256"], before["previous"]["id"],
         tree, config_digest, config_digest, wan, "auto-remove-cold-stopped", kernel,
         "original-auto-remove-cold-epoch-retired",
         retired_ready_sha256=retired[0], idle_producer=idle)
+    if activating and _auto_remove_cold_preimage(before) != preimage:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_DURABLE_PREIMAGE_CHANGED")
+    return before,preimage
+
+
+def _native_begin_auto_remove_cold_start_locked(operation: str, config_digest: str,
+                                               *, config_fd: int, queue_fd: int) -> tuple:
+    """Original single WAL writer; no launch or ordinary transition."""
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_COLD_ACTIVATING,
+        _validate_record, _auto_remove_cold_preimage)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    def observe(activating=False):
+        return _native_auto_remove_cold_start_preimage_locked(operation,config_digest,
+            config_fd=config_fd,queue_fd=queue_fd,activating=activating)
+    if type(actual) is dict and actual["phase"] == AUTO_REMOVE_COLD_ACTIVATING:
+        if actual["auto_remove_cold_activation"].get("launch_claimed") is True:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_ALREADY_CLAIMED")
+        result = observe(True)
+        if result[0] != actual or store.read() != actual:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ACTIVATING_RACED")
+        return result
+    before,preimage = observe()
+    if actual != before:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_PREPARED_RACED")
+    result = {**before,"phase":AUTO_REMOVE_COLD_ACTIVATING,
+        "auto_remove_cold_activation":{"wan":preimage.verified_wan_device,
+            "kernel":preimage.kernel_state,"retired_ready_sha256":preimage.retired_ready_sha256,
+            "idle_producer":[list(row) for row in preimage.idle_producer]}}
+    _validate_record(result)
+    if (_auto_remove_cold_preimage(result) != preimage or
+            observe() != (before,preimage) or store.read() != before):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ACTIVATING_PREIMAGE_RACED")
+    require_lifecycle_lock()
+    if store._persist_record(result) != result or store.read() != result:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ACTIVATING_WRITE_UNCERTAIN")
+    if observe(True) != (result,preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ACTIVATING_READBACK_CHANGED")
+    return result,preimage
+
+
+def _native_claim_auto_remove_cold_start_locked(operation: str, config_digest: str, wan: str,
+                                               *, config_fd: int, queue_fd: int) -> tuple:
+    """Consume one attempt under original locks; uncertainty forbids replay."""
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_COLD_ACTIVATING,
+        _validate_record, _auto_remove_cold_preimage)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if (type(actual) is not dict or actual["phase"] != AUTO_REMOVE_COLD_ACTIVATING or
+            actual["auto_remove_cold_activation"].get("launch_claimed") is True):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_ALREADY_CLAIMED")
+    def observe():
+        return _native_auto_remove_cold_start_preimage_locked(operation,config_digest,
+            config_fd=config_fd,queue_fd=queue_fd,activating=True)
+    before,preimage = observe()
+    if (before != actual or type(wan) is not str or wan != preimage.verified_wan_device):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_SCOPE")
+    result = {**before,"auto_remove_cold_activation":{
+        **before["auto_remove_cold_activation"],"launch_claimed":True}}
+    _validate_record(result)
+    if (_auto_remove_cold_preimage(result) != preimage or
+            observe() != (before,preimage) or store.read() != before):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_RACED")
+    require_lifecycle_lock()
+    if store._persist_record(result) != result or store.read() != result:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_WRITE_UNCERTAIN")
+    if observe() != (result,preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_ATTEMPT_READBACK_CHANGED")
+    return result,preimage
 
 
 def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_digest: str,
