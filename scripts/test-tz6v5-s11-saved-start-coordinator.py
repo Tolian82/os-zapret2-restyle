@@ -2971,6 +2971,73 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+        # The same public recovery journey resumes after the cold terminal
+        # or after its next pin, before the common WAL transfer.
+        for pinned in (False,True):
+            with self.subTest(cold_terminal_pin=pinned),contextlib.ExitStack() as stack:
+                self.store._persist_record(terminal)
+                journal={**initial,"auto_remove_cold_handoff":handoff,
+                         "auto_remove_cold_failures":[first_failed]}
+                archived={k:v for k,v in journal.items() if k not in
+                          ("auto_remove_cold_handoff","auto_remove_cold_failures")}
+                archived.update(auto_remove_cold_completed=[cycle],auto_remove_cold_successor=next_selected)
+                witness={"owner":owner(OLD),"journal":copy.deepcopy(archived if pinned else journal),
+                         "locations":{"lua/extra.lua":"live"}}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                def returned(*a):
+                    return copy.deepcopy(witness)
+                stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=returned))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                    side_effect=lambda **kw:(self.store.read(),previous_pending,returned())))
+                status=stack.enter_context(patch.object(live,"examine_shared",return_value={
+                    "source":"native-common","config_digest":DIG,"state":"stopped"}))
+                retire=stack.enter_context(patch.object(op,"_native_retire_auto_remove_recovery_cold_fd9",
+                    return_value={"result":"retired","generation":fresh,
+                                  "tree_sha256":next_selected["retired_tree_sha256"]}))
+                def pin_successor(generation,**kw):
+                    self.assertEqual(generation,next_id)
+                    witness["journal"]=copy.deepcopy(archived)
+                    return next_selected
+                pin_write=stack.enter_context(patch.object(op,"_native_pin_auto_remove_cold_successor_fd9",side_effect=pin_successor))
+                def transfer(generation,**kw):
+                    self.assertEqual(generation,next_id)
+                    self.assertEqual(witness["journal"],archived)
+                    self.store._persist_record(next_prepared)
+                    return next_prepared
+                transfer_write=stack.enter_context(patch.object(op,"_native_record_auto_remove_cold_prepared_fd9",side_effect=transfer))
+                bound={**next_prepared,"manifest":next_pending["manifest"]}
+                def bind(generation):
+                    self.assertEqual(generation,next_id)
+                    self.store._persist_record(bound)
+                    return bound
+                stack.enter_context(patch.object(source,"native_bind_auto_remove_cold_prepared_fd9",side_effect=bind))
+                actions=[]
+                def child(command,**kw):
+                    self.assertEqual(kw["pass_fds"],(9,))
+                    action,ident=command[-2:]
+                    actions.append(action)
+                    if action=="extra-resources-native-build-auto-cold":
+                        self.assertEqual(ident,fresh)
+                        return types.SimpleNamespace(returncode=0,stdout=("auto-remove-cold-sealed="+next_id+"\n").encode())
+                    self.assertEqual((action,ident),("extra-resources-native-join-auto-recovery",next_id))
+                    self.store._persist_record(next_terminal)
+                    return types.SimpleNamespace(returncode=0,stdout=('{"result":"auto-remove-recovery-complete","id":"'+next_id+'"}\n').encode())
+                stack.enter_context(patch.object(q,"_run_bound_restore_joined",side_effect=child))
+                self.assertEqual(ek.native_resume_auto_remove_selected_fd9(OLD,DIG),"RESTORED")
+                if pinned:
+                    status.assert_not_called()
+                    retire.assert_not_called()
+                    pin_write.assert_not_called()
+                else:
+                    retire.assert_called_once_with(config_digest=DIG,_cold_terminal=True)
+                    pin_write.assert_called_once_with(next_id,config_digest=DIG)
+                transfer_write.assert_called_once_with(next_id,config_digest=DIG)
+                self.assertEqual(actions,([] if pinned else ["extra-resources-native-build-auto-cold"])+
+                    ["extra-resources-native-join-auto-recovery"])
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
         # FD9 continuation binds the actual selected generation before the
         # joined child. These doubles do not grant any native proof.
         import neutral_shared_apply_source_gate as source_gate
