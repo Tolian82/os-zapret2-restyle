@@ -2587,7 +2587,7 @@ class Coordinator(unittest.TestCase):
 
         # A cold terminal STOPPED is a previously successful generation,
         # not a failed launch. Retain the exact resource handoff and WAL.
-        for fault in ("ok","pending","missing-pin","foreign-pin","epoch","proof","race"):
+        for fault in ("ok","pending","missing-pin","foreign-pin","epoch","proof","race","wrong-fd","wrong-queue"):
             with self.subTest(cold_terminal=fault),contextlib.ExitStack() as stack:
                 start=pending if fault=="pending" else terminal
                 self.store._persist_record(start)
@@ -2598,9 +2598,8 @@ class Coordinator(unittest.TestCase):
                     journal["auto_remove_cold_handoff"]={**handoff,"committed_wal_sha256":"0"*64}
                 witness={"owner":owner(OLD),"journal":journal,"locations":{"lua/extra.lua":"live"}}
                 observed=[]
-                def lineage(**kw):
-                    self.assertEqual(kw,{"config_fd":4,"config_digest":DIG,"queue_fd":3,
-                        "cold_prepared":True,"cold_terminal":True})
+                def lineage(*,config_fd,config_digest,cold_prepared,cold_terminal):
+                    self.assertEqual((config_fd,config_digest,cold_prepared,cold_terminal),(4,DIG,True,True))
                     observed.append(True)
                     return self.store.read(),previous_pending,witness if fault!="race" or len(observed)==1 else {**witness,"owner":owner(NEW)}
                 stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",side_effect=lineage))
@@ -2618,8 +2617,10 @@ class Coordinator(unittest.TestCase):
                     else:
                         with self.assertRaises((ValueError,RuntimeError)):
                             op._native_attest_auto_remove_cold_terminal_stopped_locked(
-                                config_fd=4,config_digest=DIG,queue_fd=3)
-                self.assertEqual(proof.call_count,0 if fault in ("pending","missing-pin","foreign-pin") else 1)
+                                config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,
+                                queue_fd=6 if fault=="wrong-queue" else 3)
+                self.assertEqual(proof.call_count,0 if fault in ("pending","missing-pin","foreign-pin","wrong-fd","wrong-queue") else 1)
+                if fault in ("wrong-fd","wrong-queue"): self.assertEqual(observed,[])
                 self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])

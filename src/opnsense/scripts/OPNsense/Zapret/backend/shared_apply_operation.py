@@ -6549,10 +6549,13 @@ def _native_attest_auto_remove_cold_terminal_stopped_locked(*, config_fd: int,
     journal; the original WAL remains the sole current owner.
     """
     from auto_detect_post_drop import _attest_auto_remove_cold_stopped_locked
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove cold terminal STOPPED lock scope refused")
     args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
     def lineage():
-        return _native_read_auto_remove_recovery_handoff_fd9(**args,
-            cold_prepared=True,cold_terminal=True)
+        return _native_read_auto_remove_recovery_handoff_fd9(
+            config_fd=config_fd,config_digest=config_digest,cold_prepared=True,cold_terminal=True)
     first = lineage()
     actual,prior,witness = first
     pin = witness["journal"].get("auto_remove_cold_handoff")
