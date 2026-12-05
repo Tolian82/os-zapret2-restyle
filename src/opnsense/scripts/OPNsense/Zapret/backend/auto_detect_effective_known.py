@@ -2585,6 +2585,143 @@ def _native_execute_auto_remove_recovery_start_locked(operation: str, config_dig
     return result,receipt
 
 
+def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
+    """Original FD9-side continuation, starting from the durable restore cut.
+
+    Bind a selected generation before borrowing P2a/Config. A detached
+    builder is used only while no successor has been durably selected.
+    Claimed, FAILED, and terminal-cold handling must not fall through
+    to a generic old-owner Start.
+    """
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from neutral_shared_apply_source_gate import (native_bind_auto_remove_recovery_prepared_fd9,
+        native_bind_auto_remove_cold_prepared_fd9)
+    from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, OP_ID, DIGEST,
+        AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, AUTO_REMOVE_RECOVERY_PREPARED,
+        AUTO_REMOVE_RECOVERY_ACTIVATING, AUTO_REMOVE_RECOVERY_ACTIVATED,
+        AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING, AUTO_REMOVE_COLD_PREPARED,
+        AUTO_REMOVE_COLD_ACTIVATING, AUTO_REMOVE_COLD_ACTIVATED, AUTO_REMOVE_COLD_EPOCH_FINALIZING,
+        _attest_auto_remove_returned_history, native_attest_auto_remove_rollback,
+        native_bound_auto_remove_recovery_record_prepared,
+        _native_read_auto_remove_recovery_handoff_fd9, _native_record_auto_remove_cold_prepared_fd9,
+        _auto_remove_recovery_terminal, _auto_remove_cold_terminal)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") == "1" or
+            type(old_id) is not str or not OP_ID.fullmatch(old_id) or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate)):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_SCOPE")
+    require_lifecycle_lock()
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_auto_remove_returned_resources
+    root = Path("/usr/local/etc/zapret2")
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    old = {"id":old_id,"page":"strategies","candidate":candidate}
+    store = SharedApplyOperation(owner=0)
+    def observe():
+        require_lifecycle_lock()
+        record = store.read()
+        if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
+                record["detail"]["page"] != "strategies" or record["detail"]["candidate"] != candidate):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_OWNER")
+        return record
+    def returned(record):
+        witness = attest_auto_remove_returned_resources(root,state)
+        if witness["owner"] != old or observe() != record:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RESOURCES")
+        return witness
+    def call(action,ident,budget):
+        reply = _run_bound_restore_joined(("/bin/sh",str(SCRIPT/"zapret_service.sh"),
+            action,ident),pass_fds=(9,),budget=budget,capture_output=True)
+        if reply.returncode != 0:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_JOIN_UNCERTAIN")
+        return reply.stdout
+    record = observe()
+    if record["phase"] in (AUTO_REMOVE_RESTORING,AUTO_REMOVE_TREE_RESTORED):
+        trial = record["detail"]["id"]
+        witness = native_attest_auto_remove_rollback(record,restore_checkpoint=True)
+        if witness["owner"] != old or observe() != record:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_HISTORY")
+        if record["phase"] == AUTO_REMOVE_RESTORING:
+            expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
+            if native_auto_remove_restore_tree_original_fd9(trial) != {"result":"resources-restored","id":trial} or observe() != expected:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TREE_CHANGED")
+            record = expected
+        witness = returned(record)
+        if _attest_auto_remove_returned_history(record,record) != witness:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_HISTORY_CHANGED")
+        output = call("extra-resources-native-build-auto-recovery",trial,180)
+        match = re.fullmatch(rb"auto-remove-recovery-sealed=([a-f0-9]{32})\n",output)
+        if match is None or observe() != record or returned(record) != witness:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_BUILD_RECEIPT")
+        fresh = match[1].decode("ascii")
+        if fresh in (old_id,trial):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_BUILD_ID")
+        record = native_bound_auto_remove_recovery_record_prepared(trial,fresh)
+        if observe() != record or record["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or record["detail"]["id"] != fresh:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TRANSFER_CHANGED")
+    if record["phase"] == "committed":
+        witness = returned(record)
+        journal = witness["journal"]
+        if "auto_remove_cold_handoff" in journal:
+            actual,pending,proof = _native_read_auto_remove_recovery_handoff_fd9(
+                config_digest=candidate,cold_prepared=True,cold_terminal=True)
+            if actual != record or proof != witness:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_TERMINAL")
+        else:
+            actual,pending,proof = _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate)
+            if actual != record or actual != _auto_remove_recovery_terminal(pending) or proof != witness:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TERMINAL")
+            if "auto_remove_cold_successor" in journal:
+                # The durable pin survives a lost WAL receipt. Never rebuild.
+                fresh = journal["auto_remove_cold_successor"]["owner"]["id"]
+                record = _native_record_auto_remove_cold_prepared_fd9(fresh,config_digest=candidate)
+                if observe() != record or record["phase"] != AUTO_REMOVE_COLD_PREPARED or record["detail"]["id"] != fresh:
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_TRANSFER_CHANGED")
+    phase = record["phase"]
+    recovery = (AUTO_REMOVE_RECOVERY_PREPARED,AUTO_REMOVE_RECOVERY_ACTIVATING,
+        AUTO_REMOVE_RECOVERY_ACTIVATED,AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING)
+    cold = (AUTO_REMOVE_COLD_PREPARED,AUTO_REMOVE_COLD_ACTIVATING,
+        AUTO_REMOVE_COLD_ACTIVATED,AUTO_REMOVE_COLD_EPOCH_FINALIZING)
+    if phase in recovery:
+        witness = returned(record)
+        history = record["auto_remove_recovery"]["restored_record"]
+        if _attest_auto_remove_returned_history(record,history) != witness:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_HISTORY_CHANGED")
+        if phase == AUTO_REMOVE_RECOVERY_ACTIVATING and "launch_claimed" in record["auto_remove_recovery"]["activation"]:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_CLAIMED")
+    elif phase in cold:
+        witness = returned(record)
+        if _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate,cold_prepared=True)[0::2] != (record,witness):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_LINEAGE")
+        if phase == AUTO_REMOVE_COLD_ACTIVATING and "launch_claimed" in record["auto_remove_cold_activation"]:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_CLAIMED")
+    elif phase != "committed":
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_PHASE")
+    ident = record["detail"]["id"]
+    if phase in (AUTO_REMOVE_RECOVERY_PREPARED,AUTO_REMOVE_COLD_PREPARED):
+        bind = native_bind_auto_remove_cold_prepared_fd9 if phase in cold else native_bind_auto_remove_recovery_prepared_fd9
+        bound = bind(ident)
+        if (observe() != bound or {k:v for k,v in bound.items() if k!="manifest"} !=
+                {k:v for k,v in record.items() if k!="manifest"} or
+                ("manifest" in record and bound != record) or returned(bound) != witness):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_BIND_CHANGED")
+        record = bound
+    if record.get("manifest",{}).get("schema") != 2 or observe() != record:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_BOUND")
+    output = call("extra-resources-native-join-auto-recovery",ident,180)
+    terminal = observe()
+    if (output != (json.dumps({"result":"auto-remove-recovery-complete","id":ident},separators=(",",":"))+"\n").encode() or
+            terminal["phase"] != "committed" or terminal["detail"] != record["detail"] or
+            terminal.get("manifest") != record["manifest"] or
+            (phase == "committed" and terminal != record) or
+            (state/"transaction").exists() or (state/"transaction").is_symlink()):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TERMINAL_UNCERTAIN")
+    return "RESTORED"
+
+
 def _native_resume_auto_remove_joined_locked(operation: str, config_digest: str, *,
                                               config_fd: int, queue_fd: int) -> str:
     """Original joined recovery from a selected and bound Remove generation.

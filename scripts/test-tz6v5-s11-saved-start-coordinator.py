@@ -2582,6 +2582,60 @@ class Coordinator(unittest.TestCase):
                 if qdir.exists():
                     qdir.rmdir()
 
+        # FD9 continuation binds the actual selected generation before the
+        # joined child. These doubles do not grant any native proof.
+        import neutral_shared_apply_source_gate as source_gate
+        for cold in (False,True):
+            epoch_record = pending if cold else previous_pending
+            terminal_record = terminal if cold else previous
+            prepared_record = copy.deepcopy(epoch_record)
+            if cold:
+                prepared_record["phase"]=op.AUTO_REMOVE_COLD_PREPARED
+                prepared_record.pop("auto_remove_cold_activation")
+                prepared_record.pop("auto_remove_cold_staged")
+            else:
+                prepared_record["phase"]=op.AUTO_REMOVE_RECOVERY_PREPARED
+                prepared_record["auto_remove_recovery"].pop("activation")
+                prepared_record["auto_remove_recovery"].pop("staged")
+            unbound={k:v for k,v in prepared_record.items() if k!="manifest"}
+            ident=prepared_record["detail"]["id"]
+            for fault in ("prepared","bound","epoch","foreign","bind-changed","bad-reply"):
+                with self.subTest(fd9=fault,cold=cold),contextlib.ExitStack() as stack:
+                    start=epoch_record if fault=="epoch" else prepared_record if fault=="bound" else unbound
+                    self.store._persist_record(start)
+                    witness={"owner":owner(OLD),"journal":copy.deepcopy(initial),"locations":{"lua/extra.lua":"live"}}
+                    if fault=="foreign":
+                        witness["owner"]=owner("0"*32)
+                    stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                        "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                    stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",return_value=witness))
+                    stack.enter_context(patch.object(op,"_attest_auto_remove_returned_history",return_value=witness))
+                    stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                        side_effect=lambda **kw:(self.store.read(),previous_pending,witness)))
+                    def bind(generation):
+                        self.assertEqual(generation,ident)
+                        self.store._persist_record(prepared_record)
+                        return unbound if fault=="bind-changed" else prepared_record
+                    bound=stack.enter_context(patch.object(source_gate,"native_bind_auto_remove_cold_prepared_fd9" if cold else
+                        "native_bind_auto_remove_recovery_prepared_fd9",side_effect=bind))
+                    def join(command,**kw):
+                        self.assertEqual(command[-2:],("extra-resources-native-join-auto-recovery",ident))
+                        self.assertEqual(kw["pass_fds"],(9,))
+                        self.assertEqual(self.store.read(),epoch_record if fault=="epoch" else prepared_record)
+                        self.store._persist_record(terminal_record)
+                        return types.SimpleNamespace(returncode=0,stdout=b"bad\n" if fault=="bad-reply" else
+                            ('{"result":"auto-remove-recovery-complete","id":"'+ident+'"}\n').encode())
+                    child=stack.enter_context(patch.object(q,"_run_bound_restore_joined",side_effect=join))
+                    if fault in ("prepared","bound","epoch"):
+                        self.assertEqual(ek.native_resume_auto_remove_selected_fd9(OLD,DIG),"RESTORED")
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            ek.native_resume_auto_remove_selected_fd9(OLD,DIG)
+                    self.assertEqual(bound.call_count,0 if fault in ("epoch","foreign") else 1)
+                    self.assertEqual(child.call_count,0 if fault in ("foreign","bind-changed") else 1)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+
         # Joined dispatcher uses the actual durable phase. The original
         # physical/checkpoint/terminal handlers are doubled here; their
         # independent real-WAL/receipt tests above remain unchanged.
