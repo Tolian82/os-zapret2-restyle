@@ -576,7 +576,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
     from auto_detect_owner import attest_bound_learning_staged_generation
     from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
         _auto_remove_recovery_pretraffic_history, _auto_remove_cold_pretraffic_history)
-    from shared_apply_operation import (AUTO_REMOVE_COLD_POSTINSTALL_PHASES, AUTO_REMOVE_COLD_ACTIVATED,
+    from shared_apply_operation import (AUTO_REMOVE_COLD_POSTINSTALL_PHASES, AUTO_REMOVE_COLD_STAGED_PHASES,
         _auto_remove_cold_preimage, AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
         AUTO_REMOVE_RECOVERY_ACTIVATED, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
         _auto_remove_recovery_preimage)
@@ -782,7 +782,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                 if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
                         pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):
                     raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_DURABLE_PIN_CHANGED")
-            if _auto_remove_cold and record["phase"] == AUTO_REMOVE_COLD_ACTIVATED:
+            if _auto_remove_cold and record["phase"] in AUTO_REMOVE_COLD_STAGED_PHASES:
                 pins = record["auto_remove_cold_staged"]
                 if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
                         pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):

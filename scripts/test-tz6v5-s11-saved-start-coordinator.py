@@ -1961,6 +1961,12 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.calls,[])
 
     def test_auto_remove_fresh_recovery_epoch_finalizer(self):
+        self._check_auto_remove_epoch_finalizer(cold_successor=False)
+
+    def test_auto_remove_cold_epoch_finalizer(self):
+        self._check_auto_remove_epoch_finalizer(cold_successor=True)
+
+    def _check_auto_remove_epoch_finalizer(self, *, cold_successor):
         import hashlib
         from types import SimpleNamespace
         from unittest.mock import MagicMock
@@ -1982,6 +1988,18 @@ class Coordinator(unittest.TestCase):
                    "candidate_seal_sha256":"5"*64,
                    "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
                    "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        if cold_successor:
+            terminal={**self.initial,"phase":"committed"}
+            selected={"owner":{"id":RETRY,"page":"strategies","candidate":DIG},
+                "seal_sha256":"5"*64,"prior_wal_sha256":op._auto_remove_checkpoint_digest(terminal),
+                "retired_tree_sha256":NEW_TREE,
+                "managed":[["managed/hostlist-youtube.txt","1"*64],["managed/hostlist-user.txt","2"*64]]}
+            prepared=op._auto_remove_cold_prepared_projection(terminal,selected)
+            record={**prepared,"manifest":pin(RETRY,"8"*64),"phase":op.AUTO_REMOVE_COLD_EPOCH_FINALIZING,
+                "auto_remove_cold_activation":{"wan":"lo0","kernel":"native-managed-kernel-empty",
+                    "retired_ready_sha256":READY,"idle_producer":[[1,2,0,empty],[1,3,0,empty]],
+                    "launch_claimed":True},
+                "auto_remove_cold_staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}
         work=seal.WORK/RETRY
         running=SimpleNamespace(pid=123,started="birth")
         proof=SimpleNamespace(generation=RETRY,operation_id=RETRY,owner_candidate_sha256=DIG,
@@ -1997,15 +2015,18 @@ class Coordinator(unittest.TestCase):
                     b'<general><enabled>1</enabled></general>'
                     b'</Zapret></OPNsense></opnsense>')
         self.config.write_bytes(live_xml)
-        for fault in ("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
+        faults=("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
                       "process","history","seed","conflict","cleanup","readback","late-history",
                       "verify-ok","verify-missing","verify-conflict","verify-kernel",
                       "verify-process","verify-history","verify-late-history","verify-late-receipt",
                       "committed-ok","committed-process","committed-kernel","committed-receipt",
                       "committed-seed","committed-backup","cold-ok","cold-process",
-                      "cold-kernel","cold-epoch","cold-inode","cold-cursor","cold-pending"):
+                      "cold-kernel","cold-epoch","cold-inode","cold-cursor","cold-pending")
+        if cold_successor:
+            faults=tuple(fault for fault in faults if not fault.startswith(("committed-","cold-")) and fault!="backup")
+        for fault in faults:
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
-                actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
+                actual={**record,"phase":op.AUTO_REMOVE_COLD_ACTIVATED if cold_successor else op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 cold_case=fault.startswith("cold-")
                 committed_case=fault.startswith("committed-") or cold_case
                 pending=actual
@@ -2042,6 +2063,10 @@ class Coordinator(unittest.TestCase):
                 mock(seal,"_attest_retired_remove_restore_layout",return_value="pristine" if fault in ("backup","committed-backup") else "installed")
                 mock(op,"_attest_auto_remove_returned_history",
                      side_effect=ValueError("resource drift") if fault=="resource" else None)
+                if cold_successor:
+                    mock(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                        side_effect=ValueError("resource drift") if fault=="resource" else
+                        lambda **kw:(self.store.read(),None,None))
                 staged_owner = mock(owner,"attest_bound_learning_staged_generation",return_value=proof)
                 terminal_owner = mock(owner,"attest_learning_running_generation",return_value=proof)
                 stopped_owner = mock(owner,"attest_learning_stopped_generation",return_value=proof)
@@ -2051,7 +2076,7 @@ class Coordinator(unittest.TestCase):
                     else "native-managed-kernel-empty")
                 mock(post,"_learning_release_sources",return_value=(work,DIG,()))
                 mock(post,"_qualified_learning_sources",return_value=(RETRY,names))
-                check=mock(post,"_auto_remove_recovery_pretraffic_history",
+                check=mock(post,"_auto_remove_cold_pretraffic_history" if cold_successor else "_auto_remove_recovery_pretraffic_history",
                     side_effect=[READY,"0"*64] if fault in ("late-history","verify-late-history") else None,
                     return_value="0"*64 if fault in ("history","verify-history") else READY)
                 queue, receipts=MagicMock(),MagicMock()
@@ -2110,8 +2135,12 @@ class Coordinator(unittest.TestCase):
                     if committed_case:
                         return post._attest_auto_remove_recovery_committed_locked(actual,
                             pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
-                    function = (post.native_attest_auto_remove_recovery_running_locked
-                                if verify_only else post.native_finish_auto_remove_recovery_epoch_locked)
+                    if cold_successor:
+                        function = (post.native_attest_auto_remove_cold_running_locked if verify_only
+                                    else post.native_finish_auto_remove_cold_epoch_locked)
+                    else:
+                        function = (post.native_attest_auto_remove_recovery_running_locked
+                                    if verify_only else post.native_finish_auto_remove_recovery_epoch_locked)
                     return function(actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
                 if verify_only:
                     with patch.object(post.os,"fsync",side_effect=AssertionError("read-only fsync")) as sync:
@@ -2167,6 +2196,68 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(op.committed_owner(self.store.read()),
                                  detail(RETRY) if committed_case and fault!="cold-pending" else None)
                 self.assertEqual(self.config.read_bytes(),live_xml)
+                self.assertEqual(self.calls,[])
+
+    def test_auto_remove_cold_epoch_checkpoint(self):
+        import hashlib
+        from dataclasses import replace
+        empty=hashlib.sha256(b"").hexdigest()
+        terminal={**self.initial,"phase":"committed"}
+        selected={"owner":{"id":RETRY,"page":"strategies","candidate":DIG},
+            "seal_sha256":"5"*64,"prior_wal_sha256":op._auto_remove_checkpoint_digest(terminal),
+            "retired_tree_sha256":NEW_TREE,
+            "managed":[["managed/hostlist-youtube.txt","1"*64],["managed/hostlist-user.txt","2"*64]]}
+        prepared=op._auto_remove_cold_prepared_projection(terminal,selected)
+        record={**prepared,"manifest":pin(RETRY,"8"*64),"phase":op.AUTO_REMOVE_COLD_ACTIVATED,
+            "auto_remove_cold_activation":{"wan":"lo0","kernel":"native-managed-kernel-empty",
+                "retired_ready_sha256":READY,"idle_producer":[[1,2,0,empty],[1,3,0,empty]],
+                "launch_claimed":True},
+            "auto_remove_cold_staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}
+        expected={**record,"phase":op.AUTO_REMOVE_COLD_EPOCH_FINALIZING}
+        preimage=op._auto_remove_cold_preimage(record)
+        good=replace(self.staged,generation=RETRY,root_sha256="8"*64,backup_sha256=NEW_TREE)
+        for fault in ("ok","wrong-fd","wrong-config","seed","process","backup","kernel",
+                      "before-race","after-race","replay"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=expected if fault=="replay" else record
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                def observe(actual,**kw):
+                    self.assertEqual(self.store.read(),actual)
+                    self.assertEqual(kw,dict(preimage=preimage,config_fd=4,
+                        config_digest=DIG,queue_fd=3,_auto_remove_cold=True))
+                    calls.append(actual["phase"])
+                    if fault=="before-race" and len(calls)==2 or fault=="after-race" and actual==expected:
+                        return replace(good,release_sha256="0"*64)
+                    changes={"seed":dict(pretraffic_sha256="0"*64),
+                        "backup":dict(backup_sha256=TREE),"kernel":dict(kernel_state="empty")}
+                    return replace(good,**changes.get(fault,{}))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                    side_effect=lambda **kw:(self.store.read(),None,None)))
+                stack.enter_context(patch.object(q,"attest_bound_quiescent_staged_under_fd9",side_effect=observe))
+                stack.enter_context(patch.object(q,"_first_running_digest",
+                    return_value="0"*64 if fault=="process" else "9"*64))
+                def advance():
+                    return self.store._record_native_auto_remove_cold_epoch_finalizing(
+                        record,config_fd=4,config_digest="0"*64 if fault=="wrong-config" else DIG,
+                        queue_fd=5 if fault=="wrong-fd" else 3)
+                if fault=="ok":
+                    self.assertEqual(advance(),expected)
+                    self.assertEqual(calls,[op.AUTO_REMOVE_COLD_ACTIVATED]*2+
+                        [op.AUTO_REMOVE_COLD_EPOCH_FINALIZING])
+                    self.assertEqual(op._auto_remove_cold_preimage(expected),preimage)
+                    self.assertFalse(op.native_lifecycle_gate("common-apply",root=self.store.root)["safe_to_mutate"])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        self.store.advance("committed",detail(RETRY))
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        advance()
+                    self.assertEqual(self.store.read(),expected if fault in ("after-race","replay") else record)
+                    if fault!="after-race":
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
     def test_auto_remove_fresh_recovery_epoch_checkpoint(self):

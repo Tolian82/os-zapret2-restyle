@@ -1500,10 +1500,24 @@ def _attest_auto_remove_recovery_stopped_locked(terminal: dict, *, pending: dict
         config_digest=config_digest,queue_fd=queue_fd,verify_only=True,committed=terminal,stopped=True)
 
 
+def native_finish_auto_remove_cold_epoch_locked(record: dict, *, config_fd: int,
+                                                config_digest: str, queue_fd: int) -> dict:
+    """Finish the exact cold pending epoch with the original epoch writer."""
+    return _native_auto_remove_recovery_epoch_locked(record,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=False,_cold=True)
+
+
+def native_attest_auto_remove_cold_running_locked(record: dict, *, config_fd: int,
+                                                  config_digest: str, queue_fd: int) -> dict:
+    """Independent read-only RUNNING proof; resource obligation remains."""
+    return _native_auto_remove_recovery_epoch_locked(record,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=True,_cold=True)
+
+
 def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                                               config_digest: str, queue_fd: int,
                                               verify_only: bool, committed: dict | None = None,
-                                              stopped: bool = False) -> dict:
+                                              stopped: bool = False, _cold: bool = False) -> dict:
     """Shared original finalization and independent read-only evidence.
 
     Original FD9/FD3/FD4 remain held. Retry accepts only the same durable
@@ -1522,7 +1536,8 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
         _auto_remove_recovery_preimage, _attest_auto_remove_returned_history,
-        _auto_remove_recovery_terminal)
+        _auto_remove_recovery_terminal, AUTO_REMOVE_COLD_EPOCH_FINALIZING,
+        _auto_remove_cold_preimage, _native_read_auto_remove_recovery_handoff_fd9)
     from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import plan_postcommit_cleanup, cleanup_committed, verify_prior_state
@@ -1531,24 +1546,27 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
-            type(verify_only) is not bool or
-            type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
+            type(verify_only) is not bool or type(_cold) is not bool or
+            type(record) is not dict or record.get("phase") != (
+                AUTO_REMOVE_COLD_EPOCH_FINALIZING if _cold else AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING) or
             config_digest != record["detail"]["candidate"]):
         raise PostDropRefused("remove_recovery_epoch_scope_required")
+    if _cold and (committed is not None or stopped):
+        raise PostDropRefused("remove_cold_epoch_pending_scope_required")
     if type(stopped) is not bool or (stopped and (committed is None or not verify_only)):
         raise PostDropRefused("remove_recovery_stopped_scope_required")
     if committed is not None and (not verify_only or
             type(committed) is not dict or committed != _auto_remove_recovery_terminal(record)):
         raise PostDropRefused("remove_recovery_committed_scope_required")
     actual = record if committed is None else committed
-    preimage = _auto_remove_recovery_preimage(record)
-    marker = record["auto_remove_recovery"]
-    history = marker["restored_record"]
-    pins = marker["staged"]
+    preimage = _auto_remove_cold_preimage(record) if _cold else _auto_remove_recovery_preimage(record)
+    marker = record.get("auto_remove_recovery")
+    history = None if _cold else marker["restored_record"]
+    pins = record["auto_remove_cold_staged"] if _cold else marker["staged"]
     work = WORK / record["detail"]["id"]
     release = work / "release"
-    old = WORK / history["previous"]["id"]
-    trial = WORK / history["detail"]["id"]
+    old = WORK / preimage.previous_generation
+    trial = None if _cold else WORK / history["detail"]["id"]
     store = SharedApplyOperation(owner=0)
     empty = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
     final_kernel = verify_only
@@ -1563,11 +1581,16 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
         if (transferred_saved_config_fd4(xml,config_fd)[0] != xml or
                 _native_wan_locked(config_fd) != preimage.verified_wan_device or
                 _full_prior_tree(work,COMMON_ACTIVE,0) != pins["release_sha256"] or
-                _attest_retired_remove_restore_layout(history,old,trial,COMMON_ACTIVE,
-                    owner=0,recovery_record=record) != "installed"):
+                (not _cold and _attest_retired_remove_restore_layout(history,old,trial,COMMON_ACTIVE,
+                    owner=0,recovery_record=record) != "installed")):
             raise PostDropRefused("remove_recovery_epoch_image_changed")
         if committed is None:
-            _attest_auto_remove_returned_history(record,history)
+            if _cold:
+                if _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest,
+                        config_fd=config_fd,cold_prepared=True)[0] != record:
+                    raise PostDropRefused("remove_cold_epoch_resource_changed")
+            else:
+                _attest_auto_remove_returned_history(record,history)
             proof = attest_bound_learning_staged_generation(record,config_fd)
         elif stopped:
             # Original committed epoch is historical, not a live PID token.
@@ -1611,9 +1634,10 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     _,names = _qualified_learning_sources(sources,ROOT)
 
     def verify_history():
-        if committed is None and _auto_remove_recovery_pretraffic_history(record,work,queue_fd,names,
-                preparing=False) != preimage.retired_ready_sha256:
-            raise PostDropRefused("remove_recovery_epoch_history_changed")
+        if committed is None:
+            history_reader = _auto_remove_cold_pretraffic_history if _cold else _auto_remove_recovery_pretraffic_history
+            if history_reader(record,work,queue_fd,names,preparing=False) != preimage.retired_ready_sha256:
+                raise PostDropRefused("remove_recovery_epoch_history_changed")
 
     verify_history()
     queue,receipts = _original_epoch_queue(names)
