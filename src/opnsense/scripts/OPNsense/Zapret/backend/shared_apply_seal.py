@@ -256,9 +256,9 @@ def _project_retired_remove_predecessor(previous: Path, trial: Path, active: Pat
 
 def _retired_remove_restore_paths(record: dict, active: Path) -> tuple:
     """Derive one restore namespace from the durable original trial, not PID."""
-    from shared_apply_operation import _validate_record, AUTO_REMOVE_RESTORING
+    from shared_apply_operation import _validate_record, AUTO_REMOVE_RESTORE_PHASES
     _validate_record(record)
-    if record["phase"] != AUTO_REMOVE_RESTORING or not isinstance(active, Path):
+    if record["phase"] not in AUTO_REMOVE_RESTORE_PHASES or not isinstance(active, Path):
         raise SharedBundleError("Remove restore path scope refused")
     trial = record["detail"]["id"]
     marker = record["auto_remove_restore"]
@@ -329,7 +329,9 @@ def _attest_retired_remove_restore_layout(record: dict, previous: Path,
             (restored_sha, None, restored_sha, None, trial_sha): "backed-up",
             (restored_sha, restored_sha, None, None, trial_sha): "installed",
         }
-        if layout not in expected:
+        from shared_apply_operation import AUTO_REMOVE_TREE_RESTORED
+        if (layout not in expected or
+                (record["phase"] == AUTO_REMOVE_TREE_RESTORED and expected[layout] != "installed")):
             raise SharedBundleError("Remove restore atomic layout refused")
         return expected[layout], layout, old_seal, new_seal
 

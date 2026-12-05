@@ -1361,7 +1361,8 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     committed owner. The actual pending WAL selects the physical trial
     location. Hold original P2a/Config/target locks across the complete
     read-only ACK/Found requalification and the joined atomic installer.
-    Do not complete RESTORED, return resource inodes, save Config or Start.
+    Fsync the original tree-restored WAL before returning resource inodes.
+    Do not complete RESTORED, clear the resource journal, save Config or Start.
     """
     import hashlib
     import sys
@@ -1377,10 +1378,14 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     from neutral_root_stage import verify_original_operation_pins
     from auto_detect_origin_map import verify_learning_start_successor
     from shared_apply_operation import (
-        OP_ID, DIGEST, _config_observation_witness, native_read_auto_remove_restore_checkpoint)
+        OP_ID, DIGEST, AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED,
+        _config_observation_witness, native_read_auto_remove_restore_checkpoint,
+        _native_finish_auto_remove_tree_restore_locked, native_attest_auto_remove_rollback)
     from shared_apply_seal import (
         verify_seal, _retired_remove_restore_paths, _attest_retired_remove_restore_layout,
         _project_learning_tree)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import _return_auto_remove_inodes
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
@@ -1390,7 +1395,7 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
         raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_NATIVE_SCOPE")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-    record = native_read_auto_remove_restore_checkpoint(operation)
+    record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
     detail, prior = record["detail"], record["previous"]
     marker = record["auto_remove_restore"]
     old, trial = WORK / prior["id"], WORK / operation
@@ -1410,7 +1415,7 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     def scope():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if native_read_auto_remove_restore_checkpoint(operation) != record:
+        if native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != record:
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_WAL_CHANGED")
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
 
@@ -1496,13 +1501,27 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
             return observe() == original
 
         drained()
-        result = _install_auto_remove_restore_tree_locked(record, config_fd=config_fd,
-            queue_fd=queue_fd, attest=guard)
-        drained()
-        if (result.get("state") != "installed" or not guard() or
+        if record["phase"] == AUTO_REMOVE_RESTORING:
+            result = _install_auto_remove_restore_tree_locked(record, config_fd=config_fd,
+                queue_fd=queue_fd, attest=guard)
+            drained()
+            if (result.get("state") != "installed" or not guard() or
+                    _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != "installed"):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_READBACK")
+            # No reverse resource rename before the same original WAL fsync.
+            record = _native_finish_auto_remove_tree_restore_locked(record,
+                config_fd=config_fd, queue_fd=queue_fd, attest=guard)
+        if (record["phase"] != AUTO_REMOVE_TREE_RESTORED or not guard() or
                 _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != "installed"):
-            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_READBACK")
-        return {"result":"installed", "id":operation}
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_TREE_RESTORED_REQUIRED")
+        resource = native_attest_auto_remove_rollback(record, restore_checkpoint=True)
+        returned = _return_auto_remove_inodes(Path("/usr/local/etc/zapret2"),
+            Path("/var/db/zapret2-restyle/extra-resources"), resource, attest=guard)
+        drained()
+        if (set(returned["locations"].values()) != {"live"} or not guard() or
+                native_attest_auto_remove_rollback(record, restore_checkpoint=True) != returned):
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_CHANGED")
+        return {"result":"resources-restored", "id":operation}
 
 
 def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,

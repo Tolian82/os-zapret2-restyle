@@ -47,6 +47,8 @@ MANAGED_CONFIG_SAVING = "managed-config-saving"
 RUNNING_AUTO_RETIRING = "running-auto-retiring"
 RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
 AUTO_REMOVE_RESTORING = "auto-remove-restoring"
+AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
+AUTO_REMOVE_RESTORE_PHASES = frozenset((AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED))
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
     "activating": {"activated"},
@@ -69,7 +71,7 @@ PHASES = frozenset((
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
     MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
-    AUTO_REMOVE_RESTORING,
+    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -904,7 +906,7 @@ def _validate_auto_remove_restore_checkpoint(record: dict) -> None:
     marker = record["auto_remove_restore"]
     if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
                         "previous_manifest", "auto_remove_restore"} or
-            record["phase"] != AUTO_REMOVE_RESTORING or
+            record["phase"] not in AUTO_REMOVE_RESTORE_PHASES or
             record["manifest"]["schema"] != 2 or record["previous_manifest"]["schema"] != 2 or
             record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
             record["detail"]["changed_fields"] != [] or
@@ -1003,7 +1005,7 @@ def _validate_record(record: object) -> dict:
                 record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING,
                                         RUNNING_AUTO_RESTORE_REQUIRED)):
             raise SharedOperationError("unbound successor of immutable root")
-    if (record["phase"] == AUTO_REMOVE_RESTORING) != ("auto_remove_restore" in record):
+    if (record["phase"] in AUTO_REMOVE_RESTORE_PHASES) != ("auto_remove_restore" in record):
         raise SharedOperationError("Auto Remove restore phase lacks exact checkpoint")
     if "auto_remove_restore" in record:
         _validate_auto_remove_restore_checkpoint(record)
@@ -3138,7 +3140,7 @@ def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = F
     store = SharedApplyOperation(owner=0)
     optional = ({"stop_cleanup"} if committed_stop else
                 {"auto_remove_restore"} if restore_checkpoint else set())
-    phases = (("committed",) if committed_stop else (AUTO_REMOVE_RESTORING,)
+    phases = (("committed",) if committed_stop else AUTO_REMOVE_RESTORE_PHASES
               if restore_checkpoint else ("prepared", "activating", "restored"))
     if (type(record) is not dict or store.read() != record or
             set(record) - optional != {
@@ -3179,12 +3181,24 @@ def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = F
 def _auto_remove_resource_scope_sha256(record: dict, resource: dict) -> str:
     """Stable correlation only, never present a pending record as an owner."""
     wal = {k: v for k, v in record.items() if k != "stop_cleanup"}
-    if record["phase"] == AUTO_REMOVE_RESTORING:
+    if record["phase"] in AUTO_REMOVE_RESTORE_PHASES:
         _validate_record(record)
         wal.pop("auto_remove_restore")
         wal["phase"] = "committed"
     elif record["phase"] != "committed":
         raise SharedOperationError("Auto Remove resource correlation scope refused")
+    # Only the durable tree-restored phase allows reverse inode renames.
+    # This normalizes the LOCATION component of an already independently
+    # attested original-inode witness, not a byte-only resource inventory.
+    # The original journal, Git HEAD, bytes, inodes and upstream stay pinned.
+    if record["phase"] == AUTO_REMOVE_TREE_RESTORED:
+        locations = resource.get("locations")
+        previous = resource.get("journal", {}).get("previous")
+        if (type(locations) is not dict or type(previous) is not dict or
+                not previous or set(locations) != set(previous) or
+                any(value not in ("live","quarantine") for value in locations.values())):
+            raise SharedOperationError("Auto Remove restored resource location refused")
+        resource = {**resource, "locations":{name:"quarantine" for name in previous}}
     identity = {"wal": wal, "resource": resource}
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
         ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
@@ -3305,7 +3319,7 @@ def native_auto_remove_retired_restore_preimage(operation: str) -> dict:
 
 
 
-def native_read_auto_remove_restore_checkpoint(operation: str) -> dict:
+def native_read_auto_remove_restore_checkpoint(operation: str, *, allow_tree_restored: bool = False) -> dict:
     """Read the actual pending WAL and original resource correlation only.
 
     The future physical rollback must independently attest Config, both
@@ -3313,22 +3327,75 @@ def native_read_auto_remove_restore_checkpoint(operation: str) -> dict:
     idle producer under the borrowed original locks. This is NOT admission.
     """
     from voice_ipfw_adapter import require_lifecycle_lock
-    if type(operation) is not str or not OP_ID.fullmatch(operation):
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(allow_tree_restored) is not bool):
         raise SharedOperationError("Auto Remove restore checkpoint identity refused")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_RESTORING or
+    phases = AUTO_REMOVE_RESTORE_PHASES if allow_tree_restored else (AUTO_REMOVE_RESTORING,)
+    if (type(record) is not dict or record.get("phase") not in phases or
             record.get("detail", {}).get("id") != operation):
         raise SharedOperationError("Auto Remove restore checkpoint required")
     _validate_record(record)
     resource = native_attest_auto_remove_rollback(record, restore_checkpoint=True)
-    if (set(resource["locations"].values()) != {"quarantine"} or
+    if ((record["phase"] == AUTO_REMOVE_RESTORING and
+            set(resource["locations"].values()) != {"quarantine"}) or
             _auto_remove_resource_scope_sha256(record, resource) !=
             record["auto_remove_restore"]["resource_scope_sha256"] or
             store.read() != record):
         raise SharedOperationError("Auto Remove restore checkpoint resource changed")
     return record
+
+
+
+def _native_finish_auto_remove_tree_restore_locked(record: dict, *, config_fd: int,
+                                                   queue_fd: int, attest) -> dict:
+    """Durably permit original reverse inode return, NOT Start or RESTORED.
+
+    Called only by the original Config/P2a/target-held recovery coordinator
+    after actual installed-tree fsync, full historical ACK/Found and FD census.
+    The existing common WAL is the single writer and keeps both epochs pinned.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_RESTORING or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or not callable(attest)):
+        raise SharedOperationError("Auto Remove tree completion scope refused")
+    operation = record["detail"]["id"]
+    store = SharedApplyOperation(owner=0)
+    old, trial = WORK / record["previous"]["id"], WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (native_read_auto_remove_restore_checkpoint(operation) != record or
+                attest() is not True):
+            raise SharedOperationError("Auto Remove tree completion proof refused")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        if (_attest_retired_remove_restore_layout(record, old, trial, COMMON_ACTIVE,
+                                                 owner=0) != "installed" or
+                native_read_auto_remove_restore_checkpoint(operation) != record):
+            raise SharedOperationError("Auto Remove tree completion layout refused")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+
+    observe()
+    observe()
+    result = {**record, "phase":AUTO_REMOVE_TREE_RESTORED}
+    _validate_record(result)
+    if store.read() != record or store._persist_record(result) != result:
+        raise SharedOperationError("Auto Remove tree completion write uncertain")
+    if (native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != result or
+            _attest_retired_remove_restore_layout(result, old, trial, COMMON_ACTIVE,
+                                                 owner=0) != "installed"):
+        raise SharedOperationError("Auto Remove tree completion readback uncertain")
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    require_lifecycle_lock()
+    return result
 
 
 def native_begin_auto_remove_retired_restore(operation: str) -> dict:
@@ -6859,7 +6926,7 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
-    if phase == AUTO_REMOVE_RESTORING:
+    if phase in AUTO_REMOVE_RESTORE_PHASES:
         return {"state": "blocked", "reason": "auto-remove-restore-incomplete",
                 "phase": phase, "safe_to_mutate": False}
     if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:

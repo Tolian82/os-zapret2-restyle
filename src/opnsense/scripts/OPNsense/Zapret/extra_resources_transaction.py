@@ -486,6 +486,59 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
     return first
 
 
+
+def _return_auto_remove_inodes(root: Path, state: Path, witness: dict, *, attest) -> dict:
+    """Original resource writer, selected only by the native tree-restored WAL.
+
+    The caller holds setup.lock, FD9, original P2a/Config and target locks;
+    its guard requalifies installed runtime, original history and actual WAL.
+    This is not a resource transaction completion or a Start permit. Preserve
+    the existing journal, backup, metadata and quarantine until proven Start.
+    """
+    if not callable(attest) or attest() is not True:
+        raise TransactionError("Auto Remove restored-tree proof required")
+    current = attest_remove_rollback_resources(root, state)
+    if current != witness:
+        raise TransactionError("Auto Remove resource witness changed before return")
+    journal = current["journal"]
+    work = state / "transaction"
+    previous_metadata = work / "previous-installed.json"
+    installed_metadata = state / "installed.json"
+
+    def metadata():
+        if previous_metadata.is_symlink() or installed_metadata.is_symlink():
+            raise TransactionError("Auto Remove metadata unsafe")
+        if previous_metadata.is_file():
+            if (not installed_metadata.is_file() or
+                    installed_metadata.read_bytes() != previous_metadata.read_bytes()):
+                raise TransactionError("Auto Remove original metadata changed")
+            return previous_metadata.read_bytes()
+        if previous_metadata.exists() or installed_metadata.exists():
+            raise TransactionError("Auto Remove unexpected metadata")
+        return None
+
+    original = metadata()
+    if (attest() is not True or metadata() != original or
+            attest_remove_rollback_resources(root,state) != current):
+        raise TransactionError("Auto Remove resource return preimage changed")
+    # Reuse the only original reverse rename path. A partial return is
+    # resumable from the same inode witnesses. Never rewrite a resource.
+    _restore_remove(root, work, journal["previous"], journal["original_inodes"])
+    restored = attest_remove_rollback_resources(root,state,restored=True)
+    # A previous cut can land after rename but before directory fsync.
+    # Sync both existing parent directories even on a fully returned retry.
+    quarantine = _inspect_quarantine(root,journal["previous"])
+    for name in journal["previous"]:
+        _sync_dir(validate_runtime_path(root,name).parent)
+        if quarantine is not None and (quarantine/name).parent.is_dir():
+            _sync_dir((quarantine/name).parent)
+    expected = {**current, "locations":{name:"live" for name in journal["previous"]}}
+    if (restored != expected or metadata() != original or attest() is not True or
+            attest_remove_rollback_resources(root,state,restored=True) != restored):
+        raise TransactionError("Auto Remove original resource return uncertain")
+    return restored
+
+
 def begin_remove_rollback(root: Path, state: Path, *, expected_trial: dict | None = None) -> dict:
     """Select rollback once; a joined failed trial must match its original witness."""
     work = state / "transaction"

@@ -1631,7 +1631,7 @@ final class SharedApplyConfigWorker
             if (in_array($action, ['inert-remove-recover','auto-remove-restore-tree'], true)) {
                 $treeOnly = $action === 'auto-remove-restore-tree';
                 $mode = $treeOnly ? 'install-auto-remove-restore-locked' : 'recover-inert-remove-locked';
-                $expected = $treeOnly ? 'installed' : 'restored';
+                $expected = $treeOnly ? 'resources-restored' : 'restored';
                 // Refuse the wrong context before acquiring Config. The
                 // child independently proves the resource intent and FD9.
                 self::originalLockedChildEnvironment($mode);
@@ -1652,7 +1652,7 @@ final class SharedApplyConfigWorker
                 };
                 // The original helper only classifies/locks the unchanged
                 // Config; it does not write a WAL or save Config. For Auto
-                // the physical child returns installed, NOT RESTORED.
+                // the physical child returns resources-restored, NOT terminal RESTORED.
                 self::runInertRemoveRecoveryWithoutSave($config, $plan, $readCurrent, $restore);
                 echo json_encode(['result'=>$expected, 'id'=>$id],
                     JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";

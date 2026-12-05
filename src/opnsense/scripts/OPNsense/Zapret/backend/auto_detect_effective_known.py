@@ -1733,25 +1733,27 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
 
 
 def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
-    """Join original queue -> PHP Config -> physical restore, still nonterminal."""
+    """Join original queue -> PHP Config -> tree and inode return, still nonterminal."""
     from neutral_schema3_quiescent_preimage import (
         _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
     from auto_detect_post_drop import _original_epoch_queue
     from shared_apply_operation import (
-        OP_ID, native_read_auto_remove_restore_checkpoint)
+        OP_ID, AUTO_REMOVE_TREE_RESTORED, native_read_auto_remove_restore_checkpoint,
+        native_attest_auto_remove_rollback)
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation)):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_NATIVE_REQUIRED")
     require_lifecycle_lock()
-    record = native_read_auto_remove_restore_checkpoint(operation)
+    record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
     idle = tuple(tuple(row) for row in record["auto_remove_restore"]["idle_producer"])
+    expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_QUEUE_REQUIRED")
     with queue.exclusive(existing_only=True):
         if (queue.locked_fd != 3 or _verify_idle_producer(queue, receipts) != idle or
-                native_read_auto_remove_restore_checkpoint(operation) != record):
+                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != record):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_PREIMAGE_CHANGED")
         command = ["/usr/local/bin/php",
             "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
@@ -1759,12 +1761,16 @@ def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
         reply = _run_bound_restore_joined(command, budget=180,
             pass_fds=(9,3), capture_output=True)
         if (reply.returncode != 0 or reply.stdout !=
-                (json.dumps({"result":"installed","id":operation},separators=(",",":"))+"\n").encode() or
-                native_read_auto_remove_restore_checkpoint(operation) != record or
+                (json.dumps({"result":"resources-restored","id":operation},separators=(",",":"))+"\n").encode() or
+                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected or
                 _verify_idle_producer(queue, receipts) != idle):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_OUTCOME_UNCERTAIN")
+        resource = native_attest_auto_remove_rollback(expected, restore_checkpoint=True)
+        if (set(resource["locations"].values()) != {"live"} or
+                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_REQUIRED")
     require_lifecycle_lock()
-    return {"result":"installed","id":operation}
+    return {"result":"resources-restored","id":operation}
 
 
 def native_inert_remove_recover_original_fd9(operation: str) -> dict:

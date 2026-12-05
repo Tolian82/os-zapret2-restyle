@@ -730,6 +730,55 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse(self.lifecycle.running)
         self.assertEqual(self.lifecycle.starts, 0)
 
+
+    def test_auto_remove_inode_return_keeps_original_journal_and_resumes(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original=tx.begin_remove_rollback(self.root,self.state)
+        journal_path=self.state/"transaction/journal.json"
+        pinned=journal_path.read_bytes()
+        q=self.root/tx.QUARANTINE_NAME
+        old_inodes={name:(q/name).stat().st_ino for name in original["locations"]}
+        with self.assertRaisesRegex(tx.TransactionError,"restored-tree proof"):
+            tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:False)
+        self.assertEqual(tx.attest_remove_rollback_resources(self.root,self.state),original)
+        move=os.replace
+        calls=[]
+        def interrupted(src,dst):
+            move(src,dst)
+            calls.append((src,dst))
+            if len(calls)==1:
+                raise KeyboardInterrupt()
+        with patch.object(tx.os,"replace",side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        split=tx.attest_remove_rollback_resources(self.root,self.state)
+        self.assertEqual(set(split["locations"].values()),{"live","quarantine"})
+        self.assertEqual(journal_path.read_bytes(),pinned)
+        with self.assertRaisesRegex(tx.TransactionError,"witness changed"):
+            tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        returned=tx._return_auto_remove_inodes(self.root,self.state,split,attest=lambda:True)
+        self.assertEqual(set(returned["locations"].values()),{"live"})
+        self.assertEqual({name:(self.root/name).stat().st_ino for name in old_inodes},old_inodes)
+        self.assertEqual(journal_path.read_bytes(),pinned)
+        self.assertEqual(tx._return_auto_remove_inodes(self.root,self.state,returned,attest=lambda:True),returned)
+        self.assertFalse(self.lifecycle.running)
+        self.assertEqual(self.lifecycle.starts,0)
+        self.assertTrue(q.is_dir())
+        metadata=self.state/"installed.json"
+        raw=metadata.read_bytes() if metadata.exists() else None
+        metadata.write_bytes(b"foreign")
+        with self.assertRaisesRegex(tx.TransactionError,"metadata"):
+            tx._return_auto_remove_inodes(self.root,self.state,returned,attest=lambda:True)
+        if raw is None:
+            metadata.unlink()
+        else:
+            metadata.write_bytes(raw)
+        self.assertEqual(journal_path.read_bytes(),pinned)
+
     def test_pinned_remove_rollback_resumes_partial_inode_return(self):
         plan, config = self.removal_plan()
         self.trial_route(crash=True)
