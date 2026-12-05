@@ -4198,7 +4198,10 @@ class Coordinator(unittest.TestCase):
                     continue
                 if fault=="ordinary-recover":
                     from unittest.mock import MagicMock
-                    lifecycle=MagicMock()
+                    # Model an actual legacy caller without the new route;
+                    # an unrestricted MagicMock invents a callable for every attribute.
+                    lifecycle=MagicMock(spec=["stop","start","assert_started","assert_stopped",
+                        "recover_prepared_native_common_apply","restore_previous_native_common_apply"])
                     with self.assertRaisesRegex(resources.TransactionError,"AUTO_REMOVE_RECOVERY_HANDOFF_PENDING"):
                         resources.recover(self.t,state,lifecycle)
                     self.assertEqual(lifecycle.mock_calls,[])
