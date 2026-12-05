@@ -2002,12 +2002,14 @@ class Coordinator(unittest.TestCase):
                       "verify-ok","verify-missing","verify-conflict","verify-kernel",
                       "verify-process","verify-history","verify-late-history","verify-late-receipt",
                       "committed-ok","committed-process","committed-kernel","committed-receipt",
-                      "committed-seed","committed-backup"):
+                      "committed-seed","committed-backup","cold-ok","cold-process",
+                      "cold-kernel","cold-epoch","cold-inode","cold-cursor","cold-pending"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
-                committed_case=fault.startswith("committed-")
+                cold_case=fault.startswith("cold-")
+                committed_case=fault.startswith("committed-") or cold_case
                 pending=actual
-                if committed_case:
+                if committed_case and fault!="cold-pending":
                     actual=op._auto_remove_recovery_terminal(pending)
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
@@ -2019,6 +2021,10 @@ class Coordinator(unittest.TestCase):
                 if fault in ("retry","conflict") or (verify_only and fault!="verify-missing"):
                     epoch.write_bytes(b"fixture")
                 before_epoch = epoch.read_bytes() if epoch.exists() else None
+                zero=folder/"pretraffic.json"
+                if cold_case:
+                    zero.write_bytes(b"fixture")
+                    stack.callback(zero.unlink,missing_ok=True)
                 events=[]
                 def mock(mod,name,**kw):
                     return stack.enter_context(patch.object(mod,name,**kw))
@@ -2038,6 +2044,11 @@ class Coordinator(unittest.TestCase):
                      side_effect=ValueError("resource drift") if fault=="resource" else None)
                 staged_owner = mock(owner,"attest_bound_learning_staged_generation",return_value=proof)
                 terminal_owner = mock(owner,"attest_learning_running_generation",return_value=proof)
+                stopped_owner = mock(owner,"attest_learning_stopped_generation",return_value=proof)
+                stopped_census = mock(q,"_zero_processes",side_effect=ValueError("surviving process")
+                    if fault=="cold-process" else None)
+                empty_kernel = mock(q,"_empty_kernel",return_value="foreign" if fault=="cold-kernel"
+                    else "native-managed-kernel-empty")
                 mock(post,"_learning_release_sources",return_value=(work,DIG,()))
                 mock(post,"_qualified_learning_sources",return_value=(RETRY,names))
                 check=mock(post,"_auto_remove_recovery_pretraffic_history",
@@ -2045,6 +2056,23 @@ class Coordinator(unittest.TestCase):
                     return_value="0"*64 if fault in ("history","verify-history") else READY)
                 queue, receipts=MagicMock(),MagicMock()
                 mock(post,"_original_epoch_queue",return_value=(queue,receipts))
+                cold_data={**data,"files":[{"name":"inbox.txt","device":1,"inode":2,"nlink":1},
+                                           {"name":"debug.log","device":1,"inode":3,"nlink":1}]}
+                if cold_case:
+                    queue.root=self.t/"producer"
+                    queue.inbox=queue.root/"inbox.txt"
+                    queue.writer_gid=1
+                    queue.segments.return_value=["foreign"] if fault=="cold-cursor" else []
+                    receipts._generation.return_value=folder
+                    import auto_detect_debug_window as debug
+                    def read_file(path,*,owner_uid,writer_gid):
+                        self.assertEqual((owner_uid,writer_gid),(0,1))
+                        inode=2 if path==queue.inbox else 3
+                        if fault=="cold-inode":
+                            inode+=10
+                        return SimpleNamespace(st_dev=1,st_ino=inode,st_nlink=1,
+                            st_size=0,st_mtime_ns=0),b""
+                    mock(debug,"_read_exact",side_effect=read_file)
                 def seed(pr,qu,*,workspace,attest):
                     self.assertEqual((pr,qu,workspace),(proof,queue,work))
                     self.assertEqual(attest(),proof)
@@ -2054,6 +2082,9 @@ class Coordinator(unittest.TestCase):
                     {**data,"generation":NEW} if fault in ("conflict","readback","verify-conflict","committed-receipt") else data)
                 if fault=="verify-late-receipt":
                     receipts.verify_learning_stopped_epoch.side_effect=[data,{**data,"generation":NEW}]
+                if cold_case:
+                    receipts.verify_learning_stopped_epoch.return_value=(
+                        {**cold_data,"pretraffic_sha256":"0"*64} if fault=="cold-epoch" else cold_data)
                 def cleanup(*a):
                     self.assertEqual(self.store.read(),record)
                     events.append("cleanup")
@@ -2073,6 +2104,9 @@ class Coordinator(unittest.TestCase):
                     return data
                 receipts.finish_learning_running.side_effect=finish
                 def execute():
+                    if cold_case:
+                        return post._attest_auto_remove_recovery_stopped_locked(actual,
+                            pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
                     if committed_case:
                         return post._attest_auto_remove_recovery_committed_locked(actual,
                             pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
@@ -2081,7 +2115,15 @@ class Coordinator(unittest.TestCase):
                     return function(actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
                 if verify_only:
                     with patch.object(post.os,"fsync",side_effect=AssertionError("read-only fsync")) as sync:
-                        if fault in ("verify-ok","committed-ok"):
+                        if fault=="cold-ok":
+                            self.assertEqual(execute(),cold_data)
+                            self.assertGreaterEqual(stopped_census.call_count,2)
+                            self.assertGreaterEqual(empty_kernel.call_count,2)
+                            self.assertGreaterEqual(stopped_owner.call_count,2)
+                            receipts._attest_learning_running_seed.assert_not_called()
+                            queue.inherited_exclusive.assert_called_once_with(3)
+                            queue.exclusive.assert_not_called()
+                        elif fault in ("verify-ok","committed-ok"):
                             self.assertEqual(execute(),data)
                             self.assertEqual(check.call_count,0 if committed_case else 2)
                             self.assertGreaterEqual(kernel.call_count,2)
@@ -2093,7 +2135,11 @@ class Coordinator(unittest.TestCase):
                         sync.assert_not_called()
                     if committed_case:
                         staged_owner.assert_not_called()
-                        if fault!="committed-backup":
+                        if cold_case:
+                            terminal_owner.assert_not_called()
+                            kernel.assert_not_called()
+                            receipts._attest_learning_running_seed.assert_not_called()
+                        elif fault!="committed-backup":
                             self.assertGreaterEqual(terminal_owner.call_count,1)
                     plan.assert_not_called()
                     cleanup_mock.assert_not_called()
@@ -2119,7 +2165,7 @@ class Coordinator(unittest.TestCase):
                         else ["cleanup"] if fault=="cleanup" else [])
                 self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertEqual(op.committed_owner(self.store.read()),
-                                 detail(RETRY) if committed_case else None)
+                                 detail(RETRY) if committed_case and fault!="cold-pending" else None)
                 self.assertEqual(self.config.read_bytes(),live_xml)
                 self.assertEqual(self.calls,[])
 
@@ -2746,15 +2792,18 @@ class Coordinator(unittest.TestCase):
                       "recover-foreign","recover-snapshot","recover-resource","recover-wal",
                       "resume-pending","resume-committed","resume-preproof",
                       "resume-postproof","resume-completion","resume-drift","resume-unpinned",
-                      "resume-committed-proof"):
+                      "resume-committed-proof","cold-scope-ok","cold-scope-pending",
+                      "cold-scope-resource","cold-scope-proof"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
                 recover_case=fault.startswith("recover-")
                 resume_case=fault.startswith("resume-")
+                cold_case=fault.startswith("cold-scope-")
                 if (complete_case and fault!="complete-pending") or (
                         recover_case and fault!="recover-pending") or fault in (
-                        "resume-committed","resume-completion","resume-committed-proof"):
+                        "resume-committed","resume-completion","resume-committed-proof") or (
+                        cold_case and fault!="cold-scope-pending"):
                     actual=terminal
                 if fault=="recover-wal":
                     # A structurally valid but foreign committed generation.
@@ -2771,7 +2820,8 @@ class Coordinator(unittest.TestCase):
                              "complete-pending","complete-fd","complete-lost-memory",
                              "recover-pending","recover-committed","recover-resource","recover-wal",
                              "resume-pending","resume-committed","resume-preproof","resume-postproof",
-                             "resume-completion","resume-drift","resume-committed-proof"):
+                             "resume-completion","resume-drift","resume-committed-proof",
+                             "cold-scope-ok","cold-scope-pending","cold-scope-resource","cold-scope-proof"):
                     start["auto_remove_handoff"]=handoff
                 elif fault in ("foreign-pin","terminal-foreign","complete-foreign","recover-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
@@ -2782,7 +2832,7 @@ class Coordinator(unittest.TestCase):
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift","cold-scope-resource") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
@@ -2813,6 +2863,34 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if cold_case:
+                    def stopped(current,*,pending,config_fd,config_digest,queue_fd):
+                        self.assertEqual((current,pending,config_fd,config_digest,queue_fd),
+                                         (terminal,record,4,DIG,3))
+                        self.assertEqual(self.store.read(),terminal)
+                        if fault=="cold-scope-proof":
+                            raise ValueError("foreign process")
+                        return {"generation":RETRY,"pretraffic_sha256":SEED}
+                    with patch.object(post,"_attest_auto_remove_recovery_stopped_locked",
+                            side_effect=stopped) as cold, \
+                            patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                        def classify():
+                            return op._native_attest_auto_remove_recovery_cold_locked(
+                                config_fd=4,config_digest=DIG,queue_fd=3)
+                        if fault=="cold-scope-ok":
+                            self.assertEqual(classify(),(terminal,record,
+                                {"generation":RETRY,"pretraffic_sha256":SEED}))
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                classify()
+                        self.assertEqual(cold.call_count,1 if fault in (
+                            "cold-scope-ok","cold-scope-proof") else 0)
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if resume_case:
                     def finish_resources(root,state_path,*,witness,attest):
                         self.assertEqual(self.store.read(),terminal)

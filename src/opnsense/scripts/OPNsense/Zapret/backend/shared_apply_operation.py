@@ -6121,6 +6121,28 @@ def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pendin
     return result
 
 
+def _native_attest_auto_remove_recovery_cold_locked(*, config_fd: int,
+                                                       config_digest: str, queue_fd: int) -> tuple:
+    """Read-only classification of an already committed, now absent engine.
+
+    Never convert a pending WAL into a successful recovery from absence
+    alone. No stop, epoch retirement, new Start or cleanup is authorized.
+    The original resource handoff must remain intact on both sides.
+    """
+    from auto_detect_post_drop import _attest_auto_remove_recovery_stopped_locked
+    args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
+    first = _native_read_auto_remove_recovery_handoff_locked(**args)
+    actual,pending,_ = first
+    if actual != _auto_remove_recovery_terminal(pending):
+        raise SharedOperationError("Auto Remove cold proof requires actual committed WAL")
+    epoch = _attest_auto_remove_recovery_stopped_locked(actual,pending=pending,**args)
+    if (type(epoch) is not dict or epoch.get("generation") != actual["detail"]["id"] or
+            epoch.get("pretraffic_sha256") != pending["auto_remove_recovery"]["staged"]["pretraffic_sha256"] or
+            _native_read_auto_remove_recovery_handoff_locked(**args) != first):
+        raise SharedOperationError("Auto Remove cold handoff evidence changed")
+    return actual,pending,epoch
+
+
 def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
                                                          config_digest: str, queue_fd: int) -> str:
     """Continue an interrupted handoff while the exact engine is still live.

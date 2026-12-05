@@ -1427,9 +1427,18 @@ def _attest_auto_remove_recovery_committed_locked(terminal: dict, *, pending: di
         config_digest=config_digest,queue_fd=queue_fd,verify_only=True,committed=terminal)
 
 
+def _attest_auto_remove_recovery_stopped_locked(terminal: dict, *, pending: dict,
+                                                  config_fd: int, config_digest: str,
+                                                  queue_fd: int) -> dict:
+    """Original committed STOPPED receipt and empty kernel, no Start permit."""
+    return _native_auto_remove_recovery_epoch_locked(pending,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=True,committed=terminal,stopped=True)
+
+
 def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                                               config_digest: str, queue_fd: int,
-                                              verify_only: bool, committed: dict | None = None) -> dict:
+                                              verify_only: bool, committed: dict | None = None,
+                                              stopped: bool = False) -> dict:
     """Shared original finalization and independent read-only evidence.
 
     Original FD9/FD3/FD4 remain held. Retry accepts only the same durable
@@ -1438,11 +1447,13 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_owner import (attest_bound_learning_staged_generation,
-        attest_learning_running_generation, _secure_bytes)
+        attest_learning_running_generation, attest_learning_stopped_generation, _secure_bytes)
     from neutral_shared_apply_source_gate import transferred_saved_config_fd4
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_previous_physical import _full_prior_tree, _running_native
-    from neutral_schema3_quiescent_preimage import _first_running_digest, _verify_prior_idle_inode_identity
+    from neutral_schema3_quiescent_preimage import (_first_running_digest,
+        _verify_prior_idle_inode_identity, _zero_processes, _empty_kernel, DAEMON_PID)
+    from auto_detect_debug_window import _read_exact
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
         _auto_remove_recovery_preimage, _attest_auto_remove_returned_history,
@@ -1459,6 +1470,8 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
             type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
             config_digest != record["detail"]["candidate"]):
         raise PostDropRefused("remove_recovery_epoch_scope_required")
+    if type(stopped) is not bool or (stopped and (committed is None or not verify_only)):
+        raise PostDropRefused("remove_recovery_stopped_scope_required")
     if committed is not None and (not verify_only or
             type(committed) is not dict or committed != _auto_remove_recovery_terminal(record)):
         raise PostDropRefused("remove_recovery_committed_scope_required")
@@ -1491,25 +1504,37 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
         if committed is None:
             _attest_auto_remove_returned_history(record,history)
             proof = attest_bound_learning_staged_generation(record,config_fd)
+        elif stopped:
+            # Original committed epoch is historical, not a live PID token.
+            # Strict absence includes daemon PID file and global census.
+            _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+            proof = attest_learning_stopped_generation()
         else:
             # Historical proof already qualified immediately before the
             # original WAL writer. The caller rechecks the exact resource
             # handoff on both sides of this actual committed observation.
             proof = attest_learning_running_generation()
-        running = _running_native(release,owner_uid=0,child_pidfile=CHILD_PID,monitor_pidfile=MONITOR_PID)
         if (proof.generation != preimage.generation or proof.operation_id != preimage.generation or
-                proof.owner_candidate_sha256 != config_digest or
-                (proof.owner.pid,proof.owner.started) != (running.pid,running.started) or
-                _first_running_digest(release,running,config_fd=config_fd) != pins["running_sha256"]):
-            raise PostDropRefused("remove_recovery_epoch_process_changed")
+                proof.owner_candidate_sha256 != config_digest):
+            raise PostDropRefused("remove_recovery_epoch_owner_changed")
+        if not stopped:
+            running = _running_native(release,owner_uid=0,child_pidfile=CHILD_PID,monitor_pidfile=MONITOR_PID)
+            if ((proof.owner.pid,proof.owner.started) != (running.pid,running.started) or
+                    _first_running_digest(release,running,config_fd=config_fd) != pins["running_sha256"]):
+                raise PostDropRefused("remove_recovery_epoch_process_changed")
         desired = shared_release_manifest(release)
         if desired["rule_base"] != 19000 or desired["rule_max"] != 19099:
             raise PostDropRefused("remove_recovery_epoch_kernel_scope")
-        adapter = FreeBSDIPFWAdapter(19000,19099)
-        if final_kernel:
-            verify_prior_state(adapter,desired,desired)
+        if stopped:
+            if _empty_kernel(release) not in ("native-kernel-absent","native-managed-kernel-empty"):
+                raise PostDropRefused("remove_recovery_stopped_kernel_scope")
+            _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
         else:
-            plan_postcommit_cleanup(adapter,empty,desired)
+            adapter = FreeBSDIPFWAdapter(19000,19099)
+            if final_kernel:
+                verify_prior_state(adapter,desired,desired)
+            else:
+                plan_postcommit_cleanup(adapter,empty,desired)
         if store.read() != actual:
             raise PostDropRefused("remove_recovery_epoch_owner_changed")
         return proof
@@ -1528,6 +1553,41 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     verify_history()
     queue,receipts = _original_epoch_queue(names)
     with queue.inherited_exclusive(queue_fd):
+        if stopped:
+            # Preserve all old producer data. Do not reuse the live-seed
+            # attester with a historical PID or pretend retirement is done.
+            folder = receipts._generation(proof.generation,create=False)
+            def stopped_image():
+                if attest() != proof:
+                    raise PostDropRefused("remove_recovery_stopped_owner_raced")
+                queue._verify()
+                if queue.segments() or set(os.listdir(folder)) != {"pretraffic.json","epoch.json"}:
+                    raise PostDropRefused("remove_recovery_stopped_cursor_scope")
+                epoch = receipts.verify_learning_stopped_epoch(proof,workspace=work)
+                if (epoch["generation"] != proof.generation or
+                        epoch["pretraffic_sha256"] != pins["pretraffic_sha256"]):
+                    raise PostDropRefused("remove_recovery_stopped_epoch_changed")
+                _verify_prior_idle_inode_identity(queue,preimage.idle_producer)
+                paths = (queue.inbox,queue.root/"debug.log",*(Path(path) for _,_,path in proof.learning))
+                rows = epoch["files"]
+                if len(rows) != len(paths):
+                    raise PostDropRefused("remove_recovery_stopped_producer_scope")
+                snapshots = []
+                for path,row in zip(paths,rows):
+                    st,body = _read_exact(path,owner_uid=0,writer_gid=queue.writer_gid)
+                    if (path.name != row["name"] or (st.st_dev,st.st_ino,st.st_nlink) !=
+                            (row["device"],row["inode"],row["nlink"])):
+                        raise PostDropRefused("remove_recovery_stopped_producer_changed")
+                    snapshots.append((st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,
+                                      hashlib.sha256(body).hexdigest()))
+                if (attest() != proof or queue.segments() or
+                        receipts.verify_learning_stopped_epoch(proof,workspace=work) != epoch):
+                    raise PostDropRefused("remove_recovery_stopped_evidence_raced")
+                return epoch,tuple(snapshots)
+            first = stopped_image()
+            if stopped_image() != first or attest() != proof or store.read() != actual:
+                raise PostDropRefused("remove_recovery_stopped_evidence_changed")
+            return first[0]
         def attest_seed():
             _verify_prior_idle_inode_identity(queue,preimage.idle_producer)
             return attest()
