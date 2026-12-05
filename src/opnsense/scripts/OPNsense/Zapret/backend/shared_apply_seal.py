@@ -253,6 +253,119 @@ def _project_retired_remove_predecessor(previous: Path, trial: Path, active: Pat
     return first
 
 
+
+def _retired_remove_restore_paths(record: dict, active: Path) -> tuple:
+    """Derive one restore namespace from the durable original trial, not PID."""
+    from shared_apply_operation import _validate_record, AUTO_REMOVE_RESTORING
+    _validate_record(record)
+    if record["phase"] != AUTO_REMOVE_RESTORING or not isinstance(active, Path):
+        raise SharedBundleError("Remove restore path scope refused")
+    trial = record["detail"]["id"]
+    marker = record["auto_remove_restore"]
+    token = hashlib.sha256(
+        b"original-auto-remove-restore-v1\0" + trial.encode("ascii") +
+        bytes.fromhex(marker["resource_scope_sha256"])).hexdigest()[:32]
+    if token in (trial, record["previous"]["id"]):
+        raise SharedBundleError("Remove restore token collision")
+    backups = active.with_name("runtime-v2-backups")
+    return (token, backups / f"{active.name}-{trial}",
+            backups / f"{active.name}-{token}-source",
+            active.parent / f".{active.name}.stage.{token}",
+            active.parent / f".{active.name}.old.{token}",
+            backups / f"{active.name}-{token}")
+
+
+def _attest_retired_remove_restore_layout(record: dict, previous: Path,
+                                          trial: Path, active: Path, *, owner: int) -> str:
+    """Read the exact atomic rollback topology; no tree creation or deletion.
+
+    The pending WAL already pins the original FD9/P1/retirement preimage.
+    All three digests must independently reconstruct from both sealed
+    bundles and the two permitted managed postimages. Foreign/incomplete
+    copies and unrecognized rename combinations are never repair permits.
+    """
+    from shared_apply_operation import _validate_record
+    _validate_record(record)
+    token, prior, source, stage, parked, archive = _retired_remove_restore_paths(record, active)
+    marker = record["auto_remove_restore"]
+    old_sha = marker["previous_tree_sha256"]
+    trial_sha = marker["trial_tree_sha256"]
+    restored_sha = marker["restored_tree_sha256"]
+    replacements = tuple(tuple(row) for row in marker["managed_postimages"])
+    if (previous.name != record["previous"]["id"] or trial.name != record["detail"]["id"] or
+            previous.parent != trial.parent or previous == trial or trial_sha == restored_sha):
+        raise SharedBundleError("Remove restore lineage changed")
+
+    def observe():
+        old_seal = verify_seal(previous, owner=owner)
+        new_seal = verify_seal(trial, owner=owner)
+        if (old_seal["sha256"]["release"] != old_sha or
+                _release_hash(previous / "release", owner, replacements=replacements) != restored_sha or
+                _release_hash(trial / "release", owner, replacements=replacements) != trial_sha):
+            raise SharedBundleError("Remove restore sealed projection changed")
+        _stat(active.parent, owner, directory=True)
+        _stat(prior.parent, owner, directory=True)
+        if _release_hash(prior, owner) != old_sha:
+            raise SharedBundleError("Remove restore original backup changed")
+        name = active.name
+        if any(path.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                      f"{name}.rollback-old.")) and path not in (stage, parked)
+               for path in active.parent.iterdir()):
+            raise SharedBundleError("Remove restore foreign atomic residue")
+
+        def digest(path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
+            return _release_hash(path, owner)
+
+        layout = tuple(digest(path) for path in (source, active, stage, parked, archive))
+        expected = {
+            (None, trial_sha, None, None, None): "pristine",
+            (restored_sha, trial_sha, None, None, None): "source-ready",
+            (restored_sha, trial_sha, restored_sha, None, None): "staged",
+            (restored_sha, None, restored_sha, trial_sha, None): "parked",
+            (restored_sha, None, restored_sha, None, trial_sha): "backed-up",
+            (restored_sha, restored_sha, None, None, trial_sha): "installed",
+        }
+        if layout not in expected:
+            raise SharedBundleError("Remove restore atomic layout refused")
+        return expected[layout], layout, old_seal, new_seal
+
+    first = observe()
+    if observe() != first:
+        raise SharedBundleError("Remove restore atomic layout changed")
+    return first[0]
+
+
+def _sync_retired_remove_tree(tree: Path, *, owner: int) -> None:
+    """Sync the actual files and directories, never a renamed-away inode."""
+    def sync(path, directory=False):
+        before = _stat(path, owner, directory=directory)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW |
+                     (os.O_DIRECTORY if directory else 0))
+        try:
+            actual = os.fstat(fd)
+            if (actual.st_dev, actual.st_ino) != (before.st_dev, before.st_ino):
+                raise SharedBundleError("Remove restore sync inode changed")
+            os.fsync(fd)
+            after = _stat(path, owner, directory=directory)
+            if (after.st_dev, after.st_ino) != (actual.st_dev, actual.st_ino):
+                raise SharedBundleError("Remove restore sync name changed")
+        finally:
+            os.close(fd)
+
+    for root, dirs, names in os.walk(tree, topdown=False, followlinks=False):
+        directory = Path(root)
+        for name in names:
+            sync(directory / name)
+        for name in dirs:
+            _stat(directory / name, owner, directory=True)
+        sync(directory, directory=True)
+    sync(tree.parent, directory=True)
+
+
 def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
                                  owner: int) -> str:
     """Compare a full tree to an ordered, already-qualified P1 ACK chain.

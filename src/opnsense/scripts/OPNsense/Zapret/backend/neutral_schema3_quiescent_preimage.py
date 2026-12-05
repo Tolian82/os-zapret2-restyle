@@ -1221,6 +1221,137 @@ def _reject_cold_recovery_residue(active: Path) -> None:
         raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_RESIDUE")
 
 
+
+def _install_auto_remove_restore_tree_locked(record: dict, *, config_fd: int,
+                                             queue_fd: int, attest) -> dict:
+    """Reuse the original atomic installer after its original locked guard.
+
+    Import-only physical segment. The caller must be the dedicated Remove
+    coordinator and supply a fresh native Config/epoch/Found/FD/IPFW proof
+    at each boundary, not a caller-controlled CLI flag. No WAL completion,
+    resource return, new epoch, Start, or Config save occurs here.
+    """
+    import hashlib
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_origin_map import _capture_file
+    from shared_apply_operation import (
+        AUTO_REMOVE_RESTORING, native_read_auto_remove_restore_checkpoint)
+    from shared_apply_seal import (
+        MAX_BYTES, _stat, _hash_file, _release_hash, _retired_remove_restore_paths,
+        _attest_retired_remove_restore_layout, _sync_retired_remove_tree)
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or not callable(attest) or
+            type(record) is not dict or record.get("phase") != AUTO_REMOVE_RESTORING):
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_LOCK_SCOPE")
+    detail = record["detail"]
+    operation = detail["id"]
+    old, trial = WORK / record["previous"]["id"], WORK / operation
+    active = COMMON_ACTIVE
+    marker = record["auto_remove_restore"]
+    token, prior, source, stage, parked, archive = _retired_remove_restore_paths(record, active)
+    inherited = (9, queue_fd, config_fd)
+
+    def guard():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if native_read_auto_remove_restore_checkpoint(operation) != record:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_OWNER_CHANGED")
+        if attest() is not True:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_NATIVE_REFUSED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        _empty_kernel(old / "release")
+        _empty_kernel(trial / "release")
+        if native_read_auto_remove_restore_checkpoint(operation) != record:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_OWNER_CHANGED")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+
+    def observe():
+        guard()
+        return _attest_retired_remove_restore_layout(record, old, trial, active, owner=0)
+
+    def run(script, *args, expected):
+        command = ("/bin/sh", "-c", script, "zapret-auto-remove-restore",
+                   str(SCRIPT / "backend/common.sh"), str(SCRIPT / "backend/atomic.sh"),
+                   *(str(arg) for arg in args))
+        try:
+            reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                              budget=60, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_OUTCOME_UNCERTAIN") from None
+        if reply.returncode != 0 or reply.stdout != expected:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_OUTCOME_UNCERTAIN")
+
+    state = observe()
+    if observe() != state:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_LAYOUT_CHANGED")
+    if state == "pristine":
+        # Materialize a deterministic detached SOURCE, not the live tree.
+        # Original sealed backup remains immutable. An interrupted or
+        # partial source is retained and refuses recovery; never overwrite it.
+        source.mkdir(mode=0o700)
+        run('. "$1"; . "$2"; atomic_copy_tree "$3" "$4"', prior, source, expected=b"")
+        if _release_hash(source, 0) != marker["previous_tree_sha256"]:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_SOURCE_COPY_CHANGED")
+        for relative, before, after in marker["managed_postimages"]:
+            target = source / relative
+            data = _capture_file(active / relative, limit=MAX_BYTES, owner_uid=0)
+            if (hashlib.sha256(data).hexdigest() != after or
+                    _hash_file(target, 0, MAX_BYTES) != before):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_POSTIMAGE_CHANGED")
+            if before == after:
+                continue
+            info = _stat(target, 0)
+            fd = os.open(target, os.O_WRONLY | os.O_NOFOLLOW)
+            try:
+                actual = os.fstat(fd)
+                if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                    raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_SOURCE_INODE_CHANGED")
+                os.ftruncate(fd, 0)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                os.close(fd)
+            if _hash_file(target, 0, MAX_BYTES) != after:
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_SOURCE_READBACK")
+        if _release_hash(source, 0) != marker["restored_tree_sha256"]:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_SOURCE_CHANGED")
+        _sync_retired_remove_tree(source, owner=0)
+        state = "source-ready"
+    if observe() != state:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_LAYOUT_CHANGED")
+    if state != "installed":
+        # Every retry starts from one of the independently hash-qualified
+        # complete original atomic layouts. No PID-named backup or replay
+        # of an uncertain shell result. The current trial tree, even if
+        # parked, is retained as the exact retired archive.
+        _sync_retired_remove_tree(source, owner=0)
+        if observe() != state:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_LAYOUT_CHANGED")
+        if state == "source-ready":
+            run('. "$1"; . "$2"; atomic_install_tree "$3" "$4" "$5" "$6"',
+                source, active, archive.parent, token, expected=(str(archive)+"\n").encode())
+        else:
+            old_source = {"staged":active, "parked":parked, "backed-up":archive}[state]
+            run('. "$1"; . "$2"; atomic_resume_tree "$3" "$4" "$5" "$6" "$7" "$8"',
+                source, old_source, active, archive.parent, token, state,
+                expected=(str(archive)+"\n").encode())
+    if observe() != "installed":
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_INSTALLED_CHANGED")
+    for tree in (active, archive, source):
+        _sync_retired_remove_tree(tree, owner=0)
+    # Sync the actual destination parent as well as the backup directory.
+    if observe() != "installed":
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_INSTALLED_CHANGED")
+    return {"operation_id":operation, "state":"installed",
+            "restore_token":token, "restored_tree_sha256":marker["restored_tree_sha256"],
+            "retired_trial_tree_sha256":marker["trial_tree_sha256"]}
+
+
 def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
                                       config_digest: str, queue_fd: int | None,
                                       running_cold: bool = False,

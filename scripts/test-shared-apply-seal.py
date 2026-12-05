@@ -170,6 +170,163 @@ class TestBundleSeal(unittest.TestCase):
                         _project_retired_remove_predecessor(
                             previous, trial, active, qualified, owner=uid)
 
+
+    def test_retired_remove_atomic_restore_layout_and_original_shell_resume(self):
+        import subprocess
+        import json
+        from contextlib import ExitStack
+        from unittest.mock import patch
+        import neutral_schema3_quiescent_preimage as native
+        import shared_apply_operation as op
+        import shared_apply_seal as seal
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_origin_map as origin
+        from shared_apply_seal import (
+            _project_retired_remove_predecessor, _release_hash,
+            _retired_remove_restore_paths, _attest_retired_remove_restore_layout,
+            _sync_retired_remove_tree)
+        uid = os.geteuid()
+        for state in ("pristine","source-ready","staged","parked","backed-up","installed",
+                      "partial-source","partial-stage","foreign-backup","foreign-residue",
+                      "missing-archive","duplicate-trial","symlink-source","wrong-postimage"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                previous, active = self.projection_fixture(root)
+                trial = previous.with_name("c"*32)
+                shutil.copytree(previous, trial)
+                (trial / "bundle-seal.json").unlink()
+                (trial / "release/voice-plan.json").write_text('{"trial":1}\n')
+                create_seal(trial)
+                prior = active.with_name("runtime-v2-backups") / f"{active.name}-{trial.name}"
+                prior.parent.mkdir()
+                shutil.copytree(previous / "release", prior)
+                shutil.rmtree(active)
+                shutil.copytree(trial / "release", active)
+                for name in ("youtube","user"):
+                    (active / "managed" / ("hostlist-"+name+".txt")).write_text(
+                        "original.example\nlearned-"+name+".example\n")
+                trial_sha = _release_hash(active, uid)
+                old_sha, restored_sha, images = _project_retired_remove_predecessor(
+                    previous, trial, active, trial_sha, owner=uid)
+                detail = lambda ident: {"id":ident,"page":"strategies","base":"a"*64,
+                    "candidate":"a"*64,"changed_fields":[]}
+                pin = lambda ident: {"schema":2,"generation":ident,"root_sha256":"b"*64,
+                    "seal_sha256":"c"*64,"candidate_sha256":"a"*64}
+                empty=hashlib.sha256(b"").hexdigest()
+                record={"schema":1,"phase":"auto-remove-restoring","detail":detail(trial.name),
+                    "previous":detail(previous.name),"manifest":pin(trial.name),
+                    "previous_manifest":pin(previous.name),"auto_remove_restore":{
+                    "schema":1,"operation_id":trial.name,"previous_id":previous.name,
+                    "candidate_sha256":"a"*64,"resource_scope_sha256":"d"*64,
+                    "previous_tree_sha256":old_sha,"trial_tree_sha256":trial_sha,
+                    "restored_tree_sha256":restored_sha,
+                    "managed_postimages":json.loads(json.dumps(images)),
+                    "previous_ready_sha256":"e"*64,"trial_ready_sha256":"f"*64,
+                    "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}}
+                token, observed_prior, source, stage, parked, archive = _retired_remove_restore_paths(record,active)
+                self.assertEqual(observed_prior,prior)
+                self.assertNotIn(token,(trial.name,previous.name))
+                old_seal, new_seal = verify_seal(previous),verify_seal(trial)
+                if state != "pristine":
+                    shutil.copytree(prior, source)
+                    for relative, _, _ in images:
+                        (source/relative).write_bytes((active/relative).read_bytes())
+                if state in ("staged","parked","backed-up","installed","partial-stage","duplicate-trial","missing-archive"):
+                    shutil.copytree(source,stage)
+                if state in ("parked","backed-up","installed","missing-archive"):
+                    active.rename(parked)
+                if state in ("backed-up","installed","missing-archive"):
+                    parked.rename(archive)
+                if state in ("installed","missing-archive"):
+                    stage.rename(active)
+                if state=="partial-source":
+                    (source/"voice-plan.json").unlink()
+                if state=="partial-stage":
+                    (stage/"voice-plan.json").unlink()
+                if state=="foreign-backup":
+                    (prior/"voice-plan.json").write_text("foreign")
+                if state=="foreign-residue":
+                    (root/".runtime-v2.old.foreign").mkdir()
+                if state=="missing-archive":
+                    shutil.rmtree(archive)
+                if state=="duplicate-trial":
+                    shutil.copytree(active,archive)
+                if state=="symlink-source":
+                    shutil.rmtree(source)
+                    source.symlink_to(prior,target_is_directory=True)
+                if state=="wrong-postimage":
+                    record["auto_remove_restore"]["managed_postimages"][0][2]="0"*64
+                if state in ("pristine","source-ready","staged","parked","backed-up","installed"):
+                    self.assertEqual(_attest_retired_remove_restore_layout(
+                        record,previous,trial,active,owner=uid),state)
+                    # Exercise the actual physical helper and original shell
+                    # installer, not a second mock tree-rename implementation.
+                    # Linux source runner has no FreeBSD pax/FD9/Config/P2;
+                    # these narrow fixture seams are not native qualification.
+                    binaries=root/"fixture-bin"
+                    binaries.mkdir()
+                    pax=binaries/"pax"
+                    pax.write_text('#!/bin/sh\n[ "$#" -eq 4 ] && [ "$1" = -rw ] && '
+                                   '[ "$2" = -pe ] && [ "$3" = . ] || exit 64\n'
+                                   'exec cp -pR . "$4"\n')
+                    pax.chmod(0o700)
+                    environment={**os.environ,"PATH":str(binaries)+":"+os.environ["PATH"]}
+                    commands=[]
+                    real_stat=seal._stat
+                    real_capture=origin._capture_file
+                    def joined(command, *, pass_fds, budget, capture_output):
+                        self.assertEqual(pass_fds,(9,3,4))
+                        self.assertTrue(capture_output)
+                        self.assertEqual(budget,60)
+                        commands.append(command[2])
+                        return subprocess.run(command,env=environment,capture_output=True,check=False)
+                    with ExitStack() as stack:
+                        for module, name, value in (
+                            (native,"WORK",previous.parent),(native,"COMMON_ACTIVE",active),
+                            (native,"SCRIPT",BACKEND.parent),(native,"require_lifecycle_lock",lambda:None),
+                            (native,"_zero_processes",lambda *a:None),
+                            (native,"_empty_kernel",lambda *a:"native-managed-kernel-empty"),
+                            (native,"_run_bound_restore_joined",joined),
+                            (op,"native_read_auto_remove_restore_checkpoint",lambda *a:record),
+                            (handoff,"assert_inherited_config_fd",lambda *a,**kw:None),
+                            (seal,"_stat",lambda path, owner, directory=False:real_stat(path,uid,directory)),
+                            (origin,"_capture_file",lambda path,limit,owner_uid:real_capture(path,limit,uid)),
+                            (sys,"platform","freebsd-fixture"),(os,"geteuid",lambda:0)):
+                            stack.enter_context(patch.object(module,name,value))
+                        result=native._install_auto_remove_restore_tree_locked(
+                            record,config_fd=4,queue_fd=3,attest=lambda:True)
+                        self.assertEqual(result,{"operation_id":trial.name,"state":"installed",
+                            "restore_token":token,"restored_tree_sha256":restored_sha,
+                            "retired_trial_tree_sha256":trial_sha})
+                        self.assertEqual(_attest_retired_remove_restore_layout(
+                            record,previous,trial,active,owner=uid),"installed")
+                        self.assertEqual(_release_hash(active,uid),restored_sha)
+                        self.assertEqual(_release_hash(archive,uid),trial_sha)
+                        self.assertEqual(_release_hash(prior,uid),old_sha)
+                        command_count=len(commands)
+                        self.assertEqual(native._install_auto_remove_restore_tree_locked(
+                            record,config_fd=4,queue_fd=3,attest=lambda:True),result)
+                        self.assertEqual(len(commands),command_count)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            native._install_auto_remove_restore_tree_locked(
+                                record,config_fd=4,queue_fd=3,attest=lambda:False)
+                        self.assertEqual(len(commands),command_count)
+                    expected_calls={"pristine":2,"source-ready":1,"staged":1,
+                                    "parked":1,"backed-up":1,"installed":0}
+                    self.assertEqual(len(commands),expected_calls[state])
+                    if state in ("staged","parked","backed-up"):
+                        self.assertIn("atomic_resume_tree",commands[0])
+                    elif state=="pristine":
+                        self.assertIn("atomic_copy_tree",commands[0])
+                        self.assertIn("atomic_install_tree",commands[1])
+                    elif state=="source-ready":
+                        self.assertIn("atomic_install_tree",commands[0])
+                else:
+                    with self.assertRaises((SharedBundleError,RuntimeError)):
+                        _attest_retired_remove_restore_layout(record,previous,trial,active,owner=uid)
+                self.assertEqual(verify_seal(previous),old_seal)
+                self.assertEqual(verify_seal(trial),new_seal)
+
     def test_acked_projection_exact_chain_and_original_seal(self):
         with tempfile.TemporaryDirectory() as tmp:
             job, active = self.projection_fixture(Path(tmp))
