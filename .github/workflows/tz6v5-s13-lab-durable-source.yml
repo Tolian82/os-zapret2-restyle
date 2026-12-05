@@ -202,6 +202,7 @@ jobs:
             export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT=1
+            export ZAPRET2_S13_REMOVE_MODE=auto
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             log=$(mktemp /tmp/s13-remove-recovery.XXXXXX)
@@ -228,8 +229,10 @@ jobs:
                          "foreign_ipfw_preserved", "controlled_process_interruptions"):
                 assert receipt[name] is True, name
             assert receipt["actual_power_reboot"] is False
-            for name in ("PRECOMMIT_CUT", "PRECOMMIT_RESTORED", "POSTCOMMIT_CUT",
-                         "POSTCOMMIT_COMPLETED", "RECOVERY_FINAL_STOPPED"):
+            assert receipt["target_mode"] == "auto"
+            assert receipt["postcommit_stopped_successor"] is True
+            for name in ("AUTO_PREIMAGE", "PRECOMMIT_CUT", "PRECOMMIT_RESTORED", "POSTCOMMIT_CUT",
+                         "POSTCOMMIT_STOPPED", "POSTCOMMIT_COMPLETED", "AUTO_COMMITTED", "RECOVERY_FINAL_STOPPED"):
                 assert rows.count("S13_NATIVE_REMOVE_" + name + "=PASS") == 1, name
             print("S13_REMOVE_DISPOSABLE_NATIVE_ORACLE=PASS")
             PY

@@ -1060,7 +1060,9 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
     root, state = fixture.ROOT, fixture.STATE
     path = root / fixture.RESOURCE
     launcher = SERVICE.with_name("extra_resources_launcher.sh")
-    require(mode in ("all", "list") and prior["manifest"]["schema"] == 1 and
+    auto = mode == "auto"
+    require((mode in ("all", "list") or (auto and recovery)) and
+            prior["manifest"]["schema"] == (2 if auto else 1) and
             prior["detail"]["id"] == committed_id(), "S13_REMOVE_NATIVE_SCOPE")
     require(root == ACTIVE.parent and path.parent == root / "lua" and
             root.is_dir() and not root.is_symlink() and
@@ -1085,6 +1087,8 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
             model.findtext("general/enabled") == "1", "S13_REMOVE_NATIVE_SAVED_SCOPE")
     old_id = prior["detail"]["id"]
     old_pid = check_process(True)
+    if auto:
+        old_learning, old_debug = schema3_receipts(old_id, old_pid)
     before_rules = stopped_list_kernel_census()
     require(old_pid is not None and before_rules is not None and bool(before_rules[0]) and
             _release_hash(ACTIVE, 0) == verify_seal(WORK / old_id, owner=0)["sha256"]["release"],
@@ -1174,13 +1178,28 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
                 check_process(False) is None and stopped_list_kernel_census() == ([], before_rules[1]),
                 "S13_REMOVE_RECOVERY_PRECOMMIT_STATE")
         print("S13_NATIVE_REMOVE_PRECOMMIT_CUT=PASS", flush=True)
+        if auto:
+            stopped_receipts(old_id,old_learning,old_debug)
         recover_exact("RESTORED")
         restored_pid = check_process(True)
+        restored = json.loads(JOURNAL.read_bytes())
+        restored_id = restored["detail"]["id"]
+        lineage = (restored["phase"] == "committed" and restored_id != old_id and
+                   restored["manifest"]["schema"] == 2 and
+                   restored["previous"] == prior["detail"] and
+                   restored["previous_manifest"] == prior["manifest"] and
+                   restored["detail"]["base"] == restored["detail"]["candidate"] == old_owner["candidate"] and
+                   restored["detail"]["changed_fields"] == []) if auto else JOURNAL.read_bytes() == old_wal
         require(restored_pid is not None and restored_pid != old_pid and
-                JOURNAL.read_bytes() == old_wal and inode(path) == original_inode and
+                lineage and inode(path) == original_inode and
                 path.read_bytes() == fixture.FIXTURE and
-                _release_hash(ACTIVE, 0) == verify_seal(WORK / old_id, owner=0)["sha256"]["release"],
+                _release_hash(ACTIVE, 0) == verify_seal(WORK / restored_id, owner=0)["sha256"]["release"],
                 "S13_REMOVE_RECOVERY_OLD_OWNER_CHANGED")
+        if auto:
+            schema3_receipts(restored_id,restored_pid)
+            prior = restored
+            old_id = restored_id
+            old_owner = {key:prior["detail"][key] for key in ("id","page","candidate")}
         renewed, witness = plan(1)
         require(renewed["upstream"] == upstream, "S13_REMOVE_RECOVERY_RESTORED_PLAN_CHANGED")
         print("S13_NATIVE_REMOVE_PRECOMMIT_RESTORED=PASS", flush=True)
@@ -1202,9 +1221,40 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
                 _release_hash(ACTIVE, 0) == verify_seal(WORK / new_owner["id"], owner=0)["sha256"]["release"],
                 "S13_REMOVE_RECOVERY_COMMIT_STATE")
         print("S13_NATIVE_REMOVE_POSTCOMMIT_CUT=PASS", flush=True)
+        if auto:
+            # Exercise the actual cold-forward path, not receipt-only recovery
+            # of the live trial. Original Stop owns P1/ACK and IPFW.
+            cut_learning, cut_debug = schema3_receipts(new_owner["id"],cut_pid)
+            service_action("stop")
+            require(check_process(False) is None and JOURNAL.read_bytes() == cut_wal and
+                    json.loads((pending/"journal.json").read_bytes()) == journal and
+                    not os.path.lexists(held) and
+                    (CONFIG.read_bytes(),config_identity(CONFIG.lstat())) == saved and
+                    stopped_list_kernel_census() == ([],before_rules[1]),
+                    "S13_REMOVE_FORWARD_COLD_STOP_DRIFT")
+            stopped_receipts(new_owner["id"],cut_learning,cut_debug)
+            print("S13_NATIVE_REMOVE_POSTCOMMIT_STOPPED=PASS",flush=True)
         recover_exact("REMOVED")
-        require(JOURNAL.read_bytes() == cut_wal and check_process(True) == cut_pid,
-                "S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED")
+        if auto:
+            successor = json.loads(JOURNAL.read_bytes())
+            successor_id = committed_id()
+            successor_pid = check_process(True)
+            require(successor_id not in (old_id,new_owner["id"]) and
+                    successor_pid is not None and successor_pid != cut_pid and
+                    successor["previous"] == new["detail"] and
+                    successor["previous_manifest"] == new["manifest"] and
+                    successor["detail"]["base"] == successor["detail"]["candidate"] == old_owner["candidate"] and
+                    successor["detail"]["changed_fields"] == [] and
+                    successor["manifest"]["schema"] == 2 and
+                    not os.path.lexists(path),
+                    "S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED")
+            schema3_receipts(successor_id,successor_pid)
+            # Final exact predecessor is the committed trial, not the
+            # original pre-Remove owner or the restored generation.
+            prior,old_id,old_pid = new,new_owner["id"],cut_pid
+        else:
+            require(JOURNAL.read_bytes() == cut_wal and check_process(True) == cut_pid,
+                    "S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED")
         print("S13_NATIVE_REMOVE_POSTCOMMIT_COMPLETED=PASS", flush=True)
     else:
         reply = command(str(launcher), "remove-test", witness, timeout=420)
@@ -1228,7 +1278,7 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
     final_id, final_pid = committed_id(), check_process(True)
     current = json.loads(JOURNAL.read_bytes())
     require(final_id != old_id and final_pid is not None and final_pid != old_pid and
-            current["manifest"]["schema"] == 1 and current["manifest"]["generation"] == final_id and
+            current["manifest"]["schema"] == (2 if auto else 1) and current["manifest"]["generation"] == final_id and
             current["previous"] == prior["detail"] and current["previous_manifest"] == prior["manifest"] and
             current["detail"]["base"] == current["detail"]["candidate"] == prior["detail"]["candidate"] and
             current["detail"]["changed_fields"] == [] and
@@ -4176,6 +4226,9 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
             remove_recovery: bool = False) -> dict:
     require(not (reusable_remove and remove_recovery), "NCE_REMOVE_MODE_CONFLICT")
+    remove_mode = os.environ.get("ZAPRET2_S13_REMOVE_MODE","list")
+    require(remove_mode in ("list","auto"),"S13_REMOVE_MODE_INVALID")
+    remove_auto = remove_recovery and remove_mode == "auto"
     if remove_recovery:
         require(os.environ.get("ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT") == "1" and
                 not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
@@ -4266,7 +4319,7 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
-    if remove_recovery:
+    if remove_recovery and not remove_auto:
         return stopped_list_matrix(head, saved, remove_recovery=True)
     if reusable_remove:
         return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
@@ -4285,6 +4338,11 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 (installed_backend / "shared_apply_seal.py").resolve(),
                 "CANARY_INSTALLED_SEAL_IMPORT_SCOPE")
         _release_hash = native_seal._release_hash
+    if remove_auto:
+        sys.path.insert(0,str(SERVICE.parent/"backend"))
+        foreign_config = reusable_config_projection()
+        require(before.findtext("general/autorestart","off") == "off",
+                "S13_REMOVE_AUTO_SCHEDULER_NOT_OFF")
     if reusable_auto or running_auto_diagnostic or running_auto_reusable:
         # First clean Config must have the default scheduler Off. A diagnostic
         # deliberately enables daily only via the real subsequent first Apply.
@@ -4351,6 +4409,30 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             (not (start_physical or auto_no_change or retired_disable or retired_enable) or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
 
+    if remove_auto:
+        prior = json.loads(JOURNAL.read_bytes())
+        before_rules = stopped_list_kernel_census()
+        previous = native_list_remove_trial("auto",prior,recovery=True)
+        final_id = previous["detail"]["id"]
+        final_pid = check_process(True)
+        final_learning, final_debug = schema3_receipts(final_id,final_pid)
+        config_image = CONFIG.read_bytes(),config_identity(CONFIG.lstat())
+        wal = JOURNAL.read_bytes()
+        service_action("stop")
+        stopped_receipts(final_id,final_learning,final_debug)
+        require(check_process(False) is None and JOURNAL.read_bytes() == wal and
+                (CONFIG.read_bytes(),config_identity(CONFIG.lstat())) == config_image and
+                reusable_config_projection() == foreign_config and
+                stopped_list_kernel_census() == ([],before_rules[1]),
+                "S13_REMOVE_RECOVERY_FINAL_STOP_DRIFT")
+        print("S13_NATIVE_REMOVE_RECOVERY_FINAL_STOPPED=PASS",flush=True)
+        return {"status":"PASS_S13_NATIVE_REMOVE_INTERRUPTION_RECOVERY","source_sha":head,
+                "generation":final_id,"precommit_original_inode":True,
+                "postcommit_forward_only":True,"terminal_stopped":True,
+                "saved_config_preserved":True,"foreign_config_preserved":True,
+                "foreign_ipfw_preserved":True,"actual_power_reboot":False,
+                "controlled_process_interruptions":True,"target_mode":"auto",
+                "postcommit_stopped_successor":True}
     if retired_disable or retired_enable or retired_auto_change:
         # Focus only on the requested retired transition. Create an
         # actual linked Auto owner first, as in the full native journey.
