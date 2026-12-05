@@ -1403,7 +1403,26 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
 
 def native_finish_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                                                     config_digest: str, queue_fd: int) -> dict:
-    """Finish only the exact pending recovery epoch; no terminal promotion.
+    """Finish only the exact pending recovery epoch; no terminal promotion."""
+    return _native_auto_remove_recovery_epoch_locked(record,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=False)
+
+
+def native_attest_auto_remove_recovery_running_locked(record: dict, *, config_fd: int,
+                                                       config_digest: str, queue_fd: int) -> dict:
+    """Read-only final RUNNING evidence; the pending WAL remains authoritative.
+
+    Neither an absent epoch nor unfinished IPFW cleanup is repaired here.
+    No publication of a committed owner, resource completion, or launch.
+    """
+    return _native_auto_remove_recovery_epoch_locked(record,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=True)
+
+
+def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
+                                              config_digest: str, queue_fd: int,
+                                              verify_only: bool) -> dict:
+    """Shared original finalization and independent read-only evidence.
 
     Original FD9/FD3/FD4 remain held. Retry accepts only the same durable
     process and seed, exact partial IPFW cleanup, and identical existing
@@ -1426,6 +1445,7 @@ def native_finish_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd != 4 or
             type(queue_fd) is not int or queue_fd != 3 or
+            type(verify_only) is not bool or
             type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
             config_digest != record["detail"]["candidate"]):
         raise PostDropRefused("remove_recovery_epoch_scope_required")
@@ -1439,7 +1459,7 @@ def native_finish_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: 
     trial = WORK / history["detail"]["id"]
     store = SharedApplyOperation(owner=0)
     empty = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
-    final_kernel = False
+    final_kernel = verify_only
 
     def attest():
         require_lifecycle_lock()
@@ -1496,17 +1516,22 @@ def native_finish_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: 
         if expected["pretraffic_sha256"] != pins["pretraffic_sha256"]:
             raise PostDropRefused("remove_recovery_epoch_seed_changed")
         epoch_path = folder/"epoch.json"
-        if (epoch_path.exists() or epoch_path.is_symlink()) and (
-                receipts.verify_learning_stopped_epoch(proof,workspace=work) != expected):
+        present = epoch_path.exists() or epoch_path.is_symlink()
+        if verify_only and not present:
+            raise PostDropRefused("remove_recovery_epoch_missing_final_receipt")
+        if present and receipts.verify_learning_stopped_epoch(proof,workspace=work) != expected:
             raise PostDropRefused("remove_recovery_epoch_existing_receipt_changed")
         if attest_seed() != proof:
             raise PostDropRefused("remove_recovery_epoch_process_raced")
-        os.fsync(config_fd)
-        cleanup_committed(FreeBSDIPFWAdapter(19000,19099,allow_mutations=True),
-            empty,shared_release_manifest(release))
-        final_kernel = True
-        data = receipts.finish_learning_running(proof,queue,workspace=work,
-            attest=attest_seed,expected_pretraffic_sha256=pins["pretraffic_sha256"])
+        if verify_only:
+            data = expected
+        else:
+            os.fsync(config_fd)
+            cleanup_committed(FreeBSDIPFWAdapter(19000,19099,allow_mutations=True),
+                empty,shared_release_manifest(release))
+            final_kernel = True
+            data = receipts.finish_learning_running(proof,queue,workspace=work,
+                attest=attest_seed,expected_pretraffic_sha256=pins["pretraffic_sha256"])
         if (data != expected or receipts.verify_learning_stopped_epoch(proof,workspace=work) != data or
                 attest_seed() != proof):
             raise PostDropRefused("remove_recovery_epoch_readback_changed")

@@ -1998,7 +1998,9 @@ class Coordinator(unittest.TestCase):
                     b'</Zapret></OPNsense></opnsense>')
         self.config.write_bytes(live_xml)
         for fault in ("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
-                      "process","history","seed","conflict","cleanup","readback","late-history"):
+                      "process","history","seed","conflict","cleanup","readback","late-history",
+                      "verify-ok","verify-missing","verify-conflict","verify-kernel",
+                      "verify-process","verify-history","verify-late-history","verify-late-receipt"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 self.store._persist_record(actual)
@@ -2007,8 +2009,10 @@ class Coordinator(unittest.TestCase):
                 folder.mkdir(exist_ok=True)
                 epoch=folder/"epoch.json"
                 epoch.unlink(missing_ok=True)
-                if fault in ("retry","conflict"):
+                verify_only = fault.startswith("verify-")
+                if fault in ("retry","conflict") or (verify_only and fault!="verify-missing"):
                     epoch.write_bytes(b"fixture")
+                before_epoch = epoch.read_bytes() if epoch.exists() else None
                 events=[]
                 def mock(mod,name,**kw):
                     return stack.enter_context(patch.object(mod,name,**kw))
@@ -2021,7 +2025,7 @@ class Coordinator(unittest.TestCase):
                 mock(wan,"_native_wan_locked",return_value="em1" if fault=="wan" else "lo0")
                 mock(physical,"_full_prior_tree",return_value=NEW_TREE)
                 mock(physical,"_running_native",return_value=running)
-                mock(q,"_first_running_digest",return_value="0"*64 if fault=="process" else "9"*64)
+                mock(q,"_first_running_digest",return_value="0"*64 if fault in ("process","verify-process") else "9"*64)
                 mock(q,"_verify_prior_idle_inode_identity")
                 mock(seal,"_attest_retired_remove_restore_layout",return_value="pristine" if fault=="backup" else "installed")
                 mock(op,"_attest_auto_remove_returned_history",
@@ -2030,8 +2034,8 @@ class Coordinator(unittest.TestCase):
                 mock(post,"_learning_release_sources",return_value=(work,DIG,()))
                 mock(post,"_qualified_learning_sources",return_value=(RETRY,names))
                 check=mock(post,"_auto_remove_recovery_pretraffic_history",
-                    side_effect=[READY,"0"*64] if fault=="late-history" else None,
-                    return_value="0"*64 if fault=="history" else READY)
+                    side_effect=[READY,"0"*64] if fault in ("late-history","verify-late-history") else None,
+                    return_value="0"*64 if fault in ("history","verify-history") else READY)
                 queue, receipts=MagicMock(),MagicMock()
                 mock(post,"_original_epoch_queue",return_value=(queue,receipts))
                 def seed(pr,qu,*,workspace,attest):
@@ -2040,15 +2044,18 @@ class Coordinator(unittest.TestCase):
                     return folder,{**data,"pretraffic_sha256":"0"*64} if fault=="seed" else data
                 receipts._attest_learning_running_seed.side_effect=seed
                 receipts.verify_learning_stopped_epoch.return_value=(
-                    {**data,"generation":NEW} if fault in ("conflict","readback") else data)
+                    {**data,"generation":NEW} if fault in ("conflict","readback","verify-conflict") else data)
+                if fault=="verify-late-receipt":
+                    receipts.verify_learning_stopped_epoch.side_effect=[data,{**data,"generation":NEW}]
                 def cleanup(*a):
                     self.assertEqual(self.store.read(),record)
                     events.append("cleanup")
                     if fault=="cleanup":
                         raise ValueError("partial cleanup")
-                mock(fw,"plan_postcommit_cleanup",return_value=[])
-                mock(fw,"cleanup_committed",side_effect=cleanup)
-                mock(fw,"verify_prior_state")
+                plan = mock(fw,"plan_postcommit_cleanup",return_value=[])
+                cleanup_mock = mock(fw,"cleanup_committed",side_effect=cleanup)
+                kernel = mock(fw,"verify_prior_state",side_effect=ValueError("not final")
+                              if fault=="verify-kernel" else None)
                 def finish(pr,qu,*,workspace,attest,expected_pretraffic_sha256):
                     self.assertEqual((pr,qu,workspace,expected_pretraffic_sha256),(proof,queue,work,SEED))
                     self.assertEqual(attest(),proof)
@@ -2059,9 +2066,27 @@ class Coordinator(unittest.TestCase):
                     return data
                 receipts.finish_learning_running.side_effect=finish
                 def execute():
-                    return post.native_finish_auto_remove_recovery_epoch_locked(
-                        actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
-                if fault in ("ok","retry"):
+                    function = (post.native_attest_auto_remove_recovery_running_locked
+                                if verify_only else post.native_finish_auto_remove_recovery_epoch_locked)
+                    return function(actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
+                if verify_only:
+                    with patch.object(post.os,"fsync",side_effect=AssertionError("read-only fsync")) as sync:
+                        if fault=="verify-ok":
+                            self.assertEqual(execute(),data)
+                            self.assertEqual(check.call_count,2)
+                            self.assertGreaterEqual(kernel.call_count,2)
+                            queue.inherited_exclusive.assert_called_once_with(3)
+                            queue.exclusive.assert_not_called()
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                execute()
+                        sync.assert_not_called()
+                    plan.assert_not_called()
+                    cleanup_mock.assert_not_called()
+                    receipts.finish_learning_running.assert_not_called()
+                    self.assertEqual(events,[])
+                    self.assertEqual(epoch.read_bytes() if epoch.exists() else None,before_epoch)
+                elif fault in ("ok","retry"):
                     self.assertEqual(execute(),data)
                     self.assertEqual(events,["cleanup","epoch"])
                     self.assertEqual(check.call_count,2)
