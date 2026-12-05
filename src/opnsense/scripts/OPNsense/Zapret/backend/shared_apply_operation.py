@@ -1056,6 +1056,26 @@ def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
             "pending_record":json.loads(json.dumps(record,ensure_ascii=True))}
 
 
+def _auto_remove_cold_terminal(record: dict) -> dict:
+    _validate_record(record)
+    if record["phase"] != AUTO_REMOVE_COLD_EPOCH_FINALIZING:
+        raise SharedOperationError("Auto Remove cold terminal requires epoch-finalizing WAL")
+    terminal = {key:value for key,value in record.items() if key not in (
+        "auto_remove_cold_successor","auto_remove_cold_activation","auto_remove_cold_staged")}
+    terminal["phase"] = "committed"
+    _validate_record(terminal)
+    return terminal
+
+
+def _auto_remove_cold_handoff_pin(record: dict) -> dict:
+    terminal = _auto_remove_cold_terminal(record)
+    return {"owner":{key:record["detail"][key] for key in ("id","page","candidate")},
+            "seal_sha256":record["manifest"]["seal_sha256"],
+            "pending_wal_sha256":_auto_remove_checkpoint_digest(record),
+            "committed_wal_sha256":_auto_remove_checkpoint_digest(terminal),
+            "pending_record":json.loads(json.dumps(record,ensure_ascii=True))}
+
+
 def _validate_auto_remove_cold_prepared(record: dict) -> None:
     """Bounded nonterminal cold transfer; no generic NEXT or live owner."""
     marker = record["auto_remove_cold_successor"]
@@ -6237,7 +6257,8 @@ def _native_read_auto_remove_recovery_handoff_locked(*, config_fd: int,
 
 def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
                                                     config_fd: int | None = None,
-                                                    cold_prepared: bool = False) -> tuple:
+                                                    cold_prepared: bool = False,
+                                                    cold_terminal: bool = False) -> tuple:
     """Immutable correlation under setup.lock and FD9, no Config read.
 
     The FD9-only retirement caller must independently verify saved Config
@@ -6249,12 +6270,13 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
             (config_fd is not None and (type(config_fd) is not int or config_fd != 4)) or
-            type(cold_prepared) is not bool or
+            type(cold_prepared) is not bool or type(cold_terminal) is not bool or
+            (cold_terminal and not cold_prepared) or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest)):
         raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from extra_resources_transaction import (attest_auto_remove_returned_resources,
-        _validate_auto_remove_cold_successor)
+        _validate_auto_remove_cold_successor, _validate_auto_remove_cold_handoff)
     store = SharedApplyOperation(owner=0)
     if store.root != DEFAULT_ROOT or store.owner != 0:
         raise SharedOperationError("Auto Remove handoff recovery original WAL required")
@@ -6266,7 +6288,8 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
         actual = store.read()
         if (type(actual) is not dict or actual["phase"] not in
-                (AUTO_REMOVE_COLD_PHASES if cold_prepared else
+                ((*AUTO_REMOVE_COLD_PHASES,"committed") if cold_terminal else
+                 AUTO_REMOVE_COLD_PHASES if cold_prepared else
                  (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed")) or
                 actual["detail"]["candidate"] != config_digest):
             raise SharedOperationError("Auto Remove handoff recovery WAL scope refused")
@@ -6282,11 +6305,23 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
         selected = journal.get("auto_remove_cold_successor")
         if selected is not None:
             _validate_auto_remove_cold_successor(selected,journal)
+        final_pin = journal.get("auto_remove_cold_handoff")
+        if final_pin is not None:
+            _validate_auto_remove_cold_handoff(final_pin,journal)
+            final_pending = final_pin["pending_record"]
+            if final_pin != _auto_remove_cold_handoff_pin(final_pending):
+                raise SharedOperationError("Auto Remove cold final handoff changed")
         if cold_prepared:
-            if selected is None or {**{k:v for k,v in actual.items() if k not in
-                    ("manifest","auto_remove_cold_activation","auto_remove_cold_staged")},"phase":AUTO_REMOVE_COLD_PREPARED} != _auto_remove_cold_prepared_projection(terminal,selected):
+            projected = actual
+            if actual["phase"] == "committed":
+                if not cold_terminal or final_pin is None or actual != _auto_remove_cold_terminal(final_pending):
+                    raise SharedOperationError("Auto Remove cold terminal correlation refused")
+                projected = final_pending
+            if (selected is None or {**{k:v for k,v in projected.items() if k not in
+                    ("manifest","auto_remove_cold_activation","auto_remove_cold_staged")},"phase":AUTO_REMOVE_COLD_PREPARED} != _auto_remove_cold_prepared_projection(terminal,selected) or
+                    (final_pin is not None and final_pending != projected)):
                 raise SharedOperationError("Auto Remove cold PREPARED correlation refused")
-        elif actual not in (pending,terminal) or (selected is not None and actual != terminal):
+        elif final_pin is not None or actual not in (pending,terminal) or (selected is not None and actual != terminal):
             raise SharedOperationError("Auto Remove handoff recovery WAL changed")
         history = pending["auto_remove_recovery"]["restored_record"]
         old = {key:history["previous"][key] for key in ("id","page","candidate")}
@@ -6297,7 +6332,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
         _remove_trial_binding(journal,history["detail"],bound=True,
                               manifest=history["manifest"],native=True)
         correlated = {**witness,"journal":{key:value for key,value in journal.items()
-            if key not in ("auto_remove_handoff","auto_remove_cold_successor")}}
+            if key not in ("auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff")}}
         if (_auto_remove_resource_scope_sha256(history,correlated) !=
                 history["auto_remove_restore"]["resource_scope_sha256"] or store.read() != actual):
             raise SharedOperationError("Auto Remove handoff recovery history changed")
@@ -6306,6 +6341,91 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
     if observe() != first or store.read() != first[0]:
         raise SharedOperationError("Auto Remove handoff recovery evidence raced")
     return first
+
+
+def native_pin_auto_remove_cold_handoff_locked(record: dict, *, config_fd: int,
+                                                config_digest: str, queue_fd: int) -> dict:
+    """Durably correlate the verified cold RUNNING before terminal write."""
+    from auto_detect_post_drop import native_attest_auto_remove_cold_running_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove cold handoff lock scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    pin = _auto_remove_cold_handoff_pin(record)
+    if store.read() != record or record["detail"]["candidate"] != config_digest:
+        raise SharedOperationError("Auto Remove cold handoff WAL scope refused")
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import _pin_auto_remove_cold_handoff
+
+    def observe():
+        current,_,witness = _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=config_digest,config_fd=config_fd,cold_prepared=True)
+        proof = native_attest_auto_remove_cold_running_locked(record,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if (current != record or type(proof) is not dict or
+                proof.get("generation") != record["detail"]["id"] or
+                proof.get("pretraffic_sha256") != record["auto_remove_cold_staged"]["pretraffic_sha256"] or
+                _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest,
+                    config_fd=config_fd,cold_prepared=True)[2] != witness or store.read() != record):
+            raise SharedOperationError("Auto Remove cold handoff evidence raced")
+        return proof,witness
+    first,witness = observe()
+    expected = {**witness,"journal":{**witness["journal"],"auto_remove_cold_handoff":pin}}
+    def attest():
+        proof,current = observe()
+        return proof == first and current in (witness,expected)
+    result = _pin_auto_remove_cold_handoff(Path("/usr/local/etc/zapret2"),
+        Path("/var/db/zapret2-restyle/extra-resources"),pin=pin,attest=attest)
+    if result != expected or observe() != (first,expected):
+        raise SharedOperationError("Auto Remove cold handoff readback uncertain")
+    return pin
+
+
+def _native_finish_auto_remove_cold_committed_locked(record: dict, *, config_fd: int,
+                                                      config_digest: str, queue_fd: int) -> dict:
+    """Publish the exact cold terminal projection after durable handoff."""
+    from auto_detect_post_drop import (native_attest_auto_remove_cold_running_locked,
+        _attest_auto_remove_cold_committed_locked)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove cold terminal lock scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    terminal = _auto_remove_cold_terminal(record)
+    pin = _auto_remove_cold_handoff_pin(record)
+    if store.read() != record or record["detail"]["candidate"] != config_digest:
+        raise SharedOperationError("Auto Remove cold terminal WAL scope refused")
+    def lineage(expected):
+        current,_,witness = _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=config_digest,config_fd=config_fd,cold_prepared=True,cold_terminal=True)
+        if current != expected or witness["journal"].get("auto_remove_cold_handoff") != pin:
+            raise SharedOperationError("Auto Remove cold terminal durable handoff required")
+        return witness
+    def observe():
+        witness = lineage(record)
+        proof = native_attest_auto_remove_cold_running_locked(record,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if (type(proof) is not dict or proof.get("generation") != terminal["detail"]["id"] or
+                proof.get("pretraffic_sha256") != record["auto_remove_cold_staged"]["pretraffic_sha256"] or
+                lineage(record) != witness or store.read() != record):
+            raise SharedOperationError("Auto Remove cold terminal evidence changed")
+        return proof,witness
+    first,witness = observe()
+    os.fsync(config_fd)
+    if observe() != (first,witness) or store.read() != record:
+        raise SharedOperationError("Auto Remove cold terminal evidence raced")
+    if (store._persist_record(terminal) != terminal or store.read() != terminal or
+            _auto_remove_checkpoint_digest(terminal) != pin["committed_wal_sha256"]):
+        raise SharedOperationError("Auto Remove cold terminal write uncertain")
+    if (lineage(terminal) != witness or
+            _attest_auto_remove_cold_committed_locked(terminal,pending=record,
+                config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd) != first or
+            lineage(terminal) != witness or store.read() != terminal):
+        raise SharedOperationError("Auto Remove cold terminal readback uncertain")
+    return terminal
 
 
 def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pending: dict | None = None,

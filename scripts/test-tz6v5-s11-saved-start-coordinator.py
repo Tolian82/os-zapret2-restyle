@@ -2198,6 +2198,112 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),live_xml)
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_cold_terminal_handoff(self):
+        import hashlib
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        empty=hashlib.sha256(b"").hexdigest()
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,
+            "auto_remove_restore":{"schema":1,"operation_id":NEW,"previous_id":OLD,
+                "candidate_sha256":DIG,"resource_scope_sha256":"5"*64,
+                "previous_tree_sha256":TREE,"trial_tree_sha256":NEW_TREE,
+                "restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}}
+        previous_pending={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
+            "detail":detail(RETRY),"previous":history["previous"],
+            "previous_manifest":history["previous_manifest"],"manifest":pin(RETRY,"8"*64),
+            "auto_remove_recovery":{"schema":1,"restored_record":history,
+                "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                "candidate_seal_sha256":"5"*64,
+                "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
+                "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        previous=op._auto_remove_recovery_terminal(previous_pending)
+        fresh="d"*32
+        selected={"owner":{"id":fresh,"page":"strategies","candidate":DIG},
+            "seal_sha256":"5"*64,"prior_wal_sha256":op._auto_remove_checkpoint_digest(previous),
+            "retired_tree_sha256":NEW_TREE,
+            "managed":[["managed/hostlist-youtube.txt","1"*64],["managed/hostlist-user.txt","2"*64]]}
+        pending={**op._auto_remove_cold_prepared_projection(previous,selected),
+            "phase":op.AUTO_REMOVE_COLD_EPOCH_FINALIZING,"manifest":pin(fresh,"8"*64),
+            "auto_remove_cold_activation":{"wan":"lo0","kernel":"native-managed-kernel-empty",
+                "retired_ready_sha256":READY,"idle_producer":[[1,2,0,empty],[1,3,0,empty]],
+                "launch_claimed":True},
+            "auto_remove_cold_staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}
+        terminal=op._auto_remove_cold_terminal(pending)
+        handoff=op._auto_remove_cold_handoff_pin(pending)
+        owner=lambda ident:{"id":ident,"page":"strategies","candidate":DIG}
+        initial={"schema":1,"mode":"remove","phase":"restarting","previous":{"lua/extra.lua":"1"*64},
+            "incoming":{},"source_commit":"2"*40,"native_owner":owner(OLD),
+            "trial_binding":{"owner":owner(NEW),"seal_sha256":"5"*64},"rollback_intent":True,
+            "auto_remove_handoff":op._auto_remove_recovery_handoff_pin(previous_pending),
+            "auto_remove_cold_successor":selected}
+        data={"generation":fresh,"pretraffic_sha256":SEED}
+        root=self.t/"resources"; state=self.t/"state"; work=state/"transaction"
+        work.mkdir(parents=True)
+        for fault in ("ok","retry","unbound","foreign","proof","lost-terminal","replay"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=terminal if fault=="replay" else pending
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                journal=copy.deepcopy(initial)
+                if fault in ("retry","lost-terminal","replay"):
+                    journal["auto_remove_cold_handoff"]=handoff
+                if fault=="foreign":
+                    journal["auto_remove_cold_handoff"]={**handoff,"committed_wal_sha256":"0"*64}
+                resources._json_write(work/"journal.json",journal)
+                def returned(*a):
+                    current=resources._load_journal(work)
+                    if "auto_remove_cold_handoff" in current:
+                        resources._validate_auto_remove_cold_handoff(current["auto_remove_cold_handoff"],current)
+                    return {"journal":current,"owner":owner(OLD),"locations":{"lua/extra.lua":"live"}}
+                def lineage(**kw):
+                    witness=returned()
+                    actual=self.store.read()
+                    if actual["phase"]=="committed" and not kw.get("cold_terminal"):
+                        raise ValueError("terminal not admitted")
+                    return actual,previous_pending,witness
+                original_pin=resources._pin_auto_remove_cold_handoff
+                stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=returned))
+                stack.enter_context(patch.object(resources,"_pin_auto_remove_cold_handoff",
+                    side_effect=lambda r,s,**kw:original_pin(root,state,**kw)))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",side_effect=lineage))
+                stack.enter_context(patch.object(post,"native_attest_auto_remove_cold_running_locked",
+                    side_effect=ValueError("foreign proof") if fault=="proof" else None,return_value=data))
+                stack.enter_context(patch.object(post,"_attest_auto_remove_cold_committed_locked",
+                    side_effect=ValueError("lost terminal proof") if fault=="lost-terminal" else None,return_value=data))
+                args=dict(config_fd=4,config_digest=DIG,queue_fd=3)
+                with patch.object(resources,"_json_write",wraps=resources._json_write) as writes,                         patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                    if fault in ("ok","retry","lost-terminal"):
+                        self.assertEqual(op.native_pin_auto_remove_cold_handoff_locked(pending,**args),handoff)
+                        self.assertEqual(op.native_pin_auto_remove_cold_handoff_locked(pending,**args),handoff)
+                        self.assertEqual(writes.call_count,1 if fault=="ok" else 0)
+                        self.assertEqual(persist.call_count,0)
+                        if fault=="lost-terminal":
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                op._native_finish_auto_remove_cold_committed_locked(pending,**args)
+                        else:
+                            self.assertEqual(op._native_finish_auto_remove_cold_committed_locked(pending,**args),terminal)
+                        self.assertEqual(persist.call_count,1)
+                        self.assertEqual(self.store.read(),terminal)
+                        self.assertEqual(returned()["journal"]["auto_remove_cold_handoff"],handoff)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._native_finish_auto_remove_cold_committed_locked(pending,**args)
+                        self.assertEqual(persist.call_count,1)
+                    else:
+                        if fault!="unbound":
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                op.native_pin_auto_remove_cold_handoff_locked(pending,**args)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._native_finish_auto_remove_cold_committed_locked(pending,**args)
+                        self.assertEqual(persist.call_count,0)
+                        self.assertEqual(writes.call_count,0)
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_cold_epoch_checkpoint(self):
         import hashlib
         from dataclasses import replace

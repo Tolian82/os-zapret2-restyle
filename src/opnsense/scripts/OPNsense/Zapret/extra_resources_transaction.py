@@ -204,6 +204,41 @@ def _validate_auto_remove_cold_successor(pin: object, journal: dict) -> dict:
     return dict(pin)
 
 
+def _validate_auto_remove_cold_handoff(pin: object, journal: dict) -> dict:
+    selected = _validate_auto_remove_cold_successor(journal.get("auto_remove_cold_successor"),journal)
+    if (type(pin) is not dict or set(pin) != {
+            "owner","seal_sha256","pending_wal_sha256","committed_wal_sha256","pending_record"} or
+            pin["owner"] != selected["owner"] or pin["seal_sha256"] != selected["seal_sha256"] or
+            any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
+                for key in ("pending_wal_sha256","committed_wal_sha256"))):
+        raise TransactionError("invalid Auto Remove cold handoff")
+    pending = pin["pending_record"]
+    if (type(pending) is not dict or pending.get("phase") != "auto-remove-cold-epoch-finalizing" or
+            pending.get("auto_remove_cold_successor") != selected or
+            type(pending.get("auto_remove_cold_activation")) is not dict or
+            pending["auto_remove_cold_activation"].get("launch_claimed") is not True or
+            type(pending.get("auto_remove_cold_staged")) is not dict or
+            type(pending.get("detail")) is not dict or
+            {key:pending["detail"].get(key) for key in pin["owner"]} != pin["owner"] or
+            type(pending.get("manifest")) is not dict or
+            pending["manifest"].get("seal_sha256") != selected["seal_sha256"]):
+        raise TransactionError("invalid Auto Remove cold handoff snapshot")
+    terminal = {key:value for key,value in pending.items() if key not in (
+        "auto_remove_cold_successor","auto_remove_cold_activation","auto_remove_cold_staged")}
+    terminal["phase"] = "committed"
+    def canonical(value):
+        return (json.dumps(value,sort_keys=True,separators=(",",":"),
+                           ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")
+    try:
+        raw = canonical(pending)
+        if (len(raw) > 8192 or sha256(raw) != pin["pending_wal_sha256"] or
+                sha256(canonical(terminal)) != pin["committed_wal_sha256"]):
+            raise TransactionError("Auto Remove cold handoff snapshot changed")
+    except (ValueError,TypeError,RecursionError) as exc:
+        raise TransactionError("invalid Auto Remove cold handoff snapshot") from exc
+    return dict(pin)
+
+
 def _remove_inode(path: Path) -> dict:
     """Observe the original filesystem inode, not just its Lua/BIN bytes.
 
@@ -507,7 +542,7 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
 
     def observe():
         journal = _load_journal(work)
-        if (set(journal) - {"auto_remove_handoff","auto_remove_cold_successor"} != {"schema", "mode", "phase", "previous", "incoming",
+        if (set(journal) - {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff"} != {"schema", "mode", "phase", "previous", "incoming",
                             "source_commit", "native_owner", "original_inodes",
                             "trial_binding", "rollback_intent"} or
                 journal["mode"] != "remove" or journal["phase"] != "restarting" or
@@ -524,6 +559,10 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
             _validate_auto_remove_cold_successor(journal["auto_remove_cold_successor"],journal)
             if not restored:
                 raise TransactionError("Auto Remove cold successor requires returned resources")
+        if "auto_remove_cold_handoff" in journal:
+            _validate_auto_remove_cold_handoff(journal["auto_remove_cold_handoff"],journal)
+            if not restored:
+                raise TransactionError("Auto Remove cold handoff requires returned resources")
         previous = journal["previous"]
         inodes = _validate_remove_inodes(journal["original_inodes"], previous)
         if _remove_head(root, "git") != journal["source_commit"]:
@@ -628,6 +667,25 @@ def _pin_auto_remove_cold_successor(root: Path, state: Path, *, pin: dict, attes
     if (attest_auto_remove_returned_resources(root,state) != result or
             attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
         raise TransactionError("Auto Remove cold successor pin outcome uncertain")
+    return result
+
+
+def _pin_auto_remove_cold_handoff(root: Path, state: Path, *, pin: dict, attest) -> dict:
+    """Original resource writer; retain the selected cold successor."""
+    before = attest_auto_remove_returned_resources(root,state)
+    journal = before["journal"]
+    pin = _validate_auto_remove_cold_handoff(pin,journal)
+    if "auto_remove_cold_handoff" in journal and journal["auto_remove_cold_handoff"] != pin:
+        raise TransactionError("Auto Remove cold handoff already differs")
+    if (not callable(attest) or attest() is not True or
+            attest_auto_remove_returned_resources(root,state) != before):
+        raise TransactionError("Auto Remove cold handoff evidence changed")
+    result = {**before,"journal":{**journal,"auto_remove_cold_handoff":pin}}
+    if "auto_remove_cold_handoff" not in journal:
+        _json_write(state/"transaction/journal.json",result["journal"])
+    if (attest_auto_remove_returned_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+        raise TransactionError("Auto Remove cold handoff outcome uncertain")
     return result
 
 
@@ -930,7 +988,7 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("unknown recovery transaction mode")
     if is_remove and incoming:
         raise TransactionError("invalid remove recovery journal")
-    if {"auto_remove_handoff","auto_remove_cold_successor"} & journal.keys():
+    if {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff"} & journal.keys():
         # Never route a proven new running generation through old rollback.
         # The dedicated terminal continuation is admitted separately.
         raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")

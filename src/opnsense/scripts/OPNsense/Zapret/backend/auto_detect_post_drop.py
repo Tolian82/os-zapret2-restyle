@@ -1514,6 +1514,13 @@ def native_attest_auto_remove_cold_running_locked(record: dict, *, config_fd: in
         config_digest=config_digest,queue_fd=queue_fd,verify_only=True,_cold=True)
 
 
+def _attest_auto_remove_cold_committed_locked(terminal: dict, *, pending: dict,
+                                               config_fd: int, config_digest: str, queue_fd: int) -> dict:
+    """Read actual terminal RUNNING; no staged or resource writer authority."""
+    return _native_auto_remove_recovery_epoch_locked(pending,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=True,committed=terminal,_cold=True)
+
+
 def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                                               config_digest: str, queue_fd: int,
                                               verify_only: bool, committed: dict | None = None,
@@ -1537,8 +1544,8 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
     from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
         _auto_remove_recovery_preimage, _attest_auto_remove_returned_history,
         _auto_remove_recovery_terminal, AUTO_REMOVE_COLD_EPOCH_FINALIZING,
-        _auto_remove_cold_preimage, _native_read_auto_remove_recovery_handoff_fd9)
-    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
+        _auto_remove_cold_preimage, _auto_remove_cold_terminal, _native_read_auto_remove_recovery_handoff_fd9)
+    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout, _release_hash
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import plan_postcommit_cleanup, cleanup_committed, verify_prior_state
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
@@ -1551,12 +1558,13 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                 AUTO_REMOVE_COLD_EPOCH_FINALIZING if _cold else AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING) or
             config_digest != record["detail"]["candidate"]):
         raise PostDropRefused("remove_recovery_epoch_scope_required")
-    if _cold and (committed is not None or stopped):
+    if _cold and stopped:
         raise PostDropRefused("remove_cold_epoch_pending_scope_required")
     if type(stopped) is not bool or (stopped and (committed is None or not verify_only)):
         raise PostDropRefused("remove_recovery_stopped_scope_required")
     if committed is not None and (not verify_only or
-            type(committed) is not dict or committed != _auto_remove_recovery_terminal(record)):
+            type(committed) is not dict or committed != (
+                _auto_remove_cold_terminal(record) if _cold else _auto_remove_recovery_terminal(record))):
         raise PostDropRefused("remove_recovery_committed_scope_required")
     actual = record if committed is None else committed
     preimage = _auto_remove_cold_preimage(record) if _cold else _auto_remove_recovery_preimage(record)
@@ -1598,6 +1606,14 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
             _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
             proof = attest_learning_stopped_generation()
         else:
+            if _cold:
+                from auto_detect_origin_map import verify_learning_retired_successor
+                backup = COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{COMMON_ACTIVE.name}-{preimage.generation}"
+                if (_release_hash(backup,0) != preimage.previous_release_sha256 or
+                        verify_learning_retired_successor(old,work,config_digest,config_digest,
+                            preimage.previous_release_sha256) != tuple(tuple(row) for row in
+                                record["auto_remove_cold_successor"]["managed"])):
+                    raise PostDropRefused("remove_cold_committed_backup_changed")
             # Historical proof already qualified immediately before the
             # original WAL writer. The caller rechecks the exact resource
             # handoff on both sides of this actual committed observation.
