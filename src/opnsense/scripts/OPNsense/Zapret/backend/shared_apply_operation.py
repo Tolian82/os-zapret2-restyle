@@ -1028,13 +1028,18 @@ def _auto_remove_checkpoint_digest(record: dict) -> str:
         ensure_ascii=True) + "\n").encode("ascii")).hexdigest()
 
 
-def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
+def _auto_remove_recovery_terminal(record: dict) -> dict:
     _validate_record(record)
     if record["phase"] != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING:
-        raise SharedOperationError("Auto Remove handoff requires epoch-finalizing WAL")
+        raise SharedOperationError("Auto Remove terminal requires epoch-finalizing WAL")
     terminal = {key:value for key,value in record.items() if key != "auto_remove_recovery"}
     terminal["phase"] = "committed"
     _validate_record(terminal)
+    return terminal
+
+
+def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
+    terminal = _auto_remove_recovery_terminal(record)
     return {"owner":{key:record["detail"][key] for key in ("id","page","candidate")},
             "seal_sha256":record["manifest"]["seal_sha256"],
             "pending_wal_sha256":_auto_remove_checkpoint_digest(record),
@@ -5918,6 +5923,67 @@ def native_pin_auto_remove_recovery_handoff_locked(record: dict, *, config_fd: i
     if result != expected or observe() != (first,expected):
         raise SharedOperationError("Auto Remove handoff readback uncertain")
     return pin
+
+
+def _native_finish_auto_remove_recovery_committed_locked(record: dict, *, config_fd: int,
+                                                         config_digest: str, queue_fd: int) -> dict:
+    """Private terminal writer; only after the durable resource handoff.
+
+    The pending record is the actual WAL until the single original writer
+    publishes its exact terminal projection. After publication only actual
+    committed-owner inspection is used; lost readback is not a rollback.
+    No resource cleanup, launch or public dispatcher admission here.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import (native_attest_auto_remove_recovery_running_locked,
+        _attest_auto_remove_recovery_committed_locked)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove terminal lock scope refused")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.root != DEFAULT_ROOT or store.owner != 0 or
+            store.read() != record or record["phase"] != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
+            config_digest != record["detail"]["candidate"]):
+        raise SharedOperationError("Auto Remove terminal WAL scope refused")
+    terminal = _auto_remove_recovery_terminal(record)
+    pin = _auto_remove_recovery_handoff_pin(record)
+    history = record["auto_remove_recovery"]["restored_record"]
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_auto_remove_returned_resources
+    def returned():
+        return attest_auto_remove_returned_resources(Path("/usr/local/etc/zapret2"),
+            Path("/var/db/zapret2-restyle/extra-resources"))
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        witness = _attest_auto_remove_returned_history(record,history)
+        if witness["journal"].get("auto_remove_handoff") != pin:
+            raise SharedOperationError("Auto Remove terminal durable handoff required")
+        data = native_attest_auto_remove_recovery_running_locked(record,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if (type(data) is not dict or data.get("generation") != record["detail"]["id"] or
+                data.get("pretraffic_sha256") != record["auto_remove_recovery"]["staged"]["pretraffic_sha256"] or
+                store.read() != record or _attest_auto_remove_returned_history(record,history) != witness):
+            raise SharedOperationError("Auto Remove terminal evidence changed")
+        return data,witness
+    first,witness = observe()
+    os.fsync(config_fd)
+    if observe() != (first,witness) or store.read() != record:
+        raise SharedOperationError("Auto Remove terminal evidence raced")
+    if (store._persist_record(terminal) != terminal or store.read() != terminal or
+            _auto_remove_checkpoint_digest(terminal) != pin["committed_wal_sha256"]):
+        raise SharedOperationError("Auto Remove terminal write uncertain")
+    # Read the actual committed WAL, not a synthetic old staged owner.
+    # Retain the resource journal even on failed postwrite observation.
+    if (returned() != witness or _attest_auto_remove_recovery_committed_locked(terminal,
+            pending=record,config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd) != first or
+            returned() != witness or store.read() != terminal):
+        raise SharedOperationError("Auto Remove terminal readback uncertain")
+    return terminal
 
 
 def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:

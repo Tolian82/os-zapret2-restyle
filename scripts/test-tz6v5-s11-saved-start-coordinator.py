@@ -2000,16 +2000,22 @@ class Coordinator(unittest.TestCase):
         for fault in ("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
                       "process","history","seed","conflict","cleanup","readback","late-history",
                       "verify-ok","verify-missing","verify-conflict","verify-kernel",
-                      "verify-process","verify-history","verify-late-history","verify-late-receipt"):
+                      "verify-process","verify-history","verify-late-history","verify-late-receipt",
+                      "committed-ok","committed-process","committed-kernel","committed-receipt",
+                      "committed-seed","committed-backup"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
+                committed_case=fault.startswith("committed-")
+                pending=actual
+                if committed_case:
+                    actual=op._auto_remove_recovery_terminal(pending)
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 folder=self.t/"epochs"/RETRY
                 folder.mkdir(exist_ok=True)
                 epoch=folder/"epoch.json"
                 epoch.unlink(missing_ok=True)
-                verify_only = fault.startswith("verify-")
+                verify_only = fault.startswith("verify-") or committed_case
                 if fault in ("retry","conflict") or (verify_only and fault!="verify-missing"):
                     epoch.write_bytes(b"fixture")
                 before_epoch = epoch.read_bytes() if epoch.exists() else None
@@ -2025,12 +2031,13 @@ class Coordinator(unittest.TestCase):
                 mock(wan,"_native_wan_locked",return_value="em1" if fault=="wan" else "lo0")
                 mock(physical,"_full_prior_tree",return_value=NEW_TREE)
                 mock(physical,"_running_native",return_value=running)
-                mock(q,"_first_running_digest",return_value="0"*64 if fault in ("process","verify-process") else "9"*64)
+                mock(q,"_first_running_digest",return_value="0"*64 if fault in ("process","verify-process","committed-process") else "9"*64)
                 mock(q,"_verify_prior_idle_inode_identity")
-                mock(seal,"_attest_retired_remove_restore_layout",return_value="pristine" if fault=="backup" else "installed")
+                mock(seal,"_attest_retired_remove_restore_layout",return_value="pristine" if fault in ("backup","committed-backup") else "installed")
                 mock(op,"_attest_auto_remove_returned_history",
                      side_effect=ValueError("resource drift") if fault=="resource" else None)
-                mock(owner,"attest_bound_learning_staged_generation",return_value=proof)
+                staged_owner = mock(owner,"attest_bound_learning_staged_generation",return_value=proof)
+                terminal_owner = mock(owner,"attest_learning_running_generation",return_value=proof)
                 mock(post,"_learning_release_sources",return_value=(work,DIG,()))
                 mock(post,"_qualified_learning_sources",return_value=(RETRY,names))
                 check=mock(post,"_auto_remove_recovery_pretraffic_history",
@@ -2041,10 +2048,10 @@ class Coordinator(unittest.TestCase):
                 def seed(pr,qu,*,workspace,attest):
                     self.assertEqual((pr,qu,workspace),(proof,queue,work))
                     self.assertEqual(attest(),proof)
-                    return folder,{**data,"pretraffic_sha256":"0"*64} if fault=="seed" else data
+                    return folder,{**data,"pretraffic_sha256":"0"*64} if fault in ("seed","committed-seed") else data
                 receipts._attest_learning_running_seed.side_effect=seed
                 receipts.verify_learning_stopped_epoch.return_value=(
-                    {**data,"generation":NEW} if fault in ("conflict","readback","verify-conflict") else data)
+                    {**data,"generation":NEW} if fault in ("conflict","readback","verify-conflict","committed-receipt") else data)
                 if fault=="verify-late-receipt":
                     receipts.verify_learning_stopped_epoch.side_effect=[data,{**data,"generation":NEW}]
                 def cleanup(*a):
@@ -2055,7 +2062,7 @@ class Coordinator(unittest.TestCase):
                 plan = mock(fw,"plan_postcommit_cleanup",return_value=[])
                 cleanup_mock = mock(fw,"cleanup_committed",side_effect=cleanup)
                 kernel = mock(fw,"verify_prior_state",side_effect=ValueError("not final")
-                              if fault=="verify-kernel" else None)
+                              if fault in ("verify-kernel","committed-kernel") else None)
                 def finish(pr,qu,*,workspace,attest,expected_pretraffic_sha256):
                     self.assertEqual((pr,qu,workspace,expected_pretraffic_sha256),(proof,queue,work,SEED))
                     self.assertEqual(attest(),proof)
@@ -2066,14 +2073,17 @@ class Coordinator(unittest.TestCase):
                     return data
                 receipts.finish_learning_running.side_effect=finish
                 def execute():
+                    if committed_case:
+                        return post._attest_auto_remove_recovery_committed_locked(actual,
+                            pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
                     function = (post.native_attest_auto_remove_recovery_running_locked
                                 if verify_only else post.native_finish_auto_remove_recovery_epoch_locked)
                     return function(actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
                 if verify_only:
                     with patch.object(post.os,"fsync",side_effect=AssertionError("read-only fsync")) as sync:
-                        if fault=="verify-ok":
+                        if fault in ("verify-ok","committed-ok"):
                             self.assertEqual(execute(),data)
-                            self.assertEqual(check.call_count,2)
+                            self.assertEqual(check.call_count,0 if committed_case else 2)
                             self.assertGreaterEqual(kernel.call_count,2)
                             queue.inherited_exclusive.assert_called_once_with(3)
                             queue.exclusive.assert_not_called()
@@ -2081,6 +2091,10 @@ class Coordinator(unittest.TestCase):
                             with self.assertRaises((ValueError,RuntimeError)):
                                 execute()
                         sync.assert_not_called()
+                    if committed_case:
+                        staged_owner.assert_not_called()
+                        if fault!="committed-backup":
+                            self.assertGreaterEqual(terminal_owner.call_count,1)
                     plan.assert_not_called()
                     cleanup_mock.assert_not_called()
                     receipts.finish_learning_running.assert_not_called()
@@ -2104,7 +2118,8 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(events,["cleanup","epoch"] if fault in ("readback","late-history")
                         else ["cleanup"] if fault=="cleanup" else [])
                 self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
-                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(op.committed_owner(self.store.read()),
+                                 detail(RETRY) if committed_case else None)
                 self.assertEqual(self.config.read_bytes(),live_xml)
                 self.assertEqual(self.calls,[])
 
@@ -2722,29 +2737,42 @@ class Coordinator(unittest.TestCase):
         writer=resources._json_write
         original_pin=resources._pin_auto_remove_recovery_handoff
         for fault in ("ok","retry","foreign-pin","resource-drift","proof-refused",
-                      "postwrite-proof","wrong-phase","wrong-fd","ordinary-recover"):
+                      "postwrite-proof","wrong-phase","wrong-fd","ordinary-recover",
+                      "terminal-ok","terminal-unpinned","terminal-foreign","terminal-drift",
+                      "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 start=copy.deepcopy(journal)
-                if fault in ("retry","ordinary-recover"):
+                terminal_case=fault.startswith("terminal-")
+                if fault in ("retry","ordinary-recover","terminal-ok","terminal-drift",
+                             "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat"):
                     start["auto_remove_handoff"]=handoff
-                elif fault=="foreign-pin":
+                elif fault in ("foreign-pin","terminal-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
                 writer(path,start)
                 before=path.read_bytes()
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault=="resource-drift":
+                    if fault in ("resource-drift","terminal-drift") or (
+                            fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
                 def attest(*a,**kw):
-                    if fault=="proof-refused" or (fault=="postwrite-proof" and
+                    self.assertEqual(self.store.read(),actual)
+                    if fault in ("proof-refused","terminal-preproof") or (fault=="postwrite-proof" and
                             "auto_remove_handoff" in resources._load_journal(work)):
                         raise ValueError("final proof refused")
-                    return {"pretraffic_sha256":SEED}
+                    return {"generation":RETRY,"pretraffic_sha256":SEED}
+                def terminal_attest(current,*,pending,config_fd,config_digest,queue_fd):
+                    self.assertEqual((current,pending,config_fd,config_digest,queue_fd),
+                                     (terminal,record,4,DIG,3))
+                    self.assertEqual(self.store.read(),terminal)
+                    if fault=="terminal-postproof":
+                        raise ValueError("committed physical proof refused")
+                    return {"generation":RETRY,"pretraffic_sha256":SEED}
                 stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
                     "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
                 for mod,name,fn in (
@@ -2752,12 +2780,35 @@ class Coordinator(unittest.TestCase):
                     (resources,"_pin_auto_remove_recovery_handoff",lambda root,state_path,**kw:
                         original_pin(self.t,state,**kw)),
                     (op,"_native_remove_seal_digest",lambda *a:binding["seal_sha256"]),
-                    (post,"native_attest_auto_remove_recovery_running_locked",attest)):
+                    (post,"native_attest_auto_remove_recovery_running_locked",attest),
+                    (post,"_attest_auto_remove_recovery_committed_locked",terminal_attest)):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
                 writes=stack.enter_context(patch.object(resources,"_json_write",wraps=writer))
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if terminal_case:
+                    with patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                        def finish():
+                            return op._native_finish_auto_remove_recovery_committed_locked(record,
+                                config_fd=4,config_digest=DIG,queue_fd=3)
+                        if fault in ("terminal-ok","terminal-repeat"):
+                            self.assertEqual(finish(),terminal)
+                            if fault=="terminal-repeat":
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    finish()
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                finish()
+                        published=fault in ("terminal-ok","terminal-repeat","terminal-postproof","terminal-postresource")
+                        self.assertEqual(persist.call_count,1 if published else 0)
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual(self.store.read(),terminal if published else record)
+                    self.assertEqual(op.committed_owner(self.store.read()),detail(RETRY) if published else None)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if fault=="ordinary-recover":
                     from unittest.mock import MagicMock
                     lifecycle=MagicMock()
