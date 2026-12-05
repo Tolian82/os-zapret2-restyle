@@ -2666,7 +2666,8 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
     Claimed, FAILED, and terminal-cold handling must not fall through
     to a generic old-owner Start.
     """
-    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT, PRODUCER_ROOT, EPOCH_ROOT
+    from auto_detect_post_drop import _original_epoch_queue
     from neutral_shared_apply_source_gate import (native_bind_auto_remove_recovery_prepared_fd9,
         native_bind_auto_remove_cold_prepared_fd9)
     from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, OP_ID, DIGEST,
@@ -2678,7 +2679,8 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
         native_bound_auto_remove_recovery_record_prepared,
         _native_read_auto_remove_recovery_handoff_fd9, _native_record_auto_remove_cold_prepared_fd9,
         _auto_remove_recovery_terminal, _auto_remove_cold_terminal,
-        _native_retire_auto_remove_recovery_cold_fd9, _native_pin_auto_remove_cold_successor_fd9)
+        _native_retire_auto_remove_recovery_cold_fd9, _native_pin_auto_remove_cold_successor_fd9,
+        AUTO_REMOVE_COLD_FAILED, _auto_remove_cold_prepared_projection)
     from voice_live_inspect import examine_shared
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -2793,6 +2795,56 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
                 record = _native_record_auto_remove_cold_prepared_fd9(fresh,config_digest=candidate)
                 if observe() != record or record["phase"] != AUTO_REMOVE_COLD_PREPARED or record["detail"]["id"] != fresh:
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_TRANSFER_CHANGED")
+    if record["phase"] == AUTO_REMOVE_COLD_FAILED:
+        failed = record
+        witness = returned(failed)
+        actual,prior,proof = _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=candidate,cold_prepared=True)
+        if actual != failed or proof != witness or "auto_remove_cold_handoff" in witness["journal"]:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_FAILED_LINEAGE")
+        journal = witness["journal"]
+        history = journal.get("auto_remove_cold_failures",[])
+        prior_terminal = _auto_remove_recovery_terminal(prior)
+        retired_history = prior["auto_remove_recovery"]["restored_record"]
+        consumed = {old_id,failed["detail"]["id"],prior_terminal["detail"]["id"],
+                    retired_history["detail"]["id"],*(item["detail"]["id"] for item in history)}
+        selected = history and history[-1] == failed
+        if selected:
+            fresh = journal["auto_remove_cold_successor"]["owner"]["id"]
+        else:
+            output = call("extra-resources-native-build-auto-cold",failed["detail"]["id"],180)
+            match = re.fullmatch(rb"auto-remove-cold-sealed=([a-f0-9]{32})\n",output)
+            if match is None or observe() != failed or returned(failed) != witness:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_BUILD_RECEIPT")
+            fresh = match[1].decode("ascii")
+        if type(fresh) is not str or not OP_ID.fullmatch(fresh) or fresh in consumed:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_CONSUMED")
+        queue,receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_QUEUE")
+        with queue.exclusive(existing_only=True):
+            if (queue.locked_fd != 3 or observe() != failed or returned(failed) != witness or
+                    _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate,cold_prepared=True) !=
+                        (failed,prior,witness)):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_PREIMAGE_CHANGED")
+            reply = _run_bound_restore_joined(("/usr/local/bin/php",
+                "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
+                "auto-remove-cold-retry",fresh,"strategies","--queue-fd=3"),
+                pass_fds=(9,3),budget=180,capture_output=True)
+            record = observe()
+            if (reply.returncode != 0 or reply.stdout !=
+                    (json.dumps({"result":"auto-remove-cold-prepared","id":fresh},separators=(",",":"))+"\n").encode() or
+                    record["phase"] != AUTO_REMOVE_COLD_PREPARED or record["detail"]["id"] != fresh):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_RECEIPT")
+            current = returned(record)
+            pin = current["journal"]["auto_remove_cold_successor"]
+            expected = witness if selected else {**witness,"journal":{**journal,
+                "auto_remove_cold_successor":pin,"auto_remove_cold_failures":[*history,failed]}}
+            if (current != expected or pin["owner"] != {"id":fresh,"page":"strategies","candidate":candidate} or
+                    record != _auto_remove_cold_prepared_projection(prior_terminal,pin) or
+                    _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate,cold_prepared=True) !=
+                        (record,prior,expected) or observe() != record):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_RETRY_TRANSFER_CHANGED")
     phase = record["phase"]
     recovery = (AUTO_REMOVE_RECOVERY_PREPARED,AUTO_REMOVE_RECOVERY_ACTIVATING,
         AUTO_REMOVE_RECOVERY_ACTIVATED,AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING)
@@ -4162,6 +4214,27 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
                 subprocess.SubprocessError):
             print("ERROR: original Auto Remove trial refused or uncertain",file=sys.stderr)
+            return 70
+    if argv and argv[0] == "transfer-auto-remove-cold-retry-locked":
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        import subprocess
+        from shared_apply_operation import _native_retry_auto_remove_cold_prepared_locked, AUTO_REMOVE_COLD_PREPARED
+        try:
+            if (os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") == "1"):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_RETRY_JOIN_SCOPE")
+            result = _native_retry_auto_remove_cold_prepared_locked(
+                argv[1],config_digest=argv[2],config_fd=4,queue_fd=3)
+            if (type(result) is not dict or result.get("phase") != AUTO_REMOVE_COLD_PREPARED or
+                    result.get("detail",{}).get("id") != argv[1]):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_RETRY_JOIN_RECEIPT")
+            print(json.dumps({"result":"auto-remove-cold-prepared","id":argv[1]},separators=(",",":")))
+            return 0
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
+                subprocess.SubprocessError):
+            print("ERROR: original Auto Remove cold retry transfer refused or uncertain",file=sys.stderr)
             return 70
     if argv and argv[0] == "resume-auto-remove-joined-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":

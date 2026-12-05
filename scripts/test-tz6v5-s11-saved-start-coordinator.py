@@ -2302,8 +2302,7 @@ class Coordinator(unittest.TestCase):
                     (auto_owner,"_secure_bytes",lambda *a:b"<config/>"),
                     (source,"transferred_saved_config_fd4",lambda *a:(b"<config/>",None)),
                     (op,"_saved_start_plan_scope",lambda *a:None),
-                    (wan,"_native_preflight",lambda *a:{}),
-                    (wan,"_qualified_config",lambda *a:None),
+                    (wan,"_native_preflight",lambda *a:(_ for _ in ()).throw(AssertionError("nested Config reader under FD4"))),
                     (q,"_present",lambda *a:False)):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
                 with patch.object(resources,"_json_write",wraps=resources._json_write) as writes, patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
@@ -2329,6 +2328,86 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual((work/"journal.json").read_bytes(),before)
                 if final==start:
                     self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
+        # Actual FD9 route uses a fresh generation or the durable retry pin,
+        # borrows original P2a only for the transfer, and binds after release.
+        for fault in ("new","pinned","consumed","build","foreign","queue","wrong-fd","receipt","lost-wal","pin-changed"):
+            with self.subTest(retry_route=fault),contextlib.ExitStack() as stack:
+                self.store._persist_record(failed)
+                journal=copy.deepcopy(initial)
+                if fault=="pinned":
+                    journal["auto_remove_cold_failures"]=[failed]
+                    journal["auto_remove_cold_successor"]=next_pin
+                witness={"owner":owner("0"*32 if fault=="foreign" else OLD),"journal":journal,
+                    "locations":{"lua/extra.lua":"live"}}
+                bound={**expected,"manifest":{**pin(successor,"8"*64),"seal_sha256":next_pin["seal_sha256"]}}
+                final={k:v for k,v in bound.items() if k!="auto_remove_cold_successor"}
+                final["phase"]="committed"
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1","EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"0"}))
+                def returned(*a):
+                    return copy.deepcopy(witness)
+                stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=returned))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                    side_effect=lambda **kw:(self.store.read(),previous_pending,returned())))
+                held=[]
+                class Queue:
+                    root=q.PRODUCER_ROOT if fault!="queue" else self.t/"foreign"
+                    uid=0
+                    locked_fd=4 if fault=="wrong-fd" else 3
+                    @contextlib.contextmanager
+                    def exclusive(self,*,existing_only):
+                        if not existing_only: raise AssertionError("queue initialized")
+                        held.append(True)
+                        try: yield
+                        finally: held.pop()
+                stack.enter_context(patch.object(post,"_original_epoch_queue",
+                    return_value=(Queue(),types.SimpleNamespace(root=q.EPOCH_ROOT))))
+                calls=[]
+                def child(command,**kw):
+                    if command[-2]=="extra-resources-native-build-auto-cold":
+                        self.assertEqual(held,[])
+                        self.assertEqual(command[-1],fresh)
+                        self.assertEqual(kw["pass_fds"],(9,))
+                        calls.append("build")
+                        return types.SimpleNamespace(returncode=0,stdout=b"bad\n" if fault=="build" else
+                            ("auto-remove-cold-sealed="+(fresh if fault=="consumed" else successor)+"\n").encode())
+                    if command[-4]=="auto-remove-cold-retry":
+                        self.assertEqual(held,[True])
+                        self.assertEqual(command[-3:],(successor,"strategies","--queue-fd=3"))
+                        self.assertEqual(kw["pass_fds"],(9,3))
+                        calls.append("transfer")
+                        if fault!="lost-wal": self.store._persist_record(expected)
+                        witness["journal"]["auto_remove_cold_successor"]=next_pin
+                        witness["journal"]["auto_remove_cold_failures"]=[] if fault=="pin-changed" else [failed]
+                        return types.SimpleNamespace(returncode=0,stdout=b"bad\n" if fault=="receipt" else
+                            ('{"result":"auto-remove-cold-prepared","id":"'+successor+'"}\n').encode())
+                    self.assertEqual(held,[])
+                    self.assertEqual(command[-2:],("extra-resources-native-join-auto-recovery",successor))
+                    self.assertEqual(kw["pass_fds"],(9,))
+                    calls.append("join")
+                    self.store._persist_record(final)
+                    return types.SimpleNamespace(returncode=0,stdout=
+                        ('{"result":"auto-remove-recovery-complete","id":"'+successor+'"}\n').encode())
+                stack.enter_context(patch.object(q,"_run_bound_restore_joined",side_effect=child))
+                def bind(ident):
+                    self.assertEqual(held,[])
+                    self.assertEqual(ident,successor)
+                    self.store._persist_record(bound)
+                    return bound
+                binder=stack.enter_context(patch.object(source,"native_bind_auto_remove_cold_prepared_fd9",side_effect=bind))
+                if fault in ("new","pinned"):
+                    self.assertEqual(ek.native_resume_auto_remove_selected_fd9(OLD,DIG),"RESTORED")
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek.native_resume_auto_remove_selected_fd9(OLD,DIG)
+                self.assertEqual(calls,(["build"] if fault not in ("pinned","foreign") else [])+
+                    (["transfer"] if fault in ("new","pinned","receipt","lost-wal","pin-changed") else [])+
+                    (["join"] if fault in ("new","pinned") else []))
+                self.assertEqual(binder.call_count,1 if fault in ("new","pinned") else 0)
+                self.assertEqual(held,[])
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 

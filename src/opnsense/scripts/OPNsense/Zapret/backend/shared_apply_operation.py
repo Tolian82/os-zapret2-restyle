@@ -7047,7 +7047,6 @@ def _native_retry_auto_remove_cold_prepared_locked(fresh: str, *, config_digest:
     from neutral_shared_apply_source_gate import transferred_saved_config_fd4
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
-    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
     from shared_apply_seal import WORK,SEAL,verify_seal
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -7103,17 +7102,16 @@ def _native_retry_auto_remove_cold_prepared_locked(fresh: str, *, config_digest:
         xml = _secure_bytes(work/"candidate.xml",16777216,0)
         plan = _capture_file(work/"plan.json",65536,0)
         _saved_start_plan_scope(json.loads(plan),config_digest)
-        config = _native_preflight(fresh,"strategies")
-        _qualified_config(config,{"base":config_digest,"candidate":config_digest,"changed_fields":[]},True)
+        config = transferred_saved_config_fd4(xml,config_fd)
         managed = verify_learning_retired_successor(old,work,config_digest,config_digest,
             preimage.previous_release_sha256)
         if (json.loads(raw) != sealed or sealed.get("id") != fresh or
-                transferred_saved_config_fd4(xml,config_fd)[0] != xml or
+                config[0] != xml or
                 managed != tuple(tuple(row) for row in old_pin["managed"]) or
                 _capture_file(work/SEAL,1024,0) != raw or verify_seal(work,owner=0) != sealed or
                 _secure_bytes(work/"candidate.xml",16777216,0) != xml or
                 _capture_file(work/"plan.json",65536,0) != plan or
-                _native_preflight(fresh,"strategies") != config or
+                transferred_saved_config_fd4(xml,config_fd) != config or
                 store.read() != failed):
             raise SharedOperationError("Auto Remove cold retry immutable evidence changed")
         return {**old_pin,"owner":{**old_pin["owner"],"id":fresh},

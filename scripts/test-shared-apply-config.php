@@ -448,6 +448,7 @@ try {
     denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     denies(fn()=>$childEnv->invoke(null,'verify-auto-remove-restored-locked'));
     denies(fn()=>$childEnv->invoke(null,'resume-auto-remove-joined-locked'));
+    denies(fn()=>$childEnv->invoke(null,'transfer-auto-remove-cold-retry-locked'));
     denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL=1');
     denies(fn()=>$childEnv->invoke(null,'write-stopped-bound-handoff-locked'));
@@ -463,6 +464,7 @@ try {
     denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     denies(fn()=>$childEnv->invoke(null,'verify-auto-remove-restored-locked'));
     denies(fn()=>$childEnv->invoke(null,'resume-auto-remove-joined-locked'));
+    denies(fn()=>$childEnv->invoke(null,'transfer-auto-remove-cold-retry-locked'));
     denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     denies(fn()=>$childEnv->invoke(null,'confirm-stopped-bound-config-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL');
@@ -478,6 +480,9 @@ try {
     must($childEnv->invoke(null,'resume-auto-remove-joined-locked')===$clean+
         ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
         'Auto Remove joined recovery flags lost');
+    must($childEnv->invoke(null,'transfer-auto-remove-cold-retry-locked')===$clean+
+        ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
+        'Auto Remove retry transfer flags lost');
     denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     must($childEnv->invoke(null,'confirm-stopped-bound-config-locked')===$clean,'ordinary STOPPED inherited restore flags');
 } finally {
@@ -491,7 +496,11 @@ foreach ([['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-trial-join',$id,'strategies'],
           ['auto-remove-trial-join',$id,'strategies','--queue-fd=4'],
           ['auto-remove-trial-join',$id,'voice','--queue-fd=3'],
-          ['auto-remove-trial-join',$id,'strategies','--queue-fd=3','foreign']] as $args) {
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=3','foreign'],
+          ['auto-remove-cold-retry',$id,'strategies'],
+          ['auto-remove-cold-retry',$id,'strategies','--queue-fd=4'],
+          ['auto-remove-cold-retry',$id,'voice','--queue-fd=3'],
+          ['auto-remove-cold-retry',$id,'strategies','--queue-fd=3','foreign']] as $args) {
     must(Worker::main(array_merge(['shared_apply_config.php'],$args))===64,
         'Auto Remove joined private CLI accepted foreign descriptor/page');
 }
