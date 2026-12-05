@@ -1966,7 +1966,7 @@ class SharedApplyOperation:
                                                       config_fd: int, config_digest: str,
                                                       queue_fd: int) -> tuple:
         """Only the original joined physical attestation may advance recovery.
-        
+
         Keep the exact historical obligation even after physical success.
         A lost postwrite readback remains pending, never terminal or retryable.
         """
