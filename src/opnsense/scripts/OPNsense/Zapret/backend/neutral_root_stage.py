@@ -342,6 +342,27 @@ def verify_original_operation_pins(*, record: dict, parent: Path,
                 _verify_original_pinned_root(
                     detail=record[detail_key], binding=record[key],
                     parent=parent, owner_uid=owner_uid)
+        if "auto_remove_recovery" in record:
+            # Validated bounded historical record, never the active owner.
+            # Both original roots and the fresh immutable seal remain pinned.
+            from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+            from shared_apply_seal import SEAL
+            marker=record["auto_remove_recovery"]
+            history=marker["restored_record"]
+            verify_original_operation_pins(record=history,parent=parent,owner_uid=owner_uid)
+            work=parent/record["detail"]["id"]
+            raw=_capture_file(work/SEAL,1024,owner_uid)
+            sealed=verify_seal(work,owner=owner_uid)
+            restore=history["auto_remove_restore"]
+            if (hashlib.sha256(raw).hexdigest()!=marker["candidate_seal_sha256"] or
+                    json.loads(raw)!=sealed or sealed.get("id")!=record["detail"]["id"] or
+                    verify_learning_retired_successor(parent/history["previous"]["id"],work,
+                        history["previous"]["candidate"],record["detail"]["candidate"],
+                        restore["restored_tree_sha256"])!=tuple(
+                        (name,after) for name,_,after in restore["managed_postimages"]) or
+                    _capture_file(work/SEAL,1024,owner_uid)!=raw or
+                    verify_seal(work,owner=owner_uid)!=sealed):
+                raise RootStageRefused("ORIGINAL_AUTO_REMOVE_RECOVERY_SEAL_CHANGED")
         origin = record.get("running_auto_origin", {})
         if {"rebuilt", "recovery"} & origin.keys():
             from auto_detect_origin_map import _capture_file

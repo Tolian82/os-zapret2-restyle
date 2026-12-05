@@ -1808,6 +1808,154 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
 
 
+
+    def test_auto_remove_fresh_recovery_wal_transfer(self):
+        import hashlib
+        import json
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        empty=hashlib.sha256(b"").hexdigest()
+        initial={**self.initial,"phase":"committed"}
+        owner={key:initial["previous"][key] for key in ("id","page","candidate")}
+        binding={"owner":{key:initial["detail"][key] for key in ("id","page","candidate")},
+                 "seal_sha256":initial["manifest"]["seal_sha256"]}
+        journal={"schema":1,"mode":"remove","phase":"restarting","native_owner":owner,
+            "previous":{"lua/extra.lua":"1"*64},"incoming":{},"source_commit":"2"*40,
+            "trial_binding":binding,"rollback_intent":True}
+        original={"owner":owner,"journal":journal,"upstream":{"lua/upstream.lua":"3"*64},
+                  "locations":{"lua/extra.lua":"quarantine"}}
+        returned={**original,"locations":{"lua/extra.lua":"live"}}
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":op._auto_remove_resource_scope_sha256(initial,original),
+                "previous_tree_sha256":TREE,"trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        finished={**initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        work=seal.WORK/RETRY
+        work.mkdir(parents=True)
+        fresh_seal={"id":RETRY}
+        raw_seal=(json.dumps(fresh_seal,sort_keys=True,separators=(",",":"))+"\n").encode()
+        (work/seal.SEAL).write_bytes(raw_seal)
+        expected={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_PREPARED,"detail":detail(RETRY),
+            "previous":finished["previous"],"previous_manifest":finished["previous_manifest"],
+            "auto_remove_recovery":{"schema":1,"restored_record":finished,
+                "restored_wal_sha256":op._auto_remove_checkpoint_digest(finished),
+                "candidate_seal_sha256":hashlib.sha256(raw_seal).hexdigest()}}
+        for fault in ("ok","old-id","same-id","pending","candidate-refused","partial",
+                      "resource-drift","seal-drift","pin-refused","postwrite-resource",
+                      "postwrite-layout","postwrite-epoch"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                before={**finished,"phase":op.AUTO_REMOVE_RESTORING} if fault=="pending" else finished
+                self.store._persist_record(before)
+                raw=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                def candidate(operation,fresh,*,sealed):
+                    self.assertEqual((operation,fresh,sealed),(NEW,RETRY,True))
+                    self.assertEqual(self.store.read(),before)
+                    calls.append("candidate")
+                    if fault=="candidate-refused":
+                        raise ValueError("fixture refused")
+                def resource(*args):
+                    witness=copy.deepcopy(returned)
+                    if fault=="partial":
+                        witness["locations"]["lua/extra.lua"]="quarantine"
+                    if fault=="resource-drift" or (fault=="postwrite-resource" and self.store.read()==expected):
+                        witness["upstream"]["lua/foreign.lua"]="9"*64
+                    return witness
+                def pins(*,record,parent,owner_uid):
+                    self.assertEqual((record,parent,owner_uid),(expected,seal.WORK,0))
+                    if fault=="pin-refused":
+                        raise ValueError("fixture pin refused")
+                def capture(path,limit,uid):
+                    return b'{"id":"foreign"}' if fault=="seal-drift" else raw_seal
+                def present(path):
+                    return fault=="postwrite-epoch" and self.store.read()==expected and path==q.EPOCH_ROOT/RETRY
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_restore_checkpoint",lambda *a,**kw:self.store.read()),
+                    (op,"native_bound_auto_remove_recovery_candidate_gate",candidate),
+                    (op,"_native_remove_seal_digest",lambda *a:binding["seal_sha256"]),
+                    (resources,"attest_auto_remove_returned_resources",resource),
+                    (roots,"verify_original_operation_pins",pins),
+                    (origin,"_capture_file",capture),
+                    (seal,"verify_seal",lambda *a,**kw:fresh_seal),
+                    (seal,"_attest_retired_remove_restore_layout",
+                        lambda *a,**kw:"parked" if fault=="postwrite-layout" else "installed"),
+                    (q,"_present",present)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                fresh=OLD if fault=="old-id" else NEW if fault=="same-id" else RETRY
+                if fault=="ok":
+                    self.assertEqual(op.native_bound_auto_remove_recovery_record_prepared(NEW,fresh),expected)
+                    self.assertEqual(op.native_read_auto_remove_recovery_prepared(RETRY),expected)
+                    self.assertEqual(calls,["candidate","candidate"])
+                    durable=(self.store.root/"operation.json").read_bytes()
+                    self.assertLess(len(durable),op.MAX_RECORD)
+                    self.assertIsNone(op.committed_owner(expected))
+                    self.assertIsNone(op.committed_manifest(expected))
+                    for action in (None,"common-apply","strategy-lab-native","common-recover-activating"):
+                        self.assertFalse(op.native_lifecycle_gate(action,root=self.store.root)["safe_to_mutate"])
+                    for call in (lambda: self.store.advance("activating",detail(RETRY)),
+                                 lambda: self.store.recover_prepared(RETRY,lambda *a:True),
+                                 lambda: op.native_bound_auto_remove_recovery_record_prepared(NEW,RETRY),
+                                 lambda: op.native_read_auto_remove_recovery_prepared(OLD)):
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            call()
+                    for change in ("phase","history","digest","seal","prior","fresh","recursive"):
+                        altered=copy.deepcopy(expected)
+                        m=altered["auto_remove_recovery"]
+                        if change=="phase": altered["phase"]="prepared"
+                        if change=="history": m["restored_record"]["phase"]=op.AUTO_REMOVE_RESTORING
+                        if change=="digest": m["restored_wal_sha256"]="0"*64
+                        if change=="seal": m["candidate_seal_sha256"]="invalid"
+                        if change=="prior": altered["previous"]["candidate"]="9"*64
+                        if change=="fresh": altered["detail"]["id"]=NEW
+                        if change=="recursive": m["restored_record"]=copy.deepcopy(expected)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._validate_record(altered)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),durable)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_bound_auto_remove_recovery_record_prepared(NEW,fresh)
+                    if fault.startswith("postwrite-"):
+                        self.assertEqual(self.store.read(),expected)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op.native_read_auto_remove_recovery_prepared(RETRY)
+                    else:
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
+        # Exercise the new immutable pin dispatcher itself, with only the
+        # actual appliance root/seal readers doubled. The nested historical
+        # trial must not disappear when the fresh record becomes current.
+        managed=tuple((name,after) for name,_,after in marker["managed_postimages"])
+        for fault in ("pins-ok","trial-pin","fresh-seal","managed-projection"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                seen=[]
+                def pinned(*,detail,binding,parent,owner_uid):
+                    self.assertEqual((parent,owner_uid),(seal.WORK,0))
+                    seen.append(detail["id"])
+                    if fault=="trial-pin" and detail["id"]==NEW:
+                        raise ValueError("fixture original trial pin changed")
+                def project(old,new,base,candidate,tree):
+                    self.assertEqual((old,new,base,candidate,tree),
+                        (seal.WORK/OLD,work,DIG,DIG,marker["restored_tree_sha256"]))
+                    return managed[:1] if fault=="managed-projection" else managed
+                for mod,name,fn in (
+                    (roots,"_verify_original_pinned_root",pinned),
+                    (roots,"verify_seal",lambda *a,**kw:fresh_seal),
+                    (origin,"_capture_file",lambda *a:b'{"id":"foreign"}' if fault=="fresh-seal" else raw_seal),
+                    (origin,"verify_learning_retired_successor",project)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                if fault=="pins-ok":
+                    roots.verify_original_operation_pins(record=expected,parent=seal.WORK,owner_uid=0)
+                    self.assertEqual(seen,[OLD,NEW,OLD])
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        roots.verify_original_operation_pins(record=expected,parent=seal.WORK,owner_uid=0)
+
     def test_auto_remove_fresh_recovery_candidate_gate(self):
         import hashlib
         import json

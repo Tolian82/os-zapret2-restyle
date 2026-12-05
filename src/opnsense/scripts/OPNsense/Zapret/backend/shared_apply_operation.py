@@ -48,6 +48,7 @@ RUNNING_AUTO_RETIRING = "running-auto-retiring"
 RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
 AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
+AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_RESTORE_PHASES = frozenset((AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED))
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
@@ -71,7 +72,7 @@ PHASES = frozenset((
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
     MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
-    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED,
+    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, AUTO_REMOVE_RECOVERY_PREPARED,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -933,6 +934,49 @@ def _validate_auto_remove_restore_checkpoint(record: dict) -> None:
     _stopped_idle_producer_digest(tuple(tuple(row) for row in marker["idle_producer"]))
 
 
+
+def _validate_auto_remove_recovery_prepared(record: dict) -> None:
+    """A fresh detached successor owns the obligation, not the live runtime.
+
+    Keep the complete original tree-restored record as bounded historical
+    provenance. Its trial/root, previous/root, both READY receipts, resource
+    correlation and restored projection must survive the one WAL transfer.
+    This dedicated phase has no generic NEXT transition or binding authority.
+    """
+    marker = record["auto_remove_recovery"]
+    if (set(record) != {"schema","phase","detail","previous","previous_manifest",
+                        "auto_remove_recovery"} or
+            record["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or
+            type(marker) is not dict or set(marker) != {
+                "schema","restored_record","restored_wal_sha256","candidate_seal_sha256"} or
+            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
+                for key in ("restored_wal_sha256","candidate_seal_sha256"))):
+        raise SharedOperationError("invalid Auto Remove fresh PREPARED obligation")
+    history = marker["restored_record"]
+    # Bound recursion: only the exact old checkpoint shape can be nested.
+    if (type(history) is not dict or set(history) != {
+            "schema","phase","detail","previous","manifest","previous_manifest","auto_remove_restore"} or
+            history["phase"] != AUTO_REMOVE_TREE_RESTORED):
+        raise SharedOperationError("invalid Auto Remove historical checkpoint")
+    _validate_record(history)
+    if (_auto_remove_checkpoint_digest(history) != marker["restored_wal_sha256"] or
+            record["previous"] != history["previous"] or
+            record["previous_manifest"] != history["previous_manifest"] or
+            record["detail"]["id"] in (history["detail"]["id"],history["previous"]["id"]) or
+            record["detail"]["page"] != "strategies" or
+            record["detail"]["base"] != history["detail"]["candidate"] or
+            record["detail"]["candidate"] != history["detail"]["candidate"] or
+            record["detail"]["changed_fields"] != []):
+        raise SharedOperationError("Auto Remove fresh PREPARED lineage changed")
+
+
+def _auto_remove_checkpoint_digest(record: dict) -> str:
+    """Same canonical bytes as the one original WAL writer; not authority."""
+    return hashlib.sha256((json.dumps(record, sort_keys=True, separators=(",",":"),
+        ensure_ascii=True) + "\n").encode("ascii")).hexdigest()
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -951,7 +995,7 @@ def _validate_record(record: object) -> dict:
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
-                     "auto_remove_restore"}) not in allowed or
+                     "auto_remove_restore", "auto_remove_recovery"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -1003,12 +1047,16 @@ def _validate_record(record: object) -> dict:
             raise SharedOperationError("pinned found cannot mutate before candidate binding")
         if ("manifest" not in record and
                 record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING,
-                                        RUNNING_AUTO_RESTORE_REQUIRED)):
+                                        RUNNING_AUTO_RESTORE_REQUIRED, AUTO_REMOVE_RECOVERY_PREPARED)):
             raise SharedOperationError("unbound successor of immutable root")
     if (record["phase"] in AUTO_REMOVE_RESTORE_PHASES) != ("auto_remove_restore" in record):
         raise SharedOperationError("Auto Remove restore phase lacks exact checkpoint")
     if "auto_remove_restore" in record:
         _validate_auto_remove_restore_checkpoint(record)
+    if (record["phase"] == AUTO_REMOVE_RECOVERY_PREPARED) != ("auto_remove_recovery" in record):
+        raise SharedOperationError("Auto Remove fresh PREPARED lacks exact obligation")
+    if "auto_remove_recovery" in record:
+        _validate_auto_remove_recovery_prepared(record)
     if "found" in record and "manifest" in record:
         if record["phase"] in FOUND_RUNTIME_PHASES:
             raise SharedOperationError("bound Found runtime witness not integrated")
@@ -5570,6 +5618,153 @@ def native_bound_auto_remove_recovery_candidate_gate(operation: str, fresh: str,
         raise SharedOperationError("Auto Remove recovery candidate changed after history")
 
 
+
+def _attest_auto_remove_returned_history(actual: dict, history: dict) -> dict:
+    """Correlate the actual WAL with original returned inodes; no fake owner.
+
+    For a transfer candidate history is still the actual checkpoint. For a
+    transferred record it is strictly the nested historical snapshot. Neither
+    can grant a physical Start; no lock is acquired recursively here.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
+        raise SharedOperationError("Auto Remove returned history owner required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    _validate_record(actual)
+    _validate_record(history)
+    if (history["phase"] != AUTO_REMOVE_TREE_RESTORED or
+            (actual != history and (actual["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or
+             actual["auto_remove_recovery"]["restored_record"] != history)) or
+            store.read() != actual):
+        raise SharedOperationError("Auto Remove returned history scope refused")
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_auto_remove_returned_resources
+    old = {key:history["previous"][key] for key in ("id","page","candidate")}
+
+    def observe():
+        require_lifecycle_lock()
+        witness = attest_auto_remove_returned_resources(
+            Path("/usr/local/etc/zapret2"),Path("/var/db/zapret2-restyle/extra-resources"))
+        if (witness["owner"] != old or
+                set(witness["locations"].values()) != {"live"} or
+                witness["journal"].get("phase") != "restarting" or
+                witness["journal"].get("rollback_intent") is not True or
+                store.read() != actual):
+            raise SharedOperationError("Auto Remove returned history lineage changed")
+        _remove_trial_binding(witness["journal"],history["detail"],bound=True,
+                              manifest=history["manifest"],native=True)
+        if (_auto_remove_resource_scope_sha256(history,witness) !=
+                history["auto_remove_restore"]["resource_scope_sha256"]):
+            raise SharedOperationError("Auto Remove returned history resource changed")
+        return witness
+
+    first=observe()
+    if observe()!=first or store.read()!=actual:
+        raise SharedOperationError("Auto Remove returned history raced")
+    return first
+
+
+def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
+    """Read back the sole durable fresh selection and immutable provenance.
+
+    Does not rerun or resume the build, create an epoch, bind, or launch.
+    The actual fresh WAL (not the nested old checkpoint) remains authority.
+    Future activation must independently requalify Config/P2a/ACK/FD/IPFW.
+    """
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
+    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(fresh) is not str or not OP_ID.fullmatch(fresh):
+        raise SharedOperationError("Auto Remove fresh PREPARED identity refused")
+    require_lifecycle_lock()
+    store=SharedApplyOperation(owner=0)
+    record=store.read()
+    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_PREPARED or
+            record["detail"]["id"] != fresh):
+        raise SharedOperationError("Auto Remove fresh PREPARED required")
+    _validate_record(record)
+    history=record["auto_remove_recovery"]["restored_record"]
+    old,trial=WORK/history["previous"]["id"],WORK/history["detail"]["id"]
+
+    def observe():
+        require_lifecycle_lock()
+        witness=_attest_auto_remove_returned_history(record,history)
+        verify_original_operation_pins(record=record,parent=WORK,owner_uid=0)
+        if _attest_retired_remove_restore_layout(history,old,trial,COMMON_ACTIVE,owner=0)!="installed":
+            raise SharedOperationError("Auto Remove fresh PREPARED restored layout changed")
+        name=COMMON_ACTIVE.name
+        if any(_present(path) for path in (EPOCH_ROOT/fresh,
+                COMMON_ACTIVE.parent/f".{name}.stage.{fresh}",
+                COMMON_ACTIVE.parent/f".{name}.old.{fresh}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{fresh}")):
+            raise SharedOperationError("Auto Remove fresh PREPARED physical residue")
+        if store.read()!=record:
+            raise SharedOperationError("Auto Remove fresh PREPARED WAL changed")
+        return witness
+
+    first=observe()
+    if observe()!=first or store.read()!=record:
+        raise SharedOperationError("Auto Remove fresh PREPARED evidence raced")
+    return record
+
+
+def native_bound_auto_remove_recovery_record_prepared(operation: str, fresh: str) -> dict:
+    """One durable transfer to the exact sealed new generation, still fenced."""
+    from auto_detect_origin_map import _capture_file
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK, SEAL, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation,fresh)) or
+            operation==fresh):
+        raise SharedOperationError("Auto Remove recovery transfer identity refused")
+    require_lifecycle_lock()
+    store=SharedApplyOperation(owner=0)
+    before=native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True)
+    if before["phase"]!=AUTO_REMOVE_TREE_RESTORED or fresh==before["previous"]["id"]:
+        raise SharedOperationError("Auto Remove recovery transfer requires restored tree")
+    work=WORK/fresh
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read()!=before:
+            raise SharedOperationError("Auto Remove recovery transfer WAL changed")
+        native_bound_auto_remove_recovery_candidate_gate(operation,fresh,sealed=True)
+        witness=_attest_auto_remove_returned_history(before,before)
+        sealed=verify_seal(work,owner=0)
+        raw=_capture_file(work/SEAL,1024,0)
+        if (json.loads(raw)!=sealed or sealed.get("id")!=fresh or
+                verify_seal(work,owner=0)!=sealed or
+                _capture_file(work/SEAL,1024,0)!=raw or store.read()!=before):
+            raise SharedOperationError("Auto Remove recovery transfer seal changed")
+        return hashlib.sha256(raw).hexdigest(),witness
+
+    first=observe()
+    if observe()!=first or store.read()!=before:
+        raise SharedOperationError("Auto Remove recovery transfer evidence raced")
+    prior=before["previous"]
+    result={"schema":SCHEMA,"phase":AUTO_REMOVE_RECOVERY_PREPARED,
+        "detail":{"id":fresh,"page":"strategies","base":prior["candidate"],
+                  "candidate":prior["candidate"],"changed_fields":[]},
+        "previous":prior,"previous_manifest":before["previous_manifest"],
+        "auto_remove_recovery":{"schema":1,"restored_record":before,
+            "restored_wal_sha256":_auto_remove_checkpoint_digest(before),
+            "candidate_seal_sha256":first[0]}}
+    _validate_record(result)
+    verify_original_operation_pins(record=result,parent=WORK,owner_uid=0)
+    require_lifecycle_lock()
+    if (_attest_auto_remove_returned_history(before,before)!=first[1] or
+            store.read()!=before or store._persist_record(result)!=result):
+        raise SharedOperationError("Auto Remove recovery transfer write uncertain")
+    if native_read_auto_remove_recovery_prepared(fresh)!=result:
+        raise SharedOperationError("Auto Remove recovery transfer readback refused")
+    return result
+
+
 def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str,
                                                        *, sealed: bool = False) -> None:
     """Original saved-unchanged detached recovery build, no WAL transition.
@@ -7015,7 +7210,7 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
-    if phase in AUTO_REMOVE_RESTORE_PHASES:
+    if phase in AUTO_REMOVE_RESTORE_PHASES or phase == AUTO_REMOVE_RECOVERY_PREPARED:
         return {"state": "blocked", "reason": "auto-remove-restore-incomplete",
                 "phase": phase, "safe_to_mutate": False}
     if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:
@@ -7206,8 +7401,11 @@ def main(argv: list[str]) -> int:
                     "common-running-auto-rebuild-record") and
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
     auto_remove_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
-        argv[2] in ("common-auto-remove-recovery-build","common-auto-remove-recovery-sealed") and
+        argv[2] in ("common-auto-remove-recovery-build","common-auto-remove-recovery-sealed",
+                    "common-auto-remove-recovery-record") and
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
+    auto_remove_recovery_read = (len(argv) == 4 and argv[1:3] == [
+        "native-gate","common-auto-remove-recovery-prepared"] and bool(OP_ID.fullmatch(argv[3])))
     running_auto_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-running-auto-recovery-build", "common-running-auto-recovery-sealed",
                     "common-running-auto-recovery-record") and
@@ -7336,7 +7534,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_remove_stop_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_recovery_build or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
+            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_recovery_build or auto_remove_recovery_read or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -7422,9 +7620,18 @@ def main(argv: list[str]) -> int:
                     sealed=argv[2] == "common-running-auto-rebuild-sealed")
                 print("running-auto-rebuild-candidate=qualified")
         elif auto_remove_recovery_build:
-            native_bound_auto_remove_recovery_candidate_gate(argv[3], argv[4],
-                sealed=argv[2] == "common-auto-remove-recovery-sealed")
-            print("auto-remove-recovery-candidate=qualified")
+            if argv[2]=="common-auto-remove-recovery-record":
+                record=native_bound_auto_remove_recovery_record_prepared(argv[3],argv[4])
+                if record["phase"]!=AUTO_REMOVE_RECOVERY_PREPARED or record["detail"]["id"]!=argv[4]:
+                    raise SharedOperationError("Auto Remove transfer receipt refused")
+                print("auto-remove-recovery-record=prepared")
+            else:
+                native_bound_auto_remove_recovery_candidate_gate(argv[3], argv[4],
+                    sealed=argv[2] == "common-auto-remove-recovery-sealed")
+                print("auto-remove-recovery-candidate=qualified")
+        elif auto_remove_recovery_read:
+            record=native_read_auto_remove_recovery_prepared(argv[3])
+            print("auto-remove-recovery-prepared="+record["detail"]["id"])
         elif running_auto_recovery_build:
             if argv[2] == "common-running-auto-recovery-record":
                 record = native_bound_running_auto_recovery_record_prepared(argv[3], argv[4])
