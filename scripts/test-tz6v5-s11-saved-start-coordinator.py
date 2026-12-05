@@ -2198,6 +2198,140 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),live_xml)
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_cold_retry_transfer(self):
+        import hashlib
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        empty=hashlib.sha256(b"").hexdigest()
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,
+            "auto_remove_restore":{"schema":1,"operation_id":NEW,"previous_id":OLD,
+                "candidate_sha256":DIG,"resource_scope_sha256":"5"*64,
+                "previous_tree_sha256":TREE,"trial_tree_sha256":NEW_TREE,
+                "restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}}
+        previous_pending={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
+            "detail":detail(RETRY),"previous":history["previous"],
+            "previous_manifest":history["previous_manifest"],"manifest":pin(RETRY,"8"*64),
+            "auto_remove_recovery":{"schema":1,"restored_record":history,
+                "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                "candidate_seal_sha256":"5"*64,
+                "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
+                "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        previous=op._auto_remove_recovery_terminal(previous_pending)
+        fresh="d"*32
+        selected={"owner":{"id":fresh,"page":"strategies","candidate":DIG},
+            "seal_sha256":"5"*64,"prior_wal_sha256":op._auto_remove_checkpoint_digest(previous),
+            "retired_tree_sha256":NEW_TREE,
+            "managed":[["managed/hostlist-youtube.txt","1"*64],["managed/hostlist-user.txt","2"*64]]}
+        pending={**op._auto_remove_cold_prepared_projection(previous,selected),
+            "phase":op.AUTO_REMOVE_COLD_EPOCH_FINALIZING,"manifest":pin(fresh,"8"*64),
+            "auto_remove_cold_activation":{"wan":"lo0","kernel":"native-managed-kernel-empty",
+                "retired_ready_sha256":READY,"idle_producer":[[1,2,0,empty],[1,3,0,empty]],
+                "launch_claimed":True},
+            "auto_remove_cold_staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}
+        terminal=op._auto_remove_cold_terminal(pending)
+        handoff=op._auto_remove_cold_handoff_pin(pending)
+        owner=lambda ident:{"id":ident,"page":"strategies","candidate":DIG}
+        initial={"schema":1,"mode":"remove","phase":"restarting","previous":{"lua/extra.lua":"1"*64},
+            "incoming":{},"source_commit":"2"*40,"native_owner":owner(OLD),
+            "trial_binding":{"owner":owner(NEW),"seal_sha256":"5"*64},"rollback_intent":True,
+            "auto_remove_handoff":op._auto_remove_recovery_handoff_pin(previous_pending),
+            "auto_remove_cold_successor":selected}
+        failed={**pending,"phase":op.AUTO_REMOVE_COLD_FAILED}
+        failed.pop("auto_remove_cold_staged")
+        successor="e"*32
+        raw_seal=b'{"id":"'+successor.encode()+b'"}'
+        next_pin={**selected,"owner":owner(successor),"seal_sha256":hashlib.sha256(raw_seal).hexdigest()}
+        expected=op._auto_remove_cold_prepared_projection(previous,next_pin)
+        preimage=op._auto_remove_cold_preimage(failed)
+        root=self.t/"resources"; state=self.t/"state"; work=state/"transaction"
+        work.mkdir(parents=True)
+        for fault in ("ok","pin-retry","lost-pin","lost-wal","foreign","consumed","wrong-fd","pristine","seal","prepared-retry"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=expected if fault=="prepared-retry" else failed
+                self.store._persist_record(start)
+                journal=copy.deepcopy(initial)
+                if fault in ("pin-retry","prepared-retry","foreign"):
+                    journal["auto_remove_cold_failures"]=[failed]
+                    journal["auto_remove_cold_successor"]=next_pin
+                if fault=="foreign":
+                    journal["auto_remove_cold_successor"]={**next_pin,"owner":owner("f"*32)}
+                resources._json_write(work/"journal.json",journal)
+                before=(work/"journal.json").read_bytes()
+                raw=(self.store.root/"operation.json").read_bytes()
+                def returned(*a):
+                    current=resources._load_journal(work)
+                    resources._validate_auto_remove_cold_failures(current)
+                    return {"journal":current,"owner":owner(OLD),"locations":{"lua/extra.lua":"live"}}
+                def lineage(**kw):
+                    return self.store.read(),previous_pending,returned()
+                def pristine(*a,**kw):
+                    if fault=="pristine":
+                        raise ValueError("foreign runtime")
+                    self.assertEqual(self.store.read(),failed)
+                    return failed,preimage
+                def capture(path,*a,**kw):
+                    if path.name==seal.SEAL:
+                        return raw_seal
+                    if path.name=="plan.json":
+                        return b"{}"
+                    raise AssertionError(path)
+                original_pin=resources._pin_auto_remove_cold_retry
+                def pin_retry(r,s,**kw):
+                    result=original_pin(root,state,**kw)
+                    if fault=="lost-pin":
+                        raise ValueError("pin readback lost")
+                    return result
+                def read_prepared(*a,**kw):
+                    if fault=="lost-wal":
+                        raise ValueError("WAL readback lost")
+                    return self.store.read()
+                import auto_detect_owner as auto_owner
+                for mod,name,fn in (
+                    (resources,"attest_auto_remove_returned_resources",returned),
+                    (resources,"_pin_auto_remove_cold_retry",pin_retry),
+                    (op,"_native_read_auto_remove_recovery_handoff_fd9",lineage),
+                    (op,"_native_read_auto_remove_cold_prepared_fd9",read_prepared),
+                    (ek,"_native_auto_remove_cold_start_preimage_locked",pristine),
+                    (origin,"_capture_file",capture),
+                    (origin,"verify_learning_retired_successor",lambda *a:tuple(tuple(row) for row in selected["managed"])),
+                    (seal,"verify_seal",lambda *a,**kw:{"id":successor if fault!="seal" else "0"*32}),
+                    (auto_owner,"_secure_bytes",lambda *a:b"<config/>"),
+                    (source,"transferred_saved_config_fd4",lambda *a:(b"<config/>",None)),
+                    (op,"_saved_start_plan_scope",lambda *a:None),
+                    (wan,"_native_preflight",lambda *a:{}),
+                    (wan,"_qualified_config",lambda *a:None),
+                    (q,"_present",lambda *a:False)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                with patch.object(resources,"_json_write",wraps=resources._json_write) as writes, patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                    def retry():
+                        return op._native_retry_auto_remove_cold_prepared_locked(
+                            fresh if fault=="consumed" else successor,config_digest=DIG,
+                            config_fd=5 if fault=="wrong-fd" else 4,queue_fd=3)
+                    if fault in ("ok","pin-retry","prepared-retry"):
+                        self.assertEqual(retry(),expected)
+                        self.assertEqual(retry(),expected)
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            retry()
+                    self.assertEqual(writes.call_count,1 if fault in ("ok","lost-pin","lost-wal") else 0)
+                    self.assertEqual(persist.call_count,1 if fault in ("ok","pin-retry","lost-wal") else 0)
+                final=expected if fault in ("ok","pin-retry","lost-wal","prepared-retry") else failed
+                self.assertEqual(self.store.read(),final)
+                self.assertIsNone(op.committed_owner(final))
+                if fault in ("ok","pin-retry","lost-pin","lost-wal","prepared-retry"):
+                    self.assertEqual(returned()["journal"]["auto_remove_cold_failures"],[failed])
+                    self.assertEqual(returned()["journal"]["auto_remove_cold_successor"],next_pin)
+                else:
+                    self.assertEqual((work/"journal.json").read_bytes(),before)
+                if final==start:
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_cold_terminal_handoff(self):
         import hashlib
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))
