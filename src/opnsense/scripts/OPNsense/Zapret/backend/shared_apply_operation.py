@@ -50,6 +50,7 @@ AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
 AUTO_REMOVE_COLD_PREPARED = "auto-remove-cold-prepared"
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
+AUTO_REMOVE_S10_PREPARED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_COLD_PREPARED))
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
 AUTO_REMOVE_RECOVERY_ACTIVATED = "auto-remove-recovery-activated"
 AUTO_REMOVE_RECOVERY_STAGED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_ACTIVATING, AUTO_REMOVE_RECOVERY_ACTIVATED))
@@ -1053,7 +1054,7 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
     """Bounded nonterminal cold transfer; no generic NEXT or live owner."""
     marker = record["auto_remove_cold_successor"]
     detail,prior = record["detail"],record.get("previous")
-    if (set(record) != {"schema","phase","detail","previous","previous_manifest",
+    if (set(record) - {"manifest"} != {"schema","phase","detail","previous","previous_manifest",
                         "auto_remove_cold_successor"} or
             record["phase"] != AUTO_REMOVE_COLD_PREPARED or
             type(prior) is not dict or record["previous_manifest"]["schema"] != 2 or
@@ -1065,6 +1066,9 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key]) for key in
                 ("seal_sha256","prior_wal_sha256","retired_tree_sha256"))):
         raise SharedOperationError("invalid Auto Remove cold PREPARED obligation")
+    if "manifest" in record and (record["manifest"]["schema"] != 2 or
+            record["manifest"]["seal_sha256"] != marker["seal_sha256"]):
+        raise SharedOperationError("invalid Auto Remove cold PREPARED manifest pin")
     managed = marker["managed"]
     if (type(managed) is not list or len(managed) != 2 or
             any(type(row) is not list or len(row) != 2 or
@@ -2416,8 +2420,8 @@ class SharedApplyOperation:
             raise SharedOperationError("original shared-work parent required")
         before = self.read()
         remove_recovery = (type(before) is dict and
-                           before.get("phase")==AUTO_REMOVE_RECOVERY_PREPARED)
-        if (before is None or before["phase"] not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
+                           before.get("phase") in AUTO_REMOVE_S10_PREPARED_PHASES)
+        if (before is None or before["phase"] not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
                 before["detail"]["id"] != generation or
                 "manifest" in before or
                 ("found" in before) != (found_plan_sha256 is not None) or
@@ -2426,7 +2430,7 @@ class SharedApplyOperation:
                   before["found"]["plan_sha256"] != found_plan_sha256))):
             raise SharedOperationError("original PREPARED unbound journal required")
         if remove_recovery and (not schema3 or mode!="auto" or enabled is not True or
-                native_read_auto_remove_recovery_prepared(generation)!=before):
+                native_read_auto_remove_s10_prepared(before)!=before):
             raise SharedOperationError("Auto Remove original S10 binding scope refused")
         # Existing original S10a staging/attestation and the existing journal
         # writer are shared. Only the source verifier differs: schema-2 MUST
@@ -2465,8 +2469,8 @@ class SharedApplyOperation:
                 receipt.original_seal_sha256 != _running_auto_candidate_seal_sha256(before)):
             raise SharedOperationError("RUNNING Auto PREPARED root scope refused")
         if remove_recovery and (
-                receipt.original_seal_sha256!=before["auto_remove_recovery"]["candidate_seal_sha256"] or
-                native_read_auto_remove_recovery_prepared(generation)!=before):
+                receipt.original_seal_sha256!=_auto_remove_s10_seal_sha256(before) or
+                native_read_auto_remove_s10_prepared(before)!=before):
             raise SharedOperationError("Auto Remove original S10 receipt refused")
         root = {"schema": 2 if schema3 else 1, "generation": generation,
                 "root_sha256": receipt.root_sha256,
@@ -2490,7 +2494,7 @@ class SharedApplyOperation:
         except (RootStageRefused, OSError, ValueError):
             raise SharedOperationError("post-bind S10 root reattestation refused") from None
         if (rechecked != receipt or self.read() != result or
-                (remove_recovery and native_read_auto_remove_recovery_prepared(generation)!=result)):
+                (remove_recovery and native_read_auto_remove_s10_prepared(result)!=result)):
             raise SharedOperationError("original immutable root changed after binding")
         return result
 
@@ -6096,7 +6100,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
         if selected is not None:
             _validate_auto_remove_cold_successor(selected,journal)
         if cold_prepared:
-            if selected is None or actual != _auto_remove_cold_prepared_projection(terminal,selected):
+            if selected is None or {k:v for k,v in actual.items() if k!="manifest"} != _auto_remove_cold_prepared_projection(terminal,selected):
                 raise SharedOperationError("Auto Remove cold PREPARED correlation refused")
         elif actual not in (pending,terminal) or (selected is not None and actual != terminal):
             raise SharedOperationError("Auto Remove handoff recovery WAL changed")
@@ -6522,6 +6526,39 @@ def _native_read_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str
     if observe()!=evidence or lineage()!=first:
         raise SharedOperationError("Auto Remove cold PREPARED evidence raced")
     return record
+
+
+def native_read_auto_remove_cold_prepared(fresh: str) -> dict:
+    """Read the exact original cold successor, bound or unbound, never authorize Start."""
+    record = SharedApplyOperation(owner=0).read()
+    if (type(record) is not dict or record["phase"] != AUTO_REMOVE_COLD_PREPARED or
+            record["detail"]["id"] != fresh):
+        raise SharedOperationError("Auto Remove cold PREPARED owner required")
+    result = _native_read_auto_remove_cold_prepared_fd9(
+        fresh, config_digest=record["detail"]["candidate"])
+    if result != record:
+        raise SharedOperationError("Auto Remove cold PREPARED owner changed")
+    return result
+
+
+def native_read_auto_remove_s10_prepared(record: dict) -> dict:
+    """S10 alone accepts either explicitly fenced Remove PREPARED family."""
+    _validate_record(record)
+    phase, generation = record["phase"], record["detail"]["id"]
+    if phase == AUTO_REMOVE_COLD_PREPARED:
+        return native_read_auto_remove_cold_prepared(generation)
+    if phase == AUTO_REMOVE_RECOVERY_PREPARED:
+        return native_read_auto_remove_recovery_prepared(generation)
+    raise SharedOperationError("Auto Remove S10 PREPARED required")
+
+
+def _auto_remove_s10_seal_sha256(record: dict) -> str:
+    _validate_record(record)
+    if record["phase"] == AUTO_REMOVE_COLD_PREPARED:
+        return record["auto_remove_cold_successor"]["seal_sha256"]
+    if record["phase"] == AUTO_REMOVE_RECOVERY_PREPARED:
+        return record["auto_remove_recovery"]["candidate_seal_sha256"]
+    raise SharedOperationError("Auto Remove S10 PREPARED seal required")
 
 
 def _native_record_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str) -> dict:

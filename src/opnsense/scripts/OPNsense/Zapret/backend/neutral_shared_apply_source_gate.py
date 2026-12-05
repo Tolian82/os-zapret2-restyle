@@ -39,7 +39,7 @@ MAX_FILE = 4 * 1024 * 1024
 _ID = re.compile(r"[a-f0-9]{32}\Z")
 
 
-from shared_apply_operation import _retired_stopped_fields, AUTO_REMOVE_RECOVERY_PREPARED
+from shared_apply_operation import _retired_stopped_fields, AUTO_REMOVE_S10_PREPARED_PHASES
 
 
 class OriginalSourceGateRefused(ValueError):
@@ -541,16 +541,16 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
     root_sha = None
     if staged_record is not None:
         from shared_apply_operation import (SharedApplyOperation, _running_auto_recovery_attempt,
-            native_read_auto_remove_recovery_prepared)
+            native_read_auto_remove_s10_prepared)
         from neutral_root_stage import verify_original_operation_pins
         store = SharedApplyOperation(owner=0)
         if (bound_record is not None or not sealed or
-                store.read() != staged_record or staged_record.get("phase") not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
+                store.read() != staged_record or staged_record.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
                 "manifest" in staged_record or staged_record["detail"]["id"] != operation):
             raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_REQUIRED")
         staged_remove = None
-        if staged_record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED:
-            if inputs["mode"]!=b"auto" or native_read_auto_remove_recovery_prepared(operation)!=staged_record:
+        if staged_record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES:
+            if inputs["mode"]!=b"auto" or native_read_auto_remove_s10_prepared(staged_record)!=staged_record:
                 raise OriginalSourceGateRefused("AUTO_REMOVE_STAGED_SOURCE_OWNER_REQUIRED")
         elif not _running_auto_recovery_attempt(staged_record):
             if inputs["mode"] not in (b"all", b"list"):
@@ -567,13 +567,13 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
         from neutral_root_stage import verify_original_operation_pins
         store = SharedApplyOperation(owner=0)
         if (not sealed or type(bound_record) is not dict or
-                store.read() != bound_record or bound_record.get("phase") not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
+                store.read() != bound_record or bound_record.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
                 "found" in bound_record or "manifest" not in bound_record or
                 bound_record["detail"]["id"] != operation):
             raise OriginalSourceGateRefused("ORIGINAL_BOUND_SOURCE_OWNER_REQUIRED")
-        if bound_record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED:
-            from shared_apply_operation import native_read_auto_remove_recovery_prepared
-            if inputs["mode"]!=b"auto" or native_read_auto_remove_recovery_prepared(operation)!=bound_record:
+        if bound_record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES:
+            from shared_apply_operation import native_read_auto_remove_s10_prepared
+            if inputs["mode"]!=b"auto" or native_read_auto_remove_s10_prepared(bound_record)!=bound_record:
                 raise OriginalSourceGateRefused("AUTO_REMOVE_BOUND_SOURCE_OWNER_REQUIRED")
         verify_original_operation_pins(record=bound_record, parent=WORK, owner_uid=0)
         root_sha = bound_record["manifest"]["root_sha256"]
@@ -593,15 +593,15 @@ def native_original_fd9(operation: str, raw_pipe: bytes,
     require_lifecycle_lock()
     if bound_record is not None:
         verify_original_operation_pins(record=bound_record, parent=WORK, owner_uid=0)
-        if (store.read() != bound_record or (bound_record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED and
-                native_read_auto_remove_recovery_prepared(operation)!=bound_record)):
+        if (store.read() != bound_record or (bound_record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES and
+                native_read_auto_remove_s10_prepared(bound_record)!=bound_record)):
             raise OriginalSourceGateRefused("ORIGINAL_BOUND_SOURCE_OWNER_CHANGED")
     if staged_record is not None:
         verify_original_operation_pins(record=staged_record, parent=WORK, owner_uid=0)
         _check_original_source_root(work, 0, root_sha)
         if (store.read() != staged_record or
-                (staged_record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED and
-                 native_read_auto_remove_recovery_prepared(operation)!=staged_record) or
+                (staged_record["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES and
+                 native_read_auto_remove_s10_prepared(staged_record)!=staged_record) or
                 (staged_remove is not None and
                  _attest_unbound_remove_prepared(staged_record) != staged_remove)):
             raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_SOURCE_OWNER_CHANGED")
@@ -937,7 +937,7 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     from neutral_schema3_saved_wan_preimage import _qualified_config
     from voice_ipfw_adapter import require_lifecycle_lock
     require_lifecycle_lock()
-    if (type(before) is not dict or before.get("phase") not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
+    if (type(before) is not dict or before.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
             "found" in before or "manifest" in before or
             store.read() != before or type(source) is not SourceGateReceipt or
             source.generation != before["detail"]["id"] or
@@ -965,11 +965,11 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
     if schema3 != (source.mode == "auto" and enabled):
         raise OriginalSourceGateRefused("S10_ORIGINAL_PROMOTION_MISMATCH")
 
-    auto_remove=before["phase"]==AUTO_REMOVE_RECOVERY_PREPARED
+    auto_remove=before["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES
     if auto_remove:
-        from shared_apply_operation import native_read_auto_remove_recovery_prepared
+        from shared_apply_operation import native_read_auto_remove_s10_prepared
         if (not resume_staged or not schema3 or not enabled or
-                native_read_auto_remove_recovery_prepared(generation)!=before):
+                native_read_auto_remove_s10_prepared(before)!=before):
             raise OriginalSourceGateRefused("AUTO_REMOVE_PREPARED_SOURCE_SCOPE")
     remove_resume = None
     if resume_staged and not schema3:
@@ -983,7 +983,7 @@ def _bind_original_prepared_source(*, store, parent: Path, before: dict,
                 _qualified_config(read_config(), detail, enabled) != identity or
                 store.read() != expected_record):
             raise OriginalSourceGateRefused("S10_PREPARED_CONFIG_CHANGED")
-        if auto_remove and native_read_auto_remove_recovery_prepared(generation)!=expected_record:
+        if auto_remove and native_read_auto_remove_s10_prepared(expected_record)!=expected_record:
             raise OriginalSourceGateRefused("AUTO_REMOVE_PREPARED_SOURCE_CHANGED")
         if remove_resume is not None:
             from shared_apply_operation import native_attest_inert_remove_rollback
@@ -1062,10 +1062,10 @@ def native_bind_original_prepared_fd9(operation: str, raw_pipe: bytes, *, resume
     inputs = decode_pipe(raw_pipe)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    if (type(before) is not dict or before.get("phase") not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
+    if (type(before) is not dict or before.get("phase") not in ("prepared",*AUTO_REMOVE_S10_PREPARED_PHASES) or
             "found" in before or "manifest" in before or
             before["detail"]["id"] != operation or
-            (before["phase"]==AUTO_REMOVE_RECOVERY_PREPARED and
+            (before["phase"] in AUTO_REMOVE_S10_PREPARED_PHASES and
              (not resume_staged or inputs["mode"]!=b"auto"))):
         raise OriginalSourceGateRefused("S10_ORIGINAL_PREPARED_REQUIRED")
     detail = before["detail"]
@@ -1291,6 +1291,66 @@ def native_bind_auto_remove_recovery_prepared_fd9(operation: str) -> dict:
             source.original_seal_sha256!=result["manifest"]["seal_sha256"] or
             observe(result)!=first):
         raise OriginalSourceGateRefused("AUTO_REMOVE_BIND_READBACK_CHANGED")
+    return result
+
+
+def native_bind_auto_remove_cold_prepared_fd9(operation: str) -> dict:
+    """Original S10 bind of the pinned cold successor; no physical authority.
+
+    Reuse the same source compiler, sibling writer, WAL writer and bound
+    attestation. The resource journal remains the exact original obligation.
+    """
+    from shared_apply_operation import SharedApplyOperation, native_read_auto_remove_cold_prepared
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from neutral_root_bound_preflight import _attest_bound_candidate
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    before = native_read_auto_remove_cold_prepared(operation)
+    detail, work = before["detail"], WORK/operation
+
+    def observe(expected):
+        require_lifecycle_lock()
+        if native_read_auto_remove_cold_prepared(operation) != expected:
+            raise OriginalSourceGateRefused("AUTO_REMOVE_COLD_BIND_LINEAGE_CHANGED")
+        xml = _capture_file(work/"candidate.xml",MAX_XML,0)
+        saved = _capture_file(CONFIG_PATH,MAX_XML)
+        config = _native_preflight(operation,"strategies")
+        _qualified_config(config,detail,True)
+        if (xml != saved or _capture_file(work/"candidate.xml",MAX_XML,0)!=xml or
+                _capture_file(CONFIG_PATH,MAX_XML)!=saved or
+                _native_preflight(operation,"strategies")!=config or
+                native_read_auto_remove_cold_prepared(operation)!=expected):
+            raise OriginalSourceGateRefused("AUTO_REMOVE_COLD_BIND_CONFIG_CHANGED")
+        return xml,config
+
+    first = observe(before)
+    raw = _resume_saved_start_frame(first[0])
+    if observe(before) != first:
+        raise OriginalSourceGateRefused("AUTO_REMOVE_COLD_BIND_PREIMAGE_CHANGED")
+    if "manifest" in before:
+        source = native_original_bound_effective_fd9(
+            operation,raw,detail["candidate"],bound_record=before)
+        receipt = _attest_bound_candidate(generation=operation,effective=source.effective,
+            native=source.native,mode="auto",enabled=True,parent=WORK,
+            journal_root=SharedApplyOperation(owner=0).root,owner_uid=0,schema3=True)
+    else:
+        source,receipt = native_bind_original_prepared_fd9(operation,raw,resume_staged=True)
+    result = native_read_auto_remove_cold_prepared(operation)
+    if ({key:value for key,value in result.items() if key!="manifest"}!=
+            {key:value for key,value in before.items() if key!="manifest"} or
+            ("manifest" in before and result!=before) or
+            result.get("manifest",{}).get("schema")!=2 or
+            receipt.generation!=operation or receipt.authorization!="NONE" or
+            receipt.physical_transition_allowed is not False or receipt.promotion_allowed is not False or
+            result["manifest"]["root_sha256"]!=receipt.root_sha256 or
+            result["manifest"]["seal_sha256"]!=receipt.original_seal_sha256 or
+            result["manifest"]["candidate_sha256"]!=receipt.original_candidate_sha256 or
+            source.original_seal_sha256!=result["manifest"]["seal_sha256"] or
+            observe(result)!=first):
+        raise OriginalSourceGateRefused("AUTO_REMOVE_COLD_BIND_READBACK_CHANGED")
     return result
 
 

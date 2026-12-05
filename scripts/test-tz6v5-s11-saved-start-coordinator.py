@@ -2982,6 +2982,63 @@ class Coordinator(unittest.TestCase):
                                 self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
                             self.assertEqual(self.config.read_bytes(),b"<config/>")
                             self.assertEqual(self.calls,[])
+                            if fault=="transfer-ok":
+                                import neutral_root_bound_preflight as bound
+                                binding={**pin(fresh,NEW_ROOT),"seal_sha256":selected["seal_sha256"]}
+                                pinned={**projected,"manifest":binding}
+                                good=roots.PreparedRootReceipt(fresh,NEW_ROOT,selected["seal_sha256"],DIG)
+                                src=types.SimpleNamespace(effective=object(),native=object(),
+                                    original_seal_sha256=selected["seal_sha256"])
+                                def bind_root(operation,raw,*,resume_staged):
+                                    self.assertEqual((operation,raw,resume_staged),(fresh,b"frame",True))
+                                    self.assertEqual(roots._journal(fresh,journal_root=self.store.root,
+                                        owner_uid=0),(projected,DIG))
+                                    self.assertEqual(self.store.bind_prepared_manifest(fresh,
+                                        effective=src.effective,native=src.native,mode="auto",enabled=True,
+                                        schema3=True,shared_work_parent=seal.WORK),pinned)
+                                    return src,good
+                                def bound_source(operation,raw,digest,*,bound_record):
+                                    self.assertEqual((operation,raw,digest,bound_record),(fresh,b"frame",DIG,pinned))
+                                    return src
+                                for mod,name,fn in (
+                                    (source,"_resume_saved_start_frame",lambda xml:b"frame"),
+                                    (source,"native_bind_original_prepared_fd9",bind_root),
+                                    (source,"native_original_bound_effective_fd9",bound_source),
+                                    (bound,"_attest_bound_candidate",lambda **kw:good),
+                                    (roots,"attest_staged_schema3_candidate",lambda **kw:good),
+                                    (roots,"_verify_original_pinned_root",lambda **kw:None)):
+                                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                                for bad in ({**pinned,"manifest":{**binding,"schema":1}},
+                                            {**pinned,"manifest":{**binding,"seal_sha256":"9"*64}},
+                                            {**pinned,"phase":"prepared"}):
+                                    with self.assertRaises((ValueError,RuntimeError)):
+                                        op._validate_record(bad)
+                                with patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                                    with self.assertRaises((ValueError,RuntimeError)):
+                                        self.store.bind_prepared_manifest(fresh,effective=src.effective,
+                                            native=src.native,mode="list",enabled=True,
+                                            schema3=False,shared_work_parent=seal.WORK)
+                                    self.assertEqual(persist.call_count,0)
+                                    self.assertEqual(source.native_bind_auto_remove_cold_prepared_fd9(fresh),pinned)
+                                    self.assertEqual(persist.call_count,1)
+                                    raw_bound=(self.store.root/"operation.json").read_bytes()
+                                    self.assertEqual(source.native_bind_auto_remove_cold_prepared_fd9(fresh),pinned)
+                                    self.assertEqual(persist.call_count,1)
+                                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw_bound)
+                                    self.assertEqual(op.native_read_auto_remove_cold_prepared(fresh),pinned)
+                                    self.assertIsNone(op.committed_owner(pinned))
+                                    self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                                    with self.assertRaises((ValueError,RuntimeError)):
+                                        self.store.advance("activating",detail(fresh))
+                                    with patch.object(wan,"_native_preflight",return_value={**config,"enabled":"0"}):
+                                        with self.assertRaises((ValueError,RuntimeError)):
+                                            source.native_bind_auto_remove_cold_prepared_fd9(fresh)
+                                    self.assertEqual(persist.call_count,1)
+                                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw_bound)
+                                self.assertEqual(writes.call_count,0)
+                                self.assertEqual(path.read_bytes(),before)
+                                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                                self.assertEqual(self.calls,[])
                             (detached/seal.SEAL).unlink()
                             continue
                         original_select=resources._pin_auto_remove_cold_successor
