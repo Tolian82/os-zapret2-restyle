@@ -32,7 +32,7 @@ If a mandatory document is truncated or paginated, continue to EOF. If required 
 - meaning of owner instructions and owner-facing communication: `CHAT-*`;
 - repository, branch, PR, CI, merge, package, release, and GitHub hygiene: `GH-*`.
 
-GitHub queue/trigger and test-budget rules are `GH-066`–`GH-072` in `docs/GITHUB_PUBLICATION.md` and `docs/TESTING_RULES.md`: pre-push fast verification, scoped S0–S3 checks, qualified native/KVM test hosts, fail-fast infrastructure gates, bounded VM time, safe PR supersession and hourly watchdog. In particular, `GH-071` governs native-runner readiness and real installed evidence, while `GH-072` requires fast red→green user-path checks before unrelated matrices. This is an authority pointer, not an additional rule book.
+GitHub queue/trigger and test-budget rules are `GH-066`–`GH-072` in `docs/GITHUB_PUBLICATION.md` and `docs/TESTING_RULES.md`: pre-push fast verification, scoped S0–S3 checks, qualified native/KVM test hosts, fail-fast infrastructure gates, bounded VM time, safe PR supersession and hourly watchdog. In particular, `GH-071` governs native-runner readiness and real installed evidence, while `GH-072` requires fast red→green user-path checks before unrelated matrices. For every active interaction, follow the binding [mandatory parallel execution rule](docs/TESTING_RULES.md#mandatory-parallel-execution) (owner reaffirmed 2026-12-06); no unjustified sequential CI or idle qualified resources while independent necessary work is ready. This is an authority pointer, not an additional rule book.
 
 Each current general rule has one normative home. Each book contains an explicit inbound/outbound cross-reference registry; CI verifies that the registries and real rule references agree (`DOC-042`–`DOC-045`).
 

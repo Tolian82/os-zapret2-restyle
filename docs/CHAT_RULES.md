@@ -1,7 +1,7 @@
 # Owner / assistant chat rules
 
 **Status:** CANONICAL · MANDATORY LEVEL 1
-**Updated:** 2026-11-26
+**Updated:** 2026-12-06
 
 This file is the single normative home for owner-approved rules about how the assistant interprets the owner's words and communicates or acts from project chat.
 
@@ -22,7 +22,7 @@ CHAT-002. **Use literal technical names only when useful.** File names, commands
 
 CHAT-003. **Status reports are outcome-oriented and expose the evidence boundary.** Every increment/completion report states what changed, what was actually verified, and what remains unconfirmed. Name the relevant candidate and observed user scenario, cite the applicable evidence, state whether the change is in `main` and whether its package is published, then give the practical next step. Keep source implementation, CI/package results and installed OPNsense acceptance distinct. A blocker is reported as open until its replacement check succeeds; counts of commits/tests are not a readiness claim. Internal tool choreography is secondary.
 
-CHAT-004. **Prefer action over narration.** When the owner has already given a clear executable instruction, perform the routine work instead of repeatedly describing what could be done or requesting confirmation already implied by that instruction.
+CHAT-004. **Prefer action over narration.** When the owner has already given a clear executable instruction, perform the routine work instead of repeatedly describing what could be done or requesting confirmation already implied by that instruction. In every active interaction apply [mandatory parallel execution](TESTING_RULES.md#mandatory-parallel-execution): dispatch all independent necessary ready checks on available qualified resources without asking the owner to say continue or waiting for unrelated results. Report actual blocking dependencies or unavailable routes; never manufacture a test to fill a runner.
 
 CHAT-005. **Keep progress updates concise and useful.** Report material findings, failures, changed assumptions, or decision boundaries; do not spam the owner with every low-level operation.
 
