@@ -1835,12 +1835,17 @@ class Coordinator(unittest.TestCase):
         witness=op._config_observation_witness(history["detail"],plan_sha,DIG)
         original_config=source.transferred_saved_config_fd4
         for fault in ("ok","unbound","digest","fd","config","history","history-late",
-                      "resource-race","kernel","wan","wal-race"):
+                      "resource-race","kernel","wan","wal-race","activate","activate-retry",
+                      "activate-lost-proof","activate-prewrite-race","activate-pin-drift",
+                      "activate-residue"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
                 start=({k:v for k,v in bound.items() if k!="manifest"} if fault=="unbound" else bound)
                 self.store._persist_record(start)
                 raw=(self.store.root/"operation.json").read_bytes()
                 calls=[]
+                activated={**bound,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATING,
+                    "auto_remove_recovery":{**bound["auto_remove_recovery"],
+                        "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty"}}}
                 def reader(operation):
                     self.assertEqual(operation,RETRY)
                     record=self.store.read()
@@ -1849,15 +1854,20 @@ class Coordinator(unittest.TestCase):
                 def history_check(trial, seen, *, config_fd, queue_fd, verify_only):
                     self.assertEqual((trial,seen,config_fd,queue_fd,verify_only),
                         (NEW,witness,4,3,True))
-                    self.assertEqual(self.store.read(),bound)
+                    actual=self.store.read()
+                    self.assertIn(actual,(bound,activated))
+                    self.assertEqual(op._native_auto_remove_verification_scope(NEW),(actual,history))
                     calls.append("history")
                     if fault=="wal-race":
                         self.store._persist_record({k:v for k,v in bound.items() if k!="manifest"})
                     result=("resources-restored" if fault=="history" or
-                            (fault=="history-late" and len(calls)>1) else "resources-qualified")
+                            (fault=="history-late" and len(calls)>1) or
+                            (fault=="activate-lost-proof" and actual==activated) or
+                            (fault=="activate-prewrite-race" and len(calls)>2) else "resources-qualified")
                     return {"result":result,"id":NEW}
                 def resources(actual, prior):
-                    self.assertEqual((actual,prior),(bound,history))
+                    self.assertIn(actual,(bound,activated))
+                    self.assertEqual(prior,history)
                     return {"inode":len(calls) if fault=="resource-race" else 7}
                 def config_attest(xml,fd):
                     self.assertEqual((xml,fd),(b"<config/>",4))
@@ -1868,6 +1878,7 @@ class Coordinator(unittest.TestCase):
                     (op,"native_read_auto_remove_recovery_prepared",reader),
                     (q,"native_install_auto_remove_restore_locked",history_check),
                     (op,"_attest_auto_remove_returned_history",resources),
+                    (seal,"_attest_retired_remove_restore_layout",lambda *a,**kw:"installed"),
                     (seal,"verify_seal",lambda *a,**kw:{"sha256":{"plan.json":plan_sha}}),
                     (owner,"_secure_bytes",lambda *a:b"<config/>"),
                     (source,"transferred_saved_config_fd4",config_attest),
@@ -1875,7 +1886,52 @@ class Coordinator(unittest.TestCase):
                         path.parent.name==RETRY else "native-managed-kernel-empty"),
                     (q,"_sealed_candidate_wan",lambda *a,**kw:"em1" if fault=="wan" else "lo0")):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
-                if fault=="ok":
+                if fault.startswith("activate"):
+                    if fault in ("activate-pin-drift","activate-residue"):
+                        self.store._persist_record(activated)
+                        if fault=="activate-pin-drift":
+                            altered=copy.deepcopy(activated)
+                            altered["auto_remove_recovery"]["activation"]["wan"]="em1"
+                            self.store._persist_record(altered)
+                            # Keep original historical seam aligned to the actual durable record.
+                            activated=altered
+                        else:
+                            residue=q.EPOCH_ROOT/RETRY
+                            residue.mkdir()
+                            stack.callback(residue.rmdir)
+                    if fault in ("activate","activate-retry"):
+                        record,proof=ek._native_begin_auto_remove_recovery_start_locked(
+                            RETRY,DIG,config_fd=4,queue_fd=3)
+                        self.assertEqual(record,activated)
+                        self.assertEqual(proof,op._auto_remove_recovery_preimage(activated))
+                        self.assertIsNone(op.committed_owner(record))
+                        self.assertFalse(op.native_lifecycle_gate("common-apply",
+                            root=self.store.root)["safe_to_mutate"])
+                        self.assertFalse(op.native_lifecycle_gate("common-recover-activating",
+                            root=self.store.root)["safe_to_mutate"])
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            self.store.advance("activated",detail(RETRY))
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            self.store.advance("prepared",detail("f"*32))
+                        if fault=="activate-retry":
+                            with patch.object(self.store,"_persist_record",side_effect=AssertionError("retry wrote WAL")):
+                                self.assertEqual(ek._native_begin_auto_remove_recovery_start_locked(
+                                    RETRY,DIG,config_fd=4,queue_fd=3),(record,proof))
+                        for malformed in (
+                                {k:v for k,v in record.items() if k!="manifest"},
+                                {**record,"phase":"activating"},
+                                {**record,"phase":"committed"},
+                                {**record,"auto_remove_recovery":bound["auto_remove_recovery"]}):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                op._validate_record(malformed)
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            ek._native_begin_auto_remove_recovery_start_locked(
+                                RETRY,DIG,config_fd=4,queue_fd=3)
+                        expected=bound if fault=="activate-prewrite-race" else activated
+                        self.assertEqual(self.store.read(),expected)
+                        self.assertIsNone(op.committed_owner(self.store.read()))
+                elif fault=="ok":
                     record,proof=ek._native_auto_remove_recovery_start_preimage_locked(
                         RETRY,DIG,config_fd=4,queue_fd=3)
                     self.assertEqual(record,bound)
@@ -1894,7 +1950,7 @@ class Coordinator(unittest.TestCase):
                         ek._native_auto_remove_recovery_start_preimage_locked(
                             RETRY,"9"*64 if fault=="digest" else DIG,
                             config_fd=4,queue_fd=2 if fault=="fd" else 3)
-                if fault!="wal-race":
+                if fault!="wal-race" and not fault.startswith("activate"):
                     self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])

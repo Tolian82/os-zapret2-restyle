@@ -49,6 +49,8 @@ RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
 AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
+AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
+AUTO_REMOVE_RECOVERY_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_RECOVERY_ACTIVATING))
 AUTO_REMOVE_RESTORE_PHASES = frozenset((AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED))
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
@@ -72,7 +74,7 @@ PHASES = frozenset((
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
     MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
-    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, AUTO_REMOVE_RECOVERY_PREPARED,
+    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, *AUTO_REMOVE_RECOVERY_PHASES,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -944,15 +946,26 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
     This dedicated phase has no generic NEXT transition or binding authority.
     """
     marker = record["auto_remove_recovery"]
+    activating = record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING
+    marker_fields = {"schema","restored_record","restored_wal_sha256","candidate_seal_sha256"}
+    if activating:
+        marker_fields.add("activation")
     if (set(record)-{"manifest"} != {"schema","phase","detail","previous","previous_manifest",
                         "auto_remove_recovery"} or
-            record["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or
-            type(marker) is not dict or set(marker) != {
-                "schema","restored_record","restored_wal_sha256","candidate_seal_sha256"} or
+            record["phase"] not in AUTO_REMOVE_RECOVERY_PHASES or
+            type(marker) is not dict or set(marker) != marker_fields or
             type(marker["schema"]) is not int or marker["schema"] != 1 or
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
                 for key in ("restored_wal_sha256","candidate_seal_sha256"))):
         raise SharedOperationError("invalid Auto Remove fresh PREPARED obligation")
+    if activating:
+        activation = marker["activation"]
+        if ("manifest" not in record or type(activation) is not dict or
+                set(activation) != {"wan","kernel"} or
+                type(activation["wan"]) is not str or
+                not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", activation["wan"]) or
+                activation["kernel"] not in ("native-kernel-absent","native-managed-kernel-empty")):
+            raise SharedOperationError("invalid Auto Remove fresh ACTIVATING preimage")
     if "manifest" in record and (record["manifest"]["schema"] != 2 or
             record["manifest"]["seal_sha256"] != marker["candidate_seal_sha256"]):
         raise SharedOperationError("Auto Remove fresh root binding changed")
@@ -972,6 +985,25 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
             record["detail"]["candidate"] != history["detail"]["candidate"] or
             record["detail"]["changed_fields"] != []):
         raise SharedOperationError("Auto Remove fresh PREPARED lineage changed")
+
+
+def _auto_remove_recovery_preimage(record: dict):
+    """Reconstruct the nonauthorizing preimage from the exact durable pins."""
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    _validate_record(record)
+    if record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING:
+        raise SharedOperationError("Auto Remove ACTIVATING preimage required")
+    detail = record["detail"]
+    marker = record["auto_remove_recovery"]
+    history = marker["restored_record"]["auto_remove_restore"]
+    activation = marker["activation"]
+    return QuiescentPreimage(
+        detail["id"], record["manifest"]["root_sha256"], record["previous"]["id"],
+        history["restored_tree_sha256"], detail["base"], detail["candidate"],
+        activation["wan"], "auto-remove-recovery-stopped", activation["kernel"],
+        "original-auto-remove-two-epochs-retired",
+        retired_ready_sha256=history["previous_ready_sha256"],
+        idle_producer=tuple(tuple(row) for row in history["idle_producer"]))
 
 
 def _auto_remove_checkpoint_digest(record: dict) -> str:
@@ -1056,8 +1088,8 @@ def _validate_record(record: object) -> dict:
         raise SharedOperationError("Auto Remove restore phase lacks exact checkpoint")
     if "auto_remove_restore" in record:
         _validate_auto_remove_restore_checkpoint(record)
-    if (record["phase"] == AUTO_REMOVE_RECOVERY_PREPARED) != ("auto_remove_recovery" in record):
-        raise SharedOperationError("Auto Remove fresh PREPARED lacks exact obligation")
+    if (record["phase"] in AUTO_REMOVE_RECOVERY_PHASES) != ("auto_remove_recovery" in record):
+        raise SharedOperationError("Auto Remove fresh recovery lacks exact obligation")
     if "auto_remove_recovery" in record:
         _validate_auto_remove_recovery_prepared(record)
     if "found" in record and "manifest" in record:
@@ -5649,7 +5681,7 @@ def _attest_auto_remove_returned_history(actual: dict, history: dict) -> dict:
     _validate_record(actual)
     _validate_record(history)
     if (history["phase"] != AUTO_REMOVE_TREE_RESTORED or
-            (actual != history and (actual["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or
+            (actual != history and (actual["phase"] not in AUTO_REMOVE_RECOVERY_PHASES or
              actual["auto_remove_recovery"]["restored_record"] != history)) or
             store.read() != actual):
         raise SharedOperationError("Auto Remove returned history scope refused")
@@ -5681,6 +5713,11 @@ def _attest_auto_remove_returned_history(actual: dict, history: dict) -> dict:
 
 
 def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
+    """Strict PREPARED-only entry: original S10/build callers cannot resume activation."""
+    return _native_read_auto_remove_recovery_pristine(fresh, phase=AUTO_REMOVE_RECOVERY_PREPARED)
+
+
+def _native_read_auto_remove_recovery_pristine(fresh: str, *, phase: str) -> dict:
     """Read back the sole durable fresh selection and immutable provenance.
 
     Does not rerun or resume the build, create an epoch, bind, or launch.
@@ -5692,12 +5729,13 @@ def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
     from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
-    if type(fresh) is not str or not OP_ID.fullmatch(fresh):
-        raise SharedOperationError("Auto Remove fresh PREPARED identity refused")
+    if (type(fresh) is not str or not OP_ID.fullmatch(fresh) or
+            phase not in AUTO_REMOVE_RECOVERY_PHASES):
+        raise SharedOperationError("Auto Remove fresh pristine identity refused")
     require_lifecycle_lock()
     store=SharedApplyOperation(owner=0)
     record=store.read()
-    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_PREPARED or
+    if (type(record) is not dict or record.get("phase") != phase or
             record["detail"]["id"] != fresh):
         raise SharedOperationError("Auto Remove fresh PREPARED required")
     _validate_record(record)
@@ -5737,9 +5775,11 @@ def _native_auto_remove_verification_scope(trial: str) -> tuple[dict,dict]:
     require_lifecycle_lock()
     store=SharedApplyOperation(owner=0)
     actual=store.read()
-    if type(actual) is dict and actual.get("phase")==AUTO_REMOVE_RECOVERY_PREPARED:
+    if type(actual) is dict and actual.get("phase") in AUTO_REMOVE_RECOVERY_PHASES:
         fresh=actual["detail"]["id"]
-        checked=native_read_auto_remove_recovery_prepared(fresh)
+        checked=(native_read_auto_remove_recovery_prepared(fresh)
+                 if actual["phase"]==AUTO_REMOVE_RECOVERY_PREPARED else
+                 _native_read_auto_remove_recovery_pristine(fresh, phase=AUTO_REMOVE_RECOVERY_ACTIVATING))
         if checked!=actual:
             raise SharedOperationError("Auto Remove fresh verification WAL changed")
         history=actual["auto_remove_recovery"]["restored_record"]
@@ -7249,7 +7289,7 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
-    if phase in AUTO_REMOVE_RESTORE_PHASES or phase == AUTO_REMOVE_RECOVERY_PREPARED:
+    if phase in AUTO_REMOVE_RESTORE_PHASES or phase in AUTO_REMOVE_RECOVERY_PHASES:
         return {"state": "blocked", "reason": "auto-remove-restore-incomplete",
                 "phase": phase, "safe_to_mutate": False}
     if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:

@@ -2036,7 +2036,8 @@ def _managed_refusal_trace(error: BaseException) -> None:
 
 
 def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_digest: str,
-                                                      *, config_fd: int, queue_fd: int) -> tuple:
+                                                      *, config_fd: int, queue_fd: int,
+                                                      activating: bool = False) -> tuple:
     """Private, nonauthorizing S11 preimage for a bound Remove recovery.
 
     The original two-epoch attester runs under the already inherited FD3/FD4.
@@ -2053,7 +2054,9 @@ def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_di
     from neutral_schema3_saved_wan_preimage import _native_wan_locked
     from shared_apply_operation import (
         SharedApplyOperation, OP_ID, DIGEST, native_read_auto_remove_recovery_prepared,
-        _config_observation_witness, _attest_auto_remove_returned_history)
+        _config_observation_witness, _attest_auto_remove_returned_history,
+        AUTO_REMOVE_RECOVERY_ACTIVATING, _native_read_auto_remove_recovery_pristine,
+        _auto_remove_recovery_preimage)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -2061,12 +2064,17 @@ def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_di
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
             type(config_fd) is not int or config_fd != 4 or
-            type(queue_fd) is not int or queue_fd != 3):
+            type(queue_fd) is not int or queue_fd != 3 or type(activating) is not bool):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_LOCK_SCOPE")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
-    before = native_read_auto_remove_recovery_prepared(operation)
+    def read_pristine():
+        if activating:
+            return _native_read_auto_remove_recovery_pristine(operation, phase=AUTO_REMOVE_RECOVERY_ACTIVATING)
+        return native_read_auto_remove_recovery_prepared(operation)
+
+    before = read_pristine()
     if (before["detail"]["base"] != config_digest or
             before["detail"]["candidate"] != config_digest or
             before.get("manifest", {}).get("schema") != 2 or store.read() != before):
@@ -2079,7 +2087,7 @@ def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_di
     def observe():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if native_read_auto_remove_recovery_prepared(operation) != before:
+        if read_pristine() != before:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_WAL_CHANGED")
         trial_seal = verify_seal(WORK / trial, owner=0)
         witness = _config_observation_witness(history["detail"],
@@ -2107,7 +2115,7 @@ def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_di
                 _sealed_candidate_wan(before, parent=WORK, owner_uid=0,
                     config_fd=config_fd, inert=False) != wan):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_WAN_CHANGED")
-        if (native_read_auto_remove_recovery_prepared(operation) != before or
+        if (read_pristine() != before or
                 verify_seal(WORK / trial, owner=0) != trial_seal or
                 _secure_bytes(new / "candidate.xml", 16777216, 0) != xml or
                 transferred_saved_config_fd4(xml, config_fd) != config or
@@ -2120,12 +2128,66 @@ def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_di
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_PREIMAGE_CHANGED")
     # Use the S11 immutable receipt shape, but keep a dedicated stopped
     # state and retirement tag: ordinary S11 must not accept this proof.
-    return before, QuiescentPreimage(
+    preimage = QuiescentPreimage(
         operation, before["manifest"]["root_sha256"], before["previous"]["id"],
         marker["restored_tree_sha256"], config_digest, config_digest, first[4],
         "auto-remove-recovery-stopped", first[3], "original-auto-remove-two-epochs-retired",
         retired_ready_sha256=marker["previous_ready_sha256"],
         idle_producer=tuple(tuple(row) for row in marker["idle_producer"]))
+    if activating and _auto_remove_recovery_preimage(before) != preimage:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_DURABLE_PREIMAGE_CHANGED")
+    return before, preimage
+
+
+def _native_begin_auto_remove_recovery_start_locked(operation: str, config_digest: str,
+                                                    *, config_fd: int, queue_fd: int) -> tuple:
+    """Persist only the dedicated original-WAL activation intent.
+
+    Reentry is read-only and allowed only while the whole restored image
+    remains pristine. No physical actuator or ordinary NEXT route is enabled.
+    Lost post-write evidence leaves ACTIVATING, never a terminal owner.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        _auto_remove_recovery_preimage, _validate_record)
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if type(actual) is dict and actual["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING:
+        result = _native_auto_remove_recovery_start_preimage_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd, activating=True)
+        if result[0] != actual or store.read() != actual:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_RACED")
+        return result
+
+    def observe():
+        return _native_auto_remove_recovery_start_preimage_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd)
+
+    before, preimage = observe()
+    if actual != before:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_PREPARED_RACED")
+    marker = before["auto_remove_recovery"]
+    result = {**before, "phase": AUTO_REMOVE_RECOVERY_ACTIVATING,
+        "auto_remove_recovery": {**marker, "activation": {
+            "wan": preimage.verified_wan_device, "kernel": preimage.kernel_state}}}
+    _validate_record(result)
+    if _auto_remove_recovery_preimage(result) != preimage:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_PIN_CHANGED")
+    verify_original_operation_pins(record=result, parent=WORK, owner_uid=0)
+    if observe() != (before, preimage) or store.read() != before:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_PREIMAGE_RACED")
+    require_lifecycle_lock()
+    if store._persist_record(result) != result or store.read() != result:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_WRITE_UNCERTAIN")
+    if _native_auto_remove_recovery_start_preimage_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
+            activating=True) != (result, preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_READBACK_CHANGED")
+    return result, preimage
 
 
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,
