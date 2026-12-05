@@ -5986,6 +5986,76 @@ def _native_finish_auto_remove_recovery_committed_locked(record: dict, *, config
     return terminal
 
 
+def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pending: dict,
+                                                         config_fd: int, config_digest: str,
+                                                         queue_fd: int) -> str:
+    """Close the original resource transaction in the joined live recovery.
+
+    The pending record is comparison provenance only, authenticated by
+    the existing durable handoff and actual COMMITTED WAL. No cold boot,
+    replay, Config save, epoch or common WAL write is admitted here.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import _attest_auto_remove_recovery_committed_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove resource completion lock scope refused")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or type(pending) is not dict or
+            store.root != DEFAULT_ROOT or store.owner != 0 or store.read() != record or
+            record != _auto_remove_recovery_terminal(pending) or
+            config_digest != record["detail"]["candidate"]):
+        raise SharedOperationError("Auto Remove resource completion WAL scope refused")
+    pin = _auto_remove_recovery_handoff_pin(pending)
+    history = pending["auto_remove_recovery"]["restored_record"]
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import (attest_auto_remove_returned_resources,
+        _finish_auto_remove_recovery_handoff)
+    root = Path("/usr/local/etc/zapret2")
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    old = {key:history["previous"][key] for key in ("id","page","candidate")}
+    def returned():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        witness = attest_auto_remove_returned_resources(root,state)
+        journal = witness["journal"]
+        if (witness["owner"] != old or journal.get("auto_remove_handoff") != pin or
+                journal.get("phase") != "restarting" or journal.get("rollback_intent") is not True or
+                set(witness["locations"].values()) != {"live"} or store.read() != record):
+            raise SharedOperationError("Auto Remove resource completion lineage changed")
+        _remove_trial_binding(journal,history["detail"],bound=True,
+                              manifest=history["manifest"],native=True)
+        correlated = {**witness,"journal":{key:value for key,value in journal.items()
+            if key != "auto_remove_handoff"}}
+        if (_auto_remove_resource_scope_sha256(history,correlated) !=
+                history["auto_remove_restore"]["resource_scope_sha256"]):
+            raise SharedOperationError("Auto Remove resource completion history changed")
+        return witness
+    def observe():
+        witness = returned()
+        data = _attest_auto_remove_recovery_committed_locked(record,pending=pending,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if (type(data) is not dict or data.get("generation") != record["detail"]["id"] or
+                data.get("pretraffic_sha256") != pending["auto_remove_recovery"]["staged"]["pretraffic_sha256"] or
+                returned() != witness or store.read() != record):
+            raise SharedOperationError("Auto Remove resource completion evidence changed")
+        return data,witness
+    first,witness = observe()
+    result = _finish_auto_remove_recovery_handoff(root,state,witness=witness,
+        attest=lambda:observe() == (first,witness))
+    if (result != "RESTORED" or store.read() != record or
+            _attest_auto_remove_recovery_committed_locked(record,pending=pending,
+                config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd) != first):
+        raise SharedOperationError("Auto Remove resource completion readback uncertain")
+    return result
+
+
 def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
     """Strict PREPARED-only entry: original S10/build callers cannot resume activation."""
     return _native_read_auto_remove_recovery_pristine(fresh, phase=AUTO_REMOVE_RECOVERY_PREPARED)

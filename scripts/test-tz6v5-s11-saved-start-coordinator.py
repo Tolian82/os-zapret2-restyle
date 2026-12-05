@@ -2739,24 +2739,31 @@ class Coordinator(unittest.TestCase):
         for fault in ("ok","retry","foreign-pin","resource-drift","proof-refused",
                       "postwrite-proof","wrong-phase","wrong-fd","ordinary-recover",
                       "terminal-ok","terminal-unpinned","terminal-foreign","terminal-drift",
-                      "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat"):
+                      "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat",
+                      "complete-ok","complete-unpinned","complete-foreign","complete-drift",
+                      "complete-proof","complete-uncertain","complete-pending","complete-fd"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
+                complete_case=fault.startswith("complete-")
+                if complete_case and fault!="complete-pending":
+                    actual=terminal
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 start=copy.deepcopy(journal)
                 terminal_case=fault.startswith("terminal-")
                 if fault in ("retry","ordinary-recover","terminal-ok","terminal-drift",
-                             "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat"):
+                             "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat",
+                             "complete-ok","complete-drift","complete-proof","complete-uncertain",
+                             "complete-pending","complete-fd"):
                     start["auto_remove_handoff"]=handoff
-                elif fault in ("foreign-pin","terminal-foreign"):
+                elif fault in ("foreign-pin","terminal-foreign","complete-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
                 writer(path,start)
                 before=path.read_bytes()
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
@@ -2770,7 +2777,7 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual((current,pending,config_fd,config_digest,queue_fd),
                                      (terminal,record,4,DIG,3))
                     self.assertEqual(self.store.read(),terminal)
-                    if fault=="terminal-postproof":
+                    if fault in ("terminal-postproof","complete-proof"):
                         raise ValueError("committed physical proof refused")
                     return {"generation":RETRY,"pretraffic_sha256":SEED}
                 stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
@@ -2787,6 +2794,33 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if complete_case:
+                    def finish_resources(root,state_path,*,witness,attest):
+                        self.assertEqual(witness,returned())
+                        self.assertTrue(attest())
+                        if fault=="complete-uncertain":
+                            raise ValueError("fixture detachment uncertain")
+                        return "RESTORED"
+                    with patch.object(resources,"_finish_auto_remove_recovery_handoff",
+                            side_effect=finish_resources) as finish_resource, \
+                            patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                        def complete():
+                            return op._native_finish_auto_remove_recovery_resources_locked(terminal,
+                                pending=record,config_fd=5 if fault=="complete-fd" else 4,
+                                config_digest=DIG,queue_fd=3)
+                        if fault=="complete-ok":
+                            self.assertEqual(complete(),"RESTORED")
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                complete()
+                        self.assertEqual(finish_resource.call_count,
+                            1 if fault in ("complete-ok","complete-uncertain") else 0)
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if terminal_case:
                     with patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
                         def finish():

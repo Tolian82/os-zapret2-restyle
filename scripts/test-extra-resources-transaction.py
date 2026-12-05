@@ -784,6 +784,53 @@ class TestExactReconciliation(unittest.TestCase):
             metadata.write_bytes(raw)
         self.assertEqual(journal_path.read_bytes(),pinned)
 
+    def test_auto_remove_returned_resource_completion(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original=tx.begin_remove_rollback(self.root,self.state)
+        returned=tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        old=returned["owner"]
+        trial=returned["journal"]["trial_binding"]["owner"]
+        fresh=next(ch*32 for ch in "abc" if ch*32 not in (old["id"],trial["id"]))
+        pin={"owner":{"id":fresh,"page":"strategies","candidate":old["candidate"]},
+             "seal_sha256":"a"*64,"pending_wal_sha256":"b"*64,"committed_wal_sha256":"c"*64}
+        witness=tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=pin,attest=lambda:True)
+        work=self.state/"transaction"
+        journal=(work/"journal.json").read_bytes()
+        metadata=self.state/"installed.json"
+        raw=metadata.read_bytes() if metadata.exists() else None
+        inodes={name:tx._remove_inode(self.root/name) for name in witness["locations"]}
+        q=self.root/tx.QUARANTINE_NAME
+        retired=self.state/(".retired-remove-"+fresh)
+        def finish(attest=lambda:True):
+            return tx._finish_auto_remove_recovery_handoff(self.root,self.state,
+                witness=witness,attest=attest)
+        with self.assertRaises(tx.TransactionError):
+            finish(lambda:False)
+        self.assertTrue(q.is_dir())
+        retired.mkdir()
+        with self.assertRaises(tx.TransactionError):
+            finish()
+        retired.rmdir()
+        with patch.object(tx.os,"replace",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                finish()
+        self.assertFalse(q.exists())
+        self.assertEqual((work/"journal.json").read_bytes(),journal)
+        self.assertEqual(tx.attest_auto_remove_returned_resources(self.root,self.state),witness)
+        self.assertEqual(finish(),"RESTORED")
+        self.assertFalse(work.exists())
+        self.assertFalse(retired.exists())
+        self.assertEqual({name:tx._remove_inode(self.root/name) for name in inodes},inodes)
+        self.assertEqual(metadata.read_bytes() if metadata.exists() else None,raw)
+        self.assertFalse(self.lifecycle.running)
+        self.assertEqual(self.lifecycle.starts,0)
+        with self.assertRaises(tx.TransactionError):
+            finish()
+
     def test_pinned_remove_rollback_resumes_partial_inode_return(self):
         plan, config = self.removal_plan()
         self.trial_route(crash=True)

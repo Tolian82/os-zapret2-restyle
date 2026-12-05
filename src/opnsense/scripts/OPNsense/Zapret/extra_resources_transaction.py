@@ -557,6 +557,52 @@ def _pin_auto_remove_recovery_handoff(root: Path, state: Path, *, pin: dict, att
     return result
 
 
+def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: dict,
+                                         attest) -> str:
+    """Close returned resources only after independently proven new RUNNING.
+
+    Original setup.lock and FD9 remain held. Never remove live resources,
+    change metadata, write another journal or start/stop the engine.
+    The original transaction directory is detached atomically after
+    empty quarantine cleanup, then retired backup deletion is best effort.
+    """
+    before = attest_auto_remove_returned_resources(root,state)
+    journal = before["journal"]
+    pin = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
+    work = state/"transaction"
+    retired = state/(".retired-remove-"+pin["owner"]["id"])
+    if (before != witness or retired.exists() or retired.is_symlink() or
+            not callable(attest) or attest() is not True or
+            attest_auto_remove_returned_resources(root,state) != before):
+        raise TransactionError("Auto Remove recovery completion evidence changed")
+    previous = journal["previous"]
+    # All original resource inodes must already be live. Only an EMPTY
+    # quarantine (permitted subdirectories) may be removed.
+    q = _inspect_quarantine(root,previous)
+    if q is not None and any(not item.is_dir() for item in q.rglob("*")):
+        raise TransactionError("Auto Remove recovery quarantine is not empty")
+    _clear_quarantine(root,previous)
+    # Also persist a previously completed quarantine removal before
+    # detaching the journal on a retry.
+    _sync_dir(root)
+    if (attest_auto_remove_returned_resources(root,state) != before or
+            attest() is not True or attest_auto_remove_returned_resources(root,state) != before or
+            retired.exists() or retired.is_symlink()):
+        raise TransactionError("Auto Remove recovery completion raced")
+    os.replace(work,retired)
+    _sync_dir(state)
+    if (work.exists() or work.is_symlink() or _load_journal(retired) != journal):
+        raise TransactionError("Auto Remove recovery detachment uncertain")
+    try:
+        shutil.rmtree(retired)
+        _sync_dir(state)
+    except OSError:
+        # Same retired-directory rule as original successful Remove:
+        # detached evidence does not authorize rollback of the live owner.
+        pass
+    return "RESTORED"
+
+
 def _return_auto_remove_inodes(root: Path, state: Path, witness: dict, *, attest) -> dict:
     """Original resource writer, selected only by the native tree-restored WAL.
 
