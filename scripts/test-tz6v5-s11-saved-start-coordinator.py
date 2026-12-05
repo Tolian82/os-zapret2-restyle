@@ -1490,6 +1490,110 @@ class Coordinator(unittest.TestCase):
         self.reply = success
 
 
+
+    def test_auto_remove_retired_restore_preimage(self):
+        import json
+        import auto_detect_learning_gc as gc
+        initial = {**copy.deepcopy(self.initial), "phase":"committed"}
+        self.store._persist_record(initial)
+        old, trial = seal.WORK / OLD, seal.WORK / NEW
+        projected = "6"*64
+        images = (("managed/hostlist-youtube.txt","1"*64,"2"*64),
+                  ("managed/hostlist-user.txt","3"*64,"4"*64))
+        token = "5"*64
+        class Queue:
+            def __init__(self):
+                self.held = False
+            @contextlib.contextmanager
+            def exclusive(self, *, existing_only):
+                self_outer.assertTrue(existing_only)
+                self_outer.assertFalse(self.held)
+                self.held = True
+                try:
+                    yield self
+                finally:
+                    self.held = False
+        self_outer = self
+        for fault in ("ok","config","foreign-tree","old-history","trial-history",
+                      "idle","residue","scope-race","projection-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                queue = Queue()
+                receipt = object()
+                calls = []
+                reads = []
+                def scope(operation, *, retired=False):
+                    self.assertEqual(operation,NEW)
+                    self.assertFalse(queue.held)
+                    calls.append(("scope",retired))
+                    if fault == "scope-race" and len(calls)>2:
+                        return "9"*64
+                    return token
+                def config(args):
+                    self.assertFalse(queue.held)
+                    self.assertEqual(args[-3:],("saved",NEW,"strategies"))
+                    return (json.dumps({"result":"committed","snapshot":"0"*64
+                        if fault=="config" else DIG,"enabled":"1"})+"\n").encode()
+                def history(record, qobj, rec, ready):
+                    self.assertTrue(queue.held)
+                    self.assertEqual((record,qobj,rec,ready),(initial,queue,receipt,READY))
+                    calls.append("old-history")
+                    if fault == "old-history":
+                        raise ValueError("fixture old history refused")
+                def completed(rec, qobj, generation, **kw):
+                    self.assertTrue(queue.held)
+                    self.assertEqual((rec,qobj,generation),(receipt,queue,NEW))
+                    self.assertEqual(kw,{"expected_candidate":DIG,"expected_ready_sha256":SEED})
+                    calls.append("trial-history")
+                    if fault=="trial-history":
+                        raise ValueError("fixture trial history refused")
+                def idle(qobj, rec):
+                    self.assertTrue(queue.held)
+                    if fault=="idle":
+                        raise ValueError("fixture idle refused")
+                    return self.idle
+                def project(previous, successor, active, tree, *, owner):
+                    self.assertFalse(queue.held)
+                    self.assertEqual((previous,successor,active,tree,owner),
+                                     (old,trial,live.COMMON_ACTIVE,NEW_TREE,0))
+                    reads.append(1)
+                    if fault=="foreign-tree":
+                        raise ValueError("fixture foreign tree")
+                    return (TREE, "9"*64 if fault=="projection-race" and len(reads)>1
+                            else projected, images)
+                if fault=="residue":
+                    residue = live.COMMON_ACTIVE.parent / (".runtime-v2.stage."+NEW)
+                    residue.mkdir()
+                    stack.callback(residue.rmdir)
+                for mod,name,fn in (
+                    (op,"native_auto_remove_stop_scope",scope),
+                    (wan,"_native_call",config),
+                    (origin,"verify_learning_start_successor",lambda *a:None),
+                    (op,"_native_bound_terminal_acked_tree",lambda *a:NEW_TREE),
+                    (seal,"_project_retired_remove_predecessor",project),
+                    (post,"_original_epoch_queue",lambda:(queue,receipt)),
+                    (q,"_retired_ready_digest",lambda root, gen, uid:READY if gen==OLD else SEED),
+                    (q,"_verify_retired_history",history),
+                    (gc,"qualified_completed_learning",completed),
+                    (q,"_verify_idle_producer",idle)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                wal = (self.store.root/"operation.json").read_bytes()
+                if fault=="ok":
+                    result = op.native_auto_remove_retired_restore_preimage(NEW)
+                    self.assertEqual(result,{"operation_id":NEW,"previous_id":OLD,
+                        "candidate_sha256":DIG,"resource_scope_sha256":token,
+                        "previous_tree_sha256":TREE,"trial_tree_sha256":NEW_TREE,
+                        "restored_tree_sha256":projected,"managed_postimages":images,
+                        "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                        "idle_producer":self.idle})
+                    self.assertEqual(calls.count("old-history"),2)
+                    self.assertEqual(calls.count("trial-history"),2)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_auto_remove_retired_restore_preimage(NEW)
+                self.assertFalse(queue.held)
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),wal)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
     def test_auto_remove_committed_retirement_scope(self):
         import json
         import auto_detect_minute as minute

@@ -199,6 +199,60 @@ def verify_seal(work: Path, *, owner: int | None = None) -> dict:
     return expected
 
 
+
+def _project_retired_remove_predecessor(previous: Path, trial: Path, active: Path,
+                                        qualified_trial_sha256: str, *, owner: int) -> tuple:
+    """Derive the old tree plus ONLY the already ACK-qualified managed postimages.
+
+    Caller must independently prove original FD9, trial lineage, complete
+    retirement and the current Found/ACK projection. This is read-only;
+    never use a caller-supplied digest as independent ownership evidence.
+    The original backup and both sealed bundles are retained unchanged.
+    """
+    if (type(previous) is not type(trial) or not isinstance(previous, Path) or
+            not isinstance(active, Path) or previous.parent != trial.parent or
+            previous == trial or not ID.fullmatch(previous.name) or
+            not ID.fullmatch(trial.name) or type(owner) is not int or
+            type(qualified_trial_sha256) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", qualified_trial_sha256)):
+        raise SharedBundleError("Remove retired projection scope refused")
+    backup = active.with_name("runtime-v2-backups") / f"{active.name}-{trial.name}"
+    paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+
+    def observe():
+        old_seal = verify_seal(previous, owner=owner)
+        new_seal = verify_seal(trial, owner=owner)
+        old_hash = old_seal["sha256"]["release"]
+        _stat(active.parent, owner, directory=True)
+        _stat(backup.parent, owner, directory=True)
+        if (_release_hash(backup, owner) != old_hash or
+                _release_hash(active, owner) != qualified_trial_sha256):
+            raise SharedBundleError("Remove retired original tree changed")
+        replacements = []
+        for name in paths:
+            before = _hash_file(previous / "release" / name, owner, MAX_BYTES)
+            if _hash_file(trial / "release" / name, owner, MAX_BYTES) != before:
+                raise SharedBundleError("Remove retired managed base changed")
+            after = _hash_file(active / name, owner, MAX_BYTES)
+            replacements.append((name, before, after))
+        replacements = tuple(replacements)
+        if (_release_hash(trial / "release", owner, replacements=replacements) !=
+                qualified_trial_sha256):
+            raise SharedBundleError("Remove retired foreign postimage")
+        projected = _release_hash(previous / "release", owner, replacements=replacements)
+        if (verify_seal(previous, owner=owner) != old_seal or
+                verify_seal(trial, owner=owner) != new_seal or
+                _release_hash(backup, owner) != old_hash or
+                _release_hash(active, owner) != qualified_trial_sha256):
+            raise SharedBundleError("Remove retired projection raced")
+        return old_hash, projected, replacements
+
+    first = observe()
+    if observe() != first:
+        raise SharedBundleError("Remove retired projection changed")
+    return first
+
+
 def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
                                  owner: int) -> str:
     """Compare a full tree to an ordered, already-qualified P1 ACK chain.

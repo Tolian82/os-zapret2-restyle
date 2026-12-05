@@ -3160,6 +3160,83 @@ def native_auto_remove_stop_scope(operation: str, *, retired: bool = False) -> s
         ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
+
+def native_auto_remove_retired_restore_preimage(operation: str) -> dict:
+    """Read-only preimage for a future original resource rollback transition.
+
+    Do not copy the sealed old tree over acknowledged learning postimages.
+    Prove both archived epochs and the exact projected old tree before any
+    physical restoration. No Config save, epoch disposal, or rename here.
+    """
+    from auto_detect_learning_gc import qualified_completed_learning
+    from auto_detect_origin_map import verify_learning_start_successor
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _retired_ready_digest, _verify_retired_history,
+        _verify_idle_producer, _reject_cold_recovery_residue)
+    from neutral_schema3_saved_wan_preimage import _native_call, _PHP, _CONFIG
+    from shared_apply_seal import WORK, _project_retired_remove_predecessor
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    token = native_auto_remove_stop_scope(operation, retired=True)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            record.get("detail", {}).get("id") != operation or "stop_cleanup" in record):
+        raise SharedOperationError("Auto Remove retired restore owner refused")
+    prior, detail = record["previous"], record["detail"]
+    old, trial = WORK / prior["id"], WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record or native_auto_remove_stop_scope(operation) != token:
+            raise SharedOperationError("Auto Remove retired restore scope changed")
+        # No P2a held while native PHP reads its original saved Config.
+        config = _native_call((_PHP, _CONFIG, "saved", operation, "strategies"))
+        if (config.count(b"\n") != 1 or not config.endswith(b"\n") or
+                json.loads(config) != {"result":"committed", "snapshot":detail["candidate"],
+                                       "enabled":"1"}):
+            raise SharedOperationError("Auto Remove retired restore Config changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        verify_learning_start_successor(old, trial, detail["candidate"])
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        name = COMMON_ACTIVE.name
+        if any(p.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                  f"{name}.rollback-old."))
+               for p in COMMON_ACTIVE.parent.iterdir()):
+            raise SharedOperationError("Auto Remove retired restore atomic residue")
+        tree = _native_bound_terminal_acked_tree(operation, detail["candidate"],
+                                                 trial, COMMON_ACTIVE, 0)
+        old_hash, projected, postimages = _project_retired_remove_predecessor(
+            old, trial, COMMON_ACTIVE, tree, owner=0)
+        queue, receipts = _original_epoch_queue()
+        with queue.exclusive(existing_only=True):
+            old_ready = _retired_ready_digest(EPOCH_ROOT, prior["id"], 0)
+            trial_ready = _retired_ready_digest(EPOCH_ROOT, operation, 0)
+            _verify_retired_history(record, queue, receipts, old_ready)
+            qualified_completed_learning(receipts, queue, operation,
+                expected_candidate=detail["candidate"], expected_ready_sha256=trial_ready)
+            idle = _verify_idle_producer(queue, receipts)
+        if (store.read() != record or native_auto_remove_stop_scope(operation, retired=True) != token or
+                _project_retired_remove_predecessor(old, trial, COMMON_ACTIVE, tree, owner=0) !=
+                (old_hash, projected, postimages)):
+            raise SharedOperationError("Auto Remove retired restore evidence raced")
+        return {"operation_id":operation, "previous_id":prior["id"],
+                "candidate_sha256":detail["candidate"], "resource_scope_sha256":token,
+                "previous_tree_sha256":old_hash, "trial_tree_sha256":tree,
+                "restored_tree_sha256":projected, "managed_postimages":postimages,
+                "previous_ready_sha256":old_ready, "trial_ready_sha256":trial_ready,
+                "idle_producer":idle}
+
+    first = observe()
+    if observe() != first:
+        raise SharedOperationError("Auto Remove retired restore preimage changed")
+    return first
+
+
 def native_attest_inert_remove_pending(record: dict) -> str:
     """Read-only correlation of the exact bound pending trial and quarantine.
 

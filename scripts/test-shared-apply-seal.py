@@ -108,6 +108,68 @@ class TestBundleSeal(unittest.TestCase):
         return {"path": str(active / "managed" / ("hostlist-" + name + ".txt")),
                 "before": digest(before), "after": digest(after)}
 
+
+    def test_retired_remove_predecessor_preserves_exact_managed_postimages(self):
+        from shared_apply_seal import _project_retired_remove_predecessor, _release_hash
+        for fault in ("empty","learned","foreign-active","foreign-backup","missing-backup",
+                      "wrong-digest","different-base","changed-seal","symlink"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                previous, active = self.projection_fixture(root)
+                trial = previous.with_name("c"*32)
+                shutil.copytree(previous, trial)
+                (trial / "bundle-seal.json").unlink()
+                (trial / "release/voice-plan.json").write_text('{"trial":1}\n')
+                if fault == "different-base":
+                    (trial / "release/managed/hostlist-user.txt").write_text("foreign.example\n")
+                create_seal(trial)
+                backup = active.with_name("runtime-v2-backups") / f"{active.name}-{trial.name}"
+                backup.parent.mkdir()
+                shutil.copytree(previous / "release", backup)
+                shutil.rmtree(active)
+                shutil.copytree(trial / "release", active)
+                if fault != "empty":
+                    for name in ("youtube","user"):
+                        (active / "managed" / ("hostlist-"+name+".txt")).write_text(
+                            "original.example\nlearned-"+name+".example\n")
+                expected = root / "expected"
+                shutil.copytree(previous / "release", expected)
+                for name in ("youtube","user"):
+                    relative = "managed/hostlist-"+name+".txt"
+                    (expected / relative).write_bytes((active / relative).read_bytes())
+                if fault == "foreign-active":
+                    (active / "voice-plan.json").write_text("foreign")
+                if fault == "foreign-backup":
+                    (backup / "voice-plan.json").write_text("foreign")
+                if fault == "missing-backup":
+                    shutil.rmtree(backup)
+                if fault == "changed-seal":
+                    (trial / "plan.json").write_text("foreign")
+                uid = os.geteuid()
+                qualified = _release_hash(active, uid)
+                if fault == "wrong-digest":
+                    qualified = "0"*64
+                if fault == "symlink":
+                    item = active / "managed/hostlist-user.txt"
+                    item.unlink()
+                    item.symlink_to(previous / "release/managed/hostlist-user.txt")
+                if fault in ("empty","learned"):
+                    old_before = verify_seal(previous)
+                    trial_before = verify_seal(trial)
+                    result = _project_retired_remove_predecessor(
+                        previous, trial, active, qualified, owner=uid)
+                    self.assertEqual(result[0], old_before["sha256"]["release"])
+                    self.assertEqual(result[1], _release_hash(expected, uid))
+                    self.assertEqual(len(result[2]), 2)
+                    self.assertEqual(verify_seal(previous), old_before)
+                    self.assertEqual(verify_seal(trial), trial_before)
+                    self.assertEqual(_release_hash(backup, uid), result[0])
+                    self.assertEqual(_release_hash(active, uid), qualified)
+                else:
+                    with self.assertRaises(SharedBundleError):
+                        _project_retired_remove_predecessor(
+                            previous, trial, active, qualified, owner=uid)
+
     def test_acked_projection_exact_chain_and_original_seal(self):
         with tempfile.TemporaryDirectory() as tmp:
             job, active = self.projection_fixture(Path(tmp))
