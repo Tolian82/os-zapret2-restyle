@@ -2682,6 +2682,104 @@ class Coordinator(unittest.TestCase):
             with self.assertRaises((ValueError,RuntimeError)):
                 op._validate_record(bad)
 
+    def test_auto_remove_recovery_handoff(self):
+        import hashlib
+        import json
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        initial={**self.initial,"phase":"committed"}
+        owner={key:initial["previous"][key] for key in ("id","page","candidate")}
+        binding={"owner":{key:initial["detail"][key] for key in ("id","page","candidate")},
+                 "seal_sha256":initial["manifest"]["seal_sha256"]}
+        journal={"schema":1,"mode":"remove","phase":"restarting","native_owner":owner,
+            "previous":{"lua/extra.lua":"1"*64},"incoming":{},"source_commit":"2"*40,
+            "trial_binding":binding,"rollback_intent":True}
+        original={"owner":owner,"journal":journal,"upstream":{"lua/upstream.lua":"3"*64},
+                  "locations":{"lua/extra.lua":"quarantine"}}
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":op._auto_remove_resource_scope_sha256(initial,original),
+                "previous_tree_sha256":TREE,"trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64,
+                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
+                   "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        handoff=op._auto_remove_recovery_handoff_pin(record)
+        terminal={k:v for k,v in record.items() if k!="auto_remove_recovery"}
+        terminal["phase"]="committed"
+        self.assertEqual(handoff["committed_wal_sha256"],op._auto_remove_checkpoint_digest(terminal))
+        state=self.t/"resources"; work=state/"transaction"; work.mkdir(parents=True)
+        path=work/"journal.json"
+        writer=resources._json_write
+        original_pin=resources._pin_auto_remove_recovery_handoff
+        for fault in ("ok","retry","foreign-pin","resource-drift","proof-refused",
+                      "postwrite-proof","wrong-phase","wrong-fd","ordinary-recover"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
+                self.store._persist_record(actual)
+                raw=(self.store.root/"operation.json").read_bytes()
+                start=copy.deepcopy(journal)
+                if fault in ("retry","ordinary-recover"):
+                    start["auto_remove_handoff"]=handoff
+                elif fault=="foreign-pin":
+                    start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
+                writer(path,start)
+                before=path.read_bytes()
+                def returned(*a):
+                    current=resources._load_journal(work)
+                    witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
+                    if fault=="resource-drift":
+                        witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
+                    return witness
+                def attest(*a,**kw):
+                    if fault=="proof-refused" or (fault=="postwrite-proof" and
+                            "auto_remove_handoff" in resources._load_journal(work)):
+                        raise ValueError("final proof refused")
+                    return {"pretraffic_sha256":SEED}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                for mod,name,fn in (
+                    (resources,"attest_auto_remove_returned_resources",returned),
+                    (resources,"_pin_auto_remove_recovery_handoff",lambda root,state_path,**kw:
+                        original_pin(self.t,state,**kw)),
+                    (op,"_native_remove_seal_digest",lambda *a:binding["seal_sha256"]),
+                    (post,"native_attest_auto_remove_recovery_running_locked",attest)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                writes=stack.enter_context(patch.object(resources,"_json_write",wraps=writer))
+                def execute():
+                    return op.native_pin_auto_remove_recovery_handoff_locked(actual,
+                        config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if fault=="ordinary-recover":
+                    from unittest.mock import MagicMock
+                    lifecycle=MagicMock()
+                    with self.assertRaisesRegex(resources.TransactionError,"AUTO_REMOVE_RECOVERY_HANDOFF_PENDING"):
+                        resources.recover(self.t,state,lifecycle)
+                    self.assertEqual(lifecycle.mock_calls,[])
+                elif fault in ("ok","retry"):
+                    self.assertEqual(execute(),handoff)
+                    self.assertEqual(resources._load_journal(work),{**journal,"auto_remove_handoff":handoff})
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        execute()
+                self.assertEqual(writes.call_count,1 if fault in ("ok","postwrite-proof") else 0)
+                if fault in ("ok","postwrite-proof"):
+                    self.assertEqual(resources._load_journal(work),{**journal,"auto_remove_handoff":handoff})
+                else:
+                    self.assertEqual(path.read_bytes(),before)
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_fresh_recovery_wal_transfer(self):
         import hashlib
         import json

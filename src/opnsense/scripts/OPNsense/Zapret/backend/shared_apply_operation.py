@@ -1028,6 +1028,19 @@ def _auto_remove_checkpoint_digest(record: dict) -> str:
         ensure_ascii=True) + "\n").encode("ascii")).hexdigest()
 
 
+def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
+    _validate_record(record)
+    if record["phase"] != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING:
+        raise SharedOperationError("Auto Remove handoff requires epoch-finalizing WAL")
+    terminal = {key:value for key,value in record.items() if key != "auto_remove_recovery"}
+    terminal["phase"] = "committed"
+    _validate_record(terminal)
+    return {"owner":{key:record["detail"][key] for key in ("id","page","candidate")},
+            "seal_sha256":record["manifest"]["seal_sha256"],
+            "pending_wal_sha256":_auto_remove_checkpoint_digest(record),
+            "committed_wal_sha256":_auto_remove_checkpoint_digest(terminal)}
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -5845,7 +5858,16 @@ def _attest_auto_remove_returned_history(actual: dict, history: dict) -> dict:
             raise SharedOperationError("Auto Remove returned history lineage changed")
         _remove_trial_binding(witness["journal"],history["detail"],bound=True,
                               manifest=history["manifest"],native=True)
-        if (_auto_remove_resource_scope_sha256(history,witness) !=
+        # The only admissible journal extension is the exact current
+        # EPOCH_FINALIZING handoff. Compare original history without it.
+        correlated = witness
+        if "auto_remove_handoff" in witness["journal"]:
+            if (actual["phase"] != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
+                    witness["journal"]["auto_remove_handoff"] != _auto_remove_recovery_handoff_pin(actual)):
+                raise SharedOperationError("Auto Remove returned history foreign handoff")
+            correlated = {**witness,"journal":{key:value for key,value in witness["journal"].items()
+                if key != "auto_remove_handoff"}}
+        if (_auto_remove_resource_scope_sha256(history,correlated) !=
                 history["auto_remove_restore"]["resource_scope_sha256"]):
             raise SharedOperationError("Auto Remove returned history resource changed")
         return witness
@@ -5854,6 +5876,48 @@ def _attest_auto_remove_returned_history(actual: dict, history: dict) -> dict:
     if observe()!=first or store.read()!=actual:
         raise SharedOperationError("Auto Remove returned history raced")
     return first
+
+
+def native_pin_auto_remove_recovery_handoff_locked(record: dict, *, config_fd: int,
+                                                    config_digest: str, queue_fd: int) -> dict:
+    """Durably correlate the new RUNNING owner before dropping WAL history.
+
+    No terminal write, physical transition, resource cleanup or Config save.
+    Only the original resource journal writer records the handoff.
+    """
+    from auto_detect_post_drop import native_attest_auto_remove_recovery_running_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove handoff lock scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.read() != record or
+            record["phase"] != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
+            config_digest != record["detail"]["candidate"]):
+        raise SharedOperationError("Auto Remove handoff WAL scope refused")
+    pin = _auto_remove_recovery_handoff_pin(record)
+    history = record["auto_remove_recovery"]["restored_record"]
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import _pin_auto_remove_recovery_handoff
+    def observe():
+        witness = _attest_auto_remove_returned_history(record,history)
+        proof = native_attest_auto_remove_recovery_running_locked(record,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if store.read() != record or _attest_auto_remove_returned_history(record,history) != witness:
+            raise SharedOperationError("Auto Remove handoff evidence raced")
+        return proof,witness
+    first,witness = observe()
+    expected = {**witness,"journal":{**witness["journal"],"auto_remove_handoff":pin}}
+    def attest():
+        proof,current = observe()
+        return proof == first and current in (witness,expected)
+    result = _pin_auto_remove_recovery_handoff(Path("/usr/local/etc/zapret2"),
+        Path("/var/db/zapret2-restyle/extra-resources"),pin=pin,attest=attest)
+    if result != expected or observe() != (first,expected):
+        raise SharedOperationError("Auto Remove handoff readback uncertain")
+    return pin
 
 
 def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:

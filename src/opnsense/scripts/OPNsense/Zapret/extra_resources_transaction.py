@@ -137,6 +137,24 @@ def _validate_trial_binding(binding: object, old_owner: dict) -> dict:
     return {"owner": owner, "seal_sha256": seal}
 
 
+def _validate_auto_remove_handoff(pin: object, journal: dict) -> dict:
+    """Correlation only: the original common WAL remains runtime authority."""
+    if type(pin) is not dict or set(pin) != {
+            "owner","seal_sha256","pending_wal_sha256","committed_wal_sha256"}:
+        raise TransactionError("invalid Auto Remove recovery handoff")
+    old = _validate_native_owner(journal["native_owner"])
+    trial = _validate_trial_binding(journal["trial_binding"],old)
+    owner = _validate_native_owner(pin["owner"])
+    if (journal.get("mode") != "remove" or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or owner["page"] != "strategies" or
+            owner["candidate"] != old["candidate"] or
+            owner["id"] in (old["id"],trial["owner"]["id"]) or
+            any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
+                for key in ("seal_sha256","pending_wal_sha256","committed_wal_sha256"))):
+        raise TransactionError("foreign Auto Remove recovery handoff")
+    return dict(pin)
+
+
 def _remove_inode(path: Path) -> dict:
     """Observe the original filesystem inode, not just its Lua/BIN bytes.
 
@@ -440,7 +458,7 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
 
     def observe():
         journal = _load_journal(work)
-        if (set(journal) != {"schema", "mode", "phase", "previous", "incoming",
+        if (set(journal) - {"auto_remove_handoff"} != {"schema", "mode", "phase", "previous", "incoming",
                             "source_commit", "native_owner", "original_inodes",
                             "trial_binding", "rollback_intent"} or
                 journal["mode"] != "remove" or journal["phase"] != "restarting" or
@@ -449,6 +467,10 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
             raise TransactionError("Remove rollback requires durable rollback intent")
         old = _validate_native_owner(journal["native_owner"])
         _validate_trial_binding(journal["trial_binding"], old)
+        if "auto_remove_handoff" in journal:
+            _validate_auto_remove_handoff(journal["auto_remove_handoff"],journal)
+            if not restored:
+                raise TransactionError("Auto Remove handoff requires returned resources")
         previous = journal["previous"]
         inodes = _validate_remove_inodes(journal["original_inodes"], previous)
         if _remove_head(root, "git") != journal["source_commit"]:
@@ -509,6 +531,30 @@ def attest_auto_remove_returned_resources(root: Path, state: Path) -> dict:
             _auto_remove_original_metadata(state, state / "transaction") != metadata):
         raise TransactionError("Auto Remove restored resource evidence changed")
     return first
+
+
+def _pin_auto_remove_recovery_handoff(root: Path, state: Path, *, pin: dict, attest) -> dict:
+    """Use the original resource journal before common WAL terminal publication.
+
+    The native caller holds setup.lock/FD9/FD3/FD4 and independently proves
+    final RUNNING against the actual pending WAL. No resource move/cleanup.
+    A matching durable handoff is retryable without another journal write.
+    """
+    before = attest_auto_remove_returned_resources(root,state)
+    journal = before["journal"]
+    pin = _validate_auto_remove_handoff(pin,journal)
+    if ("auto_remove_handoff" in journal and journal["auto_remove_handoff"] != pin):
+        raise TransactionError("Auto Remove recovery handoff already differs")
+    if not callable(attest) or attest() is not True or (
+            attest_auto_remove_returned_resources(root,state) != before):
+        raise TransactionError("Auto Remove recovery handoff evidence changed")
+    result = {**before,"journal":{**journal,"auto_remove_handoff":pin}}
+    if "auto_remove_handoff" not in journal:
+        _json_write(state/"transaction/journal.json",result["journal"])
+    if (attest_auto_remove_returned_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+        raise TransactionError("Auto Remove recovery handoff outcome uncertain")
+    return result
 
 
 def _return_auto_remove_inodes(root: Path, state: Path, witness: dict, *, attest) -> dict:
@@ -762,6 +808,10 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("unknown recovery transaction mode")
     if is_remove and incoming:
         raise TransactionError("invalid remove recovery journal")
+    if "auto_remove_handoff" in journal:
+        # Never route a proven new running generation through old rollback.
+        # The dedicated terminal continuation is admitted separately.
+        raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
     if is_remove and "rollback_intent" in journal and (
