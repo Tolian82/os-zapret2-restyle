@@ -402,7 +402,15 @@ def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
 
 
 def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int,
-                           pending: dict | None = None, checkpointed: bool = False):
+                           pending: dict | None = None, checkpointed: bool = False,
+                           _retired_logical_active: Path | None = None):
+    # Historical Remove compares the archived physical trial against plans
+    # which still name the ORIGINAL live paths. No pending plan may use it.
+    if _retired_logical_active is not None and (
+            pending is not None or checkpointed or
+            _retired_logical_active != Path("/usr/local/etc/zapret2/runtime-v2")):
+        raise SharedBundleError("invalid retired ACK projection scope")
+    logical_active = active if _retired_logical_active is None else _retired_logical_active
     if type(plans) is not tuple or len(plans) > 512:
         raise SharedBundleError("invalid ACK projection history")
     if (type(checkpointed) is not bool or
@@ -425,7 +433,7 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
             raise SharedBundleError("foreign ACK projection target")
         for name, row in live.items():
             path = allowed[name]
-            if (type(row) is not dict or row.get("path") != str(active / path) or
+            if (type(row) is not dict or row.get("path") != str(logical_active / path) or
                     any(type(row.get(key)) is not str or
                         re.fullmatch(r"[0-9a-f]{64}", row[key]) is None
                         for key in ("before", "after")) or

@@ -1492,6 +1492,235 @@ class Coordinator(unittest.TestCase):
 
 
 
+
+
+    def test_auto_remove_restore_locked_historical_proof(self):
+        import hashlib
+        import auto_detect_learning_gc as gc
+        import auto_detect_learning_retirement as retirement
+        import auto_detect_fd as fd
+        import auto_detect_cursor_chain as chain
+        import auto_detect_destination_commit as destination
+        empty=hashlib.sha256(b"").hexdigest()
+        idle=((1,2,0,empty),(1,3,0,empty))
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[list(row) for row in idle]}
+        record={**self.initial,"phase":op.AUTO_REMOVE_RESTORING,"auto_remove_restore":marker}
+        plan_sha="7"*64
+        witness=op._config_observation_witness(record["detail"],plan_sha,DIG)
+        active=live.COMMON_ACTIVE
+        work=seal.WORK
+        _,_,_,_,parked,archive=seal._retired_remove_restore_paths(record,active)
+        for fault in ("pristine","parked","backed-up","installed","bad-witness","old-history",
+                      "trial-history","idle","wrong-ack","foreign-found","found-drift",
+                      "busy-fd","wrong-tree","guard-race","lost-receipt"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                self.store._persist_record(record)
+                state=[fault if fault in ("parked","backed-up","installed") else "pristine"]
+                calls=[]; projections=[]
+                parent=self
+                class Queue:
+                    root=q.PRODUCER_ROOT
+                    uid=0
+                    held=False
+                    @contextlib.contextmanager
+                    def inherited_exclusive(self, value):
+                        parent.assertEqual(value,3)
+                        self.held=True
+                        try:
+                            yield self
+                        finally:
+                            self.held=False
+                    def segments(self):
+                        parent.assertTrue(self.held)
+                        return []
+                queue=Queue()
+                receipts=types.SimpleNamespace(root=q.EPOCH_ROOT)
+                gui=[False]
+                class Writer:
+                    def __init__(self, r, qu, targets, lock):
+                        parent.assertIs(r,receipts); parent.assertIs(qu,queue)
+                        self.targets=targets
+                    @contextlib.contextmanager
+                    def exclusive_targets(self):
+                        parent.assertTrue(queue.held)
+                        gui[0]=True
+                        try:
+                            yield self
+                        finally:
+                            gui[0]=False
+                proof=types.SimpleNamespace(generation=NEW,operation_id=NEW,
+                    owner_candidate_sha256=DIG,owner=object())
+                def held():
+                    self.assertTrue(queue.held and gui[0])
+                def old_history(r,qu,re,ready):
+                    held()
+                    self.assertEqual((r,qu,re,ready),(record,queue,receipts,READY))
+                    if fault=="old-history":
+                        raise ValueError("fixture history refused")
+                def completed(re,qu,gen,**kw):
+                    held()
+                    self.assertEqual((re,qu,gen),(receipts,queue,NEW))
+                    self.assertEqual(kw,{"expected_candidate":DIG,"expected_ready_sha256":SEED})
+                    if fault=="trial-history":
+                        raise ValueError("fixture trial history refused")
+                def tip(pr,folder,**kw):
+                    held()
+                    self.assertIs(pr,proof)
+                    self.assertEqual(folder,work/NEW)
+                    self.assertFalse(kw["reclaim_unsealed"])
+                    self.assertIn("auto",kw["_projection_targets"])
+                    plan={"live":{},"writes":{
+                        "foreign" if fault=="foreign-found" else "auto":{
+                            "after":"0"*64 if fault=="found-drift" else empty}}}
+                    return {"cycle":0,"root":self.t/NEW/"chain","sequence":1,
+                        "slot":None,"intent":None,"previous_ack_sha256":"8"*64,
+                        "acked_plans":() if fault=="wrong-ack" else (plan,)}
+                def project(folder,physical,plans,**kw):
+                    held()
+                    self.assertEqual(folder,work/NEW)
+                    self.assertEqual(physical,parked if state[0]=="parked" else archive
+                        if state[0] in ("backed-up","installed") else active)
+                    self.assertEqual(kw,{"owner":0,"_retired_logical_active":
+                        Path("/usr/local/etc/zapret2/runtime-v2")})
+                    projections.append(physical)
+                    return ("0"*64 if fault=="wrong-tree" else NEW_TREE,(),())
+                def census(path,device,inode,*,owner,writer_gid,attest_owner):
+                    held()
+                    self.assertIs(owner,proof.owner)
+                    self.assertTrue(attest_owner())
+                    return fd.FDState.BUSY if fault=="busy-fd" else fd.FDState.DRAINED
+                def retire(re,qu,pr,folder,*,attest,inspect,repair):
+                    held()
+                    self.assertFalse(repair)
+                    self.assertEqual((re,qu,pr,folder),(receipts,queue,proof,work/NEW))
+                    self.assertIs(attest(),proof)
+                    calls.append("fd")
+                    return inspect(self.t/"old-debug.log",1,2,owner=proof.owner,
+                                   writer_gid=1) is fd.FDState.DRAINED
+                def install(r,*,config_fd,queue_fd,attest):
+                    held()
+                    self.assertEqual((r,config_fd,queue_fd),(record,4,3))
+                    self.assertTrue(attest())
+                    calls.append("install")
+                    state[0]="installed"
+                    if fault=="guard-race":
+                        self.store._persist_record({**record,"auto_remove_restore":{
+                            **marker,"restored_tree_sha256":"9"*64}})
+                    if fault=="lost-receipt":
+                        raise ValueError("fixture receipt lost")
+                    self.assertTrue(attest()) if fault!="guard-race" else attest()
+                    return {"state":"installed"}
+                def ready(root,gen,uid):
+                    return READY if gen==OLD else SEED
+                for mod,name,fn in (
+                    (q,"require_lifecycle_lock",lambda:None),
+                    (q,"_verify_idle_producer",lambda *a:() if fault=="idle" else idle),
+                    (q,"_verify_retired_history",old_history),
+                    (q,"_retired_ready_digest",ready),
+                    (q,"_install_auto_remove_restore_tree_locked",install),
+                    (op,"native_read_auto_remove_restore_checkpoint",lambda *a:self.store.read()),
+                    (seal,"verify_seal",lambda *a,**kw:{"sha256":{"plan.json":plan_sha}}),
+                    (seal,"_attest_retired_remove_restore_layout",lambda *a,**kw:state[0]),
+                    (seal,"_project_learning_tree",project),
+                    (post,"_original_epoch_queue",lambda:(queue,receipts)),
+                    (gc,"qualified_completed_learning",completed),
+                    (gc,"_proof",lambda *a:proof),
+                    (chain,"CursorChain",lambda *a:types.SimpleNamespace(learning_tip=tip)),
+                    (retirement,"retired_learning_stopped",retire),
+                    (fd,"_probe_original_inode",census),
+                    (destination,"DestinationCommit",Writer),
+                    (destination,"_target",lambda *a:(b"",object())),
+                    (destination,"_file_identity",lambda *a:(1,2,3,4,0))):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                stack.enter_context(patch.object(q,"WORK",work))
+                stack.enter_context(patch.object(q,"COMMON_ACTIVE",active))
+                if fault in ("pristine","parked","backed-up","installed"):
+                    self.assertEqual(q.native_install_auto_remove_restore_locked(NEW,witness,
+                        config_fd=4,queue_fd=3),{"result":"installed","id":NEW})
+                    self.assertEqual(calls,["fd","install","fd"])
+                    self.assertEqual(projections[0],parked if fault=="parked" else archive
+                        if fault in ("backed-up","installed") else active)
+                    self.assertEqual(projections[-1],archive)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        q.native_install_auto_remove_restore_locked(NEW,
+                            "0"*64 if fault=="bad-witness" else witness,config_fd=4,queue_fd=3)
+                    self.assertEqual(calls.count("install"),
+                        1 if fault in ("guard-race","lost-receipt") else 0)
+                self.assertFalse(queue.held or gui[0])
+                self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_RESTORING)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
+    def test_auto_remove_restore_tree_original_fd9(self):
+        import hashlib
+        import json
+        empty = hashlib.sha256(b"").hexdigest()
+        idle = ((1,2,0,empty),(1,3,0,empty))
+        marker = {"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+            "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+            "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+            "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                                  ["managed/hostlist-user.txt","3"*64,"4"*64]],
+            "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+            "idle_producer":[list(row) for row in idle]}
+        record = {**self.initial,"phase":op.AUTO_REMOVE_RESTORING,"auto_remove_restore":marker}
+        for fault in ("ok","wrong-fd","wrong-root","idle","wrong-receipt","child-failure","wal-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                self.store._persist_record(record)
+                parent = self
+                class Queue:
+                    root = q.PRODUCER_ROOT if fault!="wrong-root" else parent.t
+                    uid = 0
+                    locked_fd = 5 if fault=="wrong-fd" else 3
+                    held = False
+                    @contextlib.contextmanager
+                    def exclusive(self, *, existing_only):
+                        parent.assertTrue(existing_only)
+                        self.held = True
+                        try:
+                            yield self
+                        finally:
+                            self.held = False
+                queue=Queue()
+                receipts=types.SimpleNamespace(root=q.EPOCH_ROOT)
+                calls=[]
+                def read(operation):
+                    self.assertEqual(operation,NEW)
+                    return self.store.read()
+                def joined(command, **kw):
+                    self.assertTrue(queue.held)
+                    self.assertEqual(command[-4:],["auto-remove-restore-tree",NEW,"strategies","--queue-fd=3"])
+                    self.assertEqual(kw,{"budget":180,"pass_fds":(9,3),"capture_output":True})
+                    calls.append(command)
+                    if fault=="wal-race":
+                        self.store._persist_record({**record,"auto_remove_restore":{**marker,
+                            "restored_tree_sha256":"9"*64}})
+                    return subprocess.CompletedProcess(command,69 if fault=="child-failure" else 0,
+                        (json.dumps({"result":"restored" if fault=="wrong-receipt" else "installed",
+                            "id":NEW},separators=(",",":"))+"\n").encode(),b"")
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_restore_checkpoint",read),
+                    (post,"_original_epoch_queue",lambda:(queue,receipts)),
+                    (q,"_verify_idle_producer",lambda *a:() if fault=="idle" else idle),
+                    (q,"_run_bound_restore_joined",joined)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                if fault=="ok":
+                    self.assertEqual(ek.native_auto_remove_restore_tree_original_fd9(NEW),
+                                     {"result":"installed","id":NEW})
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek.native_auto_remove_restore_tree_original_fd9(NEW)
+                self.assertFalse(queue.held)
+                self.assertEqual(len(calls),0 if fault in ("wrong-fd","wrong-root","idle") else 1)
+                self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_RESTORING)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
     def test_auto_remove_retired_restore_checkpoint(self):
         import hashlib
         import json

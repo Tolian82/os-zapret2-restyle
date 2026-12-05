@@ -327,6 +327,33 @@ class TestBundleSeal(unittest.TestCase):
                 self.assertEqual(verify_seal(previous),old_seal)
                 self.assertEqual(verify_seal(trial),new_seal)
 
+
+    def test_retired_remove_ack_projection_uses_original_logical_path(self):
+        from shared_apply_seal import _project_learning_tree, _release_hash
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            trial, active=self.projection_fixture(root)
+            logical=Path("/usr/local/etc/zapret2/runtime-v2")
+            old=b"original.example\n"
+            after=b"original.example\nlearned.example\n"
+            (active/"managed/hostlist-user.txt").write_bytes(after)
+            archive=active.with_name("retired-trial")
+            active.rename(archive)
+            plans=({"live":{"user":self.projection_row(logical,"user",old,after)}},)
+            uid=os.geteuid()
+            self.assertEqual(_project_learning_tree(trial,archive,plans,owner=uid,
+                _retired_logical_active=logical)[0],_release_hash(archive,uid))
+            with self.assertRaises(SharedBundleError):
+                _project_acked_learning_tree(trial,archive,plans,owner=uid)
+            with self.assertRaises(SharedBundleError):
+                _project_learning_tree(trial,archive,plans,owner=uid,_retired_logical_active=archive)
+            with self.assertRaises(SharedBundleError):
+                _project_learning_tree(trial,archive,plans,owner=uid,
+                    _retired_logical_active=logical,pending={"schema":3,"live":{}})
+            (archive/"voice-plan.json").write_text("foreign")
+            with self.assertRaises(SharedBundleError):
+                _project_learning_tree(trial,archive,plans,owner=uid,_retired_logical_active=logical)
+
     def test_acked_projection_exact_chain_and_original_seal(self):
         with tempfile.TemporaryDirectory() as tmp:
             job, active = self.projection_fixture(Path(tmp))

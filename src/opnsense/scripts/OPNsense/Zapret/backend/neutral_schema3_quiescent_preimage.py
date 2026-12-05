@@ -1352,6 +1352,159 @@ def _install_auto_remove_restore_tree_locked(record: dict, *, config_fd: int,
             "retired_trial_tree_sha256":marker["trial_tree_sha256"]}
 
 
+
+def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
+                                              config_fd: int, queue_fd: int) -> dict:
+    """Original Config-held physical recovery of a durably retired trial.
+
+    Both historical epoch receipts are genuine, but neither is a live or
+    committed owner. The actual pending WAL selects the physical trial
+    location. Hold original P2a/Config/target locks across the complete
+    read-only ACK/Found requalification and the joined atomic installer.
+    Do not complete RESTORED, return resource inodes, save Config or Start.
+    """
+    import hashlib
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_learning_gc import qualified_completed_learning, _proof
+    from auto_detect_learning_retirement import retired_learning_stopped
+    from auto_detect_fd import _probe_original_inode
+    from auto_detect_cursor_chain import CursorChain
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_destination_commit import DestinationCommit, _target, _file_identity
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST, AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
+    from neutral_root_stage import verify_original_operation_pins
+    from auto_detect_origin_map import verify_learning_start_successor
+    from shared_apply_operation import (
+        OP_ID, DIGEST, _config_observation_witness, native_read_auto_remove_restore_checkpoint)
+    from shared_apply_seal import (
+        verify_seal, _retired_remove_restore_paths, _attest_retired_remove_restore_layout,
+        _project_learning_tree)
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(witness) is not str or not DIGEST.fullmatch(witness) or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_NATIVE_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    record = native_read_auto_remove_restore_checkpoint(operation)
+    detail, prior = record["detail"], record["previous"]
+    marker = record["auto_remove_restore"]
+    old, trial = WORK / prior["id"], WORK / operation
+    active = COMMON_ACTIVE
+    _, _, _, _, parked, archive = _retired_remove_restore_paths(record, active)
+    plan_sha = verify_seal(trial, owner=0)["sha256"]["plan.json"]
+    if _config_observation_witness(detail, plan_sha, detail["candidate"]) != witness:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_CONFIG_WITNESS")
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_QUEUE_SCOPE")
+    expected_idle = tuple(tuple(row) for row in marker["idle_producer"])
+    targets = {"auto":AUTO_HOSTLIST}
+    targets.update({name:OWNED_ROOT / (name + ".txt") for name in KNOWN_HOSTLISTS})
+    writer = DestinationCommit(receipts, queue, targets, AUTO_LOCK)
+
+    def scope():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if native_read_auto_remove_restore_checkpoint(operation) != record:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_WAL_CHANGED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+
+    with queue.inherited_exclusive(queue_fd), writer.exclusive_targets():
+        def observe():
+            scope()
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            verify_learning_start_successor(old, trial, detail["candidate"])
+            if verify_seal(trial, owner=0)["sha256"]["plan.json"] != plan_sha:
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_PLAN_CHANGED")
+            _empty_kernel(old / "release")
+            _empty_kernel(trial / "release")
+            if _verify_idle_producer(queue, receipts) != expected_idle:
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_IDLE_CHANGED")
+            _verify_retired_history(record, queue, receipts, marker["previous_ready_sha256"])
+            qualified_completed_learning(receipts, queue, operation,
+                expected_candidate=detail["candidate"], expected_ready_sha256=marker["trial_ready_sha256"])
+            proof = _proof(receipts, operation)
+            if (proof.generation != operation or proof.operation_id != operation or
+                    proof.owner_candidate_sha256 != detail["candidate"]):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_EPOCH_CHANGED")
+            state = _attest_retired_remove_restore_layout(record, old, trial, active, owner=0)
+            physical_trial = (parked if state == "parked" else archive
+                              if state in ("backed-up","installed") else active)
+            tip = CursorChain(receipts, queue).learning_tip(
+                proof, trial, reclaim_unsealed=False, _projection_targets=writer.targets)
+            if (tip["cycle"] != 0 or tip["root"].parent.name != operation or
+                    tip["sequence"] > 512 or tip["slot"] is not None or tip["intent"] is not None or
+                    tip.get("debug_cut_pending") is not None or
+                    len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_ACK_INCOMPLETE")
+            tree, _, _ = _project_learning_tree(trial, physical_trial, tip["acked_plans"],
+                owner=0, _retired_logical_active=Path("/usr/local/etc/zapret2/runtime-v2"))
+            if tree != marker["trial_tree_sha256"]:
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_ACK_TREE_CHANGED")
+            expected_found = {}
+            for plan in tip["acked_plans"]:
+                for name, row in plan["writes"].items():
+                    if name not in writer.targets:
+                        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_FOREIGN_FOUND")
+                    expected_found[name] = row["after"]
+            pins = []
+            for name, path in writer.targets.items():
+                data, st = _target(path, 0)
+                digest = hashlib.sha256(data).hexdigest()
+                if name in expected_found and digest != expected_found[name]:
+                    raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_FOUND_CHANGED")
+                pins.append((name, _file_identity(st), digest))
+            if (_retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != marker["previous_ready_sha256"] or
+                    _retired_ready_digest(EPOCH_ROOT, operation, 0) != marker["trial_ready_sha256"] or
+                    _proof(receipts, operation) != proof or
+                    _verify_idle_producer(queue, receipts) != expected_idle or
+                    _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != state):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_EVIDENCE_CHANGED")
+            scope()
+            return proof, tip["sequence"], tip["previous_ack_sha256"], tuple(pins)
+
+        original = observe()
+        if observe() != original:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_PREIMAGE_CHANGED")
+
+        # Use the original read-only retirement checker and its global FD
+        # census, anchored to actual pending WAL + genuine historical proof.
+        # Never construct a fake committed owner, repair, ACK or reacquire P2a.
+        def attest_history():
+            scope()
+            proof = _proof(receipts, operation)
+            if (proof != original[0] or
+                    _retired_ready_digest(EPOCH_ROOT, operation, 0) != marker["trial_ready_sha256"]):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_HISTORY_CHANGED")
+            return proof
+
+        def inspect(path, device, inode, *, owner, writer_gid):
+            return _probe_original_inode(path, device, inode, owner=owner, writer_gid=writer_gid,
+                                        attest_owner=lambda:attest_history().owner == owner)
+
+        def drained():
+            if not retired_learning_stopped(receipts, queue, original[0], trial,
+                    attest=attest_history, inspect=inspect, repair=False):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_FD_INCOMPLETE")
+
+        def guard():
+            return observe() == original
+
+        drained()
+        result = _install_auto_remove_restore_tree_locked(record, config_fd=config_fd,
+            queue_fd=queue_fd, attest=guard)
+        drained()
+        if (result.get("state") != "installed" or not guard() or
+                _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != "installed"):
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_READBACK")
+        return {"result":"installed", "id":operation}
+
+
 def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,
                                       config_digest: str, queue_fd: int | None,
                                       running_cold: bool = False,

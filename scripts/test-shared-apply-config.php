@@ -331,7 +331,7 @@ foreach (['running-bound-apply', 'running-bound-recover'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['voice', 'strategies'],
          'Voice private RUNNING page routing refused');
 }
-foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover','inert-remove-recover'] as $action) {
+foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover','inert-remove-recover','auto-remove-restore-tree'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['strategies'],
          'Voice acquired unrelated private page route');
 }
@@ -445,6 +445,7 @@ foreach ($envKeys as $key) { $originalEnv[$key]=getenv($key); putenv($key); }
 try {
     $clean=['LC_ALL'=>'C','PATH'=>'/usr/bin:/bin:/usr/local/bin'];
     denies(fn()=>$childEnv->invoke(null,'recover-inert-remove-locked'));
+    denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL=1');
     denies(fn()=>$childEnv->invoke(null,'write-stopped-bound-handoff-locked'));
     putenv('EXTRA_RESOURCES_SETUP_LOCK_OWNER=1');
@@ -455,11 +456,15 @@ try {
     must($childEnv->invoke(null,'recover-stopped-bound-config-locked')===$clean,'generic recovery inherited Remove flags');
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1');
     denies(fn()=>$childEnv->invoke(null,'recover-inert-remove-locked'));
+    denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     denies(fn()=>$childEnv->invoke(null,'confirm-stopped-bound-config-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL');
     must($childEnv->invoke(null,'recover-inert-remove-locked')===$clean+
         ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
         'Remove rollback flags lost at joined child');
+    must($childEnv->invoke(null,'install-auto-remove-restore-locked')===$clean+
+        ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
+        'Auto Remove tree rollback flags lost at joined child');
     must($childEnv->invoke(null,'confirm-stopped-bound-config-locked')===$clean,'ordinary STOPPED inherited restore flags');
 } finally {
     foreach ($originalEnv as $key=>$value) putenv($value===false?$key:$key.'='.$value);
