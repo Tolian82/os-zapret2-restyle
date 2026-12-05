@@ -2629,6 +2629,44 @@ class Coordinator(unittest.TestCase):
                 else:
                     returned.assert_not_called()
 
+        # TREE_RESTORED precedes inode return; do not mistake it for
+        # completed return after a cut between the WAL fsync and rename.
+        for fault in ("restoring","split","returned","wrong-receipt","lost-wal","lost-return"):
+            with self.subTest(tree_cut=fault),contextlib.ExitStack() as stack:
+                start={**history,"phase":op.AUTO_REMOVE_RESTORING} if fault=="restoring" else history
+                self.store._persist_record(start)
+                journal={k:v for k,v in initial.items() if not k.startswith("auto_remove_")}
+                witness={"owner":owner(OLD),"journal":journal,
+                    "locations":{"lua/extra.lua":"live" if fault=="returned" else "quarantine"}}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch.object(op,"native_attest_auto_remove_rollback",
+                    side_effect=lambda *a,**kw:copy.deepcopy(witness)))
+                def returned(*a):
+                    if set(witness["locations"].values())!={"live"}:
+                        raise ValueError("partial resource return")
+                    return copy.deepcopy(witness)
+                stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=returned))
+                stack.enter_context(patch.object(op,"_attest_auto_remove_returned_history",side_effect=lambda *a:returned()))
+                def restore(ident):
+                    self.assertEqual(ident,NEW)
+                    if fault!="lost-wal": self.store._persist_record(history)
+                    if fault!="lost-return": witness["locations"]["lua/extra.lua"]="live"
+                    return {"result":"bad" if fault=="wrong-receipt" else "resources-restored","id":ident}
+                # Lost WAL fixture must actually retain an invalid phase.
+                if fault=="lost-wal": self.store._persist_record({**history,"phase":op.AUTO_REMOVE_RESTORING})
+                worker=stack.enter_context(patch.object(ek,"native_auto_remove_restore_tree_original_fd9",side_effect=restore))
+                build=stack.enter_context(patch.object(q,"_run_bound_restore_joined",
+                    return_value=types.SimpleNamespace(returncode=70,stdout=b"")))
+                # A deliberate build refusal stops all cases at the next
+                # boundary, so no fresh physical execution is mocked here.
+                with self.assertRaises((ValueError,RuntimeError)):
+                    ek.native_resume_auto_remove_selected_fd9(OLD,DIG)
+                worker.assert_called_once_with(NEW)
+                self.assertEqual(build.call_count,1 if fault in ("restoring","split","returned") else 0)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
         # A committed first recovery can be RUNNING or cold STOPPED.
         # Only the latter enters original retirement/build; a pinned
         # successor is reused even if the transfer receipt was lost.

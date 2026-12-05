@@ -2719,11 +2719,13 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
         witness = native_attest_auto_remove_rollback(record,restore_checkpoint=True)
         if witness["owner"] != old or observe() != record:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_HISTORY")
-        if record["phase"] == AUTO_REMOVE_RESTORING:
-            expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
-            if native_auto_remove_restore_tree_original_fd9(trial) != {"result":"resources-restored","id":trial} or observe() != expected:
-                raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TREE_CHANGED")
-            record = expected
+        # TREE_RESTORED is written before reverse inode return. A cut
+        # after that fsync or any individual rename is still recoverable.
+        # The same guarded worker resumes only the unfinished inode return.
+        expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
+        if native_auto_remove_restore_tree_original_fd9(trial) != {"result":"resources-restored","id":trial} or observe() != expected:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TREE_CHANGED")
+        record = expected
         witness = returned(record)
         if _attest_auto_remove_returned_history(record,record) != witness:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_HISTORY_CHANGED")
