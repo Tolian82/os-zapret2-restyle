@@ -696,11 +696,71 @@ def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queu
     return preimage.retired_ready_sha256
 
 
+def _auto_remove_cold_pretraffic_history(record: dict, workspace: Path, queue_fd: int,
+                                         learning_names: tuple[str, ...], *, preparing: bool) -> str:
+    """Claimed cold successor after tree installation; never open Config."""
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_COLD_ACTIVATING,
+        AUTO_REMOVE_COLD_POSTINSTALL_PHASES, _auto_remove_cold_preimage,
+        _native_read_auto_remove_recovery_handoff_fd9)
+    from neutral_root_stage import verify_original_operation_pins
+    from auto_detect_origin_map import verify_learning_retired_successor
+    from neutral_schema3_quiescent_preimage import (
+        _present, _verify_retired_history, _verify_idle_producer, _verify_prior_idle_inode_identity)
+    from shared_apply_seal import WORK, _release_hash, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    proof = _auto_remove_cold_preimage(record)
+    if (record["phase"] not in AUTO_REMOVE_COLD_POSTINSTALL_PHASES or
+            (preparing and record["phase"] != AUTO_REMOVE_COLD_ACTIVATING) or
+            type(preparing) is not bool or type(queue_fd) is not int or queue_fd != 3 or
+            record["auto_remove_cold_activation"].get("launch_claimed") is not True or
+            workspace != WORK/proof.generation or not learning_names):
+        raise PostDropRefused("remove_cold_pretraffic_scope")
+    store = SharedApplyOperation(owner=0)
+    prior = WORK/proof.previous_generation
+    backup = COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{COMMON_ACTIVE.name}-{proof.generation}"
+    stage = COMMON_ACTIVE.parent/f".{COMMON_ACTIVE.name}.stage.{proof.generation}"
+    parked = COMMON_ACTIVE.parent/f".{COMMON_ACTIVE.name}.old.{proof.generation}"
+    queue, receipts = _original_epoch_queue(() if preparing else learning_names)
+    def observe():
+        require_lifecycle_lock()
+        lineage = _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=proof.config_base_sha256,cold_prepared=True)
+        if lineage[0] != record or store.read() != record:
+            raise PostDropRefused("remove_cold_pretraffic_wal_changed")
+        verify_original_operation_pins(record=record,parent=WORK,owner_uid=0)
+        verify_original_operation_pins(record=lineage[1],parent=WORK,owner_uid=0)
+        managed = verify_learning_retired_successor(prior,workspace,
+            proof.config_base_sha256,proof.config_candidate_sha256,proof.previous_release_sha256)
+        if (managed != tuple(tuple(row) for row in record["auto_remove_cold_successor"]["managed"]) or
+                _release_hash(backup,0) != proof.previous_release_sha256 or
+                _release_hash(COMMON_ACTIVE,0) != verify_seal(workspace,owner=0)["sha256"]["release"] or
+                _present(stage) or _present(parked)):
+            raise PostDropRefused("remove_cold_pretraffic_tree_changed")
+        _verify_retired_history(record,queue,receipts,proof.retired_ready_sha256)
+        if preparing:
+            if _verify_idle_producer(queue,receipts) != proof.idle_producer:
+                raise PostDropRefused("remove_cold_pretraffic_idle_changed")
+        else:
+            _verify_prior_idle_inode_identity(queue,proof.idle_producer)
+        if queue.segments() or _native_read_auto_remove_recovery_handoff_fd9(
+                config_digest=proof.config_base_sha256,cold_prepared=True) != lineage or store.read() != record:
+            raise PostDropRefused("remove_cold_pretraffic_history_changed")
+        return lineage,managed
+    with queue.inherited_exclusive(queue_fd):
+        first = observe()
+        if observe() != first:
+            raise PostDropRefused("remove_cold_pretraffic_evidence_raced")
+    return proof.retired_ready_sha256
+
+
 def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | None,
                               *, learning_names: tuple[str, ...] = (),
                               preparing: bool = False) -> tuple[dict, str | None] | None:
     """Verify original bound pretraffic under the inherited P2a lock."""
-    from shared_apply_operation import SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        AUTO_REMOVE_COLD_ACTIVATING)
     from shared_apply_seal import WORK
     from neutral_root_stage import verify_original_operation_pins
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -715,12 +775,17 @@ def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | 
         return None
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(queue_fd) is not int or queue_fd < 3 or queue_fd in (4, 9) or
-            not bound or record["phase"] not in ("activating", AUTO_REMOVE_RECOVERY_ACTIVATING) or "found" in record or
+            not bound or record["phase"] not in ("activating", AUTO_REMOVE_RECOVERY_ACTIVATING,AUTO_REMOVE_COLD_ACTIVATING) or "found" in record or
             workspace != WORK / record["detail"]["id"] or
             candidate != record["detail"]["candidate"] or
             (preparing and ("previous" not in record or not learning_names))):
         raise PostDropRefused("bound_learning_queue_scope_required")
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    if record["phase"] == AUTO_REMOVE_COLD_ACTIVATING:
+        retired = _auto_remove_cold_pretraffic_history(record,workspace,queue_fd,learning_names,preparing=preparing)
+        if store.read() != record:
+            raise PostDropRefused("bound_learning_queue_owner_changed")
+        return record,retired
     if record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING:
         if queue_fd != 3 or not learning_names:
             raise PostDropRefused("remove_recovery_pretraffic_scope")

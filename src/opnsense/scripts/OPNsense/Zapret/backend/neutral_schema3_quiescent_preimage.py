@@ -554,7 +554,8 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                                             config_fd: int, config_digest: str,
                                             queue_fd: int | None = None,
                                             saved: bool = False,
-                                            _auto_remove_recovery: bool = False) -> StagedBoundRuntimeReceipt:
+                                            _auto_remove_recovery: bool = False,
+                                            _auto_remove_cold: bool = False) -> StagedBoundRuntimeReceipt:
     """Reversible ordinary cutover before Config::save, not cold recovery.
 
     Use the original in-flight quiescent preimage, not a reconstruction
@@ -574,8 +575,9 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
     from shared_apply_seal import _stat
     from auto_detect_owner import attest_bound_learning_staged_generation
     from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
-        _auto_remove_recovery_pretraffic_history)
-    from shared_apply_operation import (AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
+        _auto_remove_recovery_pretraffic_history, _auto_remove_cold_pretraffic_history)
+    from shared_apply_operation import (AUTO_REMOVE_COLD_POSTINSTALL_PHASES, AUTO_REMOVE_COLD_ACTIVATED,
+        _auto_remove_cold_preimage, AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
         AUTO_REMOVE_RECOVERY_ACTIVATED, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
         _auto_remove_recovery_preimage)
 
@@ -583,12 +585,14 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
                 type(record) is not dict or type(preimage) is not QuiescentPreimage or
                 type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-                type(saved) is not bool or type(_auto_remove_recovery) is not bool):
+                type(saved) is not bool or type(_auto_remove_recovery) is not bool or
+                type(_auto_remove_cold) is not bool or (_auto_remove_cold and _auto_remove_recovery)):
             raise QuiescentPreimageRefused("BOUND_STAGED_NATIVE_SCOPE_REQUIRED")
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-        phases = AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES if _auto_remove_recovery else ("activating","activated")
+        phases = (AUTO_REMOVE_COLD_POSTINSTALL_PHASES if _auto_remove_cold else
+                  AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES if _auto_remove_recovery else ("activating","activated"))
         if (store.read() != record or record["phase"] not in phases or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema", 1) not in (1, 2) or
@@ -603,6 +607,11 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                 record["auto_remove_recovery"]["activation"].get("launch_claimed") is not True or
                 _auto_remove_recovery_preimage(record) != preimage):
             raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_PREIMAGE_REQUIRED")
+        if _auto_remove_cold and (saved or config_fd != 4 or queue_fd != 3 or
+                not learning or not retired or
+                record["auto_remove_cold_activation"].get("launch_claimed") is not True or
+                _auto_remove_cold_preimage(record) != preimage):
+            raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_STAGED_PREIMAGE_REQUIRED")
         if "linked_learning" in record:
             from shared_apply_operation import _linked_learning_preimage
             if _linked_learning_preimage(record) != preimage:
@@ -635,8 +644,10 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                                     preimage.previous_release_sha256 is not None or
                                     prior_idle is not None)) or
                 (prior is not None and (preimage.old_state != (
+                                            "auto-remove-cold-stopped" if _auto_remove_cold else
                                             "auto-remove-recovery-stopped" if _auto_remove_recovery else "committed-stopped") or
                                         preimage.retirement_state != (
+                                            "original-auto-remove-cold-epoch-retired" if _auto_remove_cold else
                                             "original-auto-remove-two-epochs-retired" if _auto_remove_recovery else
                                             ("original-epoch-ack-retired" if retired else
                                              ("inert-idle-producer" if prior_idle is not None else
@@ -662,7 +673,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             if store.read() != record:
                 raise QuiescentPreimageRefused("BOUND_STAGED_OWNER_CHANGED")
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-            if _auto_remove_recovery:
+            if _auto_remove_recovery or _auto_remove_cold:
                 from auto_detect_owner import _secure_bytes
                 from neutral_shared_apply_source_gate import transferred_saved_config_fd4
                 from neutral_schema3_saved_wan_preimage import _native_wan_locked
@@ -698,7 +709,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                     raise QuiescentPreimageRefused("BOUND_STAGED_PREVIOUS_SOURCE_CHANGED")
                 from shared_apply_operation import _running_auto_retired_projection
                 from neutral_schema3_previous_physical import _recovery_prior_tree
-                if _auto_remove_recovery:
+                if _auto_remove_recovery or _auto_remove_cold:
                     # Historical pretraffic verifier below also rechecks the
                     # sealed projection, both archives and exact backup layout.
                     from shared_apply_seal import _release_hash
@@ -746,9 +757,12 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                     if _auto_remove_recovery and _auto_remove_recovery_pretraffic_history(
                             record, work, queue_fd, names, preparing=False) != preimage.retired_ready_sha256:
                         raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_HISTORY_CHANGED")
+                    if _auto_remove_cold and _auto_remove_cold_pretraffic_history(
+                            record,work,queue_fd,names,preparing=False) != preimage.retired_ready_sha256:
+                        raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_STAGED_HISTORY_CHANGED")
                     queue, receipts = _original_epoch_queue(names)
                     with queue.inherited_exclusive(queue_fd):
-                        if retired and not _auto_remove_recovery:
+                        if retired and not (_auto_remove_recovery or _auto_remove_cold):
                             _verify_retired_history(
                                 record, queue, receipts, preimage.retired_ready_sha256)
                         pretraffic = receipts.verify_learning_running_pretraffic(
@@ -768,6 +782,11 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                 if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
                         pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):
                     raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_DURABLE_PIN_CHANGED")
+            if _auto_remove_cold and record["phase"] == AUTO_REMOVE_COLD_ACTIVATED:
+                pins = record["auto_remove_cold_staged"]
+                if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
+                        pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):
+                    raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_STAGED_DURABLE_PIN_CHANGED")
             return StagedBoundRuntimeReceipt(detail["id"], pin["root_sha256"], detail["base"],
                                              tree, old_tree, process, kernel,
                                              config_digest, pretraffic,
@@ -1591,6 +1610,38 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
                 native_attest_auto_remove_rollback(record, restore_checkpoint=True) != returned):
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_CHANGED")
         return {"result":"resources-restored", "id":operation}
+
+
+def native_auto_remove_cold_retired_ready(*, queue_fd: int) -> None:
+    """Original actuator after FD4 handoff; prove the claimed stopped image."""
+    import sys
+    from shared_apply_operation import (
+        AUTO_REMOVE_COLD_ACTIVATING, _native_read_auto_remove_cold_prepared_fd9,
+        _auto_remove_cold_preimage)
+    from shared_apply_seal import _release_hash
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_RETIRED_READY_SCOPE")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if (type(actual) is not dict or actual["phase"] != AUTO_REMOVE_COLD_ACTIVATING or
+            actual["auto_remove_cold_activation"].get("launch_claimed") is not True):
+        raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_RETIRED_READY_CLAIM_REQUIRED")
+    proof = _auto_remove_cold_preimage(actual)
+    def observe():
+        require_lifecycle_lock()
+        if (_native_read_auto_remove_cold_prepared_fd9(proof.generation,
+                config_digest=proof.config_base_sha256,activating=True) != actual or
+                _cold_locked_producer(actual,queue_fd) != (
+                    (proof.retired_ready_sha256,proof.idle_producer),proof.idle_producer) or
+                _release_hash(COMMON_ACTIVE,0) != proof.previous_release_sha256 or
+                _empty_kernel(WORK/proof.previous_generation/"release") != proof.kernel_state or
+                _empty_kernel(WORK/proof.generation/"release") != proof.kernel_state or
+                store.read() != actual):
+            raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_RETIRED_READY_CHANGED")
+    observe()
+    observe()
 
 
 def native_auto_remove_recovery_retired_ready(*, queue_fd: int) -> None:

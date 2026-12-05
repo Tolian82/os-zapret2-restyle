@@ -50,7 +50,9 @@ AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
 AUTO_REMOVE_COLD_PREPARED = "auto-remove-cold-prepared"
 AUTO_REMOVE_COLD_ACTIVATING = "auto-remove-cold-activating"
-AUTO_REMOVE_COLD_PHASES = frozenset((AUTO_REMOVE_COLD_PREPARED,AUTO_REMOVE_COLD_ACTIVATING))
+AUTO_REMOVE_COLD_ACTIVATED = "auto-remove-cold-activated"
+AUTO_REMOVE_COLD_POSTINSTALL_PHASES = frozenset((AUTO_REMOVE_COLD_ACTIVATING,AUTO_REMOVE_COLD_ACTIVATED))
+AUTO_REMOVE_COLD_PHASES = frozenset((AUTO_REMOVE_COLD_PREPARED,*AUTO_REMOVE_COLD_POSTINSTALL_PHASES))
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_S10_PREPARED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_COLD_PREPARED))
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
@@ -1056,7 +1058,7 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
     """Bounded nonterminal cold transfer; no generic NEXT or live owner."""
     marker = record["auto_remove_cold_successor"]
     detail,prior = record["detail"],record.get("previous")
-    if (set(record) - {"manifest","auto_remove_cold_activation"} != {"schema","phase","detail","previous","previous_manifest",
+    if (set(record) - {"manifest","auto_remove_cold_activation","auto_remove_cold_staged"} != {"schema","phase","detail","previous","previous_manifest",
                         "auto_remove_cold_successor"} or
             record["phase"] not in AUTO_REMOVE_COLD_PHASES or
             type(prior) is not dict or record["previous_manifest"]["schema"] != 2 or
@@ -1078,7 +1080,7 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
             [row[0] for row in managed] !=
                 ["managed/hostlist-youtube.txt","managed/hostlist-user.txt"]):
         raise SharedOperationError("invalid Auto Remove cold PREPARED managed pins")
-    if (record["phase"] == AUTO_REMOVE_COLD_ACTIVATING) != ("auto_remove_cold_activation" in record):
+    if (record["phase"] in AUTO_REMOVE_COLD_POSTINSTALL_PHASES) != ("auto_remove_cold_activation" in record):
         raise SharedOperationError("invalid Auto Remove cold activation obligation")
     if "auto_remove_cold_activation" in record:
         activation = record["auto_remove_cold_activation"]
@@ -1095,14 +1097,22 @@ def _validate_auto_remove_cold_prepared(record: dict) -> None:
                 any(type(row) is not list for row in activation["idle_producer"])):
             raise SharedOperationError("invalid Auto Remove cold activation pins")
         _stopped_idle_producer_digest(tuple(tuple(row) for row in activation["idle_producer"]))
+    if (record["phase"] == AUTO_REMOVE_COLD_ACTIVATED) != ("auto_remove_cold_staged" in record):
+        raise SharedOperationError("invalid Auto Remove cold staged obligation")
+    if "auto_remove_cold_staged" in record:
+        staged = record["auto_remove_cold_staged"]
+        if (activation.get("launch_claimed") is not True or type(staged) is not dict or
+                set(staged) != {"running_sha256","pretraffic_sha256","release_sha256"} or
+                any(type(value) is not str or not DIGEST.fullmatch(value) for value in staged.values())):
+            raise SharedOperationError("invalid Auto Remove cold staged pins")
 
 
 def _auto_remove_cold_preimage(record: dict):
     """Reconstruct only the private S11 cold activation receipt."""
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     _validate_record(record)
-    if record["phase"] != AUTO_REMOVE_COLD_ACTIVATING:
-        raise SharedOperationError("Auto Remove cold ACTIVATING required")
+    if record["phase"] not in AUTO_REMOVE_COLD_POSTINSTALL_PHASES:
+        raise SharedOperationError("Auto Remove cold activation required")
     detail, activation = record["detail"],record["auto_remove_cold_activation"]
     return QuiescentPreimage(
         detail["id"],record["manifest"]["root_sha256"],record["previous"]["id"],
@@ -1146,7 +1156,7 @@ def _validate_record(record: object) -> dict:
                      "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
                      "auto_remove_restore", "auto_remove_recovery",
-                     "auto_remove_cold_successor", "auto_remove_cold_activation"}) not in allowed or
+                     "auto_remove_cold_successor", "auto_remove_cold_activation", "auto_remove_cold_staged"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -1210,7 +1220,8 @@ def _validate_record(record: object) -> dict:
     if "auto_remove_recovery" in record:
         _validate_auto_remove_recovery_prepared(record)
     if (record["phase"] in AUTO_REMOVE_COLD_PHASES) != ("auto_remove_cold_successor" in record) or (
-            "auto_remove_cold_activation" in record and record["phase"] != AUTO_REMOVE_COLD_ACTIVATING):
+            "auto_remove_cold_activation" in record and record["phase"] not in AUTO_REMOVE_COLD_POSTINSTALL_PHASES) or (
+            "auto_remove_cold_staged" in record and record["phase"] != AUTO_REMOVE_COLD_ACTIVATED):
         raise SharedOperationError("Auto Remove cold PREPARED lacks exact obligation")
     if "auto_remove_cold_successor" in record:
         _validate_auto_remove_cold_prepared(record)
@@ -2072,6 +2083,74 @@ class SharedApplyOperation:
         if self.read() != result:
             raise SharedOperationError("bound RUNNING activated readback refused")
         return result
+
+    def _record_native_auto_remove_cold_activated(self, record: dict, *, preimage,
+                                                      config_fd: int, config_digest: str,
+                                                      queue_fd: int) -> tuple:
+        """Only the original joined physical attestation may advance recovery.
+
+        Keep the exact historical obligation even after physical success.
+        A lost postwrite readback remains pending, never terminal or retryable.
+        """
+        from neutral_schema3_quiescent_preimage import (
+            StagedBoundRuntimeReceipt, attest_bound_quiescent_staged_under_fd9,
+            _first_running_digest)
+        from neutral_root_stage import verify_original_operation_pins
+        from shared_apply_seal import WORK
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                type(config_fd) is not int or config_fd != 4 or
+                type(queue_fd) is not int or queue_fd != 3 or
+                type(record) is not dict or self.read() != record or
+                record["phase"] != AUTO_REMOVE_COLD_ACTIVATING or
+                record["auto_remove_cold_activation"].get("launch_claimed") is not True or
+                config_digest != record["detail"]["candidate"] or
+                _auto_remove_cold_preimage(record) != preimage):
+            raise SharedOperationError("Auto Remove cold activated scope refused")
+        release = WORK / record["detail"]["id"] / "release"
+
+        def observe(expected):
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if self.read() != expected or _auto_remove_cold_preimage(expected) != preimage:
+                raise SharedOperationError("Auto Remove cold activated WAL changed")
+            verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
+            if _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest,
+                    config_fd=config_fd,cold_prepared=True)[0] != expected:
+                raise SharedOperationError("Auto Remove cold resource obligation changed")
+            receipt = attest_bound_quiescent_staged_under_fd9(expected, preimage=preimage,
+                config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd,
+                _auto_remove_cold=True)
+            if (type(receipt) is not StagedBoundRuntimeReceipt or
+                    receipt.generation != preimage.generation or
+                    receipt.root_sha256 != preimage.root_sha256 or
+                    receipt.config_base_sha256 != config_digest or
+                    receipt.observed_config_sha256 != config_digest or
+                    receipt.backup_sha256 != preimage.previous_release_sha256 or
+                    receipt.retired_ready_sha256 != preimage.retired_ready_sha256 or
+                    receipt.idle_producer is not None or receipt.running is None or
+                    receipt.kernel_state != "native-managed-kernel-staged" or
+                    any(type(value) is not str or not DIGEST.fullmatch(value)
+                        for value in (receipt.release_sha256, receipt.pretraffic_sha256))):
+                raise SharedOperationError("Auto Remove cold activated physical proof refused")
+            digest = _first_running_digest(release, receipt.running, config_fd=config_fd)
+            if type(digest) is not str or not DIGEST.fullmatch(digest) or self.read() != expected:
+                raise SharedOperationError("Auto Remove cold activated process changed")
+            return receipt, {"running_sha256":digest,"pretraffic_sha256":receipt.pretraffic_sha256,
+                             "release_sha256":receipt.release_sha256}
+
+        first = observe(record)
+        result = {**record,"phase":AUTO_REMOVE_COLD_ACTIVATED,
+            "auto_remove_cold_staged":first[1]}
+        _validate_record(result)
+        if observe(record) != first or self.read() != record:
+            raise SharedOperationError("Auto Remove cold activated evidence raced")
+        if self._persist_record(result) != result or self.read() != result:
+            raise SharedOperationError("Auto Remove cold activated durable write uncertain")
+        if observe(result) != first:
+            raise SharedOperationError("Auto Remove cold activated readback changed")
+        return result, first[0]
 
     def _record_native_auto_remove_recovery_activated(self, record: dict, *, preimage,
                                                       config_fd: int, config_digest: str,
@@ -6137,7 +6216,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             _validate_auto_remove_cold_successor(selected,journal)
         if cold_prepared:
             if selected is None or {**{k:v for k,v in actual.items() if k not in
-                    ("manifest","auto_remove_cold_activation")},"phase":AUTO_REMOVE_COLD_PREPARED} != _auto_remove_cold_prepared_projection(terminal,selected):
+                    ("manifest","auto_remove_cold_activation","auto_remove_cold_staged")},"phase":AUTO_REMOVE_COLD_PREPARED} != _auto_remove_cold_prepared_projection(terminal,selected):
                 raise SharedOperationError("Auto Remove cold PREPARED correlation refused")
         elif actual not in (pending,terminal) or (selected is not None and actual != terminal):
             raise SharedOperationError("Auto Remove handoff recovery WAL changed")

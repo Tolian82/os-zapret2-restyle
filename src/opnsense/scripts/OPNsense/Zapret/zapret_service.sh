@@ -6098,7 +6098,7 @@ service_dispatch()
                 shared_apply_first_running_base_stop_service "$@"
             fi
             ;;
-        shared-apply-saved-start-physical|shared-apply-changed-auto-physical|shared-apply-auto-remove-recovery-physical)
+        shared-apply-saved-start-physical|shared-apply-changed-auto-physical|shared-apply-auto-remove-recovery-physical|shared-apply-auto-remove-cold-physical)
             # Private inherited FD9/FD3/FD4 only, never acquire another lock.
             [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ] || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -6110,6 +6110,11 @@ service_dispatch()
             _s11_guard_expected=saved-start-shell=qualified
             case "$1" in
                 shared-apply-changed-auto-physical) _s11_guard_verb=guard-changed-auto-shell ;;
+                shared-apply-auto-remove-cold-physical)
+                    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+                    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+                    _s11_guard_verb=guard-auto-remove-cold-shell
+                    _s11_guard_expected=auto-remove-cold-shell=claimed ;;
                 shared-apply-auto-remove-recovery-physical)
                     [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
                     [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69

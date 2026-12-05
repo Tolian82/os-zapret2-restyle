@@ -543,11 +543,15 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
         owner = record["previous"]
     elif bound_staged_record is not None:
         # Private read-only candidate inspection, never a terminal/ACK owner.
-        from shared_apply_operation import AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES
+        from shared_apply_operation import (AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
+            AUTO_REMOVE_COLD_POSTINSTALL_PHASES)
         if (pending_found_record is not None or reviewed_operation is not None or
                 epoch_finalizing_operation is not None or not learning_schema3 or
                 type(bound_staged_record) is not dict or record != bound_staged_record or
-                record["phase"] not in ("activating", "activated", *AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES) or
+                record["phase"] not in ("activating", "activated", *AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
+                                        *AUTO_REMOVE_COLD_POSTINSTALL_PHASES) or
+                (record["phase"] in AUTO_REMOVE_COLD_POSTINSTALL_PHASES and
+                 record["auto_remove_cold_activation"].get("launch_claimed") is not True) or
                 "found" in record or record.get("manifest", {}).get("schema") != 2):
             raise GenerationRefused("unqualified_bound_staged_learning_candidate")
         owner = record["detail"]
