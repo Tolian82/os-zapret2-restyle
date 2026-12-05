@@ -50,7 +50,9 @@ AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
-AUTO_REMOVE_RECOVERY_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_RECOVERY_ACTIVATING))
+AUTO_REMOVE_RECOVERY_ACTIVATED = "auto-remove-recovery-activated"
+AUTO_REMOVE_RECOVERY_STAGED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_ACTIVATING, AUTO_REMOVE_RECOVERY_ACTIVATED))
+AUTO_REMOVE_RECOVERY_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, *AUTO_REMOVE_RECOVERY_STAGED_PHASES))
 AUTO_REMOVE_RESTORE_PHASES = frozenset((AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED))
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
@@ -946,10 +948,13 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
     This dedicated phase has no generic NEXT transition or binding authority.
     """
     marker = record["auto_remove_recovery"]
-    activating = record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING
+    activating = record["phase"] in AUTO_REMOVE_RECOVERY_STAGED_PHASES
+    activated = record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED
     marker_fields = {"schema","restored_record","restored_wal_sha256","candidate_seal_sha256"}
     if activating:
         marker_fields.add("activation")
+    if activated:
+        marker_fields.add("staged")
     if (set(record)-{"manifest"} != {"schema","phase","detail","previous","previous_manifest",
                         "auto_remove_recovery"} or
             record["phase"] not in AUTO_REMOVE_RECOVERY_PHASES or
@@ -966,6 +971,12 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
                 not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", activation["wan"]) or
                 activation["kernel"] not in ("native-kernel-absent","native-managed-kernel-empty")):
             raise SharedOperationError("invalid Auto Remove fresh ACTIVATING preimage")
+    if activated:
+        staged = marker["staged"]
+        if (type(staged) is not dict or set(staged) != {
+                "running_sha256","pretraffic_sha256","release_sha256"} or
+                any(type(value) is not str or not DIGEST.fullmatch(value) for value in staged.values())):
+            raise SharedOperationError("invalid Auto Remove fresh ACTIVATED pins")
     if "manifest" in record and (record["manifest"]["schema"] != 2 or
             record["manifest"]["seal_sha256"] != marker["candidate_seal_sha256"]):
         raise SharedOperationError("Auto Remove fresh root binding changed")
@@ -991,8 +1002,8 @@ def _auto_remove_recovery_preimage(record: dict):
     """Reconstruct the nonauthorizing preimage from the exact durable pins."""
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     _validate_record(record)
-    if record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING:
-        raise SharedOperationError("Auto Remove ACTIVATING preimage required")
+    if record["phase"] not in AUTO_REMOVE_RECOVERY_STAGED_PHASES:
+        raise SharedOperationError("Auto Remove staged preimage required")
     detail = record["detail"]
     marker = record["auto_remove_recovery"]
     history = marker["restored_record"]["auto_remove_restore"]
@@ -1950,6 +1961,70 @@ class SharedApplyOperation:
         if self.read() != result:
             raise SharedOperationError("bound RUNNING activated readback refused")
         return result
+
+    def _record_native_auto_remove_recovery_activated(self, record: dict, *, preimage,
+                                                      config_fd: int, config_digest: str,
+                                                      queue_fd: int) -> tuple:
+        """Only the original joined physical attestation may advance recovery.
+        
+        Keep the exact historical obligation even after physical success.
+        A lost postwrite readback remains pending, never terminal or retryable.
+        """
+        from neutral_schema3_quiescent_preimage import (
+            StagedBoundRuntimeReceipt, attest_bound_quiescent_staged_under_fd9,
+            _first_running_digest)
+        from neutral_root_stage import verify_original_operation_pins
+        from shared_apply_seal import WORK
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (self.root != DEFAULT_ROOT or self.owner != 0 or
+                type(config_fd) is not int or config_fd != 4 or
+                type(queue_fd) is not int or queue_fd != 3 or
+                type(record) is not dict or self.read() != record or
+                record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+                config_digest != record["detail"]["candidate"] or
+                _auto_remove_recovery_preimage(record) != preimage):
+            raise SharedOperationError("Auto Remove recovery activated scope refused")
+        release = WORK / record["detail"]["id"] / "release"
+
+        def observe(expected):
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if self.read() != expected or _auto_remove_recovery_preimage(expected) != preimage:
+                raise SharedOperationError("Auto Remove recovery activated WAL changed")
+            verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
+            receipt = attest_bound_quiescent_staged_under_fd9(expected, preimage=preimage,
+                config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd,
+                _auto_remove_recovery=True)
+            if (type(receipt) is not StagedBoundRuntimeReceipt or
+                    receipt.generation != preimage.generation or
+                    receipt.root_sha256 != preimage.root_sha256 or
+                    receipt.config_base_sha256 != config_digest or
+                    receipt.observed_config_sha256 != config_digest or
+                    receipt.backup_sha256 != preimage.previous_release_sha256 or
+                    receipt.retired_ready_sha256 != preimage.retired_ready_sha256 or
+                    receipt.idle_producer is not None or receipt.running is None or
+                    receipt.kernel_state != "native-managed-kernel-staged" or
+                    any(type(value) is not str or not DIGEST.fullmatch(value)
+                        for value in (receipt.release_sha256, receipt.pretraffic_sha256))):
+                raise SharedOperationError("Auto Remove recovery activated physical proof refused")
+            digest = _first_running_digest(release, receipt.running, config_fd=config_fd)
+            if type(digest) is not str or not DIGEST.fullmatch(digest) or self.read() != expected:
+                raise SharedOperationError("Auto Remove recovery activated process changed")
+            return receipt, {"running_sha256":digest,"pretraffic_sha256":receipt.pretraffic_sha256,
+                             "release_sha256":receipt.release_sha256}
+
+        first = observe(record)
+        result = {**record,"phase":AUTO_REMOVE_RECOVERY_ACTIVATED,
+            "auto_remove_recovery":{**record["auto_remove_recovery"],"staged":first[1]}}
+        _validate_record(result)
+        if observe(record) != first or self.read() != record:
+            raise SharedOperationError("Auto Remove recovery activated evidence raced")
+        if self._persist_record(result) != result or self.read() != result:
+            raise SharedOperationError("Auto Remove recovery activated durable write uncertain")
+        if observe(result) != first:
+            raise SharedOperationError("Auto Remove recovery activated readback changed")
+        return result, first[0]
 
     def _record_native_bound_activated(self, record: dict, *, preimage,
                                        config_fd: int, config_digest: str,
@@ -5730,7 +5805,7 @@ def _native_read_auto_remove_recovery_pristine(fresh: str, *, phase: str) -> dic
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
     if (type(fresh) is not str or not OP_ID.fullmatch(fresh) or
-            phase not in AUTO_REMOVE_RECOVERY_PHASES):
+            phase not in (AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_RECOVERY_ACTIVATING)):
         raise SharedOperationError("Auto Remove fresh pristine identity refused")
     require_lifecycle_lock()
     store=SharedApplyOperation(owner=0)

@@ -605,7 +605,7 @@ def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queu
     This is not a physical launch entry point.
     """
     from shared_apply_operation import (
-        SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_STAGED_PHASES, AUTO_REMOVE_RECOVERY_ACTIVATED,
         _validate_record, _auto_remove_recovery_preimage, _attest_auto_remove_returned_history)
     from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
     from neutral_root_stage import verify_original_operation_pins
@@ -622,7 +622,8 @@ def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queu
     from voice_ipfw_adapter import require_lifecycle_lock
 
     _validate_record(record)
-    if (record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+    if (record["phase"] not in AUTO_REMOVE_RECOVERY_STAGED_PHASES or
+            (preparing and record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED) or
             type(queue_fd) is not int or queue_fd != 3 or type(preparing) is not bool or
             workspace != WORK / record["detail"]["id"] or not learning_names):
         raise PostDropRefused("remove_recovery_pretraffic_scope")

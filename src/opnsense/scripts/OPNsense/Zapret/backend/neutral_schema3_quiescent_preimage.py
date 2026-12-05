@@ -553,7 +553,8 @@ class StagedBoundRuntimeReceipt:
 def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: QuiescentPreimage,
                                             config_fd: int, config_digest: str,
                                             queue_fd: int | None = None,
-                                            saved: bool = False) -> StagedBoundRuntimeReceipt:
+                                            saved: bool = False,
+                                            _auto_remove_recovery: bool = False) -> StagedBoundRuntimeReceipt:
     """Reversible ordinary cutover before Config::save, not cold recovery.
 
     Use the original in-flight quiescent preimage, not a reconstruction
@@ -572,18 +573,22 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
     from voice_firewall_transaction import verify_staged_state
     from shared_apply_seal import _stat
     from auto_detect_owner import attest_bound_learning_staged_generation
-    from auto_detect_post_drop import _original_epoch_queue, _qualified_learning_sources
+    from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
+        _auto_remove_recovery_pretraffic_history)
+    from shared_apply_operation import (AUTO_REMOVE_RECOVERY_STAGED_PHASES,
+        AUTO_REMOVE_RECOVERY_ACTIVATED, _auto_remove_recovery_preimage)
 
     try:
         if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
                 type(record) is not dict or type(preimage) is not QuiescentPreimage or
                 type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-                type(saved) is not bool):
+                type(saved) is not bool or type(_auto_remove_recovery) is not bool):
             raise QuiescentPreimageRefused("BOUND_STAGED_NATIVE_SCOPE_REQUIRED")
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-        if (store.read() != record or record["phase"] not in ("activating", "activated") or
+        phases = AUTO_REMOVE_RECOVERY_STAGED_PHASES if _auto_remove_recovery else ("activating","activated")
+        if (store.read() != record or record["phase"] not in phases or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema", 1) not in (1, 2) or
                 (saved and record["phase"] != "activated")):
@@ -592,6 +597,9 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         learning = pin["schema"] == 2
         retired = record.get("previous_manifest", {}).get("schema") == 2
         prior_idle = preimage.idle_producer
+        if _auto_remove_recovery and (saved or config_fd != 4 or queue_fd != 3 or
+                not learning or not retired or _auto_remove_recovery_preimage(record) != preimage):
+            raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_PREIMAGE_REQUIRED")
         if "linked_learning" in record:
             from shared_apply_operation import _linked_learning_preimage
             if _linked_learning_preimage(record) != preimage:
@@ -623,11 +631,13 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                                     preimage.retirement_state != "no-prior-data" or
                                     preimage.previous_release_sha256 is not None or
                                     prior_idle is not None)) or
-                (prior is not None and (preimage.old_state != "committed-stopped" or
+                (prior is not None and (preimage.old_state != (
+                                            "auto-remove-recovery-stopped" if _auto_remove_recovery else "committed-stopped") or
                                         preimage.retirement_state != (
-                                            "original-epoch-ack-retired" if retired else
-                                            ("inert-idle-producer" if prior_idle is not None else
-                                             "inert-no-producer-data")) or
+                                            "original-auto-remove-two-epochs-retired" if _auto_remove_recovery else
+                                            ("original-epoch-ack-retired" if retired else
+                                             ("inert-idle-producer" if prior_idle is not None else
+                                              "inert-no-producer-data"))) or
                                         prior["candidate"] != detail["base"])) or
                 (retired != (preimage.retired_ready_sha256 is not None)) or
                 (retired and prior_idle is None) or
@@ -649,6 +659,14 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             if store.read() != record:
                 raise QuiescentPreimageRefused("BOUND_STAGED_OWNER_CHANGED")
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            if _auto_remove_recovery:
+                from auto_detect_owner import _secure_bytes
+                from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+                from neutral_schema3_saved_wan_preimage import _native_wan_locked
+                xml = _secure_bytes(work / "candidate.xml", 16777216, 0)
+                if (transferred_saved_config_fd4(xml,config_fd)[0] != xml or
+                        _native_wan_locked(config_fd) != preimage.verified_wan_device):
+                    raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_CONFIG_WAN_CHANGED")
             root = json.loads(_verify_original_pinned_root(
                 detail=detail, binding=pin, parent=WORK, owner_uid=0))
             service = root["service"]
@@ -677,9 +695,15 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                     raise QuiescentPreimageRefused("BOUND_STAGED_PREVIOUS_SOURCE_CHANGED")
                 from shared_apply_operation import _running_auto_retired_projection
                 from neutral_schema3_previous_physical import _recovery_prior_tree
-                old_tree = (_recovery_prior_tree(record, old_work, backup, 0)
-                            if _running_auto_retired_projection(record)
-                            else _full_prior_tree(old_work, backup, 0))
+                if _auto_remove_recovery:
+                    # Historical pretraffic verifier below also rechecks the
+                    # sealed projection, both archives and exact backup layout.
+                    from shared_apply_seal import _release_hash
+                    old_tree = _release_hash(backup, 0)
+                else:
+                    old_tree = (_recovery_prior_tree(record, old_work, backup, 0)
+                                if _running_auto_retired_projection(record)
+                                else _full_prior_tree(old_work, backup, 0))
                 if old_tree != preimage.previous_release_sha256:
                     raise QuiescentPreimageRefused("BOUND_STAGED_BACKUP_CHANGED")
             idle = None
@@ -716,9 +740,12 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                             (proof.owner.pid, proof.owner.started) != (process.pid, process.started)):
                         raise QuiescentPreimageRefused("BOUND_STAGED_LEARNING_OWNER_CHANGED")
                     _, names = _qualified_learning_sources(proof.learning, PRODUCER_ROOT)
+                    if _auto_remove_recovery and _auto_remove_recovery_pretraffic_history(
+                            record, work, queue_fd, names, preparing=False) != preimage.retired_ready_sha256:
+                        raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_HISTORY_CHANGED")
                     queue, receipts = _original_epoch_queue(names)
                     with queue.inherited_exclusive(queue_fd):
-                        if retired:
+                        if retired and not _auto_remove_recovery:
                             _verify_retired_history(
                                 record, queue, receipts, preimage.retired_ready_sha256)
                         pretraffic = receipts.verify_learning_running_pretraffic(
@@ -732,6 +759,11 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             if store.read() != record:
                 raise QuiescentPreimageRefused("BOUND_STAGED_OWNER_CHANGED")
+            if _auto_remove_recovery and record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED:
+                pins = record["auto_remove_recovery"]["staged"]
+                if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
+                        pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):
+                    raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_DURABLE_PIN_CHANGED")
             return StagedBoundRuntimeReceipt(detail["id"], pin["root_sha256"], detail["base"],
                                              tree, old_tree, process, kernel,
                                              config_digest, pretraffic,
