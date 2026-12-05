@@ -1988,6 +1988,15 @@ class Coordinator(unittest.TestCase):
                               owner=running,learning=())
         names=(f"learning-{RETRY}-3.txt",)
         data={"pretraffic_sha256":SEED,"generation":RETRY}
+        # Portable source fixture for the real held-FD4 comparator. Only
+        # the installed model path is substituted, not Config identity.
+        schema = (Path(__file__).resolve().parents[1] /
+            "src/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml").read_bytes()
+        schema_path = Path("/usr/local/opnsense/mvc/app/models/OPNsense/Zapret/Zapret.xml")
+        live_xml = (b'<opnsense><OPNsense><Zapret version="2.0.0">'
+                    b'<general><enabled>1</enabled></general>'
+                    b'</Zapret></OPNsense></opnsense>')
+        self.config.write_bytes(live_xml)
         for fault in ("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
                       "process","history","seed","conflict","cleanup","readback","late-history"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
@@ -2003,7 +2012,12 @@ class Coordinator(unittest.TestCase):
                 events=[]
                 def mock(mod,name,**kw):
                     return stack.enter_context(patch.object(mod,name,**kw))
-                mock(owner,"_secure_bytes",return_value=b"<foreign/>" if fault=="config" else b"<config/>")
+                def read_schema(path, uid, limit):
+                    self.assertEqual((path,uid,limit),(schema_path,0,65536))
+                    return schema
+                schema_read = mock(source,"_read",side_effect=read_schema)
+                mock(owner,"_secure_bytes",return_value=live_xml.replace(b"<enabled>1",b"<enabled>0")
+                     if fault=="config" else live_xml)
                 mock(wan,"_native_wan_locked",return_value="em1" if fault=="wan" else "lo0")
                 mock(physical,"_full_prior_tree",return_value=NEW_TREE)
                 mock(physical,"_running_native",return_value=running)
@@ -2054,13 +2068,19 @@ class Coordinator(unittest.TestCase):
                     queue.inherited_exclusive.assert_called_once_with(3)
                     queue.exclusive.assert_not_called()
                 else:
-                    with self.assertRaises((ValueError,RuntimeError)):
-                        execute()
+                    if fault=="config":
+                        with self.assertRaisesRegex(source.OriginalSourceGateRefused,
+                                "RUNNING_AUTO_RECOVERY_CONFIG_FD4_CHANGED"):
+                            execute()
+                        schema_read.assert_called_once_with(schema_path,0,65536)
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            execute()
                     self.assertEqual(events,["cleanup","epoch"] if fault in ("readback","late-history")
                         else ["cleanup"] if fault=="cleanup" else [])
                 self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertIsNone(op.committed_owner(self.store.read()))
-                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.config.read_bytes(),live_xml)
                 self.assertEqual(self.calls,[])
 
     def test_auto_remove_fresh_recovery_epoch_checkpoint(self):
