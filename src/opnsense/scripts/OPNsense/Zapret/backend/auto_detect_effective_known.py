@@ -2596,7 +2596,8 @@ def native_dispatch_auto_remove_recovery_fd9(old_id: str, page: str, candidate: 
     from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, OP_ID, DIGEST,
         AUTO_REMOVE_RESTORE_PHASES, AUTO_REMOVE_RECOVERY_PHASES, AUTO_REMOVE_COLD_PHASES,
         AUTO_REMOVE_RESTORING, native_attest_auto_remove_rollback,
-        native_begin_auto_remove_retired_restore)
+        native_begin_auto_remove_retired_restore,committed_owner,committed_manifest,
+        _auto_remove_early_restored,_native_early_auto_remove_stopped_fd9,_remove_trial_binding)
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
@@ -2609,7 +2610,8 @@ def native_dispatch_auto_remove_recovery_fd9(old_id: str, page: str, candidate: 
     require_lifecycle_lock()
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from extra_resources_transaction import (attest_remove_rollback_resources,
-        attest_auto_remove_returned_resources, _load_journal, _safe_state)
+        attest_auto_remove_returned_resources, _load_journal, _safe_state,
+        _pin_auto_remove_early_base,_return_auto_remove_inodes)
     root = Path("/usr/local/etc/zapret2")
     state = Path("/var/db/zapret2-restyle/extra-resources")
     old = {"id":old_id,"page":page,"candidate":candidate}
@@ -2619,20 +2621,97 @@ def native_dispatch_auto_remove_recovery_fd9(old_id: str, page: str, candidate: 
     journal = _load_journal(state/"transaction")
     obligation = bool({"auto_remove_handoff","auto_remove_cold_successor",
         "auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} & journal.keys())
-    attest = attest_auto_remove_returned_resources if obligation else attest_remove_rollback_resources
-    witness = attest(root,state)
+    early = "auto_remove_early_base" in journal
     if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
-            witness["owner"] != old or witness["journal"] != journal or journal.get("phase") != "restarting" or
-            journal.get("rollback_intent") is not True or store.read() != record or
-            attest(root,state) != witness or _load_journal(state/"transaction") != journal):
+            journal.get("native_owner") not in (None,old) or store.read()!=record):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
     phase = record["phase"]
     selected = phase in (AUTO_REMOVE_RESTORE_PHASES | AUTO_REMOVE_RECOVERY_PHASES | AUTO_REMOVE_COLD_PHASES)
     auto = record.get("manifest",{}).get("schema") == 2 or record.get("previous_manifest",{}).get("schema") == 2
-    if not (obligation or selected or auto):
+    if not (obligation or early or selected or auto):
+        if "trial_binding" in journal or journal.get("rollback_intent") is True:
+            witness = attest_remove_rollback_resources(root,state)
+            if witness["owner"]!=old or witness["journal"]!=journal or store.read()!=record:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
         return "NOT_APPLICABLE"
     if page != "strategies":
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_PAGE")
+    if not (obligation or selected) and (early or phase in ("prepared","activating","restored") or
+            (phase=="committed" and record["detail"]["id"]==old_id)):
+        # PREPARED and pristine ACTIVATING are closed by the existing
+        # rollback-only checkpoint, under original P2a then PHP Config.
+        if phase in ("prepared","activating"):
+            if early:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_PENDING_BASE")
+            from auto_detect_post_drop import _original_epoch_queue
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT,EPOCH_ROOT
+            args = {"_unbound":True} if "manifest" not in record else {}
+            witness = native_attest_auto_remove_rollback(record,**args)
+            if witness["owner"]!=old or witness["journal"]!=journal:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_OWNER")
+            queue,receipts = _original_epoch_queue()
+            if queue.root!=PRODUCER_ROOT or queue.uid!=0 or receipts.root!=EPOCH_ROOT:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_QUEUE")
+            trial = record["detail"]["id"]
+            expected = {**record,"phase":"restored"}
+            with queue.exclusive(existing_only=True):
+                if queue.locked_fd!=3 or store.read()!=record or native_attest_auto_remove_rollback(record,**args)!=witness:
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_CHANGED")
+                reply = _run_bound_restore_joined(("/usr/local/bin/php",
+                    "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
+                    "auto-remove-pristine-rollback",trial,"strategies","--queue-fd=3"),
+                    pass_fds=(9,3),budget=180,capture_output=True)
+                if (reply.returncode!=0 or reply.stdout!=(json.dumps(
+                        {"result":"restored","id":trial},separators=(",",":"))+"\n").encode() or
+                        store.read()!=expected or native_attest_auto_remove_rollback(expected,**args)!=witness):
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_RECEIPT")
+            record = expected
+        if record["phase"]=="restored" and not _auto_remove_early_restored(record):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_RESTORED_SCOPE")
+        owner = committed_owner(record)
+        if (owner is None or {key:owner[key] for key in old}!=old or
+                committed_manifest(record).get("schema")!=2):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_OWNER")
+        if early and journal["auto_remove_early_base"]["record"]!=record:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_BASE_CHANGED")
+        original = attest_remove_rollback_resources(root,state,**({} if early else {"_early":True}))
+        if original["journal"]!=journal or original["owner"]!=old:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_RESOURCE_OWNER")
+        from neutral_schema3_quiescent_preimage import EPOCH_ROOT,_present,_reject_cold_recovery_residue
+        from voice_live_inspect import COMMON_ACTIVE
+        trial = journal.get("trial_binding")
+        def pristine_trial():
+            _reject_cold_recovery_residue(COMMON_ACTIVE)
+            if trial is not None:
+                _remove_trial_binding(journal,trial["owner"],bound=True,
+                    manifest=record.get("manifest") if record["phase"]=="restored" else None,native=True)
+                ident=trial["owner"]["id"]
+                name=COMMON_ACTIVE.name
+                if any(_present(path) for path in (EPOCH_ROOT/ident,
+                    COMMON_ACTIVE.parent/f".{name}.stage.{ident}",
+                    COMMON_ACTIVE.parent/f".{name}.old.{ident}",
+                    COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{ident}")):
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_TRIAL_RESIDUE")
+        pristine_trial()
+        stopped = _native_early_auto_remove_stopped_fd9(record,config_digest=candidate)
+        def attest_early():
+            require_lifecycle_lock()
+            pristine_trial()
+            return store.read()==record and _native_early_auto_remove_stopped_fd9(record,config_digest=candidate)==stopped
+        witness = _pin_auto_remove_early_base(root,state,record=record,attest=attest_early)
+        if witness["owner"]!=old or not attest_early():
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_PIN_CHANGED")
+        returned = _return_auto_remove_inodes(root,state,witness,attest=attest_early)
+        if (set(returned["locations"].values())!={"live"} or
+                attest_auto_remove_returned_resources(root,state)!=returned or not attest_early()):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_RETURN_CHANGED")
+        return native_resume_auto_remove_selected_fd9(old_id,candidate)
+    attest = attest_auto_remove_returned_resources if obligation else attest_remove_rollback_resources
+    witness = attest(root,state)
+    if (witness["owner"] != old or witness["journal"] != journal or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or store.read() != record or
+            attest(root,state) != witness or _load_journal(state/"transaction") != journal):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
     if not (obligation or selected):
         # Only the exact committed Auto trial may enter the original
         # retirement and tree-restoration path. Other cuts retain evidence.
@@ -2681,7 +2760,7 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
         _auto_remove_recovery_terminal, _auto_remove_cold_terminal,
         _native_retire_auto_remove_recovery_cold_fd9, _native_pin_auto_remove_cold_successor_fd9,
         AUTO_REMOVE_COLD_FAILED, _auto_remove_cold_prepared_projection,
-        _auto_remove_cold_base_chain)
+        _auto_remove_cold_base_chain,committed_owner)
     from voice_live_inspect import examine_shared
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -2742,10 +2821,10 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
         record = native_bound_auto_remove_recovery_record_prepared(trial,fresh)
         if observe() != record or record["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or record["detail"]["id"] != fresh:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TRANSFER_CHANGED")
-    if record["phase"] == "committed":
+    if record["phase"] in ("committed","restored"):
         witness = returned(record)
         journal = witness["journal"]
-        cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed"} & journal.keys())
+        cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed","auto_remove_early_base"} & journal.keys())
         actual,pending,proof = _native_read_auto_remove_recovery_handoff_fd9(
             config_digest=candidate,**({"cold_prepared":True,"cold_terminal":True} if cold else {}))
         terminal,_ = _auto_remove_cold_base_chain(journal,include_final=True)
@@ -2764,7 +2843,7 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
                     observe() != record or returned(record) != witness):
                 raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TERMINAL_STATE")
             if status["state"] == "stopped":
-                prior = record["detail"]["id"]
+                prior = committed_owner(record)["id"]
                 retired = _native_retire_auto_remove_recovery_cold_fd9(config_digest=candidate,
                     **({"_cold_terminal":True} if cold else {}))
                 if (type(retired) is not dict or set(retired) != {"result","generation","tree_sha256"} or
@@ -2772,13 +2851,13 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
                         type(retired["tree_sha256"]) is not str or not DIGEST.fullmatch(retired["tree_sha256"]) or
                         observe() != record or returned(record) != witness):
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_RETIRE_CHANGED")
-                output = call("extra-resources-native-build-auto-cold",prior,180)
+                output = call("extra-resources-native-build-auto-cold",record["detail"]["id"],180)
                 match = re.fullmatch(rb"auto-remove-cold-sealed=([a-f0-9]{32})\n",output)
                 if match is None or observe() != record or returned(record) != witness:
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_BUILD_RECEIPT")
                 fresh = match[1].decode("ascii")
-                history = pending["auto_remove_recovery"]["restored_record"]
-                if fresh in (old_id,prior,history["detail"]["id"]):
+                _,used = _auto_remove_cold_base_chain(journal,include_final=True)
+                if fresh in used:
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_BUILD_ID")
                 selected = _native_pin_auto_remove_cold_successor_fd9(fresh,config_digest=candidate)
                 expected = {**witness,"journal":{**journal,"auto_remove_cold_successor":selected}}
@@ -2797,6 +2876,8 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
                             **({"cold_prepared":True,"cold_terminal":True} if cold else {})) !=
                             (record,pending,expected)):
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_PIN_CHANGED")
+        if selected is None and "auto_remove_early_base" in journal and "auto_remove_cold_handoff" not in journal:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EARLY_START_REQUIRED")
         if selected is not None:
             # The durable pin survives a lost WAL receipt. Never rebuild.
             fresh = selected["owner"]["id"]
@@ -3371,17 +3452,53 @@ def native_finish_auto_remove_pristine_rollback_locked(operation: str, config_di
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    resource = native_attest_auto_remove_rollback(record)
+    args = {"_unbound":True} if type(record) is dict and "manifest" not in record else {}
+    resource = native_attest_auto_remove_rollback(record,**args)
     if (record["phase"] not in ("prepared", "activating") or
             record["detail"]["id"] != operation or record["detail"]["base"] != config_digest or
             set(resource["locations"].values()) != {"quarantine"}):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_PRISTINE_SCOPE")
 
     def observe():
-        current, proof = _native_saved_start_pristine_locked(
-            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
-            phase=record["phase"])
-        if (current != record or native_attest_auto_remove_rollback(record) != resource or
+        if args:
+            from neutral_root_stage import verify_original_operation_pins
+            from neutral_schema3_previous_physical import _full_prior_tree
+            from neutral_schema3_quiescent_preimage import (_cold_locked_producer,_zero_processes,
+                _empty_kernel,_present,_reject_cold_recovery_residue,_sealed_candidate_wan,EPOCH_ROOT,
+                CHILD_PID,MONITOR_PID,DAEMON_PID)
+            from neutral_schema3_saved_wan_preimage import _native_wan_locked
+            from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+            from auto_detect_origin_map import verify_learning_start_successor
+            from auto_detect_owner import _secure_bytes
+            from shared_apply_seal import WORK
+            from voice_live_inspect import COMMON_ACTIVE
+            old,new = WORK/record["previous"]["id"],WORK/operation
+            verify_original_operation_pins(record=record,parent=WORK,owner_uid=0)
+            verify_learning_start_successor(old,new,config_digest)
+            xml = _secure_bytes(new/"candidate.xml",16777216,0)
+            config = transferred_saved_config_fd4(xml,config_fd)
+            _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+            retired,idle = _cold_locked_producer(record,queue_fd)
+            tree = _full_prior_tree(old,COMMON_ACTIVE,0)
+            kernel = _empty_kernel(old/"release")
+            wan = _native_wan_locked(config_fd)
+            name = COMMON_ACTIVE.name
+            _reject_cold_recovery_residue(COMMON_ACTIVE)
+            if (record["phase"]!="prepared" or config[0]!=xml or
+                    _empty_kernel(new/"release")!=kernel or
+                    _sealed_candidate_wan(record,parent=WORK,owner_uid=0,config_fd=config_fd,inert=False)!=wan or
+                    any(_present(path) for path in (EPOCH_ROOT/operation,
+                        COMMON_ACTIVE.parent/f".{name}.stage.{operation}",
+                        COMMON_ACTIVE.parent/f".{name}.old.{operation}",
+                        COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{operation}"))):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_UNBOUND_PRISTINE_CHANGED")
+            assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+            current,proof=store.read(),(config,retired,idle,tree,kernel,wan)
+        else:
+            current, proof = _native_saved_start_pristine_locked(
+                operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
+                phase=record["phase"])
+        if (current != record or native_attest_auto_remove_rollback(record,**args) != resource or
                 store.read() != record):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_RESOURCE_CHANGED")
         return proof
@@ -3397,7 +3514,7 @@ def native_finish_auto_remove_pristine_rollback_locked(operation: str, config_di
     expected = {**record, "phase": "restored"}
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     if (result != expected or store.read() != expected or
-            native_attest_auto_remove_rollback(expected) != resource or store.read() != expected):
+            native_attest_auto_remove_rollback(expected,**args) != resource or store.read() != expected):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_READBACK_CHANGED")
     return result
 
@@ -4220,6 +4337,23 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
                 subprocess.SubprocessError):
             print("ERROR: original Auto Remove trial refused or uncertain",file=sys.stderr)
+            return 70
+    if argv and argv[0] == "rollback-auto-remove-pristine-locked":
+        if len(argv)!=4 or argv[3]!="--inherited-queue":
+            return 64
+        try:
+            if (os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER")!="1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE")!="1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL")=="1"):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_JOIN_SCOPE")
+            result = native_finish_auto_remove_pristine_rollback_locked(
+                argv[1],argv[2],config_fd=4,queue_fd=3)
+            if result["phase"]!="restored" or result["detail"]["id"]!=argv[1]:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_PRISTINE_JOIN_RESULT")
+            print(json.dumps({"result":"restored","id":argv[1]},separators=(",",":")))
+            return 0
+        except (OSError,ValueError,RuntimeError,TypeError,KeyError,AttributeError):
+            print("ERROR: original Auto Remove pristine rollback refused",file=sys.stderr)
             return 70
     if argv and argv[0] == "transfer-auto-remove-cold-retry-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":

@@ -179,11 +179,71 @@ def _validate_auto_remove_handoff(pin: object, journal: dict) -> dict:
     return dict(pin)
 
 
+def _auto_remove_early_scope(witness: dict) -> str:
+    """Stable original resource correlation, independent of reverse rename."""
+    journal = {key:value for key,value in witness["journal"].items()
+        if not key.startswith("auto_remove_")}
+    journal.update(phase="restarting",rollback_intent=True)
+    identity = {**witness,"journal":journal,
+        "locations":{name:"live" for name in journal["previous"]}}
+    return sha256((json.dumps(identity,sort_keys=True,separators=(",",":"),
+        ensure_ascii=True,allow_nan=False)+"\n").encode("ascii"))
+
+
+def _validate_auto_remove_early_base(pin: object, journal: dict) -> dict:
+    """An actual untouched or pristine-restored original owner, not a trial epoch."""
+    if (type(pin) is not dict or set(pin) != {"record","wal_sha256","resource_sha256","trial"} or
+            type(pin["record"]) is not dict or
+            any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
+                for key in ("wal_sha256","resource_sha256")) or
+            pin["trial"] != journal.get("trial_binding") or "auto_remove_handoff" in journal):
+        raise TransactionError("invalid Auto Remove early rollback base")
+    record = pin["record"]
+    old = _validate_native_owner(journal["native_owner"])
+    restored = record.get("phase") == "restored"
+    detail = record.get("previous" if restored else "detail")
+    manifest = record.get("previous_manifest" if restored else "manifest")
+    if (record.get("phase") not in ("committed","restored") or
+            type(detail) is not dict or {key:detail.get(key) for key in old} != old or
+            old["page"] != "strategies" or type(manifest) is not dict or manifest.get("schema") != 2 or
+            {"found","failure","stop_force","stop_cleanup"} & record.keys()):
+        raise TransactionError("foreign Auto Remove early rollback owner")
+    if pin["trial"] is not None:
+        trial = _validate_trial_binding(pin["trial"],old)
+        if restored and (type(record.get("detail")) is not dict or
+                {key:record["detail"].get(key) for key in old} != trial["owner"] or
+                record["detail"].get("base") != old["candidate"] or
+                record["detail"].get("changed_fields") != [] or
+                ("manifest" in record and record["manifest"].get("seal_sha256") != trial["seal_sha256"])):
+            raise TransactionError("foreign Auto Remove pristine trial")
+    elif restored:
+        raise TransactionError("Auto Remove pristine trial binding absent")
+    raw = (json.dumps(record,sort_keys=True,separators=(",",":"),
+        ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")
+    if len(raw)>8192 or sha256(raw)!=pin["wal_sha256"]:
+        raise TransactionError("Auto Remove early rollback WAL changed")
+    return dict(pin)
+
+
 def _auto_remove_cold_predecessor(journal: dict) -> tuple:
     """Validate archived cycles in order, preserving the original recovery pin."""
-    handoff = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
-    used = {handoff["owner"]["id"],journal["native_owner"]["id"],
-            journal["trial_binding"]["owner"]["id"]}
+    if "auto_remove_early_base" in journal:
+        early = _validate_auto_remove_early_base(journal["auto_remove_early_base"],journal)
+        record = early["record"]
+        restored = record["phase"] == "restored"
+        # Comparison-only predecessor fields, not another runtime record.
+        handoff = {"owner":journal["native_owner"],"committed_wal_sha256":early["wal_sha256"],
+            "pending_record":{"detail":record["previous" if restored else "detail"],
+                              "manifest":record["previous_manifest" if restored else "manifest"]}}
+        used = {record["detail"]["id"],journal["native_owner"]["id"]}
+        if "previous" in record:
+            used.add(record["previous"]["id"])
+        if early["trial"] is not None:
+            used.add(early["trial"]["owner"]["id"])
+    else:
+        handoff = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
+        used = {handoff["owner"]["id"],journal["native_owner"]["id"],
+                journal["trial_binding"]["owner"]["id"]}
     completed = journal.get("auto_remove_cold_completed",[])
     if (type(completed) is not list or len(completed) > 32 or
             ("auto_remove_cold_completed" in journal and not completed)):
@@ -592,7 +652,7 @@ def attest_quarantined_remove_trial(root: Path, state: Path) -> dict:
 
 
 def attest_remove_rollback_resources(root: Path, state: Path, *,
-                                     restored: bool = False) -> dict:
+                                     restored: bool = False, _early: bool = False) -> dict:
     """Prove the original inode set across an interrupted reverse rename.
 
     Only a durably selected rollback can use this witness. The same pinned
@@ -601,21 +661,34 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
     No copy reconstruction or irreversible resource deletion.
     """
     work = state / "transaction"
-    if (type(restored) is not bool or state.is_symlink() or not state.is_dir() or
+    if (type(restored) is not bool or type(_early) is not bool or (_early and restored) or
+            state.is_symlink() or not state.is_dir() or
             work.is_symlink() or not work.is_dir()):
         raise TransactionError("unsafe Remove rollback state")
 
     def observe():
         journal = _load_journal(work)
-        if (set(journal) - {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} != {"schema", "mode", "phase", "previous", "incoming",
-                            "source_commit", "native_owner", "original_inodes",
-                            "trial_binding", "rollback_intent"} or
-                journal["mode"] != "remove" or journal["phase"] != "restarting" or
-                journal["rollback_intent"] is not True or journal["incoming"] or
-                not journal["previous"]):
+        extensions = {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff",
+                      "auto_remove_cold_failures","auto_remove_cold_completed","auto_remove_early_base"}
+        early = "auto_remove_early_base" in journal
+        required = {"schema","mode","phase","previous","incoming","source_commit","native_owner","original_inodes"}
+        if not (_early or early):
+            required |= {"trial_binding","rollback_intent"}
+        optional = extensions | ({"trial_binding","rollback_intent"} if _early or early else set())
+        if (not required <= set(journal) or set(journal)-required-optional or
+                journal["mode"] != "remove" or journal["incoming"] or not journal["previous"] or
+                (journal["phase"] not in ("stopping","publishing","restarting") if _early
+                 else journal["phase"] != "restarting") or
+                (not _early and journal.get("rollback_intent") is not True) or
+                (_early and (extensions & journal.keys() or
+                    ("rollback_intent" in journal and journal["rollback_intent"] is not True) or
+                    ("trial_binding" in journal and journal["phase"] != "restarting")))):
             raise TransactionError("Remove rollback requires durable rollback intent")
         old = _validate_native_owner(journal["native_owner"])
-        _validate_trial_binding(journal["trial_binding"], old)
+        if "trial_binding" in journal:
+            _validate_trial_binding(journal["trial_binding"],old)
+        if early:
+            _validate_auto_remove_early_base(journal["auto_remove_early_base"],journal)
         if "auto_remove_handoff" in journal:
             _validate_auto_remove_handoff(journal["auto_remove_handoff"],journal)
             if not restored:
@@ -662,8 +735,11 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
                 live[name] = digest
         if installed_resources(root) != live:
             raise TransactionError("Remove rollback resource set changed")
-        return {"owner": old, "journal": journal, "upstream": upstream,
-                "locations": locations}
+        result = {"owner": old, "journal": journal, "upstream": upstream,
+                  "locations": locations}
+        if early and _auto_remove_early_scope(result) != journal["auto_remove_early_base"]["resource_sha256"]:
+            raise TransactionError("Auto Remove early rollback resource changed")
+        return result
 
     first = observe()
     if observe() != first:
@@ -694,6 +770,37 @@ def attest_auto_remove_returned_resources(root: Path, state: Path) -> dict:
             _auto_remove_original_metadata(state, state / "transaction") != metadata):
         raise TransactionError("Auto Remove restored resource evidence changed")
     return first
+
+
+def _pin_auto_remove_early_base(root: Path, state: Path, *, record: dict, attest) -> dict:
+    """Select rollback before returning any inode, using the existing journal."""
+    journal = _load_journal(state/"transaction")
+    before = attest_remove_rollback_resources(root,state,
+        _early="auto_remove_early_base" not in journal)
+    if before["journal"] != journal:
+        raise TransactionError("Auto Remove early rollback journal changed")
+    def metadata():
+        return _auto_remove_original_metadata(state,state/"transaction")
+    original = metadata()
+    pin = {"record":record,"wal_sha256":sha256((json.dumps(record,sort_keys=True,
+        separators=(",",":"),ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")),
+        "resource_sha256":_auto_remove_early_scope(before),"trial":journal.get("trial_binding")}
+    updated = {**journal,"phase":"restarting","rollback_intent":True,"auto_remove_early_base":pin}
+    _validate_auto_remove_early_base(pin,updated)
+    if "auto_remove_early_base" in journal and journal!=updated:
+        raise TransactionError("Auto Remove early rollback base already differs")
+    if (not callable(attest) or attest() is not True or metadata()!=original or
+            attest_remove_rollback_resources(root,state,
+                _early="auto_remove_early_base" not in journal)!=before):
+        raise TransactionError("Auto Remove early rollback preimage changed")
+    if journal!=updated:
+        _json_write(state/"transaction/journal.json",updated)
+    result = {**before,"journal":updated}
+    if (attest_remove_rollback_resources(root,state)!=result or
+            attest() is not True or metadata()!=original or
+            attest_remove_rollback_resources(root,state)!=result):
+        raise TransactionError("Auto Remove early rollback base uncertain")
+    return result
 
 
 def _pin_auto_remove_recovery_handoff(root: Path, state: Path, *, pin: dict, attest) -> dict:
@@ -1141,14 +1248,15 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("invalid remove recovery journal")
     auto_handoff = bool({"auto_remove_handoff","auto_remove_cold_successor",
         "auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} & journal.keys())
-    if auto_handoff and (not is_remove or journal.get("phase") != "restarting" or
-            journal.get("rollback_intent") is not True or "trial_binding" not in journal or
+    early = "auto_remove_early_base" in journal
+    if (auto_handoff or early) and (not is_remove or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or ("trial_binding" not in journal and not early) or
             not callable(getattr(lifecycle,"recover_auto_remove_native_common_apply",None))):
         raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
     if is_remove and "rollback_intent" in journal and (
-            journal.get("phase") != "restarting" or "trial_binding" not in journal or
+            journal.get("phase") != "restarting" or ("trial_binding" not in journal and not early) or
             journal["rollback_intent"] is not True):
         raise TransactionError("invalid native Remove rollback intent")
     if is_remove and "trial_binding" in journal:
@@ -1164,24 +1272,26 @@ def recover(root: Path, state: Path, lifecycle) -> str:
     if is_remove and "new_native_owner" in journal:
         raise TransactionError("foreign new owner in pre-commit Remove journal")
     try:
-        if is_remove and journal.get("phase") == "restarting" and "trial_binding" in journal:
+        if is_remove and journal.get("phase") == "restarting":
             resume_auto = getattr(lifecycle,"recover_auto_remove_native_common_apply",None)
             if callable(resume_auto):
                 # A durable handoff is already beyond reverse rename.
                 # Preserve the original restored-only guard instead of
                 # reopening the earlier quarantine/partial-return path.
-                rollback = (attest_auto_remove_returned_resources(root,state)
-                            if auto_handoff else begin_remove_rollback(root,state))
-                journal = rollback["journal"]
+                rollback = (attest_auto_remove_returned_resources(root,state) if auto_handoff else
+                            attest_remove_rollback_resources(root,state) if early else
+                            begin_remove_rollback(root,state) if "trial_binding" in journal else None)
+                if rollback is not None:
+                    journal = rollback["journal"]
                 result = resume_auto(native_owner)
                 if result == "RESTORED":
                     if (work.exists() or work.is_symlink() or
                             _quarantine_path(root).exists() or _quarantine_path(root).is_symlink()):
                         raise TransactionError("Auto Remove completion retained transaction or quarantine")
                     return "RESTORED"
-                if result != "NOT_APPLICABLE" or auto_handoff or _load_journal(work) != journal:
+                if result != "NOT_APPLICABLE" or auto_handoff or early or _load_journal(work) != journal:
                     raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
-            elif auto_handoff:
+            elif auto_handoff or early:
                 raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
         if journal.get("phase") == "completed":
             raise TransactionError("completed journal requires post-commit audit")
@@ -1227,6 +1337,16 @@ def recover(root: Path, state: Path, lifecycle) -> str:
                 lifecycle.stop()
                 lifecycle.assert_stopped()
             if is_remove:
+                if journal.get("phase") in ("stopping","publishing"):
+                    resume_auto = getattr(lifecycle,"recover_auto_remove_native_common_apply",None)
+                    if callable(resume_auto):
+                        result = resume_auto(native_owner)
+                        if result == "RESTORED":
+                            if work.exists() or work.is_symlink() or _quarantine_path(root).exists() or _quarantine_path(root).is_symlink():
+                                raise TransactionError("Auto Remove early completion retained transaction")
+                            return "RESTORED"
+                        if result != "NOT_APPLICABLE" or _load_journal(work)!=journal:
+                            raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
                 if rollback is not None:
                     attest_remove_rollback_resources(root, state)
                 _restore_remove(root, work, previous, inodes)

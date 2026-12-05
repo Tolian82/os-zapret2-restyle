@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
 import json
 import os
 import stat
@@ -1285,6 +1286,41 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertEqual(self.lifecycle.current_common_owner["id"], "a"*32)
         self.assertTrue(self.lifecycle.running)
         self.assertFalse(journal.exists())
+
+    def test_auto_remove_early_rollback_preserves_original_inode_and_selection(self):
+        plan, config = self.removal_plan()
+        self.trial_route()
+        self.lifecycle.current_common_owner["page"] = "strategies"
+        old = copy.deepcopy(self.lifecycle.current_common_owner)
+        original = (self.root / "lua/orphan.lua").stat()
+        with self.assertRaisesRegex(KeyboardInterrupt, "INTERRUPTED"):
+            tx.remove_with_native_trial(
+                plan["witness"]["inventory_sha256"], self.root, self.state,
+                self.lifecycle, config=config,
+                acceptance_fault="interrupt-after-quarantine")
+        record = {"phase":"committed","detail":old,
+                  "manifest":{"schema":2,"seal_sha256":"a"*64}}
+        before = tx._pin_auto_remove_early_base(
+            self.root,self.state,record=record,attest=lambda:True)
+        journal = self.state / "transaction/journal.json"
+        self.assertEqual(json.loads(journal.read_text()),before["journal"])
+        self.assertFalse((self.root / "lua/orphan.lua").exists())
+        returned = tx._return_auto_remove_inodes(
+            self.root,self.state,before,attest=lambda:True)
+        self.assertEqual((self.root / "lua/orphan.lua").stat().st_ino,original.st_ino)
+        self.assertEqual(tx._pin_auto_remove_early_base(
+            self.root,self.state,record=record,attest=lambda:True),returned)
+        pin = {"owner":{**old,"id":"d"*32},"seal_sha256":"5"*64,
+               "prior_wal_sha256":before["journal"]["auto_remove_early_base"]["wal_sha256"],
+               "retired_tree_sha256":"6"*64,
+               "managed":[["managed/hostlist-youtube.txt","1"*64],
+                          ["managed/hostlist-user.txt","2"*64]]}
+        selected = tx._pin_auto_remove_cold_successor(
+            self.root,self.state,pin=pin,attest=lambda:True)
+        self.assertEqual(tx._pin_auto_remove_cold_successor(
+            self.root,self.state,pin=pin,attest=lambda:True),selected)
+        self.assertEqual(json.loads(journal.read_text()),selected["journal"])
+        self.assertFalse(self.lifecycle.running)
 
     def test_remove_owner_commit_interrupt_after_real_inode_unlink(self):
         """R4 uses a real first committed unlink, not patched cleanup."""
