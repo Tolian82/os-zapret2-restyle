@@ -2035,6 +2035,89 @@ def _managed_refusal_trace(error: BaseException) -> None:
         pass
 
 
+def _native_auto_remove_cold_start_preimage_locked(operation: str, config_digest: str,
+                                                  *, config_fd: int, queue_fd: int) -> tuple:
+    """Nonauthorizing S11 preimage of the exact bound cold Remove successor.
+
+    Original FD9, inherited P2a FD3 and Config FD4 only. The historical
+    terminal tree is not the old immutable release: P1 may have updated
+    the two managed lists. Use the already durable ACK-qualified tree pin.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import _secure_bytes
+    from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, _cold_locked_producer, _zero_processes, _empty_kernel,
+        _sealed_candidate_wan, CHILD_PID, MONITOR_PID, DAEMON_PID)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import (
+        SharedApplyOperation, OP_ID, DIGEST, native_read_auto_remove_cold_prepared)
+    from shared_apply_seal import WORK, _release_hash
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    before = native_read_auto_remove_cold_prepared(operation)
+    if (before["detail"]["base"] != config_digest or
+            before["detail"]["candidate"] != config_digest or
+            before.get("manifest", {}).get("schema") != 2 or store.read() != before):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_BOUND_REQUIRED")
+    pin = before["auto_remove_cold_successor"]
+    old, new = WORK / before["previous"]["id"], WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if native_read_auto_remove_cold_prepared(operation) != before:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_WAL_CHANGED")
+        xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
+        config = transferred_saved_config_fd4(xml, config_fd)
+        if config[0] != xml:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_CONFIG_CHANGED")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        retired, idle = _cold_locked_producer(before, queue_fd)
+        if (type(retired) is not tuple or len(retired) != 2 or
+                type(retired[0]) is not str or not DIGEST.fullmatch(retired[0]) or
+                retired[1] != idle or type(idle) is not tuple or len(idle) != 2):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_RETIREMENT_CHANGED")
+        tree = _release_hash(COMMON_ACTIVE, 0)
+        if tree != pin["retired_tree_sha256"]:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_TREE_CHANGED")
+        kernel = _empty_kernel(old / "release")
+        if (kernel not in ("native-kernel-absent","native-managed-kernel-empty") or
+                _empty_kernel(new / "release") != kernel):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_KERNEL_CHANGED")
+        wan = _native_wan_locked(config_fd)
+        if (type(wan) is not str or not wan or
+                _sealed_candidate_wan(before, parent=WORK, owner_uid=0,
+                    config_fd=config_fd, inert=False) != wan):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_WAN_CHANGED")
+        if (native_read_auto_remove_cold_prepared(operation) != before or
+                _secure_bytes(new / "candidate.xml", 16777216, 0) != xml or
+                transferred_saved_config_fd4(xml, config_fd) != config or
+                _release_hash(COMMON_ACTIVE, 0) != tree or store.read() != before):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_EVIDENCE_CHANGED")
+        return config, retired, idle, tree, kernel, wan
+
+    first = observe()
+    if observe() != first:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_COLD_START_PREIMAGE_CHANGED")
+    _, retired, idle, tree, kernel, wan = first
+    return before, QuiescentPreimage(
+        operation, before["manifest"]["root_sha256"], before["previous"]["id"],
+        tree, config_digest, config_digest, wan, "auto-remove-cold-stopped", kernel,
+        "original-auto-remove-cold-epoch-retired",
+        retired_ready_sha256=retired[0], idle_producer=idle)
+
+
 def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_digest: str,
                                                       *, config_fd: int, queue_fd: int,
                                                       activating: bool = False) -> tuple:

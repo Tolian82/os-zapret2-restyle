@@ -2622,6 +2622,68 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_cold_start_preimage(self):
+        import auto_detect_owner as owner
+        terminal={**self.initial,"phase":"committed"}
+        fresh="d"*32
+        selected={"owner":{"id":fresh,"page":"strategies","candidate":DIG},
+            "seal_sha256":"5"*64,"prior_wal_sha256":op._auto_remove_checkpoint_digest(terminal),
+            "retired_tree_sha256":NEW_TREE,
+            "managed":[["managed/hostlist-youtube.txt","1"*64],
+                       ["managed/hostlist-user.txt","2"*64]]}
+        prepared=op._auto_remove_cold_prepared_projection(terminal,selected)
+        pinned={**prepared,"manifest":pin(fresh,"8"*64)}
+        config_image=(b"<config/>",("fixture-inode",),None)
+        for fault in ("ok","unbound","foreign","wrong-fd","config","retirement",
+                      "tree","kernel","wan","race"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=prepared if fault=="unbound" else pinned
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                def read_cold(operation):
+                    if operation!=fresh:
+                        raise ValueError("foreign cold generation")
+                    return self.store.read()
+                observed=[]
+                def read_tree(path,uid):
+                    self.assertEqual((path,uid),(live.COMMON_ACTIVE,0))
+                    observed.append("tree")
+                    return TREE if fault=="tree" or (fault=="race" and len(observed)>2) else NEW_TREE
+                def kernel(path):
+                    return "native-kernel-absent" if fault=="kernel" and path==seal.WORK/fresh/"release" else "native-managed-kernel-empty"
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_cold_prepared",read_cold),
+                    (owner,"_secure_bytes",lambda *a:b"<config/>"),
+                    (source,"transferred_saved_config_fd4",lambda *a:
+                        (b"<foreign/>",(),None) if fault=="config" else config_image),
+                    (q,"_cold_locked_producer",lambda *a:
+                        ((READY,()),self.idle) if fault=="retirement" else ((READY,self.idle),self.idle)),
+                    (seal,"_release_hash",read_tree),
+                    (q,"_empty_kernel",kernel),
+                    (q,"_sealed_candidate_wan",lambda *a,**kw:"em0" if fault=="wan" else "lo0")):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                    def check():
+                        return ek._native_auto_remove_cold_start_preimage_locked(
+                            "e"*32 if fault=="foreign" else fresh,DIG,
+                            config_fd=5 if fault=="wrong-fd" else 4,queue_fd=3)
+                    if fault=="ok":
+                        record,proof=check()
+                        self.assertEqual(record,pinned)
+                        self.assertEqual(proof,q.QuiescentPreimage(fresh,"8"*64,NEW,NEW_TREE,
+                            DIG,DIG,"lo0","auto-remove-cold-stopped",
+                            "native-managed-kernel-empty","original-auto-remove-cold-epoch-retired",
+                            retired_ready_sha256=READY,idle_producer=self.idle))
+                        self.assertEqual(check(),(record,proof))
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            check()
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    self.assertIsNone(op.committed_owner(start))
+                    self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+
     def test_auto_remove_fresh_recovery_root_binding(self):
         import hashlib
         import json
