@@ -2023,7 +2023,7 @@ class Coordinator(unittest.TestCase):
                       "committed-seed","committed-backup","cold-ok","cold-process",
                       "cold-kernel","cold-epoch","cold-inode","cold-cursor","cold-pending")
         if cold_successor:
-            faults=tuple(fault for fault in faults if not fault.startswith(("committed-","cold-")) and fault!="backup")
+            faults=tuple(fault for fault in faults if fault!="backup")+("cold-backup",)
         for fault in faults:
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_COLD_ACTIVATED if cold_successor else op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
@@ -2031,7 +2031,8 @@ class Coordinator(unittest.TestCase):
                 committed_case=fault.startswith("committed-") or cold_case
                 pending=actual
                 if committed_case and fault!="cold-pending":
-                    actual=op._auto_remove_recovery_terminal(pending)
+                    actual=(op._auto_remove_cold_terminal(pending) if cold_successor
+                            else op._auto_remove_recovery_terminal(pending))
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 folder=self.t/"epochs"/RETRY
@@ -2064,6 +2065,10 @@ class Coordinator(unittest.TestCase):
                 mock(op,"_attest_auto_remove_returned_history",
                      side_effect=ValueError("resource drift") if fault=="resource" else None)
                 if cold_successor:
+                    mock(seal,"_release_hash",return_value="0"*64 if fault in
+                         ("cold-backup","committed-backup") else NEW_TREE)
+                    mock(origin,"verify_learning_retired_successor",
+                         return_value=tuple(tuple(row) for row in selected["managed"]))
                     mock(op,"_native_read_auto_remove_recovery_handoff_fd9",
                         side_effect=ValueError("resource drift") if fault=="resource" else
                         lambda **kw:(self.store.read(),None,None))
@@ -2130,11 +2135,13 @@ class Coordinator(unittest.TestCase):
                 receipts.finish_learning_running.side_effect=finish
                 def execute():
                     if cold_case:
-                        return post._attest_auto_remove_recovery_stopped_locked(actual,
-                            pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
+                        function = (post._attest_auto_remove_cold_stopped_locked if cold_successor
+                                    else post._attest_auto_remove_recovery_stopped_locked)
+                        return function(actual,pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
                     if committed_case:
-                        return post._attest_auto_remove_recovery_committed_locked(actual,
-                            pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
+                        function = (post._attest_auto_remove_cold_committed_locked if cold_successor
+                                    else post._attest_auto_remove_recovery_committed_locked)
+                        return function(actual,pending=pending,config_fd=4,config_digest=DIG,queue_fd=3)
                     if cold_successor:
                         function = (post.native_attest_auto_remove_cold_running_locked if verify_only
                                     else post.native_finish_auto_remove_cold_epoch_locked)
@@ -2575,6 +2582,100 @@ class Coordinator(unittest.TestCase):
                         self.assertEqual(persist.call_count,0)
                         self.assertEqual(writes.call_count,0)
                         self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
+        # A cold terminal STOPPED is a previously successful generation,
+        # not a failed launch. Retain the exact resource handoff and WAL.
+        for fault in ("ok","pending","missing-pin","foreign-pin","epoch","proof","race"):
+            with self.subTest(cold_terminal=fault),contextlib.ExitStack() as stack:
+                start=pending if fault=="pending" else terminal
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                journal={**initial,"auto_remove_cold_handoff":handoff}
+                if fault=="missing-pin": journal.pop("auto_remove_cold_handoff")
+                if fault=="foreign-pin":
+                    journal["auto_remove_cold_handoff"]={**handoff,"committed_wal_sha256":"0"*64}
+                witness={"owner":owner(OLD),"journal":journal,"locations":{"lua/extra.lua":"live"}}
+                observed=[]
+                def lineage(**kw):
+                    self.assertEqual(kw,{"config_fd":4,"config_digest":DIG,"queue_fd":3,
+                        "cold_prepared":True,"cold_terminal":True})
+                    observed.append(True)
+                    return self.store.read(),previous_pending,witness if fault!="race" or len(observed)==1 else {**witness,"owner":owner(NEW)}
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",side_effect=lineage))
+                def stopped(current,**kw):
+                    self.assertEqual(current,terminal)
+                    self.assertEqual(kw,{"pending":pending,"config_fd":4,"config_digest":DIG,"queue_fd":3})
+                    if fault=="proof": raise ValueError("foreign physical owner")
+                    return {**data,"pretraffic_sha256":"0"*64} if fault=="epoch" else data
+                proof=stack.enter_context(patch.object(post,"_attest_auto_remove_cold_stopped_locked",side_effect=stopped))
+                with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")), \
+                     patch.object(resources,"_json_write",side_effect=AssertionError("resource write")):
+                    if fault=="ok":
+                        self.assertEqual(op._native_attest_auto_remove_cold_terminal_stopped_locked(
+                            config_fd=4,config_digest=DIG,queue_fd=3),(terminal,pending,data))
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._native_attest_auto_remove_cold_terminal_stopped_locked(
+                                config_fd=4,config_digest=DIG,queue_fd=3)
+                self.assertEqual(proof.call_count,0 if fault in ("pending","missing-pin","foreign-pin") else 1)
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
+        for fault in ("ok","verify","pending","foreign-pin","backup","kernel","epoch","worker"):
+            with self.subTest(cold_terminal_retire=fault),contextlib.ExitStack() as stack:
+                import auto_detect_owner as auto_owner
+                import auto_detect_minute as minute
+                import auto_detect_epoch_receipts as epoch_mod
+                start=pending if fault=="pending" else terminal
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                journal={**initial,"auto_remove_cold_handoff":handoff if fault!="foreign-pin" else
+                    {**handoff,"committed_wal_sha256":"0"*64}}
+                witness={"owner":owner(OLD),"journal":journal,"locations":{"lua/extra.lua":"live"}}
+                def lineage(**kw):
+                    self.assertEqual(kw,{"config_digest":DIG,"cold_prepared":True,"cold_terminal":True})
+                    return self.store.read(),previous_pending,witness
+                proof=types.SimpleNamespace(generation=fresh,operation_id=fresh,owner_candidate_sha256=DIG)
+                cfg={"result":"prepared","snapshot":DIG,"enabled":"1","changes":0,"base":DIG,"candidate":DIG,"fields":[]}
+                events=[]
+                def retire():
+                    events.append("worker")
+                    if fault=="worker": return 69
+                    print("auto-detect-retire="+("processed" if events.count("worker")==1 else "idle"))
+                    return 0
+                def ready():
+                    events.append("ready")
+                    print("auto-detect-retire=ready")
+                    return 0
+                for mod,name,fn in (
+                    (op,"_native_read_auto_remove_recovery_handoff_fd9",lineage),
+                    (auto_owner,"attest_learning_stopped_generation",lambda:proof),
+                    (wan,"_native_preflight",lambda *a:cfg),(wan,"_native_wan",lambda:"lo0"),
+                    (seal,"_release_hash",lambda *a:"0"*64 if fault=="backup" else NEW_TREE),
+                    (origin,"verify_learning_retired_successor",lambda *a:tuple(tuple(row) for row in selected["managed"])),
+                    (q,"_empty_kernel",lambda *a:"foreign" if fault=="kernel" else "native-managed-kernel-empty"),
+                    (epoch_mod,"EpochReceipts",lambda **kw:types.SimpleNamespace(verify_learning_stopped_epoch=lambda *a,**kw:
+                        {**data,"pretraffic_sha256":"0"*64} if fault=="epoch" else data)),
+                    (minute,"native_retire_once",retire),(minute,"native_retired_ready",ready),
+                    (op,"_native_bound_terminal_acked_tree",lambda *a:NEW_TREE)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")), \
+                     patch.object(resources,"_json_write",side_effect=AssertionError("resource write")), \
+                     patch.object(locks,"assert_inherited_config_fd",side_effect=AssertionError("nested FD4")):
+                    def execute():
+                        return op._native_retire_auto_remove_recovery_cold_fd9(
+                            config_digest=DIG,verify_only=fault=="verify",_cold_terminal=True)
+                    if fault in ("ok","verify"):
+                        self.assertEqual(execute(),{"result":"retired","generation":fresh,"tree_sha256":NEW_TREE})
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            execute()
+                self.assertEqual(events,["worker","worker","ready"] if fault=="ok" else
+                    ["ready"] if fault=="verify" else ["worker"] if fault=="worker" else [])
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 

@@ -6540,8 +6540,38 @@ def _native_attest_auto_remove_recovery_cold_locked(*, config_fd: int,
     return actual,pending,epoch
 
 
+def _native_attest_auto_remove_cold_terminal_stopped_locked(*, config_fd: int,
+                                                            config_digest: str, queue_fd: int) -> tuple:
+    """Qualify the actual cold COMMITTED owner after its physical absence.
+
+    Do not promote a pending or FAILED snapshot or detach the resources.
+    The immutable terminal handoff is recovered only from the resource
+    journal; the original WAL remains the sole current owner.
+    """
+    from auto_detect_post_drop import _attest_auto_remove_cold_stopped_locked
+    args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
+    def lineage():
+        return _native_read_auto_remove_recovery_handoff_fd9(**args,
+            cold_prepared=True,cold_terminal=True)
+    first = lineage()
+    actual,prior,witness = first
+    pin = witness["journal"].get("auto_remove_cold_handoff")
+    if type(pin) is not dict or actual.get("phase") != "committed":
+        raise SharedOperationError("Auto Remove cold terminal STOPPED requires committed WAL")
+    pending = pin["pending_record"]
+    if pin != _auto_remove_cold_handoff_pin(pending) or actual != _auto_remove_cold_terminal(pending):
+        raise SharedOperationError("Auto Remove cold terminal STOPPED projection changed")
+    epoch = _attest_auto_remove_cold_stopped_locked(actual,pending=pending,**args)
+    if (type(epoch) is not dict or epoch.get("generation") != actual["detail"]["id"] or
+            epoch.get("pretraffic_sha256") != pending["auto_remove_cold_staged"]["pretraffic_sha256"] or
+            lineage() != first):
+        raise SharedOperationError("Auto Remove cold terminal STOPPED evidence changed")
+    return actual,pending,epoch
+
+
 def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
-                                                    verify_only: bool = False) -> dict:
+                                                    verify_only: bool = False,
+                                                    _cold_terminal: bool = False) -> dict:
     """Resume original STOPPED P1/ACK and retirement, not a physical Start.
 
     Caller owns setup.lock and FD9 only, with no inherited P2a/Config
@@ -6558,29 +6588,49 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
     from neutral_schema3_quiescent_preimage import (_zero_processes, _empty_kernel,
         CHILD_PID, MONITOR_PID, DAEMON_PID)
     from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config, _native_wan
-    from shared_apply_seal import WORK
+    from shared_apply_seal import WORK, _release_hash
+    from auto_detect_origin_map import verify_learning_retired_successor
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
 
-    if type(verify_only) is not bool:
+    if type(verify_only) is not bool or type(_cold_terminal) is not bool:
         raise SharedOperationError("Auto Remove cold retirement mode refused")
     def handoff():
-        return _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)
+        return _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest,
+            **({"cold_prepared":True,"cold_terminal":True} if _cold_terminal else {}))
     first = handoff()
-    record,pending,_ = first
-    if record != _auto_remove_recovery_terminal(pending):
-        raise SharedOperationError("Auto Remove cold retirement requires committed WAL")
+    record,pending,witness = first
+    if _cold_terminal:
+        pin = witness["journal"].get("auto_remove_cold_handoff")
+        if type(pin) is not dict or record.get("phase") != "committed":
+            raise SharedOperationError("Auto Remove cold retirement terminal pin required")
+        pending = pin["pending_record"]
+        if pin != _auto_remove_cold_handoff_pin(pending) or record != _auto_remove_cold_terminal(pending):
+            raise SharedOperationError("Auto Remove cold retirement terminal projection changed")
+        pins = pending["auto_remove_cold_staged"]
+        expected_wan = pending["auto_remove_cold_activation"]["wan"]
+    else:
+        if record != _auto_remove_recovery_terminal(pending):
+            raise SharedOperationError("Auto Remove cold retirement requires committed WAL")
+        pins = pending["auto_remove_recovery"]["staged"]
+        expected_wan = pending["auto_remove_recovery"]["activation"]["wan"]
     detail = record["detail"]
     operation = detail["id"]
     work = WORK/operation
-    pins = pending["auto_remove_recovery"]["staged"]
-    expected_wan = pending["auto_remove_recovery"]["activation"]["wan"]
 
     def observe():
         require_lifecycle_lock()
         if handoff() != first:
             raise SharedOperationError("Auto Remove cold retirement handoff changed")
         verify_original_operation_pins(record=pending,parent=WORK,owner_uid=0)
+        if _cold_terminal:
+            selected = pending["auto_remove_cold_successor"]
+            backup = COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{COMMON_ACTIVE.name}-{operation}"
+            if (_release_hash(backup,0) != selected["retired_tree_sha256"] or
+                    verify_learning_retired_successor(WORK/record["previous"]["id"],work,
+                        config_digest,config_digest,selected["retired_tree_sha256"]) !=
+                            tuple(tuple(row) for row in selected["managed"])):
+                raise SharedOperationError("Auto Remove cold retirement terminal backup changed")
         config = _native_preflight(operation,"strategies")
         _qualified_config(config,detail,True)
         if _native_wan() != expected_wan:

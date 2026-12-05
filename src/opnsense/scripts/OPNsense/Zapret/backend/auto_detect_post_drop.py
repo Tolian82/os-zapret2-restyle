@@ -1546,6 +1546,15 @@ def _attest_auto_remove_cold_committed_locked(terminal: dict, *, pending: dict,
         config_digest=config_digest,queue_fd=queue_fd,verify_only=True,committed=terminal,_cold=True)
 
 
+def _attest_auto_remove_cold_stopped_locked(terminal: dict, *, pending: dict,
+                                             config_fd: int, config_digest: str,
+                                             queue_fd: int) -> dict:
+    """Read-only committed cold successor; no resource completion authority."""
+    return _native_auto_remove_recovery_epoch_locked(pending,config_fd=config_fd,
+        config_digest=config_digest,queue_fd=queue_fd,verify_only=True,
+        committed=terminal,stopped=True,_cold=True)
+
+
 def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                                               config_digest: str, queue_fd: int,
                                               verify_only: bool, committed: dict | None = None,
@@ -1583,8 +1592,6 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                 AUTO_REMOVE_COLD_EPOCH_FINALIZING if _cold else AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING) or
             config_digest != record["detail"]["candidate"]):
         raise PostDropRefused("remove_recovery_epoch_scope_required")
-    if _cold and stopped:
-        raise PostDropRefused("remove_cold_epoch_pending_scope_required")
     if type(stopped) is not bool or (stopped and (committed is None or not verify_only)):
         raise PostDropRefused("remove_recovery_stopped_scope_required")
     if committed is not None and (not verify_only or
@@ -1625,11 +1632,6 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
             else:
                 _attest_auto_remove_returned_history(record,history)
             proof = attest_bound_learning_staged_generation(record,config_fd)
-        elif stopped:
-            # Original committed epoch is historical, not a live PID token.
-            # Strict absence includes daemon PID file and global census.
-            _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
-            proof = attest_learning_stopped_generation()
         else:
             if _cold:
                 from auto_detect_origin_map import verify_learning_retired_successor
@@ -1639,10 +1641,14 @@ def _native_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
                             preimage.previous_release_sha256) != tuple(tuple(row) for row in
                                 record["auto_remove_cold_successor"]["managed"])):
                     raise PostDropRefused("remove_cold_committed_backup_changed")
-            # Historical proof already qualified immediately before the
-            # original WAL writer. The caller rechecks the exact resource
-            # handoff on both sides of this actual committed observation.
-            proof = attest_learning_running_generation()
+            # A committed STOPPED image is historical evidence only. Keep
+            # the same cold predecessor backup checks as the RUNNING path.
+            if stopped:
+                _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+                proof = attest_learning_stopped_generation()
+            else:
+                # The caller independently checks the exact resource pin.
+                proof = attest_learning_running_generation()
         if (proof.generation != preimage.generation or proof.operation_id != preimage.generation or
                 proof.owner_candidate_sha256 != config_digest):
             raise PostDropRefused("remove_recovery_epoch_owner_changed")
