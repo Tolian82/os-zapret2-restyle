@@ -331,7 +331,7 @@ foreach (['running-bound-apply', 'running-bound-recover'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['voice', 'strategies'],
          'Voice private RUNNING page routing refused');
 }
-foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover','inert-remove-recover','auto-remove-restore-tree','auto-remove-verify-restored','auto-remove-recovery-join'] as $action) {
+foreach (['managed-save','managed-save-recover','managed-apply','stopped-bound-apply','stopped-bound-recover','inert-remove-recover','auto-remove-restore-tree','auto-remove-verify-restored','auto-remove-recovery-join','auto-remove-trial-join'] as $action) {
     must($nativePages->invoke(null, $action, false, false) === ['strategies'],
          'Voice acquired unrelated private page route');
 }
@@ -448,10 +448,12 @@ try {
     denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     denies(fn()=>$childEnv->invoke(null,'verify-auto-remove-restored-locked'));
     denies(fn()=>$childEnv->invoke(null,'resume-auto-remove-joined-locked'));
+    denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL=1');
     denies(fn()=>$childEnv->invoke(null,'write-stopped-bound-handoff-locked'));
     putenv('EXTRA_RESOURCES_SETUP_LOCK_OWNER=1');
     $trialEnv=$clean+['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL'=>'1'];
+    must($childEnv->invoke(null,'execute-auto-remove-trial-locked')===$trialEnv,'explicit Auto trial flags lost');
     foreach (['write-stopped-bound-handoff-locked','confirm-stopped-bound-config-locked'] as $mode) {
         must($childEnv->invoke(null,$mode)===$trialEnv,'Remove trial flags lost at joined child');
     }
@@ -461,6 +463,7 @@ try {
     denies(fn()=>$childEnv->invoke(null,'install-auto-remove-restore-locked'));
     denies(fn()=>$childEnv->invoke(null,'verify-auto-remove-restored-locked'));
     denies(fn()=>$childEnv->invoke(null,'resume-auto-remove-joined-locked'));
+    denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     denies(fn()=>$childEnv->invoke(null,'confirm-stopped-bound-config-locked'));
     putenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL');
     must($childEnv->invoke(null,'recover-inert-remove-locked')===$clean+
@@ -475,6 +478,7 @@ try {
     must($childEnv->invoke(null,'resume-auto-remove-joined-locked')===$clean+
         ['EXTRA_RESOURCES_SETUP_LOCK_OWNER'=>'1','EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'=>'1'],
         'Auto Remove joined recovery flags lost');
+    denies(fn()=>$childEnv->invoke(null,'execute-auto-remove-trial-locked'));
     must($childEnv->invoke(null,'confirm-stopped-bound-config-locked')===$clean,'ordinary STOPPED inherited restore flags');
 } finally {
     foreach ($originalEnv as $key=>$value) putenv($value===false?$key:$key.'='.$value);

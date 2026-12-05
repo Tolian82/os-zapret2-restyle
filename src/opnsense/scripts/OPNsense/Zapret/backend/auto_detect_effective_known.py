@@ -4103,6 +4103,26 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.SubprocessError):
             print("ERROR: original saved Start failed or outcome uncertain", file=sys.stderr)
             return 70
+    if argv and argv[0] == "execute-auto-remove-trial-locked":
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        import subprocess
+        try:
+            if (os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1" or
+                    os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") == "1"):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_TRIAL_JOIN_SCOPE")
+            result = native_execute_auto_remove_locked(argv[1],argv[2],config_fd=4,queue_fd=3)
+            if (type(result) is not dict or result.get("phase") != "committed" or
+                    result.get("detail",{}).get("id") != argv[1]):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_TRIAL_JOIN_TERMINAL")
+            print(json.dumps({"result":"auto-remove-trial-committed","id":argv[1]},
+                             separators=(",",":")))
+            return 0
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
+                subprocess.SubprocessError):
+            print("ERROR: original Auto Remove trial refused or uncertain",file=sys.stderr)
+            return 70
     if argv and argv[0] == "resume-auto-remove-joined-locked":
         if len(argv) != 4 or argv[3] != "--inherited-queue":
             return 64

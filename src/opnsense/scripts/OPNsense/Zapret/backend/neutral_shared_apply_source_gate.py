@@ -4305,6 +4305,84 @@ def native_resume_inert_remove_prepared_fd9(operation: str) -> dict:
     return bound
 
 
+def native_run_auto_remove_sealed_fd9(operation: str) -> dict:
+    """Private joined forward trial; no public Remove admission yet.
+
+    Original detached saved-Config source -> resource pin/WAL PREPARED ->
+    original S10 -> inherited P2a/PHP Config -> original S11 actuator.
+    Never retry a selected trial, complete the resource commit or use a
+    generic Start if any exact proof is lost.
+    """
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_quiescent_preimage import (_run_bound_restore_joined,
+        PRODUCER_ROOT, EPOCH_ROOT)
+    from shared_apply_operation import (SharedApplyOperation, native_remove_trial_context,
+        native_bound_auto_remove_record_prepared, native_attest_auto_remove_pending,
+        native_bound_start_preflight, DEFAULT_ROOT)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") == "1"):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_SCOPE")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    old = native_remove_trial_context()
+    if (store.root != DEFAULT_ROOT or store.owner != 0 or type(before) is not dict or
+            before.get("phase") != "committed" or before.get("manifest",{}).get("schema") != 2 or
+            old["page"] != "strategies" or any(before["detail"][k] != v for k,v in old.items()) or
+            operation in (old["id"],before.get("previous",{}).get("id"))):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_OWNER")
+    work = WORK / operation
+    seal = verify_seal(work,owner=0)
+    xml = _read(work/"candidate.xml",0,MAX_XML)
+    raw = _resume_saved_start_frame(xml)
+    if (seal["id"] != operation or seal["sha256"]["candidate.xml"] != hashlib.sha256(xml).hexdigest() or
+            decode_pipe(raw)["mode"] != b"auto" or verify_seal(work,owner=0) != seal or
+            _read(work/"candidate.xml",0,MAX_XML) != xml or store.read() != before or
+            native_remove_trial_context() != old):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_FRAME_CHANGED")
+    prepared = native_bound_auto_remove_record_prepared(operation)
+    if (store.read() != prepared or prepared["phase"] != "prepared" or
+            prepared["detail"]["id"] != operation or prepared["previous"] != before["detail"] or
+            prepared["previous_manifest"] != before["manifest"] or "manifest" in prepared):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_PREPARED_CHANGED")
+    witness = native_attest_auto_remove_pending(prepared,phase="prepared")
+    native_bind_auto_remove_prepared_fd9(operation,raw)
+    bound = store.read()
+    if (type(bound) is not dict or {k:v for k,v in bound.items() if k!="manifest"} != prepared or
+            bound.get("manifest",{}).get("schema") != 2 or
+            native_attest_auto_remove_pending(bound,phase="prepared") != witness or
+            store.read() != bound):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_BIND_CHANGED")
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_QUEUE")
+    expected = {**bound,"phase":"committed"}
+    with queue.exclusive(existing_only=True):
+        if (queue.locked_fd != 3 or store.read() != bound or
+                native_attest_auto_remove_pending(bound,phase="prepared") != witness):
+            raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_PREJOIN_CHANGED")
+        reply = _run_bound_restore_joined(("/usr/local/bin/php",
+            "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
+            "auto-remove-trial-join",operation,"strategies","--queue-fd=3"),
+            pass_fds=(9,3),budget=180,capture_output=True)
+        if (reply.returncode != 0 or reply.stdout !=
+                (json.dumps({"result":"auto-remove-trial-committed","id":operation},separators=(",",":"))+"\n").encode() or
+                store.read() != expected or native_attest_auto_remove_pending(expected,phase="committed") != witness):
+            raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_JOIN_UNCERTAIN")
+    # Start observer may acquire P2a itself. Never call it while holding FD3.
+    require_lifecycle_lock()
+    if (native_bound_start_preflight(operation,"strategies") != "running" or
+            store.read() != expected or native_attest_auto_remove_pending(expected,phase="committed") != witness or
+            verify_seal(work,owner=0) != seal or store.read() != expected):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_TERMINAL_CHANGED")
+    return expected
+
+
 def native_run_inert_remove_sealed_fd9(operation: str) -> dict:
     """Recreate the exact original shell frame from the sealed candidate.
 

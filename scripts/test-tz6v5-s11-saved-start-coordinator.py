@@ -2795,6 +2795,35 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(self.config.read_bytes(),b"<config/>")
                     self.assertEqual(self.calls,[])
 
+    def test_auto_remove_forward_join_cli(self):
+        import io
+        for fault in ("ok","missing","wrong-queue","foreign-context","restore","nonterminal","uncertain"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                out=io.StringIO(); err=io.StringIO()
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"0" if fault=="foreign-context" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1" if fault=="restore" else "0"}))
+                invoke=stack.enter_context(patch.object(ek,"native_execute_auto_remove_locked",
+                    side_effect=ValueError("private diagnostic") if fault=="uncertain" else None,
+                    return_value={"phase":"activated" if fault=="nonterminal" else "committed","detail":detail(NEW)}))
+                args=["execute-auto-remove-trial-locked",NEW,DIG,"--inherited-queue"]
+                if fault=="missing": args.pop()
+                if fault=="wrong-queue": args[-1]="--queue-fd=4"
+                rc=ek.main(args)
+                if fault=="ok":
+                    self.assertEqual(rc,0)
+                    self.assertEqual(out.getvalue(),'{"result":"auto-remove-trial-committed","id":"'+NEW+'"}\n')
+                else:
+                    self.assertEqual(rc,64 if fault in ("missing","wrong-queue") else 70)
+                    self.assertEqual(out.getvalue(),"")
+                    self.assertNotIn("private diagnostic",err.getvalue())
+                if fault in ("missing","wrong-queue","foreign-context","restore"):
+                    invoke.assert_not_called()
+                else:
+                    invoke.assert_called_once_with(NEW,DIG,config_fd=4,queue_fd=3)
+
     def test_auto_remove_joined_cli(self):
         import io
         for fault in ("ok","missing","wrong-queue","extra","uncertain","nonterminal"):
