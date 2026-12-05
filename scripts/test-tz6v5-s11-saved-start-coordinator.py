@@ -1491,6 +1491,128 @@ class Coordinator(unittest.TestCase):
 
 
 
+
+    def test_auto_remove_retired_restore_checkpoint(self):
+        import hashlib
+        import json
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
+            "src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        initial = {**copy.deepcopy(self.initial), "phase":"committed"}
+        owner = {key:initial["previous"][key] for key in ("id","page","candidate")}
+        binding = {"owner":{key:initial["detail"][key] for key in ("id","page","candidate")},
+                   "seal_sha256":initial["manifest"]["seal_sha256"]}
+        journal = {"schema":1,"mode":"remove","phase":"restarting",
+                   "native_owner":owner,"previous":{"lua/extra.lua":"1"*64},
+                   "incoming":{},"source_commit":"2"*40,"trial_binding":binding,
+                   "rollback_intent":True}
+        original = {"owner":owner,"journal":journal,"upstream":{"lua/upstream.lua":"3"*64},
+                    "locations":{"lua/extra.lua":"quarantine"}}
+        empty = hashlib.sha256(b"").hexdigest()
+        images = (("managed/hostlist-youtube.txt","1"*64,"2"*64),
+                  ("managed/hostlist-user.txt","3"*64,"4"*64))
+        token = op._auto_remove_resource_scope_sha256(initial, original)
+        preimage = {"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                    "resource_scope_sha256":token,"previous_tree_sha256":TREE,
+                    "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                    "managed_postimages":images,"previous_ready_sha256":READY,
+                    "trial_ready_sha256":SEED,"idle_producer":((1,2,0,empty),(1,3,0,empty))}
+        for fault in ("ok","foreign-id","missing-context","missing-intent","committing",
+                      "returned-inode","retire-refused","wrong-token","bad-postimage",
+                      "bad-idle","foreign-epoch","resource-race","postwrite-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                self.store._persist_record(initial)
+                path = self.t / "restore-checkpoint-resource.json"
+                path.write_text(json.dumps(original))
+                wal = (self.store.root/"operation.json").read_bytes()
+                raw = path.read_bytes()
+                calls = []
+                def witness(*args):
+                    result = json.loads(path.read_text())
+                    if fault == "missing-intent":
+                        result["journal"].pop("rollback_intent")
+                    if fault == "committing":
+                        result["journal"]["phase"]="committing"
+                    if fault == "returned-inode":
+                        result["locations"]["lua/extra.lua"]="live"
+                    if ((fault == "resource-race" and calls) or
+                            (fault == "postwrite-race" and
+                             self.store.read()["phase"] == op.AUTO_REMOVE_RESTORING)):
+                        result["upstream"]["lua/foreign.lua"]="4"*64
+                    return result
+                def retire(operation):
+                    self.assertEqual(operation,NEW)
+                    self.assertEqual(self.store.read(),initial)
+                    calls.append("preimage")
+                    if fault == "retire-refused":
+                        raise op.SharedOperationError("fixture retirement refused")
+                    result = copy.deepcopy(preimage)
+                    if fault == "wrong-token":
+                        result["resource_scope_sha256"]="9"*64
+                    if fault == "bad-postimage":
+                        result["managed_postimages"]=(("managed/foreign.txt","1"*64,"2"*64),images[1])
+                    if fault == "bad-idle":
+                        result["idle_producer"]=((1,2,0,empty),(1,2,0,empty))
+                    if fault == "foreign-epoch":
+                        result["previous_id"]="9"*32
+                    return result
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0" if fault=="missing-context" else "1"}))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                                                  side_effect=witness))
+                stack.enter_context(patch.object(op,"_native_remove_seal_digest",
+                                                  return_value=binding["seal_sha256"]))
+                stack.enter_context(patch.object(op,"native_auto_remove_retired_restore_preimage",
+                                                  side_effect=retire))
+                if fault=="ok":
+                    result=op.native_begin_auto_remove_retired_restore(NEW)
+                    marker={**json.loads(json.dumps(preimage)),"schema":1}
+                    self.assertEqual(result,{**initial,"phase":op.AUTO_REMOVE_RESTORING,
+                                            "auto_remove_restore":marker})
+                    # A second reader of the durable file, no cached state.
+                    self.assertEqual(op.native_read_auto_remove_restore_checkpoint(NEW),result)
+                    self.assertIsNone(op.committed_owner(result))
+                    self.assertIsNone(op.committed_manifest(result))
+                    for action in (None,"common-apply","strategy-lab-native",
+                                   "common-recover-saved","common-recover-activated"):
+                        self.assertFalse(op.native_lifecycle_gate(action,root=self.store.root)
+                                         ["safe_to_mutate"])
+                    pending=(self.store.root/"operation.json").read_bytes()
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_begin_auto_remove_retired_restore(NEW)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_read_auto_remove_restore_checkpoint(OLD)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_attest_auto_remove_rollback(result)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_auto_remove_stop_scope(NEW)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        self.store.advance("prepared",detail(RETRY))
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        self.store.advance("restored",initial["detail"])
+                    for altered in ({**result,"phase":"committed"},
+                                    {k:v for k,v in result.items() if k!="auto_remove_restore"},
+                                    {**result,"stop_cleanup":{}},
+                                    {**result,"auto_remove_restore":{**marker,"schema":True}}):
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._validate_record(altered)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),pending)
+                    self.assertEqual(calls,["preimage"])
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_begin_auto_remove_retired_restore(OLD if fault=="foreign-id" else NEW)
+                    if fault=="postwrite-race":
+                        self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_RESTORING)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op.native_read_auto_remove_restore_checkpoint(NEW)
+                    else:
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),wal)
+                    if fault in ("foreign-id","missing-context","missing-intent","committing","returned-inode"):
+                        self.assertEqual(calls,[])
+                self.assertEqual(path.read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
     def test_auto_remove_retired_restore_preimage(self):
         import json
         import auto_detect_learning_gc as gc

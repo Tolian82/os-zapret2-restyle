@@ -46,6 +46,7 @@ MANAGED_WRITING = "managed-writing"
 MANAGED_CONFIG_SAVING = "managed-config-saving"
 RUNNING_AUTO_RETIRING = "running-auto-retiring"
 RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
+AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
     "activating": {"activated"},
@@ -68,6 +69,7 @@ PHASES = frozenset((
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
     MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
+    AUTO_REMOVE_RESTORING,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -888,6 +890,47 @@ def _qualify_running_auto_linked_preimage(record: dict, preimage) -> None:
         raise SharedOperationError("RUNNING Auto linked physical preimage differs from retired handoff")
 
 
+
+def _validate_auto_remove_restore_checkpoint(record: dict) -> None:
+    """Only the exact retired schema2 Remove trial may retain this WAL pin.
+
+    The marker is evidence, not an ordinary owner or a physical permit.
+    It has no generic NEXT transition and cannot be synthesized by record().
+    """
+    fields = {"schema", "operation_id", "previous_id", "candidate_sha256",
+              "resource_scope_sha256", "previous_tree_sha256", "trial_tree_sha256",
+              "restored_tree_sha256", "managed_postimages", "previous_ready_sha256",
+              "trial_ready_sha256", "idle_producer"}
+    marker = record["auto_remove_restore"]
+    if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
+                        "previous_manifest", "auto_remove_restore"} or
+            record["phase"] != AUTO_REMOVE_RESTORING or
+            record["manifest"]["schema"] != 2 or record["previous_manifest"]["schema"] != 2 or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["detail"]["changed_fields"] != [] or
+            record["detail"]["base"] != record["detail"]["candidate"] or
+            record["previous"]["candidate"] != record["detail"]["base"] or
+            type(marker) is not dict or set(marker) != fields or
+            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            marker["operation_id"] != record["detail"]["id"] or
+            marker["previous_id"] != record["previous"]["id"] or
+            marker["candidate_sha256"] != record["detail"]["candidate"] or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
+                for key in fields - {"schema", "operation_id", "previous_id",
+                                      "managed_postimages", "idle_producer"})):
+        raise SharedOperationError("invalid original Auto Remove restore checkpoint")
+    images = marker["managed_postimages"]
+    paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+    if (type(images) is not list or len(images) != len(paths) or
+            any(type(row) is not list or len(row) != 3 or row[0] != name or
+                any(type(digest) is not str or not DIGEST.fullmatch(digest)
+                    for digest in row[1:]) for name, row in zip(paths, images)) or
+            type(marker["idle_producer"]) is not list or
+            any(type(row) is not list for row in marker["idle_producer"])):
+        raise SharedOperationError("invalid original Auto Remove restore postimages")
+    _stopped_idle_producer_digest(tuple(tuple(row) for row in marker["idle_producer"]))
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -905,7 +948,8 @@ def _validate_record(record: object) -> dict:
             (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
-                     "running_auto_retirement", "running_auto_origin", "restored_remove_sha256"}) not in allowed or
+                     "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
+                     "auto_remove_restore"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -959,6 +1003,10 @@ def _validate_record(record: object) -> dict:
                 record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING,
                                         RUNNING_AUTO_RESTORE_REQUIRED)):
             raise SharedOperationError("unbound successor of immutable root")
+    if (record["phase"] == AUTO_REMOVE_RESTORING) != ("auto_remove_restore" in record):
+        raise SharedOperationError("Auto Remove restore phase lacks exact checkpoint")
+    if "auto_remove_restore" in record:
+        _validate_auto_remove_restore_checkpoint(record)
     if "found" in record and "manifest" in record:
         if record["phase"] in FOUND_RUNTIME_PHASES:
             raise SharedOperationError("bound Found runtime witness not integrated")
@@ -3068,27 +3116,34 @@ def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
     return first
 
 
-def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = False) -> dict:
+def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = False,
+                                       restore_checkpoint: bool = False) -> dict:
     """Exact bound Auto resource rollback evidence, not a physical permit.
 
     The resource owner must have durably selected rollback. Preserve the
     original trial pin and inode proof even after common WAL restoration.
     This narrow gate does not select a successor or authorize Start.
     Only the dedicated committed Stop scope may admit its existing transient
-    stop_cleanup marker; the pristine rollback default is unchanged.
+    stop_cleanup marker. The private restore checkpoint has a separate
+    nonterminal scope; the pristine rollback default is unchanged.
     """
     from voice_ipfw_adapter import require_lifecycle_lock
-    if (type(committed_stop) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+    if (type(committed_stop) is not bool or type(restore_checkpoint) is not bool or
+            (committed_stop and restore_checkpoint) or
+            not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
         raise SharedOperationError("original Auto Remove rollback owner required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
+    optional = ({"stop_cleanup"} if committed_stop else
+                {"auto_remove_restore"} if restore_checkpoint else set())
+    phases = (("committed",) if committed_stop else (AUTO_REMOVE_RESTORING,)
+              if restore_checkpoint else ("prepared", "activating", "restored"))
     if (type(record) is not dict or store.read() != record or
-            set(record) - ({"stop_cleanup"} if committed_stop else set()) != {
+            set(record) - optional != {
                 "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
-            record["phase"] not in (("committed",) if committed_stop else
-                                    ("prepared", "activating", "restored")) or
+            record["phase"] not in phases or
             record["manifest"]["schema"] != 2 or record["previous_manifest"]["schema"] != 2 or
             record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
             record["detail"]["changed_fields"] != [] or
@@ -3118,6 +3173,21 @@ def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = F
         raise SharedOperationError("Auto Remove rollback witness raced")
     return first
 
+
+
+
+def _auto_remove_resource_scope_sha256(record: dict, resource: dict) -> str:
+    """Stable correlation only, never present a pending record as an owner."""
+    wal = {k: v for k, v in record.items() if k != "stop_cleanup"}
+    if record["phase"] == AUTO_REMOVE_RESTORING:
+        _validate_record(record)
+        wal.pop("auto_remove_restore")
+        wal["phase"] = "committed"
+    elif record["phase"] != "committed":
+        raise SharedOperationError("Auto Remove resource correlation scope refused")
+    identity = {"wal": wal, "resource": resource}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
 def native_auto_remove_stop_scope(operation: str, *, retired: bool = False) -> str:
@@ -3154,10 +3224,7 @@ def native_auto_remove_stop_scope(operation: str, *, retired: bool = False) -> s
         raise SharedOperationError("Auto Remove Stop witness changed")
     # The original Stop alone may write and clear its existing cleanup marker.
     # All other common and resource fields must remain identical end to end.
-    identity = {"wal": {k: v for k, v in record.items() if k != "stop_cleanup"},
-                "resource": resource}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+    return _auto_remove_resource_scope_sha256(record, resource)
 
 
 
@@ -3235,6 +3302,80 @@ def native_auto_remove_retired_restore_preimage(operation: str) -> dict:
     if observe() != first:
         raise SharedOperationError("Auto Remove retired restore preimage changed")
     return first
+
+
+
+def native_read_auto_remove_restore_checkpoint(operation: str) -> dict:
+    """Read the actual pending WAL and original resource correlation only.
+
+    The future physical rollback must independently attest Config, both
+    archives, full tree/rename topology, managed postimages and original
+    idle producer under the borrowed original locks. This is NOT admission.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(operation) is not str or not OP_ID.fullmatch(operation):
+        raise SharedOperationError("Auto Remove restore checkpoint identity refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != AUTO_REMOVE_RESTORING or
+            record.get("detail", {}).get("id") != operation):
+        raise SharedOperationError("Auto Remove restore checkpoint required")
+    _validate_record(record)
+    resource = native_attest_auto_remove_rollback(record, restore_checkpoint=True)
+    if (set(resource["locations"].values()) != {"quarantine"} or
+            _auto_remove_resource_scope_sha256(record, resource) !=
+            record["auto_remove_restore"]["resource_scope_sha256"] or
+            store.read() != record):
+        raise SharedOperationError("Auto Remove restore checkpoint resource changed")
+    return record
+
+
+def native_begin_auto_remove_retired_restore(operation: str) -> dict:
+    """One original WAL fsync before any retired Remove physical rollback.
+
+    No caller-supplied digest/receipt, new Config writer, queue or rename.
+    A repeated begin never rewrites intent. Recovery reads the actual
+    pending checkpoint separately. No production dispatcher selects it yet.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(operation) is not str or not OP_ID.fullmatch(operation):
+        raise SharedOperationError("Auto Remove retired restore identity refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "committed" or
+            before.get("detail", {}).get("id") != operation or "stop_cleanup" in before):
+        raise SharedOperationError("Auto Remove retired restore committed trial required")
+    resource = native_attest_auto_remove_rollback(before, committed_stop=True)
+    if set(resource["locations"].values()) != {"quarantine"}:
+        raise SharedOperationError("Auto Remove retired restore original quarantine required")
+    token = _auto_remove_resource_scope_sha256(before, resource)
+    # This read-only native coordinator qualifies real Stop/ACK/Found,
+    # saved Config, both historical epochs, original backup and all files.
+    preimage = native_auto_remove_retired_restore_preimage(operation)
+    if (type(preimage) is not dict or preimage.get("resource_scope_sha256") != token or
+            store.read() != before or
+            native_attest_auto_remove_rollback(before, committed_stop=True) != resource or
+            store.read() != before):
+        raise SharedOperationError("Auto Remove retired restore preimage changed")
+    marker = json.loads(json.dumps(preimage, sort_keys=True, ensure_ascii=True,
+                                  allow_nan=False))
+    if "schema" in marker:
+        raise SharedOperationError("Auto Remove retired restore unexpected preimage schema")
+    marker["schema"] = 1
+    pending = {**before, "phase": AUTO_REMOVE_RESTORING, "auto_remove_restore": marker}
+    _validate_record(pending)
+    require_lifecycle_lock()
+    if (store.read() != before or
+            native_attest_auto_remove_rollback(before, committed_stop=True) != resource or
+            store.read() != before):
+        raise SharedOperationError("Auto Remove retired restore prewrite race")
+    if store._persist_record(pending) != pending:
+        raise SharedOperationError("Auto Remove retired restore write outcome uncertain")
+    if native_read_auto_remove_restore_checkpoint(operation) != pending:
+        raise SharedOperationError("Auto Remove retired restore readback changed")
+    return pending
 
 
 def native_attest_inert_remove_pending(record: dict) -> str:
@@ -6718,6 +6859,9 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
+    if phase == AUTO_REMOVE_RESTORING:
+        return {"state": "blocked", "reason": "auto-remove-restore-incomplete",
+                "phase": phase, "safe_to_mutate": False}
     if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:
         return {"state": "blocked", "reason": "bound-running-auto-retirement-required",
                 "phase": phase, "safe_to_mutate": False}
