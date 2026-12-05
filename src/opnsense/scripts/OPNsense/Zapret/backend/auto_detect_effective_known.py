@@ -3893,6 +3893,22 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.SubprocessError):
             print("ERROR: original saved Start failed or outcome uncertain", file=sys.stderr)
             return 70
+    if argv and argv[0] == "resume-auto-remove-joined-locked":
+        if len(argv) != 4 or argv[3] != "--inherited-queue":
+            return 64
+        import subprocess
+        try:
+            result = _native_resume_auto_remove_joined_locked(
+                argv[1],argv[2],config_fd=4,queue_fd=3)
+            if result != "RESTORED":
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_RECEIPT")
+            print(json.dumps({"result":"auto-remove-recovery-complete","id":argv[1]},
+                             separators=(",",":")))
+            return 0
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
+                subprocess.SubprocessError):
+            print("ERROR: original Auto Remove joined recovery refused or uncertain",file=sys.stderr)
+            return 70
     if argv and argv[0] == "guard-auto-remove-cold-shell":
         if len(argv) != 5 or argv[4] != "--inherited-queue":
             return 64

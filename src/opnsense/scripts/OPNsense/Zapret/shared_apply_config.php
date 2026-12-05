@@ -515,7 +515,7 @@ final class SharedApplyConfigWorker
         $trial = in_array($mode, ['write-stopped-bound-handoff-locked',
             'confirm-stopped-bound-config-locked'], true) &&
             getenv('EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL') === '1';
-        $rollback = in_array($mode, ['recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked'], true);
+        $rollback = in_array($mode, ['recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked'], true);
         if ($trial || $rollback) {
             $flag = $rollback ? 'EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE'
                               : 'EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL';
@@ -566,7 +566,7 @@ final class SharedApplyConfigWorker
             'attest-saved-start-locked', 'execute-saved-start-locked', 'reconcile-saved-auto-running-locked',
             'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
             'recover-running-bound-config-locked', 'write-stopped-bound-handoff-locked',
-            'confirm-stopped-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked'], true);
+            'confirm-stopped-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked'], true);
         if (($mode === 'classify-locked' ? $configDigest !== null :
                 (!is_string($configDigest) ||
                  !preg_match('/^[a-f0-9]{64}$/D', $configDigest))) ||
@@ -581,11 +581,11 @@ final class SharedApplyConfigWorker
                     'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked', 'write-first-enabled-handoff-locked',
                     'attest-saved-start-locked', 'execute-saved-start-locked', 'reconcile-saved-auto-running-locked',
                     'write-stopped-bound-handoff-locked', 'confirm-stopped-bound-config-locked',
-                    'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
+                    'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'write-running-bound-handoff-locked', 'confirm-running-bound-config-locked',
                     'recover-running-bound-config-locked', 'write-changed-auto-handoff-locked',
                     'confirm-changed-auto-config-locked', 'recover-changed-auto-config-locked'], true))) ||
             (($savedStartExecute || $savedStartReconcile || $changedAuto ||
-                in_array($mode, ['install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked'], true)) && !is_resource($queueStream))) {
+                in_array($mode, ['install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked'], true)) && !is_resource($queueStream))) {
             throw new \RuntimeException('Unqualified original cold native mode');
         }
         if ($boundBegin) {
@@ -632,7 +632,7 @@ final class SharedApplyConfigWorker
             }
             $descriptors = [0 => $managedWrite ? STDIN : ($begin ? ['pipe', 'r'] : ['file', '/dev/null', 'r']),
                 1 => ['pipe', 'w'], 2 => is_resource($trace) ? $trace :
-                    ($changedAuto || in_array($mode, ['attest-saved-start-locked', 'execute-saved-start-locked', 'reconcile-saved-auto-running-locked'], true)
+                    ($changedAuto || $mode === 'resume-auto-remove-joined-locked' || in_array($mode, ['attest-saved-start-locked', 'execute-saved-start-locked', 'reconcile-saved-auto-running-locked'], true)
                         ? STDERR : ['file', '/dev/null', 'a']),
                 4 => $handle, 9 => $fd9];
             if ($boundBegin) {
@@ -655,7 +655,7 @@ final class SharedApplyConfigWorker
             try {
                 if ($joined) {
                     [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes,
-                        ($changedAuto || $savedStartExecute || $savedStartReconcile || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
+                        ($changedAuto || $savedStartExecute || $savedStartReconcile || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
@@ -1128,7 +1128,7 @@ final class SharedApplyConfigWorker
     {
         return $found || $savedStart || in_array($action, [
             'managed-save', 'managed-save-recover', 'managed-apply',
-            'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored',
+            'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join',
         ], true) ? ['strategies'] : ['voice', 'strategies'];
     }
 
@@ -1390,7 +1390,7 @@ final class SharedApplyConfigWorker
                 'ordinary-restore-finish', 'managed-save-recover',
                 'ordinary-first-recover', 'ordinary-first-archive', 'first-enabled-apply',
                 'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile',
-                'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'running-bound-apply', 'running-bound-recover',
+                'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'running-bound-apply', 'running-bound-recover',
                 'changed-auto-apply','changed-auto-recover'], true) &&
             count($argv) === 5 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
@@ -1406,10 +1406,10 @@ final class SharedApplyConfigWorker
         $expectedCount = ($queueSave || $queueRetry) ? 6 :
             ((in_array($action, ['found-save', 'found-bound-save'], true) ||
                 $queueOther) ? 5 : 4);
-        if (((in_array($action, ['saved-start-locked-execute', 'saved-start-locked-reconcile', 'auto-remove-restore-tree', 'auto-remove-verify-restored'], true) || $changedAuto) && (!$queueOther || $queueFd !== 3)) ||
+        if (((in_array($action, ['saved-start-locked-execute', 'saved-start-locked-reconcile', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join'], true) || $changedAuto) && (!$queueOther || $queueFd !== 3)) ||
             ($changedAuto && $argv[3] !== 'strategies') ||
             ($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
-            !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored',
+            !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join',
                 'ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'managed-save-recover',
                 'saved-start-locked-preflight', 'saved-start-locked-execute', 'saved-start-locked-reconcile', 'changed-auto-apply','changed-auto-recover', ...$foundActions], true) ||
             !in_array($argv[3], self::nativeConfigActionPages($action, $found, $savedStart), true)) {
@@ -1448,7 +1448,7 @@ final class SharedApplyConfigWorker
             }
             if ($retry || $archive || $found || $savedStart || $changedAuto || in_array($action, ['ordinary-cold', 'ordinary-restore-finish', 'ordinary-first-recover',
                 'save', 'saved', 'managed-save', 'managed-save-recover', 'managed-apply',
-                'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored'], true)) {
+                'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join'], true)) {
                 // Core may repair unreadable Config from a backup on load.
                 // A recovery reader must not trigger such implicit mutation.
                 self::requireReadableConfig();
@@ -1628,12 +1628,15 @@ final class SharedApplyConfigWorker
                 }
                 return 0;
             }
-            if (in_array($action, ['inert-remove-recover','auto-remove-restore-tree', 'auto-remove-verify-restored'], true)) {
+            if (in_array($action, ['inert-remove-recover','auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join'], true)) {
                 $verifyOnly = $action === 'auto-remove-verify-restored';
                 $treeOnly = $action === 'auto-remove-restore-tree';
-                $mode = $verifyOnly ? 'verify-auto-remove-restored-locked' :
-                    ($treeOnly ? 'install-auto-remove-restore-locked' : 'recover-inert-remove-locked');
-                $expected = $verifyOnly ? 'resources-qualified' : ($treeOnly ? 'resources-restored' : 'restored');
+                $joinedRecovery = $action === 'auto-remove-recovery-join';
+                $mode = $joinedRecovery ? 'resume-auto-remove-joined-locked' :
+                    ($verifyOnly ? 'verify-auto-remove-restored-locked' :
+                    ($treeOnly ? 'install-auto-remove-restore-locked' : 'recover-inert-remove-locked'));
+                $expected = $joinedRecovery ? 'auto-remove-recovery-complete' :
+                    ($verifyOnly ? 'resources-qualified' : ($treeOnly ? 'resources-restored' : 'restored'));
                 // Refuse the wrong context before acquiring Config. The
                 // child independently proves the resource intent and FD9.
                 self::originalLockedChildEnvironment($mode);
@@ -1646,15 +1649,19 @@ final class SharedApplyConfigWorker
                     }
                     return $factory()->getNodes();
                 };
-                $restore = static function (string $snapshot) use ($config, $id, $plan, $planSha, $queueStream, $mode, $expected): bool {
-                    $digest = self::configSaveWitness($plan, $planSha, $snapshot, $snapshot);
+                $restore = static function (string $snapshot) use ($config, $id, $plan, $planSha, $queueStream, $mode, $expected, $joinedRecovery): bool {
+                    // The joined successor uses the saved model digest, not
+                    // the earlier tree-restoration composite plan witness.
+                    $digest = $joinedRecovery ? $snapshot : hash('sha256',
+                        self::configSaveWitness($plan, $planSha, $snapshot, $snapshot) . "\0" . $snapshot);
                     return self::originalLockedFileEvidence($config, $id, $mode,
-                        hash('sha256', $digest . "\0" . $snapshot), null, null, $queueStream)
+                        $digest, null, null, $queueStream)
                         === ['result'=>$expected, 'id'=>$id];
                 };
                 // The original helper only classifies/locks the unchanged
                 // Config; it does not write a WAL or save Config. For Auto
-                // the physical child returns resources-restored, NOT terminal RESTORED.
+                // the tree child returns resources-restored, NOT terminal RESTORED.
+                // The joined successor returns only after actual terminal/resource proof.
                 self::runInertRemoveRecoveryWithoutSave($config, $plan, $readCurrent, $restore);
                 echo json_encode(['result'=>$expected, 'id'=>$id],
                     JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), "\n";
@@ -1990,7 +1997,7 @@ final class SharedApplyConfigWorker
                 self::managedPhpRefusalTrace($error);
             }
             if (in_array($action, ['managed-save', 'managed-save-recover', 'managed-apply',
-                    'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'found-bound-finish', 'found-bound-recover'], true)) {
+                    'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'ordinary-first-recover', 'ordinary-first-archive', 'ordinary-first-retry', 'ordinary-first-retry-recover', 'found-bound-finish', 'found-bound-recover'], true)) {
                 // A joined child may have fsynced its phase before losing the receipt.
                 fwrite(STDERR, "ERROR: original managed Config outcome requires journal review\n");
                 return 70;

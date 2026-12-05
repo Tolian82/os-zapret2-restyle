@@ -2694,6 +2694,33 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(self.config.read_bytes(),b"<config/>")
                     self.assertEqual(self.calls,[])
 
+    def test_auto_remove_joined_cli(self):
+        import io
+        for fault in ("ok","missing","wrong-queue","extra","uncertain","nonterminal"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                out=io.StringIO(); err=io.StringIO()
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                invoke=stack.enter_context(patch.object(ek,"_native_resume_auto_remove_joined_locked",
+                    side_effect=ValueError("private diagnostic") if fault=="uncertain" else None,
+                    return_value="pending" if fault=="nonterminal" else "RESTORED"))
+                args=["resume-auto-remove-joined-locked",RETRY,DIG,"--inherited-queue"]
+                if fault=="missing": args.pop()
+                if fault=="wrong-queue": args[-1]="--queue-fd=4"
+                if fault=="extra": args.append("foreign")
+                rc=ek.main(args)
+                if fault=="ok":
+                    self.assertEqual(rc,0)
+                    self.assertEqual(out.getvalue(),'{"result":"auto-remove-recovery-complete","id":"'+RETRY+'"}\n')
+                else:
+                    self.assertEqual(rc,64 if fault in ("missing","wrong-queue","extra") else 70)
+                    self.assertEqual(out.getvalue(),"")
+                    self.assertNotIn("private diagnostic",err.getvalue())
+                if fault in ("missing","wrong-queue","extra"):
+                    invoke.assert_not_called()
+                else:
+                    invoke.assert_called_once_with(RETRY,DIG,config_fd=4,queue_fd=3)
+
     def test_auto_remove_cold_epoch_checkpoint(self):
         import hashlib
         from dataclasses import replace
