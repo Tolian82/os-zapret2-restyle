@@ -1267,8 +1267,15 @@ def native_bind_changed_auto_prepared_fd9(operation: str, raw_pipe: bytes) -> No
     _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=True)
 
 
+def native_bind_auto_remove_prepared_fd9(operation: str, raw_pipe: bytes) -> None:
+    """Private Auto Remove root bind; only an attested START proposal."""
+    _native_bind_auto_successor_prepared_fd9(operation, raw_pipe, changed=False,
+                                            remove_trial=True)
+
+
 def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *, changed: bool,
-                                            resume_staged: bool = False) -> None:
+                                            resume_staged: bool = False,
+                                            remove_trial: bool = False) -> None:
     """Bind one stopped Auto successor using S10's ONLY root/WAL writer.
 
     No new Config/P1 writer, P2a owner, activation or second compiler.
@@ -1281,7 +1288,7 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     from shared_apply_operation import (
         SharedApplyOperation, _saved_start_plan_scope, _changed_auto_plan_scope,
         _qualify_running_auto_linked_preimage, _running_auto_recovery_attempt,
-        _running_auto_retired_projection)
+        _running_auto_retired_projection, native_attest_auto_remove_prepared)
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -1296,6 +1303,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
     recovery = _running_auto_recovery_attempt(before)
     if type(resume_staged) is not bool or (resume_staged and (changed or not recovery)):
         raise OriginalSourceGateRefused("RUNNING_AUTO_STAGED_BIND_SCOPE_REFUSED")
+    if type(remove_trial) is not bool or (remove_trial and (changed or recovery or resume_staged)):
+        raise OriginalSourceGateRefused("S13_AUTO_REMOVE_BIND_SCOPE_REFUSED")
     running_origin = (changed or recovery) and type(before) is dict and "running_auto_origin" in before
     if running_origin:
         keys.add("running_auto_origin")
@@ -1310,6 +1319,7 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
             before["previous"]["page"] != "strategies" or
             before["previous_manifest"]["schema"] != 2):
         raise OriginalSourceGateRefused("S11_SAVED_START_BIND_PREPARED_REQUIRED")
+    resource = native_attest_auto_remove_prepared(before) if remove_trial else None
     old, new = WORK / before["previous"]["id"], WORK / operation
     # Both detached generations, old immutable pin, and exact no-change
     # epoch projection were already proven before the PREPARED fsync. Check
@@ -1318,6 +1328,8 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
         require_lifecycle_lock()
         if store.read() != expected:
             raise OriginalSourceGateRefused("S11_SAVED_START_BIND_OWNER_CHANGED")
+        if remove_trial and native_attest_auto_remove_prepared(expected) != resource:
+            raise OriginalSourceGateRefused("S13_AUTO_REMOVE_BIND_RESOURCE_CHANGED")
         verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
         plan = json.loads(_read(new / "plan.json", 0, MAX_FILE))
         if changed:
@@ -1334,7 +1346,11 @@ def _native_bind_auto_successor_prepared_fd9(operation: str, raw_pipe: bytes, *,
             else:
                 verify_learning_start_successor(
                     old, new, expected["detail"]["candidate"])
-        return verify_seal(new, owner=0), verify_seal(old, owner=0)
+        result = verify_seal(new, owner=0), verify_seal(old, owner=0)
+        if remove_trial and (native_attest_auto_remove_prepared(expected) != resource or
+                store.read() != expected):
+            raise OriginalSourceGateRefused("S13_AUTO_REMOVE_BIND_RESOURCE_CHANGED")
+        return result
 
     prior = observe(before)
     if observe(before) != prior:

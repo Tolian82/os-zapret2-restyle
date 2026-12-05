@@ -3009,6 +3009,52 @@ def native_pin_remove_trial(operation: str) -> None:
                               "seal_sha256": digest}, attest=attest)
 
 
+def native_attest_auto_remove_prepared(record: dict) -> dict:
+    """Read-only schema2 resource witness on either side of original root bind.
+
+    Never authorizes Start, selects rollback, or advances either journal.
+    Only the explicit private Remove coordinator may consume this witness.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"):
+        raise SharedOperationError("original Auto Remove PREPARED owner required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.read() != record or
+            set(record) - {"manifest"} != {
+                "schema", "phase", "detail", "previous", "previous_manifest"} or
+            record["phase"] != "prepared" or record["previous_manifest"]["schema"] != 2 or
+            ("manifest" in record and record["manifest"]["schema"] != 2) or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["detail"]["base"] != record["detail"]["candidate"] or
+            record["detail"]["changed_fields"] != [] or
+            record["previous"]["candidate"] != record["detail"]["base"]):
+        raise SharedOperationError("original Auto Remove PREPARED scope refused")
+    _validate_record(record)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_quarantined_remove_trial
+    old = {key: record["previous"][key] for key in ("id", "page", "candidate")}
+
+    def observe():
+        require_lifecycle_lock()
+        witness = attest_quarantined_remove_trial(
+            Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+        if (witness["owner"] != old or native_remove_prepared_trial() != {
+                "id": record["detail"]["id"], "phase": "prepared", "old": old} or
+                store.read() != record):
+            raise SharedOperationError("Auto Remove PREPARED resource lineage changed")
+        _remove_trial_binding(witness["journal"], record["detail"], bound=True,
+                              manifest=record.get("manifest"), native=True)
+        return witness
+
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("Auto Remove PREPARED resource witness raced")
+    return first
+
+
 def native_attest_inert_remove_pending(record: dict) -> str:
     """Read-only correlation of the exact bound pending trial and quarantine.
 

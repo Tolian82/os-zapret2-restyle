@@ -1385,6 +1385,118 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     self.assertEqual(checkpoint.call_count,0 if case=="owner-drift" else 1)
                     actuator.assert_not_called()
 
+    def test_s13_auto_remove_prepared_bind_preserves_resource_pin(self):
+        from contextlib import ExitStack
+        from tempfile import TemporaryDirectory
+        import copy
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal
+        from neutral_root_bound_preflight import BoundRootReceipt
+        from neutral_schema3_quiescent_preimage import QuiescentPreimage
+        sys.path.insert(0, str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old, new, digest = "a"*32, "b"*32, "c"*64
+        prior = {"id":old,"page":"strategies","base":digest,
+                 "candidate":digest,"changed_fields":[]}
+        detail = {**prior,"id":new}
+        owner = {key:prior[key] for key in ("id","page","candidate")}
+        binding = {"owner":{key:detail[key] for key in ("id","page","candidate")},
+                   "seal_sha256":"d"*64}
+        oldpin = {"schema":2,"generation":old,"root_sha256":"e"*64,
+                  "seal_sha256":"f"*64,"candidate_sha256":digest}
+        newpin = {**oldpin,"generation":new,"root_sha256":"1"*64,
+                  "seal_sha256":binding["seal_sha256"]}
+        initial = {"schema":1,"phase":"prepared","detail":detail,
+                   "previous":prior,"previous_manifest":oldpin}
+        bound = {**initial,"manifest":newpin}
+        source = gate.SourceGateReceipt("auto",digest,(),generation=new,
+                    requested_enabled=True,native_candidate_sha256=digest)
+        receipt = BoundRootReceipt(new,newpin["root_sha256"],
+                    newpin["seal_sha256"],digest)
+        physical = QuiescentPreimage(new,newpin["root_sha256"],old,"2"*64,
+                    digest,digest,"lo0","committed-stopped",
+                    "native-managed-kernel-empty","original-epoch-ack-retired")
+        semantic = gate.OriginalSemanticReceipt(new,old,newpin["root_sha256"],
+                    oldpin["root_sha256"],gate.EffectiveDecision("NO_CHANGE",(),()),
+                    physical,lifecycle_proposal="START")
+        for fault in ("ok","missing-context","missing-pin","wrong-seal","foreign-owner",
+                      "witness-race","bound-race","wrong-root-schema","proposal-race"):
+            with self.subTest(fault=fault), TemporaryDirectory() as folder, ExitStack() as stack:
+                root = Path(folder)
+                store = SharedApplyOperation(root/"wal")
+                store._persist_record(initial)
+                state = root/"extra-resources"
+                (state/"transaction").mkdir(parents=True)
+                resource = {"schema":1,"mode":"remove","phase":"restarting",
+                    "native_owner":owner,"previous":{"lua/extra.lua":"3"*64},
+                    "incoming":{},"source_commit":"4"*40,"trial_binding":binding}
+                if fault == "missing-pin":
+                    resource.pop("trial_binding")
+                if fault == "wrong-seal":
+                    resource["trial_binding"] = {**binding,"seal_sha256":"5"*64}
+                path = state/"transaction/journal.json"
+                path.write_text(json.dumps(resource))
+                calls = []
+                drift = [False]
+                def witness(*args):
+                    calls.append(1)
+                    value = {"owner":owner,"journal":json.loads(path.read_text()),
+                             "upstream":{"lua/upstream.lua":"6"*64}}
+                    if fault == "foreign-owner":
+                        value["owner"] = {**owner,"id":"7"*32}
+                    if fault == "witness-race" and len(calls)>1 or drift[0]:
+                        value["upstream"]["lua/other.lua"] = "8"*64
+                    return copy.deepcopy(value)
+                def binder(operation, frame):
+                    self.assertEqual(operation,new)
+                    self.assertEqual(store.read(),initial)
+                    store._persist_record(bound if fault != "wrong-root-schema" else {
+                        **bound,"manifest":{**newpin,"schema":1}})
+                    if fault == "bound-race":
+                        drift[0] = True
+                    return source, receipt
+                def proposal(*args):
+                    if fault == "proposal-race":
+                        drift[0] = True
+                    return semantic
+                prepared = journal.native_remove_prepared_trial
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0" if fault=="missing-context" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                for mod,name,value in (
+                    (gate.sys,"platform","freebsd15"), (gate.os,"geteuid",lambda:0),
+                    (journal,"SharedApplyOperation",lambda *a,**kw:store),
+                    (journal,"native_remove_prepared_trial",lambda:prepared(store.root,state)),
+                    (journal,"_native_remove_seal_digest",lambda operation:binding["seal_sha256"]),
+                    (resources,"attest_quarantined_remove_trial",witness),
+                    (seal,"WORK",root), (seal,"verify_seal",lambda *a,**kw:{"sealed":True}),
+                    (origin,"verify_learning_start_successor",lambda *a:None),
+                    (journal,"_saved_start_plan_scope",lambda *a:None),
+                    (gate,"decode_pipe",lambda *a:{"mode":b"auto"}),
+                    (gate,"_read",lambda *a:b"{}"),
+                    (gate,"native_plan_original_prepared_fd9",proposal)):
+                    stack.enter_context(patch.object(mod,name,value))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                bind = stack.enter_context(patch.object(gate,"native_bind_original_prepared_fd9",
+                                                       side_effect=binder))
+                actuator = stack.enter_context(patch.object(gate,"native_run_stopped_bound_apply_fd9"))
+                original = path.read_bytes()
+                if fault == "ok":
+                    gate.native_bind_auto_remove_prepared_fd9(new,b"frame")
+                    self.assertEqual(store.read(),bound)
+                    bind.assert_called_once()
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        gate.native_bind_auto_remove_prepared_fd9(new,b"frame")
+                    if fault not in ("bound-race","wrong-root-schema","proposal-race"):
+                        bind.assert_not_called()
+                        self.assertEqual(store.read(),initial)
+                    else:
+                        self.assertEqual(store.read()["phase"],"prepared")
+                self.assertEqual(path.read_bytes(),original)
+                actuator.assert_not_called()
+
     def test_s13_remove_prepared_exact_bound_scope(self):
         from contextlib import ExitStack
         from tempfile import TemporaryDirectory
