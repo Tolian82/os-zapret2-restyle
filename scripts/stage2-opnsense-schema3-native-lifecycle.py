@@ -1047,7 +1047,8 @@ echo "accepted\n";
     return logical, device
 
 
-def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) -> dict:
+def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
+                             public_http: bool = False) -> dict:
     """One real saved-Config Remove; only an unused, exclusive test Lua file.
 
     The established reusable context and clean native build precede this
@@ -1061,7 +1062,8 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
     path = root / fixture.RESOURCE
     launcher = SERVICE.with_name("extra_resources_launcher.sh")
     auto = mode == "auto"
-    require((mode in ("all", "list") or (auto and recovery)) and
+    require(not (recovery and public_http) and
+            (mode in ("all", "list") or (auto and (recovery or public_http))) and
             prior["manifest"]["schema"] == (2 if auto else 1) and
             prior["detail"]["id"] == committed_id(), "S13_REMOVE_NATIVE_SCOPE")
     require(root == ACTIVE.parent and path.parent == root / "lua" and
@@ -1309,9 +1311,44 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
             require(JOURNAL.read_bytes() == cut_wal and check_process(True) == cut_pid,
                     "S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED")
         print("S13_NATIVE_REMOVE_POSTCOMMIT_COMPLETED=PASS", flush=True)
+    elif public_http:
+        # Existing authenticated HTTP transport and correlated receipt oracle.
+        # This is the one public destructive request, never a private fault
+        # action or a retry. The native proof below is shared with the
+        # already-qualified console path.
+        require(os.environ.get(fixture.FLAG) == "1" and
+                os.environ.get("GITHUB_ACTIONS") == "true" and
+                not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S13_REMOVE_HTTP_DISPOSABLE_REQUIRED")
+        voice = module("stage2-opnsense-real-native-voice-http.py")
+        try:
+            web = voice.GuestHttps()
+            voice.login(web)
+            general = web.request("GET", "/ui/zapret")
+            require("resourcesRemovePlan" in general and "resourcesRemove" in general and
+                    "zapretExtraRemove" in general, "S13_REMOVE_HTTP_INSTALLED_ACTIONS")
+            require(fixture.plan_shape(web.api("POST", fixture.SERVICE_BASE + "resourcesRemovePlan", {}),
+                        total=1, lua=1, bin_count=0) == witness and
+                    json.loads(JOURNAL.read_bytes()) == prior and check_process(True) == old_pid and
+                    (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
+                    path.read_bytes() == fixture.FIXTURE and
+                    stopped_list_kernel_census() == before_rules, "S13_REMOVE_HTTP_PLAN_DRIFT")
+            started = web.api("POST", fixture.SERVICE_BASE + "resourcesRemove",
+                              {"inventory_sha256": witness, "confirmation": "REMOVE 1"})
+            require(started.get("status") == "ok" and started.get("started") is True and
+                    re.fullmatch(r"[a-f0-9]{32}", str(started.get("operation", ""))) is not None,
+                    "S13_REMOVE_HTTP_START_NOT_CONFIRMED")
+            terminal = fixture.poll_terminal(web, started["operation"])
+            require(terminal.get("operation") == started["operation"] and
+                    terminal.get("phase") == "not_installed" and
+                    terminal.get("installed") is False and terminal.get("busy") is False,
+                    "S13_REMOVE_HTTP_TERMINAL_NOT_CONFIRMED")
+        except (fixture.Refusal, voice.Refusal) as exc:
+            raise Refused("S13_REMOVE_HTTP_PUBLIC_REFUSED:" + type(exc).__name__) from None
+        print("S13_NATIVE_REMOVE_HTTP_CORRELATED=PASS", flush=True)
     else:
         reply = command(str(launcher), "remove-test", witness, timeout=420)
-    if not recovery and reply.returncode != 0:
+    if not recovery and not public_http and reply.returncode != 0:
         # Preserve only finite diagnostic tokens and an independent physical
         # snapshot, never arbitrary worker stderr, Config, argv or raw WAL.
         raw = reply.stderr if isinstance(reply.stderr, str) else ""
@@ -1325,7 +1362,7 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
             "worker_rc": reply.returncode, "checkpoint": code,
             "status": _running_status_failure_diagnostic(status)}, sort_keys=True), flush=True)
         raise Refused("S13_REMOVE_NATIVE_TRIAL_REFUSED:rc=" + str(reply.returncode))
-    if not recovery:
+    if not recovery and not public_http:
         require(json.loads(reply.stdout) == {"status": "REMOVED", "lua": 1, "bin": 0,
                 "removed": 1, "restarted": True}, "S13_REMOVE_NATIVE_TERMINAL_RECEIPT")
     final_id, final_pid = committed_id(), check_process(True)
@@ -4277,16 +4314,22 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
             running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
-            remove_recovery: bool = False) -> dict:
-    require(not (reusable_remove and remove_recovery), "NCE_REMOVE_MODE_CONFLICT")
+            remove_recovery: bool = False, remove_http: bool = False) -> dict:
+    require(sum((reusable_remove, remove_recovery, remove_http)) <= 1, "NCE_REMOVE_MODE_CONFLICT")
     remove_mode = os.environ.get("ZAPRET2_S13_REMOVE_MODE","list")
-    require(remove_mode in ("list","auto"),"S13_REMOVE_MODE_INVALID")
-    remove_auto = remove_recovery and remove_mode == "auto"
+    require(remove_mode in ("list","auto") and (not remove_http or remove_mode == "auto"),
+            "S13_REMOVE_MODE_INVALID")
+    remove_auto = (remove_recovery or remove_http) and remove_mode == "auto"
+    if remove_http:
+        require(os.environ.get("ZAPRET2_STAGE5_AUTHENTICATED_EXTRA_REMOVE") == "1" and
+                os.environ.get("ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT") != "1" and
+                not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S13_REMOVE_HTTP_DISPOSABLE_REQUIRED")
     if remove_recovery:
         require(os.environ.get("ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT") == "1" and
                 not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
                 "S13_REMOVE_FAULT_DISPOSABLE_REQUIRED")
-    require(not (reusable_remove or remove_recovery) or not any((crash, start_preflight, start_physical, stopped_p2c,
+    require(not (reusable_remove or remove_recovery or remove_http) or not any((crash, start_preflight, start_physical, stopped_p2c,
             stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
             retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
             running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
@@ -4465,7 +4508,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     if remove_auto:
         prior = json.loads(JOURNAL.read_bytes())
         before_rules = stopped_list_kernel_census()
-        previous = native_list_remove_trial("auto",prior,recovery=True)
+        previous = native_list_remove_trial("auto",prior,recovery=remove_recovery,
+                                            public_http=remove_http)
         final_id = previous["detail"]["id"]
         final_pid = check_process(True)
         final_learning, final_debug = schema3_receipts(final_id,final_pid)
@@ -4478,6 +4522,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 reusable_config_projection() == foreign_config and
                 stopped_list_kernel_census() == ([],before_rules[1]),
                 "S13_REMOVE_RECOVERY_FINAL_STOP_DRIFT")
+        if remove_http:
+            print("S13_NATIVE_REMOVE_HTTP_FINAL_STOPPED=PASS",flush=True)
+            return {"status":"PASS_S13_NATIVE_AUTO_PUBLIC_HTTP_REMOVE","source_sha":head,
+                    "generation":final_id,"target_mode":"auto","authenticated_https":True,
+                    "correlated_operation":True,"terminal_stopped":True,
+                    "saved_config_preserved":True,"foreign_config_preserved":True,
+                    "foreign_ipfw_preserved":True,"controlled_process_interruptions":False,
+                    "actual_power_reboot":False}
         print("S13_NATIVE_REMOVE_RECOVERY_FINAL_STOPPED=PASS",flush=True)
         return {"status":"PASS_S13_NATIVE_REMOVE_INTERRUPTION_RECOVERY","source_sha":head,
                 "generation":final_id,"precommit_original_inode":True,
@@ -6418,7 +6470,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6437,6 +6489,7 @@ def main() -> int:
                          reusable_list=sys.argv[1:] == ["--native-reusable-list"],
                          reusable_remove=sys.argv[1:] == ["--native-reusable-remove"],
                          remove_recovery=sys.argv[1:] == ["--native-remove-recovery"],
+                         remove_http=sys.argv[1:] == ["--native-remove-http"],
                          retired_disable=sys.argv[1:] == ["--native-retired-disable"],
                          retired_enable=sys.argv[1:] in (["--native-retired-enable"], ["--native-retired-enable-saved"]),
                          retired_enable_saved=sys.argv[1:] == ["--native-retired-enable-saved"],

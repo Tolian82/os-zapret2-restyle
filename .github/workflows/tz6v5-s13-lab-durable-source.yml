@@ -154,9 +154,10 @@ jobs:
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false &&
-      github.event.head_commit.message == 'S13: launch disposable Remove recovery qualification'
+      (github.event.head_commit.message == 'S13: launch disposable Remove recovery qualification' ||
+       github.event.head_commit.message == 'S13: qualify installed public Auto Remove HTTPS')
     needs: source
-    name: Native Remove before and after irreversible commit
+    name: Native Remove — selected recovery or public HTTPS
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -176,7 +177,7 @@ jobs:
           timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
           curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst >/dev/null
           echo S13_REMOVE_DISPOSABLE_HOST_PREFLIGHT=PASS
-      - name: One disposable OPNsense 26.7 original Remove recovery
+      - name: One disposable OPNsense 26.7 selected Remove qualification
         timeout-minutes: 30
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -201,12 +202,18 @@ jobs:
             export ZAPRET2_G04_RUNTIME_NATIVE=1
             export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
-            export ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT=1
             export ZAPRET2_S13_REMOVE_MODE=auto
+            if [ "${{ github.event.head_commit.message == 'S13: qualify installed public Auto Remove HTTPS' }}" = true ]; then
+              export ZAPRET2_STAGE5_AUTHENTICATED_EXTRA_REMOVE=1
+              remove_command=--native-remove-http
+            else
+              export ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT=1
+              remove_command=--native-remove-recovery
+            fi
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
             log=$(mktemp /tmp/s13-remove-recovery.XXXXXX)
-            if /usr/bin/timeout --foreground 1200 /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-remove-recovery >"$log" 2>&1; then
+            if /usr/bin/timeout --foreground 1200 /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py "$remove_command" >"$log" 2>&1; then
               cat "$log"
             else
               rc=$?
@@ -221,6 +228,20 @@ jobs:
             receipts = [json.loads(row[len(prefix):]) for row in rows if row.startswith(prefix)]
             assert len(receipts) == 1
             receipt = receipts[0]
+            if os.environ.get("ZAPRET2_STAGE5_AUTHENTICATED_EXTRA_REMOVE") == "1":
+                assert receipt["status"] == "PASS_S13_NATIVE_AUTO_PUBLIC_HTTP_REMOVE"
+                assert receipt["source_sha"] == os.environ["ZAPRET2_NATIVE_PROJECT_SHA"]
+                assert re.fullmatch(r"[a-f0-9]{32}", receipt["generation"])
+                assert receipt["target_mode"] == "auto"
+                for name in ("authenticated_https", "correlated_operation", "terminal_stopped",
+                             "saved_config_preserved", "foreign_config_preserved", "foreign_ipfw_preserved"):
+                    assert receipt[name] is True, name
+                assert receipt["actual_power_reboot"] is False
+                assert receipt["controlled_process_interruptions"] is False
+                for name in ("AUTO_PREIMAGE", "HTTP_CORRELATED", "AUTO_COMMITTED", "HTTP_FINAL_STOPPED"):
+                    assert rows.count("S13_NATIVE_REMOVE_" + name + "=PASS") == 1, name
+                print("S13_REMOVE_PUBLIC_HTTP_NATIVE_ORACLE=PASS")
+                raise SystemExit(0)
             assert receipt["status"] == "PASS_S13_NATIVE_REMOVE_INTERRUPTION_RECOVERY"
             assert receipt["source_sha"] == os.environ["ZAPRET2_NATIVE_PROJECT_SHA"]
             assert re.fullmatch(r"[a-f0-9]{32}", receipt["generation"])
