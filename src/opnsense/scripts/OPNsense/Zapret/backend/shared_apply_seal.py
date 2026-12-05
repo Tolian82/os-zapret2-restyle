@@ -276,7 +276,8 @@ def _retired_remove_restore_paths(record: dict, active: Path) -> tuple:
 
 
 def _attest_retired_remove_restore_layout(record: dict, previous: Path,
-                                          trial: Path, active: Path, *, owner: int) -> str:
+                                          trial: Path, active: Path, *, owner: int,
+                                          recovery_record: dict | None = None) -> str:
     """Read the exact atomic rollback topology; no tree creation or deletion.
 
     The pending WAL already pins the original FD9/P1/retirement preimage.
@@ -284,8 +285,17 @@ def _attest_retired_remove_restore_layout(record: dict, previous: Path,
     bundles and the two permitted managed postimages. Foreign/incomplete
     copies and unrecognized rename combinations are never repair permits.
     """
-    from shared_apply_operation import _validate_record
+    from shared_apply_operation import (_validate_record, AUTO_REMOVE_RECOVERY_ACTIVATING)
     _validate_record(record)
+    recovery_work = recovery_backup = None
+    if recovery_record is not None:
+        _validate_record(recovery_record)
+        if (recovery_record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+                recovery_record["auto_remove_recovery"]["restored_record"] != record):
+            raise SharedBundleError("Remove recovery installed lineage changed")
+        fresh = recovery_record["detail"]["id"]
+        recovery_work = previous.parent / fresh
+        recovery_backup = active.with_name("runtime-v2-backups") / f"{active.name}-{fresh}"
     token, prior, source, stage, parked, archive = _retired_remove_restore_paths(record, active)
     marker = record["auto_remove_restore"]
     old_sha = marker["previous_tree_sha256"]
@@ -320,7 +330,17 @@ def _attest_retired_remove_restore_layout(record: dict, previous: Path,
                 return None
             return _release_hash(path, owner)
 
-        layout = tuple(digest(path) for path in (source, active, stage, parked, archive))
+        # After the original atomic Start install, the restored image is
+        # retained at the fresh generation's exact backup, not at ACTIVE.
+        # Neither path nor digest is supplied by the caller.
+        live_seal = None
+        if recovery_work is not None:
+            live_seal = verify_seal(recovery_work, owner=owner)
+            if (live_seal["id"] != recovery_work.name or
+                    digest(active) != live_seal["sha256"]["release"]):
+                raise SharedBundleError("Remove recovery active candidate changed")
+        layout = tuple(digest(path) for path in (
+            source, active if recovery_backup is None else recovery_backup, stage, parked, archive))
         expected = {
             (None, trial_sha, None, None, None): "pristine",
             (restored_sha, trial_sha, None, None, None): "source-ready",
@@ -333,7 +353,9 @@ def _attest_retired_remove_restore_layout(record: dict, previous: Path,
         if (layout not in expected or
                 (record["phase"] == AUTO_REMOVE_TREE_RESTORED and expected[layout] != "installed")):
             raise SharedBundleError("Remove restore atomic layout refused")
-        return expected[layout], layout, old_seal, new_seal
+        if recovery_record is not None and expected[layout] != "installed":
+            raise SharedBundleError("Remove recovery installed backup required")
+        return expected[layout], layout, old_seal, new_seal, live_seal
 
     first = observe()
     if observe() != first:

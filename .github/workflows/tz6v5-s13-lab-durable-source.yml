@@ -16,6 +16,8 @@ on:
       - scripts/test-tz6v5-s13-c4-intent-admission.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py
       - scripts/test-shared-apply-seal.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
+      - scripts/test-auto-detect-post-drop.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
       - scripts/test-p2e-original-shared-build.py
@@ -135,6 +137,9 @@ jobs:
           fi
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py scripts/test-shared-apply-seal.py
           python3 scripts/test-shared-apply-seal.py
+          if [[ "$GITHUB_REF" == refs/heads/work/s13-bound-resource-remove ]] || git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop\.py$|^scripts/test-auto-detect-post-drop\.py$)'; then
+            python3 scripts/test-auto-detect-post-drop.py -v
+          fi
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py scripts/test-p2e-original-shared-build.py
           python3 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_tz6v4_acked_projection OriginalSharedGeneration.test_tz6v4_partial_projection OriginalSharedGeneration.test_tz6v4_checkpointed_projection OriginalSharedGeneration.test_tz6v4_finished_progress_projection OriginalSharedGeneration.test_tz6v4_partial_progress_projection OriginalSharedGeneration.test_tz6v4_inflight_action_projection OriginalSharedGeneration.test_tz6v4_inflight_hardlink_projection OriginalSharedGeneration.test_tz6v4_inflight_detached_projection OriginalSharedGeneration.test_tz6v4_inflight_delete_intent_projection OriginalSharedGeneration.test_tz6v4_post_unlink_before_progress_projection -v
 

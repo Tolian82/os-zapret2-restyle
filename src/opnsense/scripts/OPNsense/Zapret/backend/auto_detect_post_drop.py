@@ -595,11 +595,111 @@ def native_prepare_learning_producer(release: Path, *, queue_fd: int | None = No
         raise PostDropRefused("bound_learning_prepare_postimage_changed")
 
 
+def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queue_fd: int,
+                                             learning_names: tuple[str, ...], *, preparing: bool) -> str:
+    """Read-only post-install continuation of the original locked preimage.
+
+    FD4 is intentionally closed by the original shell actuator; no Config
+    access or new lock order here. Retain the historical checkpoint in the
+    actual WAL. The original P2a queue and target-lock order are unchanged.
+    This is not a physical launch entry point.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        _validate_record, _auto_remove_recovery_preimage, _attest_auto_remove_returned_history)
+    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (
+        EPOCH_ROOT, _retired_ready_digest, _verify_idle_producer,
+        _verify_prior_idle_inode_identity, _verify_retired_history)
+    from auto_detect_learning_gc import qualified_completed_learning, _proof
+    from auto_detect_cursor_chain import CursorChain
+    from auto_detect_destination_commit import DestinationCommit, _target, _file_identity
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST, AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
+    from shared_apply_seal import _retired_remove_restore_paths, _project_learning_tree
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    _validate_record(record)
+    if (record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+            type(queue_fd) is not int or queue_fd != 3 or type(preparing) is not bool or
+            workspace != WORK / record["detail"]["id"] or not learning_names):
+        raise PostDropRefused("remove_recovery_pretraffic_scope")
+    preimage = _auto_remove_recovery_preimage(record)
+    history = record["auto_remove_recovery"]["restored_record"]
+    marker = history["auto_remove_restore"]
+    prior, trial = history["previous"], history["detail"]
+    old, retired = WORK / prior["id"], WORK / trial["id"]
+    store = SharedApplyOperation(owner=0)
+    queue, receipts = _original_epoch_queue(() if preparing else learning_names)
+    targets = {"auto":AUTO_HOSTLIST}
+    targets.update({name:OWNED_ROOT / (name + ".txt") for name in KNOWN_HOSTLISTS})
+    writer = DestinationCommit(receipts, queue, targets, AUTO_LOCK)
+    _, _, _, _, _, archive = _retired_remove_restore_paths(history, COMMON_ACTIVE)
+
+    def observe():
+        require_lifecycle_lock()
+        if store.read() != record:
+            raise PostDropRefused("remove_recovery_pretraffic_wal_changed")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        resource = _attest_auto_remove_returned_history(record, history)
+        if _attest_retired_remove_restore_layout(history, old, retired, COMMON_ACTIVE,
+                owner=0, recovery_record=record) != "installed":
+            raise PostDropRefused("remove_recovery_pretraffic_backup_changed")
+        if preparing:
+            if _verify_idle_producer(queue, receipts) != preimage.idle_producer:
+                raise PostDropRefused("remove_recovery_pretraffic_idle_changed")
+        else:
+            _verify_prior_idle_inode_identity(queue, preimage.idle_producer)
+        _verify_retired_history(history, queue, receipts, marker["previous_ready_sha256"])
+        qualified_completed_learning(receipts, queue, trial["id"],
+            expected_candidate=trial["candidate"], expected_ready_sha256=marker["trial_ready_sha256"])
+        proof = _proof(receipts, trial["id"])
+        tip = CursorChain(receipts, queue).learning_tip(
+            proof, retired, reclaim_unsealed=False, _projection_targets=writer.targets)
+        if (proof.generation != trial["id"] or proof.operation_id != trial["id"] or
+                proof.owner_candidate_sha256 != trial["candidate"] or
+                tip["cycle"] != 0 or tip["root"].parent.name != trial["id"] or
+                tip["sequence"] > 512 or tip["slot"] is not None or tip["intent"] is not None or
+                tip.get("debug_cut_pending") is not None or
+                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+            raise PostDropRefused("remove_recovery_pretraffic_ack_changed")
+        tree, _, _ = _project_learning_tree(retired, archive, tip["acked_plans"],
+            owner=0, _retired_logical_active=COMMON_ACTIVE)
+        if tree != marker["trial_tree_sha256"]:
+            raise PostDropRefused("remove_recovery_pretraffic_trial_changed")
+        expected = {}
+        for plan in tip["acked_plans"]:
+            for name, row in plan["writes"].items():
+                if name not in writer.targets:
+                    raise PostDropRefused("remove_recovery_pretraffic_foreign_found")
+                expected[name] = row["after"]
+        pins = []
+        for name, path in writer.targets.items():
+            data, st = _target(path, 0)
+            digest = hashlib.sha256(data).hexdigest()
+            if name in expected and digest != expected[name]:
+                raise PostDropRefused("remove_recovery_pretraffic_found_changed")
+            pins.append((name, _file_identity(st), digest))
+        if (_retired_ready_digest(EPOCH_ROOT, prior["id"], 0) != marker["previous_ready_sha256"] or
+                _retired_ready_digest(EPOCH_ROOT, trial["id"], 0) != marker["trial_ready_sha256"] or
+                store.read() != record):
+            raise PostDropRefused("remove_recovery_pretraffic_history_changed")
+        return resource, proof, tip["sequence"], tip["previous_ack_sha256"], tuple(pins)
+
+    with queue.inherited_exclusive(queue_fd), writer.exclusive_targets():
+        first = observe()
+        if observe() != first:
+            raise PostDropRefused("remove_recovery_pretraffic_evidence_raced")
+    return preimage.retired_ready_sha256
+
+
 def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | None,
                               *, learning_names: tuple[str, ...] = (),
                               preparing: bool = False) -> tuple[dict, str | None] | None:
     """Verify original bound pretraffic under the inherited P2a lock."""
-    from shared_apply_operation import SharedApplyOperation
+    from shared_apply_operation import SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING
     from shared_apply_seal import WORK
     from neutral_root_stage import verify_original_operation_pins
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -614,12 +714,23 @@ def _learning_pretraffic_owner(workspace: Path, candidate: str, queue_fd: int | 
         return None
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(queue_fd) is not int or queue_fd < 3 or queue_fd in (4, 9) or
-            not bound or record["phase"] != "activating" or "found" in record or
+            not bound or record["phase"] not in ("activating", AUTO_REMOVE_RECOVERY_ACTIVATING) or "found" in record or
             workspace != WORK / record["detail"]["id"] or
             candidate != record["detail"]["candidate"] or
             (preparing and ("previous" not in record or not learning_names))):
         raise PostDropRefused("bound_learning_queue_scope_required")
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    if record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING:
+        if queue_fd != 3 or not learning_names:
+            raise PostDropRefused("remove_recovery_pretraffic_scope")
+        try:
+            retired = _auto_remove_recovery_pretraffic_history(
+                record, workspace, queue_fd, learning_names, preparing=preparing)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise PostDropRefused("remove_recovery_pretraffic_history_unverified") from exc
+        if store.read() != record:
+            raise PostDropRefused("bound_learning_queue_owner_changed")
+        return record, retired
     retired = None
     if "previous" in record:
         from auto_detect_origin_map import (verify_learning_start_successor, verify_learning_changed_successor,

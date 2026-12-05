@@ -314,6 +314,45 @@ class TestBundleSeal(unittest.TestCase):
                     expected_calls={"pristine":2,"source-ready":1,"staged":1,
                                     "parked":1,"backed-up":1,"installed":0}
                     self.assertEqual(len(commands),expected_calls[state])
+                    if state == "installed":
+                        history={**record,"phase":op.AUTO_REMOVE_TREE_RESTORED}
+                        fresh=previous.with_name("9"*32)
+                        shutil.copytree(previous,fresh)
+                        (fresh/"bundle-seal.json").unlink()
+                        (fresh/"release/voice-plan.json").write_text('{"fresh":1}\n')
+                        create_seal(fresh)
+                        seal_sha=hashlib.sha256((fresh/"bundle-seal.json").read_bytes()).hexdigest()
+                        recovery={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATING,
+                            "detail":detail(fresh.name),"previous":history["previous"],
+                            "previous_manifest":history["previous_manifest"],
+                            "manifest":{**pin(fresh.name),"seal_sha256":seal_sha},
+                            "auto_remove_recovery":{"schema":1,"restored_record":history,
+                                "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                                "candidate_seal_sha256":seal_sha,
+                                "activation":{"wan":"em0","kernel":"native-managed-kernel-empty"}}}
+                        backup=prior.with_name(f"{active.name}-{fresh.name}")
+                        def check():
+                            return _attest_retired_remove_restore_layout(
+                                history,previous,trial,active,owner=uid,recovery_record=recovery)
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            check()
+                        active.rename(backup)
+                        shutil.copytree(fresh/"release",active)
+                        self.assertEqual(check(),"installed")
+                        for path in (backup,active,archive,source,prior):
+                            with self.subTest(drift=str(path)):
+                                item=path/"voice-plan.json"
+                                original=item.read_bytes()
+                                item.write_bytes(b"foreign")
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    check()
+                                item.write_bytes(original)
+                        residue=active.parent/f".{active.name}.stage.{fresh.name}"
+                        residue.mkdir()
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            check()
+                        residue.rmdir()
+                        self.assertEqual(check(),"installed")
                     if state in ("staged","parked","backed-up"):
                         self.assertIn("atomic_resume_tree",commands[0])
                     elif state=="pristine":
