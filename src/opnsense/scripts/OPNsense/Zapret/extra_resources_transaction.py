@@ -179,16 +179,47 @@ def _validate_auto_remove_handoff(pin: object, journal: dict) -> dict:
     return dict(pin)
 
 
-def _validate_auto_remove_cold_successor(pin: object, journal: dict) -> dict:
-    """Immutable successor correlation, never a runtime/Start authority."""
+def _auto_remove_cold_predecessor(journal: dict) -> tuple:
+    """Validate archived cycles in order, preserving the original recovery pin."""
     handoff = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
+    used = {handoff["owner"]["id"],journal["native_owner"]["id"],
+            journal["trial_binding"]["owner"]["id"]}
+    completed = journal.get("auto_remove_cold_completed",[])
+    if (type(completed) is not list or len(completed) > 32 or
+            ("auto_remove_cold_completed" in journal and not completed)):
+        raise TransactionError("invalid Auto Remove completed cold history")
+    for entry in completed:
+        if (type(entry) is not dict or set(entry) != {"handoff","failures"} or
+                type(entry["handoff"]) is not dict or
+                type(entry["handoff"].get("pending_record")) is not dict or
+                type(entry["failures"]) is not list):
+            raise TransactionError("invalid Auto Remove completed cold cycle")
+        final = entry["handoff"]
+        pending = final["pending_record"]
+        context = handoff,frozenset(used)
+        cycle = {"auto_remove_cold_successor":pending.get("auto_remove_cold_successor")}
+        if entry["failures"]:
+            cycle["auto_remove_cold_failures"] = entry["failures"]
+        _validate_auto_remove_cold_handoff(final,cycle,_context=context)
+        failures = _validate_auto_remove_cold_failures(cycle,_context=context)
+        if (pending.get("previous") != handoff["pending_record"]["detail"] or
+                pending.get("previous_manifest") != handoff["pending_record"]["manifest"]):
+            raise TransactionError("Auto Remove completed cold predecessor changed")
+        used.update(record["detail"]["id"] for record in failures)
+        used.add(final["owner"]["id"])
+        handoff = final
+    return handoff,frozenset(used)
+
+
+def _validate_auto_remove_cold_successor(pin: object, journal: dict, *, _context=None) -> dict:
+    """Immutable successor correlation, never a runtime/Start authority."""
+    handoff,used = _auto_remove_cold_predecessor(journal) if _context is None else _context
     if type(pin) is not dict or set(pin) != {
             "owner","seal_sha256","prior_wal_sha256","retired_tree_sha256","managed"}:
         raise TransactionError("invalid Auto Remove cold successor pin")
     owner = _validate_native_owner(pin["owner"])
-    trial = _validate_trial_binding(journal["trial_binding"],journal["native_owner"])
     if (owner["page"] != "strategies" or owner["candidate"] != handoff["owner"]["candidate"] or
-            owner["id"] in (handoff["owner"]["id"],trial["owner"]["id"],journal["native_owner"]["id"]) or
+            owner["id"] in used or
             pin["prior_wal_sha256"] != handoff["committed_wal_sha256"] or
             any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
                 for key in ("seal_sha256","prior_wal_sha256","retired_tree_sha256"))):
@@ -204,7 +235,7 @@ def _validate_auto_remove_cold_successor(pin: object, journal: dict) -> dict:
     return dict(pin)
 
 
-def _validate_auto_remove_cold_failures(journal: dict) -> tuple:
+def _validate_auto_remove_cold_failures(journal: dict, *, _context=None) -> tuple:
     """Bounded comparison history, not an alternative common WAL."""
     failures = journal.get("auto_remove_cold_failures", [])
     if type(failures) is not list or len(failures) > 32 or (
@@ -212,8 +243,9 @@ def _validate_auto_remove_cold_failures(journal: dict) -> tuple:
         raise TransactionError("invalid Auto Remove cold failure history")
     if not failures:
         return ()
-    selected = _validate_auto_remove_cold_successor(journal.get("auto_remove_cold_successor"),journal)
-    handoff = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
+    context = _auto_remove_cold_predecessor(journal) if _context is None else _context
+    handoff,_ = context
+    selected = _validate_auto_remove_cold_successor(journal.get("auto_remove_cold_successor"),journal,_context=context)
     seen = {selected["owner"]["id"]}
     for failure in failures:
         if (type(failure) is not dict or failure.get("phase") != "auto-remove-cold-failed" or
@@ -222,7 +254,7 @@ def _validate_auto_remove_cold_failures(journal: dict) -> tuple:
                 type(failure.get("auto_remove_cold_activation")) is not dict or
                 failure["auto_remove_cold_activation"].get("launch_claimed") is not True):
             raise TransactionError("invalid Auto Remove cold failed snapshot")
-        pin = _validate_auto_remove_cold_successor(failure.get("auto_remove_cold_successor"),journal)
+        pin = _validate_auto_remove_cold_successor(failure.get("auto_remove_cold_successor"),journal,_context=context)
         owner = pin["owner"]
         if (owner["id"] in seen or
                 {key:failure["detail"].get(key) for key in owner} != owner or
@@ -237,8 +269,8 @@ def _validate_auto_remove_cold_failures(journal: dict) -> tuple:
     return tuple(failures)
 
 
-def _validate_auto_remove_cold_handoff(pin: object, journal: dict) -> dict:
-    selected = _validate_auto_remove_cold_successor(journal.get("auto_remove_cold_successor"),journal)
+def _validate_auto_remove_cold_handoff(pin: object, journal: dict, *, _context=None) -> dict:
+    selected = _validate_auto_remove_cold_successor(journal.get("auto_remove_cold_successor"),journal,_context=_context)
     if (type(pin) is not dict or set(pin) != {
             "owner","seal_sha256","pending_wal_sha256","committed_wal_sha256","pending_record"} or
             pin["owner"] != selected["owner"] or pin["seal_sha256"] != selected["seal_sha256"] or
@@ -575,7 +607,7 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
 
     def observe():
         journal = _load_journal(work)
-        if (set(journal) - {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff","auto_remove_cold_failures"} != {"schema", "mode", "phase", "previous", "incoming",
+        if (set(journal) - {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} != {"schema", "mode", "phase", "previous", "incoming",
                             "source_commit", "native_owner", "original_inodes",
                             "trial_binding", "rollback_intent"} or
                 journal["mode"] != "remove" or journal["phase"] != "restarting" or
@@ -588,6 +620,8 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
             _validate_auto_remove_handoff(journal["auto_remove_handoff"],journal)
             if not restored:
                 raise TransactionError("Auto Remove handoff requires returned resources")
+        if "auto_remove_cold_completed" in journal and "auto_remove_cold_successor" not in journal:
+            raise TransactionError("Auto Remove completed history requires selected successor")
         if "auto_remove_cold_successor" in journal:
             _validate_auto_remove_cold_successor(journal["auto_remove_cold_successor"],journal)
             if not restored:
@@ -757,6 +791,47 @@ def _pin_auto_remove_cold_handoff(root: Path, state: Path, *, pin: dict, attest)
     if (attest_auto_remove_returned_resources(root,state) != result or
             attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
         raise TransactionError("Auto Remove cold handoff outcome uncertain")
+    return result
+
+
+def _pin_auto_remove_cold_after_terminal(root: Path, state: Path, *, completed: dict,
+                                         pin: dict, attest) -> dict:
+    """Atomically archive one completed cycle and select its next successor.
+
+    Original resource journal only. The caller must independently prove
+    the exact terminal STOPPED WAL, ACK retirement and fresh sealed root
+    on both sides, under original setup.lock/FD9. No WAL write or Start.
+    """
+    before = attest_auto_remove_returned_resources(root,state)
+    journal = before["journal"]
+    history = journal.get("auto_remove_cold_completed",[])
+    if type(completed) is not dict or set(completed) != {"handoff","failures"}:
+        raise TransactionError("invalid Auto Remove completed cold selection")
+    if history and history[-1] == completed:
+        if (journal.get("auto_remove_cold_successor") != pin or
+                "auto_remove_cold_handoff" in journal or
+                "auto_remove_cold_failures" in journal):
+            raise TransactionError("Auto Remove completed cold successor already differs")
+        result = before
+    else:
+        final = _validate_auto_remove_cold_handoff(journal.get("auto_remove_cold_handoff"),journal)
+        failures = _validate_auto_remove_cold_failures(journal)
+        if completed != {"handoff":final,"failures":list(failures)}:
+            raise TransactionError("Auto Remove completed cold history changed")
+        updated = {key:value for key,value in journal.items()
+            if key not in ("auto_remove_cold_handoff","auto_remove_cold_failures")}
+        updated["auto_remove_cold_completed"] = [*history,completed]
+        updated["auto_remove_cold_successor"] = pin
+        _validate_auto_remove_cold_successor(pin,updated)
+        result = {**before,"journal":updated}
+    if (not callable(attest) or attest() is not True or
+            attest_auto_remove_returned_resources(root,state) != before):
+        raise TransactionError("Auto Remove completed cold successor evidence changed")
+    if result != before:
+        _json_write(state/"transaction/journal.json",result["journal"])
+    if (attest_auto_remove_returned_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+        raise TransactionError("Auto Remove completed cold successor outcome uncertain")
     return result
 
 
@@ -1065,7 +1140,7 @@ def recover(root: Path, state: Path, lifecycle) -> str:
     if is_remove and incoming:
         raise TransactionError("invalid remove recovery journal")
     auto_handoff = bool({"auto_remove_handoff","auto_remove_cold_successor",
-        "auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys())
+        "auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} & journal.keys())
     if auto_handoff and (not is_remove or journal.get("phase") != "restarting" or
             journal.get("rollback_intent") is not True or "trial_binding" not in journal or
             not callable(getattr(lifecycle,"recover_auto_remove_native_common_apply",None))):

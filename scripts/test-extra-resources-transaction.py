@@ -982,6 +982,122 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse(self.lifecycle.running)
 
 
+    def test_auto_remove_cold_completed_archive(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original=tx.begin_remove_rollback(self.root,self.state)
+        returned=tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        old=returned["owner"]
+        trial=returned["journal"]["trial_binding"]["owner"]
+        ids=[ch*32 for ch in "0123456789abcdef" if ch*32 not in (old["id"],trial["id"])]
+        owner=lambda ident: {"id":ident,"page":"strategies","candidate":old["candidate"]}
+        def digest(value):
+            return tx.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode())
+        def handoff(pending,marker,strip):
+            terminal={key:value for key,value in pending.items() if key not in strip}
+            terminal["phase"]="committed"
+            return {"owner":pending["detail"],"seal_sha256":marker,
+                "pending_wal_sha256":digest(pending),"committed_wal_sha256":digest(terminal),
+                "pending_record":pending}
+        recovery={"phase":"auto-remove-recovery-epoch-finalizing","detail":owner(ids[0]),
+            "manifest":{"seal_sha256":"a"*64},"auto_remove_recovery":{}}
+        origin=handoff(recovery,"a"*64,("auto_remove_recovery",))
+        tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=origin,attest=lambda:True)
+        def select(ident,prior):
+            return {"owner":owner(ident),"seal_sha256":"b"*64,
+                "prior_wal_sha256":prior["committed_wal_sha256"],"retired_tree_sha256":"c"*64,
+                "managed":[["managed/hostlist-youtube.txt","d"*64],["managed/hostlist-user.txt","e"*64]]}
+        def outcome(selected,prior,success):
+            value={"phase":"auto-remove-cold-epoch-finalizing" if success else "auto-remove-cold-failed",
+                "detail":selected["owner"],"manifest":{"seal_sha256":selected["seal_sha256"]},
+                "previous":prior["pending_record"]["detail"],
+                "previous_manifest":prior["pending_record"]["manifest"],
+                "auto_remove_cold_successor":selected,
+                "auto_remove_cold_activation":{"launch_claimed":True}}
+            if success:
+                value["auto_remove_cold_staged"]={}
+            return value
+        first=select(ids[1],origin)
+        tx._pin_auto_remove_cold_successor(self.root,self.state,pin=first,attest=lambda:True)
+        failed=outcome(first,origin,False)
+        second=select(ids[2],origin)
+        tx._pin_auto_remove_cold_retry(self.root,self.state,failed=failed,pin=second,attest=lambda:True)
+        strip=("auto_remove_cold_successor","auto_remove_cold_activation","auto_remove_cold_staged")
+        final=handoff(outcome(second,origin,True),"b"*64,strip)
+        before=tx._pin_auto_remove_cold_handoff(self.root,self.state,pin=final,attest=lambda:True)
+        cycle={"handoff":final,"failures":[failed]}
+        fresh=select(ids[3],final)
+        path=self.state/"transaction/journal.json"
+        raw=path.read_bytes()
+        original_config=config.read_bytes()
+        metadata=self.state/"installed.json"
+        installed=metadata.read_bytes() if metadata.exists() else None
+        inodes={name:tx._remove_inode(self.root/name) for name in before["locations"]}
+        def advance(completed=cycle,pin=fresh,attest=lambda:True):
+            return tx._pin_auto_remove_cold_after_terminal(self.root,self.state,
+                completed=completed,pin=pin,attest=attest)
+        for bad in (old["id"],trial["id"],*ids[:3]):
+            with self.assertRaises(tx.TransactionError):
+                advance(pin=select(bad,final))
+        for bad in ({**cycle,"failures":[]},{**cycle,"handoff":{**final,"committed_wal_sha256":"0"*64}}):
+            with self.assertRaises(tx.TransactionError):
+                advance(completed=bad)
+        with self.assertRaises(tx.TransactionError):
+            advance(pin=select(ids[3],origin))
+        with self.assertRaises(tx.TransactionError):
+            advance(attest=lambda:False)
+        with patch.object(tx,"_json_write",side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                advance()
+        self.assertEqual(path.read_bytes(),raw)
+        # Interruption after durable archive and selection: exact retry, no write.
+        calls=[]
+        def interrupted():
+            calls.append(1)
+            if len(calls)>1:
+                raise KeyboardInterrupt()
+            return True
+        with self.assertRaises(KeyboardInterrupt):
+            advance(attest=interrupted)
+        pinned=path.read_bytes()
+        with patch.object(tx,"_json_write",side_effect=AssertionError("repeated write")):
+            after=advance()
+        self.assertEqual(after["journal"]["auto_remove_cold_completed"],[cycle])
+        self.assertEqual(after["journal"]["auto_remove_handoff"],origin)
+        self.assertEqual(after["journal"]["auto_remove_cold_successor"],fresh)
+        self.assertNotIn("auto_remove_cold_failures",after["journal"])
+        self.assertNotIn("auto_remove_cold_handoff",after["journal"])
+        with self.assertRaises(tx.TransactionError):
+            advance(pin=select(ids[4],final))
+        self.assertEqual(path.read_bytes(),pinned)
+        # A second successful cycle retains all earlier consumed identities.
+        final2=handoff(outcome(fresh,final,True),"b"*64,strip)
+        tx._pin_auto_remove_cold_handoff(self.root,self.state,pin=final2,attest=lambda:True)
+        cycle2={"handoff":final2,"failures":[]}
+        for bad in ids[:4]:
+            with self.assertRaises(tx.TransactionError):
+                advance(cycle2,select(bad,final2))
+        newest=advance(cycle2,select(ids[4],final2))
+        self.assertEqual(newest["journal"]["auto_remove_cold_completed"],[cycle,cycle2])
+        self.assertEqual(tx.attest_auto_remove_returned_resources(self.root,self.state),newest)
+        # A mutated archive is never accepted by the ordinary resource reader.
+        corrupt=json.loads(path.read_bytes())
+        corrupt["auto_remove_cold_completed"][0]["failures"].append(failed)
+        tx._json_write(path,corrupt)
+        with self.assertRaises(tx.TransactionError):
+            tx.attest_auto_remove_returned_resources(self.root,self.state)
+        tx._json_write(path,newest["journal"])
+        self.assertEqual({name:tx._remove_inode(self.root/name) for name in inodes},inodes)
+        self.assertEqual(config.read_bytes(),original_config)
+        self.assertEqual(metadata.read_bytes() if metadata.exists() else None,installed)
+        self.assertFalse(self.lifecycle.running)
+        self.assertEqual(self.lifecycle.starts,0)
+        with self.assertRaisesRegex(tx.TransactionError,"AUTO_REMOVE_RECOVERY_HANDOFF_PENDING"):
+            tx.recover(self.root,self.state,self.lifecycle)
+
     def test_pinned_remove_rollback_resumes_partial_inode_return(self):
         plan, config = self.removal_plan()
         self.trial_route(crash=True)
