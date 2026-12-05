@@ -605,7 +605,7 @@ def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queu
     This is not a physical launch entry point.
     """
     from shared_apply_operation import (
-        SharedApplyOperation, AUTO_REMOVE_RECOVERY_STAGED_PHASES, AUTO_REMOVE_RECOVERY_ACTIVATED,
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES, AUTO_REMOVE_RECOVERY_ACTIVATING,
         _validate_record, _auto_remove_recovery_preimage, _attest_auto_remove_returned_history)
     from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
     from neutral_root_stage import verify_original_operation_pins
@@ -622,8 +622,8 @@ def _auto_remove_recovery_pretraffic_history(record: dict, workspace: Path, queu
     from voice_ipfw_adapter import require_lifecycle_lock
 
     _validate_record(record)
-    if (record["phase"] not in AUTO_REMOVE_RECOVERY_STAGED_PHASES or
-            (preparing and record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED) or
+    if (record["phase"] not in AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES or
+            (preparing and record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING) or
             type(queue_fd) is not int or queue_fd != 3 or type(preparing) is not bool or
             workspace != WORK / record["detail"]["id"] or not learning_names):
         raise PostDropRefused("remove_recovery_pretraffic_scope")
@@ -1399,6 +1399,121 @@ def native_finish_linked_bound_learning_epoch_locked(record: dict, *, config_fd:
                 attest_with_history() != proof):
             raise PostDropRefused("linked_bound_epoch_readback_changed")
         return data
+
+
+def native_finish_auto_remove_recovery_epoch_locked(record: dict, *, config_fd: int,
+                                                    config_digest: str, queue_fd: int) -> dict:
+    """Finish only the exact pending recovery epoch; no terminal promotion.
+
+    Original FD9/FD3/FD4 remain held. Retry accepts only the same durable
+    process and seed, exact partial IPFW cleanup, and identical existing
+    epoch bytes. The original epoch writer is the sole writer.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import attest_bound_learning_staged_generation, _secure_bytes
+    from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_quiescent_preimage import _first_running_digest, _verify_prior_idle_inode_identity
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import (SharedApplyOperation, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
+        _auto_remove_recovery_preimage, _attest_auto_remove_returned_history)
+    from shared_apply_seal import WORK, _attest_retired_remove_restore_layout
+    from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import plan_postcommit_cleanup, cleanup_committed, verify_prior_state
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(record) is not dict or record.get("phase") != AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING or
+            config_digest != record["detail"]["candidate"]):
+        raise PostDropRefused("remove_recovery_epoch_scope_required")
+    preimage = _auto_remove_recovery_preimage(record)
+    marker = record["auto_remove_recovery"]
+    history = marker["restored_record"]
+    pins = marker["staged"]
+    work = WORK / record["detail"]["id"]
+    release = work / "release"
+    old = WORK / history["previous"]["id"]
+    trial = WORK / history["detail"]["id"]
+    store = SharedApplyOperation(owner=0)
+    empty = {"rule_base":19000,"rule_max":19099,"rules":{},"tables":{}}
+    final_kernel = False
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PostDropRefused("remove_recovery_epoch_owner_changed")
+        verify_original_operation_pins(record=record,parent=WORK,owner_uid=0)
+        xml = _secure_bytes(work/"candidate.xml",16777216,0)
+        if (transferred_saved_config_fd4(xml,config_fd)[0] != xml or
+                _native_wan_locked(config_fd) != preimage.verified_wan_device or
+                _full_prior_tree(work,COMMON_ACTIVE,0) != pins["release_sha256"] or
+                _attest_retired_remove_restore_layout(history,old,trial,COMMON_ACTIVE,
+                    owner=0,recovery_record=record) != "installed"):
+            raise PostDropRefused("remove_recovery_epoch_image_changed")
+        _attest_auto_remove_returned_history(record,history)
+        proof = attest_bound_learning_staged_generation(record,config_fd)
+        running = _running_native(release,owner_uid=0,child_pidfile=CHILD_PID,monitor_pidfile=MONITOR_PID)
+        if (proof.generation != preimage.generation or proof.operation_id != preimage.generation or
+                proof.owner_candidate_sha256 != config_digest or
+                (proof.owner.pid,proof.owner.started) != (running.pid,running.started) or
+                _first_running_digest(release,running,config_fd=config_fd) != pins["running_sha256"]):
+            raise PostDropRefused("remove_recovery_epoch_process_changed")
+        desired = shared_release_manifest(release)
+        if desired["rule_base"] != 19000 or desired["rule_max"] != 19099:
+            raise PostDropRefused("remove_recovery_epoch_kernel_scope")
+        adapter = FreeBSDIPFWAdapter(19000,19099)
+        if final_kernel:
+            verify_prior_state(adapter,desired,desired)
+        else:
+            plan_postcommit_cleanup(adapter,empty,desired)
+        if store.read() != record:
+            raise PostDropRefused("remove_recovery_epoch_owner_changed")
+        return proof
+
+    proof = attest()
+    workspace,candidate,sources = _learning_release_sources(COMMON_ACTIVE)
+    if workspace != work or candidate != config_digest or sources != proof.learning:
+        raise PostDropRefused("remove_recovery_epoch_source_changed")
+    _,names = _qualified_learning_sources(sources,ROOT)
+
+    def verify_history():
+        if _auto_remove_recovery_pretraffic_history(record,work,queue_fd,names,
+                preparing=False) != preimage.retired_ready_sha256:
+            raise PostDropRefused("remove_recovery_epoch_history_changed")
+
+    verify_history()
+    queue,receipts = _original_epoch_queue(names)
+    with queue.inherited_exclusive(queue_fd):
+        def attest_seed():
+            _verify_prior_idle_inode_identity(queue,preimage.idle_producer)
+            return attest()
+        folder,expected = receipts._attest_learning_running_seed(
+            proof,queue,workspace=work,attest=attest_seed)
+        if expected["pretraffic_sha256"] != pins["pretraffic_sha256"]:
+            raise PostDropRefused("remove_recovery_epoch_seed_changed")
+        epoch_path = folder/"epoch.json"
+        if (epoch_path.exists() or epoch_path.is_symlink()) and (
+                receipts.verify_learning_stopped_epoch(proof,workspace=work) != expected):
+            raise PostDropRefused("remove_recovery_epoch_existing_receipt_changed")
+        if attest_seed() != proof:
+            raise PostDropRefused("remove_recovery_epoch_process_raced")
+        os.fsync(config_fd)
+        cleanup_committed(FreeBSDIPFWAdapter(19000,19099,allow_mutations=True),
+            empty,shared_release_manifest(release))
+        final_kernel = True
+        data = receipts.finish_learning_running(proof,queue,workspace=work,
+            attest=attest_seed,expected_pretraffic_sha256=pins["pretraffic_sha256"])
+        if (data != expected or receipts.verify_learning_stopped_epoch(proof,workspace=work) != data or
+                attest_seed() != proof):
+            raise PostDropRefused("remove_recovery_epoch_readback_changed")
+    verify_history()
+    if attest() != proof or store.read() != record:
+        raise PostDropRefused("remove_recovery_epoch_final_evidence_changed")
+    return data
 
 
 def native_finish_learning_epoch(generation: str) -> None:

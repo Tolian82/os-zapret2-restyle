@@ -285,12 +285,12 @@ def _attest_retired_remove_restore_layout(record: dict, previous: Path,
     bundles and the two permitted managed postimages. Foreign/incomplete
     copies and unrecognized rename combinations are never repair permits.
     """
-    from shared_apply_operation import (_validate_record, AUTO_REMOVE_RECOVERY_STAGED_PHASES)
+    from shared_apply_operation import (_validate_record, AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES)
     _validate_record(record)
     recovery_work = recovery_backup = None
     if recovery_record is not None:
         _validate_record(recovery_record)
-        if (recovery_record["phase"] not in AUTO_REMOVE_RECOVERY_STAGED_PHASES or
+        if (recovery_record["phase"] not in AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES or
                 recovery_record["auto_remove_recovery"]["restored_record"] != record):
             raise SharedBundleError("Remove recovery installed lineage changed")
         fresh = recovery_record["detail"]["id"]

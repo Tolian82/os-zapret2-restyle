@@ -575,8 +575,9 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
     from auto_detect_owner import attest_bound_learning_staged_generation
     from auto_detect_post_drop import (_original_epoch_queue, _qualified_learning_sources,
         _auto_remove_recovery_pretraffic_history)
-    from shared_apply_operation import (AUTO_REMOVE_RECOVERY_STAGED_PHASES,
-        AUTO_REMOVE_RECOVERY_ACTIVATED, _auto_remove_recovery_preimage)
+    from shared_apply_operation import (AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES,
+        AUTO_REMOVE_RECOVERY_ACTIVATED, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
+        _auto_remove_recovery_preimage)
 
     try:
         if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -587,7 +588,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-        phases = AUTO_REMOVE_RECOVERY_STAGED_PHASES if _auto_remove_recovery else ("activating","activated")
+        phases = AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES if _auto_remove_recovery else ("activating","activated")
         if (store.read() != record or record["phase"] not in phases or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema", 1) not in (1, 2) or
@@ -761,7 +762,8 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             if store.read() != record:
                 raise QuiescentPreimageRefused("BOUND_STAGED_OWNER_CHANGED")
-            if _auto_remove_recovery and record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED:
+            if _auto_remove_recovery and record["phase"] in (
+                    AUTO_REMOVE_RECOVERY_ACTIVATED,AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING):
                 pins = record["auto_remove_recovery"]["staged"]
                 if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
                         pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):

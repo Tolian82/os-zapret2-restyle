@@ -1960,6 +1960,175 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_fresh_recovery_epoch_finalizer(self):
+        import hashlib
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        import auto_detect_owner as owner
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64,
+                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
+                   "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        work=seal.WORK/RETRY
+        running=SimpleNamespace(pid=123,started="birth")
+        proof=SimpleNamespace(generation=RETRY,operation_id=RETRY,owner_candidate_sha256=DIG,
+                              owner=running,learning=())
+        names=(f"learning-{RETRY}-3.txt",)
+        data={"pretraffic_sha256":SEED,"generation":RETRY}
+        for fault in ("ok","retry","wrong-phase","wrong-fd","config","wan","backup","resource",
+                      "process","history","seed","conflict","cleanup","readback","late-history"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
+                self.store._persist_record(actual)
+                raw=(self.store.root/"operation.json").read_bytes()
+                folder=self.t/"epochs"/RETRY
+                folder.mkdir(exist_ok=True)
+                epoch=folder/"epoch.json"
+                epoch.unlink(missing_ok=True)
+                if fault in ("retry","conflict"):
+                    epoch.write_bytes(b"fixture")
+                events=[]
+                def mock(mod,name,**kw):
+                    return stack.enter_context(patch.object(mod,name,**kw))
+                mock(owner,"_secure_bytes",return_value=b"<foreign/>" if fault=="config" else b"<config/>")
+                mock(wan,"_native_wan_locked",return_value="em1" if fault=="wan" else "lo0")
+                mock(physical,"_full_prior_tree",return_value=NEW_TREE)
+                mock(physical,"_running_native",return_value=running)
+                mock(q,"_first_running_digest",return_value="0"*64 if fault=="process" else "9"*64)
+                mock(q,"_verify_prior_idle_inode_identity")
+                mock(seal,"_attest_retired_remove_restore_layout",return_value="pristine" if fault=="backup" else "installed")
+                mock(op,"_attest_auto_remove_returned_history",
+                     side_effect=ValueError("resource drift") if fault=="resource" else None)
+                mock(owner,"attest_bound_learning_staged_generation",return_value=proof)
+                mock(post,"_learning_release_sources",return_value=(work,DIG,()))
+                mock(post,"_qualified_learning_sources",return_value=(RETRY,names))
+                check=mock(post,"_auto_remove_recovery_pretraffic_history",
+                    side_effect=[READY,"0"*64] if fault=="late-history" else None,
+                    return_value="0"*64 if fault=="history" else READY)
+                queue, receipts=MagicMock(),MagicMock()
+                mock(post,"_original_epoch_queue",return_value=(queue,receipts))
+                def seed(pr,qu,*,workspace,attest):
+                    self.assertEqual((pr,qu,workspace),(proof,queue,work))
+                    self.assertEqual(attest(),proof)
+                    return folder,{**data,"pretraffic_sha256":"0"*64} if fault=="seed" else data
+                receipts._attest_learning_running_seed.side_effect=seed
+                receipts.verify_learning_stopped_epoch.return_value=(
+                    {**data,"generation":NEW} if fault in ("conflict","readback") else data)
+                def cleanup(*a):
+                    self.assertEqual(self.store.read(),record)
+                    events.append("cleanup")
+                    if fault=="cleanup":
+                        raise ValueError("partial cleanup")
+                mock(fw,"plan_postcommit_cleanup",return_value=[])
+                mock(fw,"cleanup_committed",side_effect=cleanup)
+                mock(fw,"verify_prior_state")
+                def finish(pr,qu,*,workspace,attest,expected_pretraffic_sha256):
+                    self.assertEqual((pr,qu,workspace,expected_pretraffic_sha256),(proof,queue,work,SEED))
+                    self.assertEqual(attest(),proof)
+                    self.assertEqual(events,["cleanup"])
+                    events.append("epoch")
+                    if not epoch.exists():
+                        epoch.write_bytes(b"fixture")
+                    return data
+                receipts.finish_learning_running.side_effect=finish
+                def execute():
+                    return post.native_finish_auto_remove_recovery_epoch_locked(
+                        actual,config_fd=4,config_digest=DIG,queue_fd=5 if fault=="wrong-fd" else 3)
+                if fault in ("ok","retry"):
+                    self.assertEqual(execute(),data)
+                    self.assertEqual(events,["cleanup","epoch"])
+                    self.assertEqual(check.call_count,2)
+                    queue.inherited_exclusive.assert_called_once_with(3)
+                    queue.exclusive.assert_not_called()
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        execute()
+                    self.assertEqual(events,["cleanup","epoch"] if fault in ("readback","late-history")
+                        else ["cleanup"] if fault=="cleanup" else [])
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
+    def test_auto_remove_fresh_recovery_epoch_checkpoint(self):
+        import hashlib
+        from dataclasses import replace
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64,
+                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True},
+                   "staged":{"running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        expected={**record,"phase":op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING}
+        preimage=op._auto_remove_recovery_preimage(record)
+        good=replace(self.staged,generation=RETRY,root_sha256="8"*64,
+            backup_sha256=marker["restored_tree_sha256"])
+        for fault in ("ok","wrong-fd","wrong-config","seed","process","backup","kernel",
+                      "before-race","after-race","replay"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=expected if fault=="replay" else record
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                def observe(actual,**kw):
+                    self.assertEqual(self.store.read(),actual)
+                    self.assertEqual(kw,dict(preimage=preimage,config_fd=4,
+                        config_digest=DIG,queue_fd=3,_auto_remove_recovery=True))
+                    calls.append(actual["phase"])
+                    if fault=="before-race" and len(calls)==2 or fault=="after-race" and actual==expected:
+                        return replace(good,release_sha256="0"*64)
+                    changes={"seed":dict(pretraffic_sha256="0"*64),
+                        "backup":dict(backup_sha256=TREE),"kernel":dict(kernel_state="empty")}
+                    return replace(good,**changes.get(fault,{}))
+                stack.enter_context(patch.object(q,"attest_bound_quiescent_staged_under_fd9",side_effect=observe))
+                stack.enter_context(patch.object(q,"_first_running_digest",
+                    return_value="0"*64 if fault=="process" else "9"*64))
+                def advance():
+                    return self.store._record_native_auto_remove_recovery_epoch_finalizing(
+                        record,config_fd=4,config_digest="0"*64 if fault=="wrong-config" else DIG,
+                        queue_fd=5 if fault=="wrong-fd" else 3)
+                if fault=="ok":
+                    self.assertEqual(advance(),expected)
+                    self.assertEqual(calls,[op.AUTO_REMOVE_RECOVERY_ACTIVATED]*2+
+                        [op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING])
+                    self.assertEqual(op._auto_remove_recovery_preimage(expected),preimage)
+                    self.assertFalse(op.native_lifecycle_gate("common-apply",root=self.store.root)["safe_to_mutate"])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        self.store.advance("committed",detail(RETRY))
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        advance()
+                    self.assertEqual(self.store.read(),expected if fault in ("after-race","replay") else record)
+                    if fault!="after-race":
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_fresh_recovery_joined_physical_start(self):
         import hashlib
         from dataclasses import replace

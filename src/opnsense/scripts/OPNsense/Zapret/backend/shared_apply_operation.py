@@ -52,7 +52,10 @@ AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
 AUTO_REMOVE_RECOVERY_ACTIVATED = "auto-remove-recovery-activated"
 AUTO_REMOVE_RECOVERY_STAGED_PHASES = frozenset((AUTO_REMOVE_RECOVERY_ACTIVATING, AUTO_REMOVE_RECOVERY_ACTIVATED))
-AUTO_REMOVE_RECOVERY_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, *AUTO_REMOVE_RECOVERY_STAGED_PHASES))
+AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING = "auto-remove-recovery-epoch-finalizing"
+AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES = frozenset((*AUTO_REMOVE_RECOVERY_STAGED_PHASES,
+    AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING))
+AUTO_REMOVE_RECOVERY_PHASES = frozenset((AUTO_REMOVE_RECOVERY_PREPARED, *AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES))
 AUTO_REMOVE_RESTORE_PHASES = frozenset((AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED))
 FOUND_RUNTIME_NEXT = {
     "found-config-saved": {"activating"},
@@ -948,8 +951,8 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
     This dedicated phase has no generic NEXT transition or binding authority.
     """
     marker = record["auto_remove_recovery"]
-    activating = record["phase"] in AUTO_REMOVE_RECOVERY_STAGED_PHASES
-    activated = record["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATED
+    activating = record["phase"] in AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES
+    activated = record["phase"] in (AUTO_REMOVE_RECOVERY_ACTIVATED, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING)
     marker_fields = {"schema","restored_record","restored_wal_sha256","candidate_seal_sha256"}
     if activating:
         marker_fields.add("activation")
@@ -1004,7 +1007,7 @@ def _auto_remove_recovery_preimage(record: dict):
     """Reconstruct the nonauthorizing preimage from the exact durable pins."""
     from neutral_schema3_quiescent_preimage import QuiescentPreimage
     _validate_record(record)
-    if record["phase"] not in AUTO_REMOVE_RECOVERY_STAGED_PHASES:
+    if record["phase"] not in AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES:
         raise SharedOperationError("Auto Remove staged preimage required")
     detail = record["detail"]
     marker = record["auto_remove_recovery"]
@@ -2028,6 +2031,69 @@ class SharedApplyOperation:
         if observe(result) != first:
             raise SharedOperationError("Auto Remove recovery activated readback changed")
         return result, first[0]
+
+    def _record_native_auto_remove_recovery_epoch_finalizing(self, record: dict, *,
+                                                             config_fd: int, config_digest: str,
+                                                             queue_fd: int) -> dict:
+        """Durable unchanged-Config checkpoint before epoch/IPFW finalization.
+
+        No Config save, epoch write, kernel cleanup, or terminal owner here.
+        Once this checkpoint is durable the finalizer may reconcile its own
+        exact partial effects, never launch the engine again.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from neutral_schema3_quiescent_preimage import (
+            StagedBoundRuntimeReceipt, attest_bound_quiescent_staged_under_fd9,
+            _first_running_digest)
+        from shared_apply_seal import WORK
+        from voice_ipfw_adapter import require_lifecycle_lock
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                self.root != DEFAULT_ROOT or self.owner != 0 or
+                type(config_fd) is not int or config_fd != 4 or
+                type(queue_fd) is not int or queue_fd != 3 or
+                type(record) is not dict or self.read() != record or
+                record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATED or
+                config_digest != record["detail"]["candidate"]):
+            raise SharedOperationError("Auto Remove recovery epoch checkpoint scope refused")
+        preimage = _auto_remove_recovery_preimage(record)
+        pins = record["auto_remove_recovery"]["staged"]
+
+        def observe(expected):
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if self.read() != expected or _auto_remove_recovery_preimage(expected) != preimage:
+                raise SharedOperationError("Auto Remove recovery epoch checkpoint WAL changed")
+            receipt = attest_bound_quiescent_staged_under_fd9(expected,preimage=preimage,
+                config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd,
+                _auto_remove_recovery=True)
+            if (type(receipt) is not StagedBoundRuntimeReceipt or
+                    receipt.generation != preimage.generation or
+                    receipt.root_sha256 != preimage.root_sha256 or
+                    receipt.config_base_sha256 != config_digest or
+                    receipt.observed_config_sha256 != config_digest or
+                    receipt.release_sha256 != pins["release_sha256"] or
+                    receipt.pretraffic_sha256 != pins["pretraffic_sha256"] or
+                    receipt.backup_sha256 != preimage.previous_release_sha256 or
+                    receipt.retired_ready_sha256 != preimage.retired_ready_sha256 or
+                    receipt.idle_producer is not None or receipt.running is None or
+                    receipt.kernel_state != "native-managed-kernel-staged" or
+                    _first_running_digest(WORK/preimage.generation/"release",
+                        receipt.running,config_fd=config_fd) != pins["running_sha256"] or
+                    self.read() != expected):
+                raise SharedOperationError("Auto Remove recovery epoch checkpoint evidence changed")
+            return receipt
+
+        first = observe(record)
+        os.fsync(config_fd)
+        result = {**record,"phase":AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING}
+        _validate_record(result)
+        if observe(record) != first or self.read() != record:
+            raise SharedOperationError("Auto Remove recovery epoch checkpoint raced")
+        if self._persist_record(result) != result or self.read() != result:
+            raise SharedOperationError("Auto Remove recovery epoch checkpoint write uncertain")
+        if observe(result) != first:
+            raise SharedOperationError("Auto Remove recovery epoch checkpoint readback changed")
+        return result
 
     def _record_native_bound_activated(self, record: dict, *, preimage,
                                        config_fd: int, config_digest: str,
