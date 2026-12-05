@@ -1147,9 +1147,62 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) 
 
         def cut(action, marker, phase):
             reply = command(str(launcher), action, witness, timeout=420)
-            require(reply.returncode != 0 and reply.stdout == "" and
-                    reply.stderr.splitlines().count("KeyboardInterrupt: " + marker) == 1,
-                    "S13_REMOVE_RECOVERY_EXPECTED_CUT:" + phase)
+            cut_ok = (reply.returncode != 0 and reply.stdout == "" and
+                      reply.stderr.splitlines().count("KeyboardInterrupt: " + marker) == 1)
+            if not cut_ok:
+                # The disposable guest must expose the failed boundary without
+                # publishing arbitrary stderr, saved Config or WAL contents.
+                reasons = (
+                    "native Remove trial not admitted before Stop",
+                    "immutable-root-preflight-required",
+                    "previous native common owner is not attested",
+                    "native common Remove trial not attested",
+                    "Remove trial resource or receipt identity changed during startup",
+                    "native trial did not produce a replacement service owner",
+                    "resources changed during native trial",
+                    "native Remove trial did not prove the pinned common owner",
+                    "committed native Remove binding not attested",
+                    "committed Remove native owner is not attested",
+                    "committed native owner drifted during finalization",
+                    "committed Remove discard witness refused",
+                    "R4 quarantine missing after native commit",
+                    "R4 requires an original quarantined inode",
+                    "R4 first original inode changed",
+                    "confirmed removal plan is stale",
+                    "original Auto Remove PREPARED scope refused",
+                    "Auto Remove PREPARED resource lineage changed",
+                    "committed Remove original owner required",
+                    "committed Remove original lineage mismatch",
+                    "committed Remove original binding changed",
+                )
+                safe_tokens = sorted(set(re.findall(
+                    r"\b(?:S13_[A-Z0-9_]+|EXTRA_RESOURCES_[A-Z0-9_]+|"
+                    r"REMOVE_FAILED_RESTORED|REMOVE_COMMIT_PENDING|RESTORE_FAILED|"
+                    r"RECOVERY_REQUIRED|OWNER_ACCEPTANCE_[A-Z0-9_]+)\b",
+                    reply.stderr + "\n" + reply.stdout)))[:24]
+                def observed_phase(file):
+                    try:
+                        value = json.loads(file.read_bytes()).get("phase")
+                    except (OSError, ValueError, AttributeError):
+                        return "unavailable"
+                    return value if value in (
+                        "prepared", "stopping", "publishing", "restarting",
+                        "committing", "activating", "activated", "epoch-finalizing",
+                        "committed", "restored", "failed"
+                    ) else "other"
+                print("S13_NATIVE_REMOVE_CUT_DIAGNOSTIC=" + json.dumps({
+                    "expected_phase": phase,
+                    "returncode": reply.returncode,
+                    "stdout_empty": reply.stdout == "",
+                    "stderr_line_count": len(reply.stderr.splitlines()),
+                    "exact_marker_count": reply.stderr.splitlines().count(
+                        "KeyboardInterrupt: " + marker),
+                    "reasons": [reason for reason in reasons if reason in reply.stderr],
+                    "tokens": safe_tokens,
+                    "resource_phase": observed_phase(pending / "journal.json"),
+                    "common_phase": observed_phase(JOURNAL),
+                }, sort_keys=True), flush=True)
+            require(cut_ok, "S13_REMOVE_RECOVERY_EXPECTED_CUT:" + phase)
             journal = json.loads((pending / "journal.json").read_bytes())
             require(journal["mode"] == "remove" and journal["phase"] == phase and
                     journal["native_owner"] == old_owner and journal["incoming"] == {} and
