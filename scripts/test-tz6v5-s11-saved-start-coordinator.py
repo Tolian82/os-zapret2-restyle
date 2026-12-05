@@ -2972,7 +2972,8 @@ class Coordinator(unittest.TestCase):
                                         transfer()
                                 self.assertEqual(persist.call_count,1 if fault in (
                                     "transfer-ok","transfer-postwrite") else 0)
-                            self.assertEqual(writes.call_count,0 if fault=="transfer-unpinned" else 1)
+                            # Fixture setup used the captured writer directly; the transfer must not write resources.
+                            self.assertEqual(writes.call_count,0)
                             self.assertEqual(path.read_bytes(),before)
                             committed=fault not in ("transfer-ok","transfer-retry","transfer-postwrite")
                             self.assertEqual(self.store.read(),terminal if committed else projected)
