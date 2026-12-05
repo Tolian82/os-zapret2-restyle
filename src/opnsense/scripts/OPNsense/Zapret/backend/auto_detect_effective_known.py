@@ -2309,8 +2309,12 @@ def native_begin_auto_remove_locked(operation: str, config_digest: str, *,
 def native_guard_saved_start_shell_locked(operation: str, config_digest: str, wan: str,
                                           *, config_fd: int, queue_fd: int) -> None:
     """Private pre-actuator recheck under the original borrowed locks."""
-    _, preimage = _native_saved_start_pristine_locked(operation, config_digest,
-        config_fd=config_fd, queue_fd=queue_fd)
+    if os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") == "1":
+        _, preimage, _ = _native_auto_remove_pristine_locked(operation, config_digest,
+            config_fd=config_fd, queue_fd=queue_fd, phase="activating")
+    else:
+        _, preimage = _native_saved_start_pristine_locked(operation, config_digest,
+            config_fd=config_fd, queue_fd=queue_fd)
     if type(wan) is not str or wan != preimage.verified_wan_device:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_WAN_CHANGED")
 
@@ -2347,8 +2351,21 @@ def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
     return result
 
 
+def native_execute_auto_remove_locked(operation: str, config_digest: str, *,
+                                      config_fd: int, queue_fd: int) -> dict:
+    """Private joined resource trial; no public/CLI admission yet.
+
+    A successful common COMMITTED receipt still does not authorize
+    irreversible resource removal. The original resource owner must
+    independently attest it and publish its own COMMITTING decision.
+    """
+    return _native_execute_saved_start_locked(operation, config_digest,
+        config_fd=config_fd, queue_fd=queue_fd, remove_trial=True)
+
+
 def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
-                                       config_fd: int, queue_fd: int) -> dict:
+                                       config_fd: int, queue_fd: int,
+                                       remove_trial: bool = False) -> dict:
     """Private joined in-flight coordinator, called by the native Config worker.
 
     Execute the original service actuator once. On a joined explicit failure
@@ -2359,10 +2376,19 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
         _run_bound_restore_joined, StagedBoundRuntimeReceipt, SCRIPT)
     from shared_apply_operation import SharedApplyOperation, _running_auto_recovery_attempt, _linked_learning_preimage
 
-    prepared, original = _native_saved_start_pristine_locked(operation, config_digest,
-        config_fd=config_fd, queue_fd=queue_fd, phase="prepared")
+    from shared_apply_operation import native_attest_auto_remove_pending
+    if type(remove_trial) is not bool:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_EXECUTE_SCOPE")
+    resource = None
+    if remove_trial:
+        prepared, original, resource = _native_auto_remove_pristine_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd, phase="prepared")
+    else:
+        prepared, original = _native_saved_start_pristine_locked(operation, config_digest,
+            config_fd=config_fd, queue_fd=queue_fd, phase="prepared")
     record, preimage = _native_begin_saved_start_locked(operation, config_digest,
-        config_fd=config_fd, queue_fd=queue_fd)
+        config_fd=config_fd, queue_fd=queue_fd,
+        **({"remove_trial": True} if remove_trial else {}))
     recovery = _running_auto_recovery_attempt(prepared)
     expected = {**prepared, "phase": "activating"}
     if recovery:
@@ -2371,7 +2397,12 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
         expected["linked_learning"] = record["linked_learning"]
     if record != expected or preimage != original:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_HANDOFF_CHANGED")
-    if _native_saved_start_pristine_locked(operation, config_digest,
+    if remove_trial:
+        if _native_auto_remove_pristine_locked(operation, config_digest,
+                config_fd=config_fd, queue_fd=queue_fd, phase="activating") != (
+                    record, preimage, resource):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_EXECUTE_RESOURCE_CHANGED")
+    elif _native_saved_start_pristine_locked(operation, config_digest,
             config_fd=config_fd, queue_fd=queue_fd) != (record, preimage):
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_HANDOFF_CHANGED")
     command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
@@ -2387,6 +2418,12 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
             rb"saved-start-physical=failed:(D17):(1):(rule-add-rejected)\n",
             reply.stdout)
         if failure is not None or reply.stdout == b"saved-start-physical=failed\n":
+            if remove_trial:
+                # The actuator may have restored the old physical tree,
+                # but the resource transaction and retired Auto epoch
+                # still need dedicated recovery. Do not publish the
+                # ordinary Saved Start RESTORED result.
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_REQUIRED")
             # The marker itself does not prove restoration. A refusal from
             # the existing restore path must supersede the actuator cause.
             _native_restore_pristine_saved_start_locked(record, preimage,
@@ -2403,6 +2440,8 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
     if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")
     store = SharedApplyOperation(owner=0)
+    if remove_trial and native_attest_auto_remove_pending(record, phase="activating") != resource:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_EXECUTE_RESOURCE_CHANGED")
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
         config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd)
     expected = {**record, "phase": "activated"}
@@ -2416,14 +2455,17 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
             receipt.backup_sha256 != preimage.previous_release_sha256 or
             receipt.kernel_state != "native-managed-kernel-staged"):
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_ACTIVATED_READBACK_CHANGED")
+    if remove_trial and native_attest_auto_remove_pending(result, phase="activated") != resource:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_EXECUTE_RESOURCE_CHANGED")
     return _native_finish_saved_start_locked(result, config_fd=config_fd,
         config_digest=config_digest, queue_fd=queue_fd, preimage=preimage,
-        activated_receipt=receipt)
+        activated_receipt=receipt, **({"remove_resource": resource} if remove_trial else {}))
 
 
 def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
                                       config_digest: str, queue_fd: int,
-                                      preimage, activated_receipt) -> dict:
+                                      preimage, activated_receipt,
+                                      remove_resource: dict | None = None) -> dict:
     """Joined coordinator's post-launch path, with no Config::save.
 
     The actual saved image did not change. Keep the same FD4 and FD3 from
@@ -2435,12 +2477,15 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
     from auto_detect_post_drop import native_finish_linked_bound_learning_epoch_locked
     from neutral_schema3_quiescent_preimage import QuiescentPreimage, StagedBoundRuntimeReceipt
     from shared_apply_operation import (SharedApplyOperation, DIGEST,
-        _running_auto_recovery_attempt, _linked_learning_preimage)
+        _running_auto_recovery_attempt, _linked_learning_preimage,
+        native_attest_auto_remove_pending)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock, FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import cleanup_committed
 
     recovery = _running_auto_recovery_attempt(record)
+    if remove_resource is not None and (type(remove_resource) is not dict or recovery):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FINISH_SCOPE")
     keys = {"schema", "phase", "detail", "previous", "manifest", "previous_manifest"}
     if recovery:
         keys.update(("running_auto_origin", "linked_learning"))
@@ -2471,6 +2516,10 @@ def _native_finish_saved_start_locked(record: dict, *, config_fd: int,
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if store.read() != expected:
             raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_FINISH_OWNER_CHANGED")
+        if remove_resource is not None and (
+                native_attest_auto_remove_pending(expected, phase=expected["phase"]) != remove_resource or
+                store.read() != expected):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FINISH_RESOURCE_CHANGED")
 
     owner(record)
     desired = shared_release_manifest(WORK / detail["id"] / "release")

@@ -3014,7 +3014,7 @@ def native_attest_auto_remove_prepared(record: dict) -> dict:
 
 
 def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
-    """Read-only schema2 resource witness for original bind and activation checkpoint.
+    """Read-only schema2 resource witness for the in-flight original Auto Remove coordinator.
 
     Never authorizes Start, selects rollback, or advances either journal.
     Only the explicit private Remove coordinator may consume this witness.
@@ -3029,8 +3029,9 @@ def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
     if (type(record) is not dict or store.read() != record or
             set(record) - {"manifest"} != {
                 "schema", "phase", "detail", "previous", "previous_manifest"} or
-            phase not in ("prepared", "activating") or record["phase"] != phase or
-            (phase == "activating" and "manifest" not in record) or
+            phase not in ("prepared", "activating", "activated", "epoch-finalizing", "committed") or
+            record["phase"] != phase or
+            (phase != "prepared" and "manifest" not in record) or
             record["previous_manifest"]["schema"] != 2 or
             ("manifest" in record and record["manifest"]["schema"] != 2) or
             record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
@@ -3047,8 +3048,14 @@ def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
         require_lifecycle_lock()
         witness = attest_quarantined_remove_trial(
             Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
-        if (witness["owner"] != old or native_remove_prepared_trial() != {
-                "id": record["detail"]["id"], "phase": phase, "old": old} or
+        # The existing pre-save selector deliberately excludes Auto's
+        # epoch-finalizing and committed phases. Do not broaden its
+        # rollback authority: here only attest the resource journal and
+        # exact unchanged lineage, independently of any recovery choice.
+        if (witness["owner"] != old or
+                (phase in ("prepared", "activating", "activated") and
+                 native_remove_prepared_trial() != {
+                    "id": record["detail"]["id"], "phase": phase, "old": old}) or
                 store.read() != record):
             raise SharedOperationError("Auto Remove PREPARED resource lineage changed")
         _remove_trial_binding(witness["journal"], record["detail"], bound=True,

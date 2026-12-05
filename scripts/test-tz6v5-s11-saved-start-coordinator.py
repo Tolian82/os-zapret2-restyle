@@ -1333,6 +1333,102 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_joined_execution_preserves_resource_through_commit(self):
+        import json
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
+            "src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        owner = {key:self.initial["previous"][key] for key in ("id","page","candidate")}
+        binding = {"owner":{key:self.initial["detail"][key] for key in ("id","page","candidate")},
+                   "seal_sha256":self.initial["manifest"]["seal_sha256"]}
+        state = self.t / "execute-resources"
+        (state / "transaction").mkdir(parents=True)
+        path = state / "transaction/journal.json"
+        resource = {"schema":1,"mode":"remove","phase":"restarting",
+                    "native_owner":owner,"previous":{"lua/extra.lua":"1"*64},
+                    "incoming":{},"source_commit":"2"*40,"trial_binding":binding}
+        path.write_text(json.dumps(resource))
+        original = path.read_bytes()
+        prepared = op.native_remove_prepared_trial
+        launcher = q._run_bound_restore_joined
+        epoch = post.native_finish_linked_bound_learning_epoch_locked
+        success = self.reply
+        for fault in ("ok","shell-refusal","typed-failure","ambiguous",
+                      "launch-drift","activated-drift","epoch-drift","committed-drift"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                self.store._persist_record(copy.deepcopy(self.initial))
+                self.calls.clear()
+                self.reply = success
+                observations = []
+                drift = [False]
+                def witness(*args):
+                    phase = self.store.read()["phase"]
+                    observations.append(phase)
+                    result = {"owner":owner,"journal":json.loads(path.read_text()),
+                              "upstream":{"lua/upstream.lua":"3"*64}}
+                    if (drift[0] or fault == "activated-drift" and phase == "activated" or
+                            fault == "committed-drift" and phase == "committed"):
+                        result["upstream"]["lua/other.lua"] = "4"*64
+                    return copy.deepcopy(result)
+                def launch(command, **kw):
+                    if fault == "shell-refusal":
+                        with patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0"}):
+                            # Child uses the original saved Start guard but
+                            # must additionally require its Remove witness.
+                            ek.native_guard_saved_start_shell_locked(NEW,DIG,"lo0",
+                                config_fd=4,queue_fd=3)
+                        self.fail("resource guard permitted missing setup owner")
+                    ek.native_guard_saved_start_shell_locked(NEW,DIG,"lo0",
+                        config_fd=4,queue_fd=3)
+                    result = launcher(command,**kw)
+                    if fault == "launch-drift":
+                        drift[0] = True
+                    return result
+                def finalize(*args, **kw):
+                    result = epoch(*args,**kw)
+                    if fault == "epoch-drift":
+                        drift[0] = True
+                    return result
+                if fault == "typed-failure":
+                    self.reply = subprocess.CompletedProcess([],70,
+                        b"saved-start-physical=failed:D16:1:no-live-pid\n",b"")
+                if fault == "ambiguous":
+                    self.reply = subprocess.CompletedProcess([],70,b"",b"")
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                for mod,name,value in (
+                    (resources,"attest_quarantined_remove_trial",witness),
+                    (op,"native_remove_prepared_trial",lambda:prepared(self.store.root,state)),
+                    (op,"_native_remove_seal_digest",lambda operation:binding["seal_sha256"]),
+                    (q,"_run_bound_restore_joined",launch),
+                    (post,"native_finish_linked_bound_learning_epoch_locked",finalize)):
+                    stack.enter_context(patch.object(mod,name,value))
+                if fault == "ok":
+                    result = ek.native_execute_auto_remove_locked(NEW,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(result,{**self.initial,"phase":"committed"})
+                    self.assertEqual(self.calls,["launch","ipfw","epoch"])
+                    for phase in ("prepared","activating","activated","epoch-finalizing","committed"):
+                        self.assertIn(phase,observations)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)) as caught:
+                        ek.native_execute_auto_remove_locked(NEW,DIG,config_fd=4,queue_fd=3)
+                    self.assertNotIsInstance(caught.exception,ek.SavedStartPhysicalRestored)
+                    expected = {"activated-drift":"activated","epoch-drift":"epoch-finalizing",
+                                "committed-drift":"committed"}.get(fault,"activating")
+                    self.assertEqual(self.store.read()["phase"],expected)
+                    self.assertEqual(self.calls,[] if fault == "shell-refusal" else
+                        ["launch","ipfw","epoch"] if fault in ("epoch-drift","committed-drift") else
+                        ["launch"])
+                # No replay, no resource COMMITTING, no removal or Config save.
+                before = list(self.calls)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    ek.native_execute_auto_remove_locked(NEW,DIG,config_fd=4,queue_fd=3)
+                self.assertEqual(self.calls,before)
+                self.assertEqual(path.read_bytes(),original)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+        self.reply = success
+
     def test_success_real_wal(self):
         self.assertEqual(self.start(),{**self.initial,'phase':'committed'})
         self.assertEqual(self.calls,['launch','ipfw','epoch'])
