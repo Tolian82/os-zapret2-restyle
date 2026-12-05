@@ -1067,7 +1067,8 @@ def recover(root: Path, state: Path, lifecycle) -> str:
     auto_handoff = bool({"auto_remove_handoff","auto_remove_cold_successor",
         "auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys())
     if auto_handoff and (not is_remove or journal.get("phase") != "restarting" or
-            journal.get("rollback_intent") is not True or "trial_binding" not in journal):
+            journal.get("rollback_intent") is not True or "trial_binding" not in journal or
+            not callable(getattr(lifecycle,"recover_auto_remove_native_common_apply",None))):
         raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
