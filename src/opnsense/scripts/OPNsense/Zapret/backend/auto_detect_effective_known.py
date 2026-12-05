@@ -2319,6 +2319,57 @@ def native_guard_saved_start_shell_locked(operation: str, config_digest: str, wa
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_WAN_CHANGED")
 
 
+def native_finish_auto_remove_pristine_rollback_locked(operation: str, config_digest: str, *,
+                                                       config_fd: int, queue_fd: int) -> dict:
+    """Close ONLY the bound, still-pristine stopped common Auto trial.
+
+    Resource rollback must already be selected durably; every original
+    inode must still be quarantined. No signal, tree copy, successor epoch
+    disposal, resource rename or Start is performed by this checkpoint.
+    Pending resource recovery survives even a successfully restored WAL.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, native_attest_auto_remove_rollback)
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    resource = native_attest_auto_remove_rollback(record)
+    if (record["phase"] not in ("prepared", "activating") or
+            record["detail"]["id"] != operation or record["detail"]["base"] != config_digest or
+            set(resource["locations"].values()) != {"quarantine"}):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_PRISTINE_SCOPE")
+
+    def observe():
+        current, proof = _native_saved_start_pristine_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
+            phase=record["phase"])
+        if (current != record or native_attest_auto_remove_rollback(record) != resource or
+                store.read() != record):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_RESOURCE_CHANGED")
+        return proof
+
+    original = observe()
+    if observe() != original:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_PREIMAGE_CHANGED")
+
+    if record["phase"] == "prepared":
+        result = store.recover_prepared(operation, lambda: observe() == original)
+    else:
+        result = store._advance_bound_ordinary("restored", record, lambda: observe() == original)
+    expected = {**record, "phase": "restored"}
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if (result != expected or store.read() != expected or
+            native_attest_auto_remove_rollback(expected) != resource or store.read() != expected):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ROLLBACK_READBACK_CHANGED")
+    return result
+
+
 def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
                                                 config_fd: int, queue_fd: int) -> dict:
     """Terminal RESTORED only after an exact stopped-image readback.

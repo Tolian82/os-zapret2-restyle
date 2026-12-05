@@ -1429,6 +1429,85 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
         self.reply = success
 
+    def test_auto_remove_pristine_rollback_retains_resource_obligation(self):
+        import json
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
+            "src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        owner = {key:self.initial["previous"][key] for key in ("id","page","candidate")}
+        binding = {"owner":{key:self.initial["detail"][key] for key in ("id","page","candidate")},
+                   "seal_sha256":self.initial["manifest"]["seal_sha256"]}
+        resource = {"schema":1,"mode":"remove","phase":"restarting",
+                    "native_owner":owner,"previous":{"lua/extra.lua":"1"*64},
+                    "incoming":{},"source_commit":"2"*40,"trial_binding":binding,
+                    "rollback_intent":True}
+        for fault in ("prepared","activating","missing-context","missing-intent",
+                      "committing","wrong-pin","wrong-owner","wrong-fd","wrong-queue",
+                      "returned-inode","successor-epoch","resource-race","postwrite-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                initial = {**copy.deepcopy(self.initial),
+                           "phase":"prepared" if fault=="prepared" else "activating"}
+                self.store._persist_record(initial)
+                self.calls.clear()
+                path = self.t / "rollback-resource.json"
+                path.write_text(json.dumps(resource))
+                original = path.read_bytes()
+                wal = (self.store.root/"operation.json").read_bytes()
+                reads = []
+                def witness(*args):
+                    phase = self.store.read()["phase"]
+                    reads.append(phase)
+                    result = {"owner":copy.deepcopy(owner),"journal":json.loads(path.read_text()),
+                              "upstream":{"lua/upstream.lua":"3"*64},
+                              "locations":{"lua/extra.lua":"quarantine"}}
+                    if fault == "missing-intent":
+                        result["journal"].pop("rollback_intent")
+                    if fault == "committing":
+                        result["journal"]["phase"]="committing"
+                    if fault == "wrong-pin":
+                        result["journal"]["trial_binding"]["seal_sha256"]="9"*64
+                    if fault == "wrong-owner":
+                        result["owner"]["id"]="9"*32
+                    if fault == "returned-inode":
+                        result["locations"]["lua/extra.lua"]="live"
+                    if (fault == "resource-race" and len(reads)>2 or
+                            fault == "postwrite-race" and phase=="restored"):
+                        result["upstream"]["lua/foreign.lua"]="4"*64
+                    return result
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0" if fault=="missing-context" else "1"}))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                                                  side_effect=witness))
+                stack.enter_context(patch.object(op,"_native_remove_seal_digest",
+                                                  return_value=binding["seal_sha256"]))
+                if fault == "successor-epoch":
+                    residue=q.EPOCH_ROOT / NEW
+                    residue.mkdir()
+                    stack.callback(residue.rmdir)
+                if fault in ("prepared","activating"):
+                    result=ek.native_finish_auto_remove_pristine_rollback_locked(
+                        NEW,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(result,{**initial,"phase":"restored"})
+                    self.assertEqual(self.store.read(),result)
+                    self.assertTrue(op.restored_linked_start_owner(result))
+                    self.assertIn("restored",reads)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek.native_finish_auto_remove_pristine_rollback_locked(
+                            NEW,DIG,config_fd=4,queue_fd=3)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek.native_finish_auto_remove_pristine_rollback_locked(
+                            NEW,DIG,config_fd=5 if fault=="wrong-fd" else 4,
+                            queue_fd=6 if fault=="wrong-queue" else 3)
+                    if fault=="postwrite-race":
+                        self.assertEqual(self.store.read(),{**initial,"phase":"restored"})
+                    else:
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),wal)
+                self.assertEqual(path.read_bytes(),original)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_success_real_wal(self):
         self.assertEqual(self.start(),{**self.initial,'phase':'committed'})
         self.assertEqual(self.calls,['launch','ipfw','epoch'])

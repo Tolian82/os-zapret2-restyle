@@ -3068,6 +3068,54 @@ def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
     return first
 
 
+def native_attest_auto_remove_rollback(record: dict) -> dict:
+    """Exact bound Auto resource rollback evidence, not a physical permit.
+
+    The resource owner must have durably selected rollback. Preserve the
+    original trial pin and inode proof even after common WAL restoration.
+    This narrow gate does not select a successor or authorize Start.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
+        raise SharedOperationError("original Auto Remove rollback owner required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or store.read() != record or
+            set(record) != {"schema", "phase", "detail", "previous",
+                            "manifest", "previous_manifest"} or
+            record["phase"] not in ("prepared", "activating", "restored") or
+            record["manifest"]["schema"] != 2 or record["previous_manifest"]["schema"] != 2 or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["detail"]["changed_fields"] != [] or
+            record["detail"]["base"] != record["detail"]["candidate"] or
+            record["previous"]["candidate"] != record["detail"]["base"]):
+        raise SharedOperationError("original Auto Remove pristine rollback scope refused")
+    _validate_record(record)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_remove_rollback_resources
+    old = {key: record["previous"][key] for key in ("id", "page", "candidate")}
+
+    def observe():
+        require_lifecycle_lock()
+        witness = attest_remove_rollback_resources(
+            Path("/usr/local/etc/zapret2"), Path("/var/db/zapret2-restyle/extra-resources"))
+        if (witness["owner"] != old or
+                witness["journal"].get("phase") != "restarting" or
+                witness["journal"].get("rollback_intent") is not True or
+                store.read() != record):
+            raise SharedOperationError("Auto Remove rollback lineage changed")
+        _remove_trial_binding(witness["journal"], record["detail"], bound=True,
+                              manifest=record["manifest"], native=True)
+        return witness
+
+    first = observe()
+    if observe() != first or store.read() != record:
+        raise SharedOperationError("Auto Remove rollback witness raced")
+    return first
+
+
 def native_attest_inert_remove_pending(record: dict) -> str:
     """Read-only correlation of the exact bound pending trial and quarantine.
 
