@@ -845,6 +845,79 @@ class TestExactReconciliation(unittest.TestCase):
         with self.assertRaises(tx.TransactionError):
             finish()
 
+    def test_auto_remove_cold_successor_pin(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original=tx.begin_remove_rollback(self.root,self.state)
+        returned=tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        old=returned["owner"]
+        trial=returned["journal"]["trial_binding"]["owner"]
+        fresh=next(ch*32 for ch in "abc" if ch*32 not in (old["id"],trial["id"]))
+        owner={"id":fresh,"page":"strategies","candidate":old["candidate"]}
+        # Resource-only fixture: full WAL schema is qualified by native coordinator tests.
+        pending={"phase":"auto-remove-recovery-epoch-finalizing","detail":owner,
+                 "manifest":{"seal_sha256":"a"*64},"auto_remove_recovery":{}}
+        terminal={key:value for key,value in pending.items() if key!="auto_remove_recovery"}
+        terminal["phase"]="committed"
+        def digest(value):
+            return tx.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode())
+        pin={"owner":owner,"seal_sha256":"a"*64,"pending_wal_sha256":digest(pending),
+             "committed_wal_sha256":digest(terminal),"pending_record":pending}
+        for bad in ({**pin,"pending_record":{**pending,"phase":"committed"}},
+                    {**pin,"pending_wal_sha256":"0"*64},
+                    {**pin,"committed_wal_sha256":"0"*64},
+                    {**pin,"pending_record":{**pending,"large":"x"*8192}}):
+            with self.assertRaises(tx.TransactionError):
+                tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=bad,attest=lambda:True)
+        witness=tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=pin,attest=lambda:True)
+        work=self.state/"transaction"
+        path=work/"journal.json"
+        original_bytes=path.read_bytes()
+        next_id=next(ch*32 for ch in "def" if ch*32 not in (old["id"],trial["id"],fresh))
+        selected={"owner":{"id":next_id,"page":"strategies","candidate":old["candidate"]},
+                  "seal_sha256":"b"*64,"prior_wal_sha256":pin["committed_wal_sha256"],
+                  "retired_tree_sha256":"c"*64,"managed":[["managed/hostlist-youtube.txt","d"*64],
+                    ["managed/hostlist-user.txt","e"*64]]}
+        def select(value=selected,attest=lambda:True):
+            return tx._pin_auto_remove_cold_successor(self.root,self.state,pin=value,attest=attest)
+        for bad in ({**selected,"prior_wal_sha256":"0"*64},
+                    {**selected,"owner":owner},{**selected,"managed":[]},
+                    {**selected,"seal_sha256":"invalid"}):
+            with self.assertRaises(tx.TransactionError):
+                select(bad)
+        with self.assertRaises(tx.TransactionError):
+            select(attest=lambda:False)
+        self.assertEqual(path.read_bytes(),original_bytes)
+        # Cut after publication but before its readback: exact retry only.
+        calls=[]
+        def interrupted():
+            calls.append(1)
+            if len(calls)>1:
+                raise KeyboardInterrupt()
+            return True
+        with self.assertRaises(KeyboardInterrupt):
+            select(attest=interrupted)
+        pinned=path.read_bytes()
+        with patch.object(tx,"_json_write",side_effect=AssertionError("repeated write")):
+            result=select()
+        self.assertEqual(result,{**witness,"journal":{**witness["journal"],
+            "auto_remove_cold_successor":selected}})
+        self.assertEqual(path.read_bytes(),pinned)
+        with self.assertRaises(tx.TransactionError):
+            select({**selected,"seal_sha256":"f"*64})
+        with self.assertRaises(tx.TransactionError):
+            tx._finish_auto_remove_recovery_handoff(self.root,self.state,
+                witness=result,attest=lambda:True)
+        with self.assertRaisesRegex(tx.TransactionError,"AUTO_REMOVE_RECOVERY_HANDOFF_PENDING"):
+            tx.recover(self.root,self.state,self.lifecycle)
+        self.assertEqual(path.read_bytes(),pinned)
+        self.assertEqual(self.lifecycle.starts,0)
+        self.assertFalse(self.lifecycle.running)
+
+
     def test_pinned_remove_rollback_resumes_partial_inode_return(self):
         plan, config = self.removal_plan()
         self.trial_route(crash=True)

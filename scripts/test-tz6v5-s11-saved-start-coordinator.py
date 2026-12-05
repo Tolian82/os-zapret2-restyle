@@ -2799,7 +2799,9 @@ class Coordinator(unittest.TestCase):
                       "retire-receipt","retire-ready","retire-tree","retire-verify","retire-verify-ready",
                       "retire-verify-tree","successor-build","successor-sealed","successor-reused",
                       "successor-pending","successor-resource","successor-xml","successor-plan",
-                      "successor-residue","successor-projection","successor-retirement-race"):
+                      "successor-residue","successor-projection","successor-retirement-race",
+                      "successor-pin","successor-pin-retry","successor-pin-foreign",
+                      "successor-pin-race","successor-pin-refusal"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
@@ -2919,6 +2921,48 @@ class Coordinator(unittest.TestCase):
                         (wan,"_native_preflight",lambda *a:config)):
                         stack.enter_context(patch.object(mod,name,side_effect=fn))
                     sealed=fault in ("successor-sealed","successor-projection")
+                    pin_case=fault.startswith("successor-pin")
+                    if pin_case:
+                        sealed_bytes=json.dumps({"id":fresh}).encode()
+                        (detached/seal.SEAL).write_bytes(sealed_bytes)
+                        selected={"owner":{"id":fresh,"page":"strategies","candidate":DIG},
+                            "seal_sha256":hashlib.sha256(sealed_bytes).hexdigest(),
+                            "prior_wal_sha256":handoff["committed_wal_sha256"],
+                            "retired_tree_sha256":NEW_TREE,"managed":[list(row) for row in managed]}
+                        if fault in ("successor-pin-retry","successor-pin-foreign"):
+                            start["auto_remove_cold_successor"]=selected if fault=="successor-pin-retry" else {
+                                **selected,"seal_sha256":"0"*64}
+                            writer(path,start)
+                            before=path.read_bytes()
+                        original_select=resources._pin_auto_remove_cold_successor
+                        def select(root,state_path,*,pin,attest):
+                            self.assertEqual(pin,selected)
+                            if fault=="successor-pin-refusal":
+                                raise ValueError("fixture refused")
+                            result=original_select(self.t,state,pin=pin,attest=attest)
+                            if fault=="successor-pin-race":
+                                raise ValueError("lost pin readback")
+                            return result
+                        stack.enter_context(patch.object(resources,"_pin_auto_remove_cold_successor",
+                            side_effect=select))
+                        with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                            def pin_successor():
+                                return op._native_pin_auto_remove_cold_successor_fd9(fresh,config_digest=DIG)
+                            if fault in ("successor-pin","successor-pin-retry"):
+                                self.assertEqual(pin_successor(),selected)
+                            else:
+                                with self.assertRaises((ValueError,RuntimeError)):
+                                    pin_successor()
+                        self.assertEqual(writes.call_count,1 if fault in ("successor-pin","successor-pin-race") else 0)
+                        if fault in ("successor-pin","successor-pin-race","successor-pin-retry"):
+                            self.assertEqual(resources._load_journal(work)["auto_remove_cold_successor"],selected)
+                        else:
+                            self.assertEqual(path.read_bytes(),before)
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                        self.assertEqual(self.config.read_bytes(),b"<config/>")
+                        self.assertEqual(self.calls,[])
+                        (detached/seal.SEAL).unlink()
+                        continue
                     with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
                         def qualify():
                             return op._native_qualify_auto_remove_cold_successor_fd9(
