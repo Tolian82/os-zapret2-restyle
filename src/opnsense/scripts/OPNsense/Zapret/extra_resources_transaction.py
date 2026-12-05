@@ -1064,9 +1064,10 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         raise TransactionError("unknown recovery transaction mode")
     if is_remove and incoming:
         raise TransactionError("invalid remove recovery journal")
-    if {"auto_remove_handoff","auto_remove_cold_successor","auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys():
-        # Never route a proven new running generation through old rollback.
-        # The dedicated terminal continuation is admitted separately.
+    auto_handoff = bool({"auto_remove_handoff","auto_remove_cold_successor",
+        "auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys())
+    if auto_handoff and (not is_remove or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or "trial_binding" not in journal):
         raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
     native_owner = _validate_native_owner(journal.get("native_owner")) if is_remove else None
     inodes = _validate_remove_inodes(journal.get("original_inodes"), previous) if is_remove else None
@@ -1087,6 +1088,21 @@ def recover(root: Path, state: Path, lifecycle) -> str:
     if is_remove and "new_native_owner" in journal:
         raise TransactionError("foreign new owner in pre-commit Remove journal")
     try:
+        if is_remove and journal.get("phase") == "restarting" and "trial_binding" in journal:
+            resume_auto = getattr(lifecycle,"recover_auto_remove_native_common_apply",None)
+            if callable(resume_auto):
+                rollback = begin_remove_rollback(root,state)
+                journal = rollback["journal"]
+                result = resume_auto(native_owner)
+                if result == "RESTORED":
+                    if (work.exists() or work.is_symlink() or
+                            _quarantine_path(root).exists() or _quarantine_path(root).is_symlink()):
+                        raise TransactionError("Auto Remove completion retained transaction or quarantine")
+                    return "RESTORED"
+                if result != "NOT_APPLICABLE" or auto_handoff or _load_journal(work) != journal:
+                    raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
+            elif auto_handoff:
+                raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
         if journal.get("phase") == "completed":
             raise TransactionError("completed journal requires post-commit audit")
         if journal.get("phase") == "prepared":

@@ -102,6 +102,27 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
             self.assertEqual(lifecycle._invoke("strategy-lab-start"), 0)
             self.assertEqual(transport.call_count, 2)
 
+    def test_auto_remove_dispatch_receipt_is_exact(self):
+        from extra_resources_operation import NativeLifecycle
+        lifecycle = NativeLifecycle.__new__(NativeLifecycle)
+        lifecycle.script=Path("/fake-native-service")
+        owner={"id":"a"*32,"page":"strategies","candidate":"b"*64}
+        for rc,output,expected in ((0,"native-auto-remove-dispatch=RESTORED\n","RESTORED"),
+            (0,"native-auto-remove-dispatch=NOT_APPLICABLE\n","NOT_APPLICABLE"),
+            (70,"native-auto-remove-dispatch=RESTORED\n",None),
+            (0,"noise\nnative-auto-remove-dispatch=RESTORED\n",None),
+            (0,"native-auto-remove-dispatch=pending\n",None)):
+            with self.subTest(output=output), patch.object(NativeLifecycle,"_run_joined_native",
+                    return_value=SimpleNamespace(returncode=rc,stdout=output,stderr="")) as run:
+                if expected is None:
+                    with self.assertRaises(tx.TransactionError):
+                        lifecycle.recover_auto_remove_native_common_apply(owner)
+                else:
+                    self.assertEqual(lifecycle.recover_auto_remove_native_common_apply(owner),expected)
+                self.assertEqual(run.call_args.args[0][-4:],
+                    ["dispatch-auto-remove-recovery",owner["id"],owner["page"],owner["candidate"]])
+                self.assertEqual(run.call_args.kwargs["environment"]["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"],"1")
+
     def test_cold_prepared_native_recovery_receipt_is_exact(self):
         from extra_resources_operation import NativeLifecycle
         from extra_resources_transaction import TransactionError as NativeTransactionError
@@ -783,6 +804,43 @@ class TestExactReconciliation(unittest.TestCase):
         else:
             metadata.write_bytes(raw)
         self.assertEqual(journal_path.read_bytes(),pinned)
+
+    def test_auto_remove_recover_cannot_fall_through(self):
+        plan, config = self.removal_plan()
+        self.trial_route(crash=True)
+        with self.assertRaises(KeyboardInterrupt):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config)
+        original=tx.begin_remove_rollback(self.root,self.state)
+        returned=tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
+        old=returned["owner"]; trial=returned["journal"]["trial_binding"]["owner"]
+        fresh=next(ch*32 for ch in "abc" if ch*32 not in (old["id"],trial["id"]))
+        owner={"id":fresh,"page":"strategies","candidate":old["candidate"]}
+        pending={"phase":"auto-remove-recovery-epoch-finalizing","detail":owner,
+            "manifest":{"seal_sha256":"a"*64},"auto_remove_recovery":{}}
+        terminal={k:v for k,v in pending.items() if k!="auto_remove_recovery"}
+        terminal["phase"]="committed"
+        def digest(value):
+            return tx.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode())
+        pin={"owner":owner,"seal_sha256":"a"*64,"pending_wal_sha256":digest(pending),
+            "committed_wal_sha256":digest(terminal),"pending_record":pending}
+        witness=tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=pin,attest=lambda:True)
+        work=self.state/"transaction"
+        raw=(work/"journal.json").read_bytes()
+        for result in ("NOT_APPLICABLE","RESTORED","unknown"):
+            self.lifecycle.recover_auto_remove_native_common_apply=lambda old:result
+            with self.assertRaises(tx.TransactionError):
+                tx.recover(self.root,self.state,self.lifecycle)
+            self.assertEqual((work/"journal.json").read_bytes(),raw)
+            self.assertEqual(self.lifecycle.starts,0)
+        def finish(old):
+            self.assertEqual(old,witness["owner"])
+            return tx._finish_auto_remove_recovery_handoff(self.root,self.state,
+                witness=witness,attest=lambda:True)
+        self.lifecycle.recover_auto_remove_native_common_apply=finish
+        self.assertEqual(tx.recover(self.root,self.state,self.lifecycle),"RESTORED")
+        self.assertFalse(work.exists())
+        self.assertEqual(self.lifecycle.starts,0)
 
     def test_auto_remove_returned_resource_completion(self):
         plan, config = self.removal_plan()

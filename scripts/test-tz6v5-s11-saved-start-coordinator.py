@@ -2582,6 +2582,42 @@ class Coordinator(unittest.TestCase):
                 if qdir.exists():
                     qdir.rmdir()
 
+        # Production selector distinguishes the original committed trial
+        # from a selected successor and never falls through on Auto.
+        for fault in ("legacy","selected","foreign","failed-retire","committed"):
+            with self.subTest(dispatch=fault),contextlib.ExitStack() as stack:
+                start=copy.deepcopy(previous_pending if fault=="selected" else self.initial)
+                start["phase"]=op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING if fault=="selected" else "committed"
+                if fault=="legacy":
+                    start.pop("manifest"); start.pop("previous_manifest")
+                self.store._persist_record(start)
+                witness={"owner":owner("0"*32 if fault=="foreign" else OLD),
+                    "journal":{"phase":"restarting","rollback_intent":True},
+                    "locations":{"lua/extra.lua":"quarantine"}}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",return_value=witness))
+                stack.enter_context(patch.object(op,"native_attest_auto_remove_rollback",return_value=witness))
+                def begin(trial):
+                    self.assertEqual(trial,NEW)
+                    restored={**history,"phase":op.AUTO_REMOVE_RESTORING}
+                    self.store._persist_record(restored)
+                    return restored
+                checkpoint=stack.enter_context(patch.object(op,"native_begin_auto_remove_retired_restore",side_effect=begin))
+                transport=stack.enter_context(patch.object(q,"_run_bound_restore_joined",
+                    return_value=types.SimpleNamespace(returncode=70 if fault=="failed-retire" else 0,
+                        stdout=("native-auto-remove-retired="+NEW+"\n").encode())))
+                continuation=stack.enter_context(patch.object(ek,"native_resume_auto_remove_selected_fd9",return_value="RESTORED"))
+                if fault in ("foreign","failed-retire"):
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek.native_dispatch_auto_remove_recovery_fd9(OLD,"strategies",DIG)
+                else:
+                    self.assertEqual(ek.native_dispatch_auto_remove_recovery_fd9(OLD,"strategies",DIG),
+                        "NOT_APPLICABLE" if fault=="legacy" else "RESTORED")
+                self.assertEqual(transport.call_count,1 if fault in ("committed","failed-retire") else 0)
+                self.assertEqual(checkpoint.call_count,1 if fault=="committed" else 0)
+                self.assertEqual(continuation.call_count,1 if fault in ("committed","selected") else 0)
+
         # FD9 continuation binds the actual selected generation before the
         # joined child. These doubles do not grant any native proof.
         import neutral_shared_apply_source_gate as source_gate

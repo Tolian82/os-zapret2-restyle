@@ -160,6 +160,23 @@ class NativeLifecycle:
         if reply.returncode != 0 or reply.stdout != "remove-committed-bound=" + owner["id"] + "\n":
             raise TransactionError("committed native Remove binding not attested")
 
+    def recover_auto_remove_native_common_apply(self, owner: dict) -> str:
+        """Join only the original Auto rollback dispatcher under borrowed FD9."""
+        from extra_resources_transaction import _validate_native_owner
+        old = _validate_native_owner(owner)
+        environment = dict(os.environ)
+        environment["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
+        gate = self.script.parent / "backend" / "auto_detect_effective_known.py"
+        result = self._run_joined_native(
+            [sys.executable,str(gate),"dispatch-auto-remove-recovery",
+             old["id"],old["page"],old["candidate"]],
+            environment=environment,budget=900)
+        if result.returncode == 0:
+            for receipt in ("NOT_APPLICABLE","RESTORED"):
+                if result.stdout == "native-auto-remove-dispatch="+receipt+"\n":
+                    return receipt
+        raise TransactionError("RESTORE_FAILED: Auto Remove recovery outcome uncertain")
+
     def recover_prepared_native_common_apply(self, owner: dict) -> bool:
         """Cold-complete ONLY a proven zero-mutation shared PREPARED trial.
 

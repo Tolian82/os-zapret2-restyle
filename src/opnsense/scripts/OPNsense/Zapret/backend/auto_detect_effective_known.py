@@ -2585,6 +2585,76 @@ def _native_execute_auto_remove_recovery_start_locked(operation: str, config_dig
     return result,receipt
 
 
+def native_dispatch_auto_remove_recovery_fd9(old_id: str, page: str, candidate: str) -> str:
+    """Select the original resource rollback owner before generic recovery.
+
+    NOT_APPLICABLE is reserved for the legacy/inert family without any
+    Auto obligation. The bound Auto path never falls through to that
+    family's Stop, reverse rename or previous-ID Start.
+    """
+    from neutral_schema3_quiescent_preimage import _run_bound_restore_joined, SCRIPT
+    from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, OP_ID, DIGEST,
+        AUTO_REMOVE_RESTORE_PHASES, AUTO_REMOVE_RECOVERY_PHASES, AUTO_REMOVE_COLD_PHASES,
+        AUTO_REMOVE_RESTORING, native_attest_auto_remove_rollback,
+        native_begin_auto_remove_retired_restore)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") == "1" or
+            type(old_id) is not str or not OP_ID.fullmatch(old_id) or
+            page not in ("strategies","voice") or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate)):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_SCOPE")
+    require_lifecycle_lock()
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_remove_rollback_resources
+    root = Path("/usr/local/etc/zapret2")
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    old = {"id":old_id,"page":page,"candidate":candidate}
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    witness = attest_remove_rollback_resources(root,state)
+    journal = witness["journal"]
+    if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
+            witness["owner"] != old or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or store.read() != record or
+            attest_remove_rollback_resources(root,state) != witness):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
+    obligation = bool({"auto_remove_handoff","auto_remove_cold_successor",
+        "auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys())
+    phase = record["phase"]
+    selected = phase in (AUTO_REMOVE_RESTORE_PHASES | AUTO_REMOVE_RECOVERY_PHASES | AUTO_REMOVE_COLD_PHASES)
+    auto = record.get("manifest",{}).get("schema") == 2 or record.get("previous_manifest",{}).get("schema") == 2
+    if not (obligation or selected or auto):
+        return "NOT_APPLICABLE"
+    if page != "strategies":
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_PAGE")
+    if not (obligation or selected):
+        # Only the exact committed Auto trial may enter the original
+        # retirement and tree-restoration path. Other cuts retain evidence.
+        if phase != "committed" or record["detail"]["id"] == old_id:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_INITIAL_CUT")
+        if (native_attest_auto_remove_rollback(record,committed_stop=True) != witness or
+                set(witness["locations"].values()) != {"quarantine"}):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_TRIAL_CHANGED")
+        trial = record["detail"]["id"]
+        reply = _run_bound_restore_joined(("/bin/sh",str(SCRIPT/"zapret_service.sh"),
+            "extra-resources-native-retire-auto-trial",trial),pass_fds=(9,),
+            budget=180,capture_output=True)
+        retired = store.read()
+        if (reply.returncode != 0 or reply.stdout != ("native-auto-remove-retired="+trial+"\n").encode() or
+                retired != {k:v for k,v in record.items() if k!="stop_cleanup"} or
+                native_attest_auto_remove_rollback(retired,committed_stop=True) != witness):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_RETIRE_CHANGED")
+        pending = native_begin_auto_remove_retired_restore(trial)
+        if (pending["phase"] != AUTO_REMOVE_RESTORING or
+                {k:v for k,v in pending.items() if k not in ("phase","auto_remove_restore")} !=
+                {k:v for k,v in retired.items() if k!="phase"} or store.read() != pending):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_CHECKPOINT_CHANGED")
+    return native_resume_auto_remove_selected_fd9(old_id,candidate)
+
+
 def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
     """Original FD9-side continuation, starting from the durable restore cut.
 
@@ -4274,6 +4344,20 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             print("ERROR: original pending Remove Stop guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] == "dispatch-auto-remove-recovery":
+        if len(argv) != 4:
+            return 64
+        import subprocess
+        try:
+            result = native_dispatch_auto_remove_recovery_fd9(*argv[1:])
+            if result not in ("NOT_APPLICABLE","RESTORED"):
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_RECEIPT")
+            print("native-auto-remove-dispatch="+result)
+            return 0
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError,
+                subprocess.SubprocessError):
+            print("ERROR: original Auto Remove recovery requires journal review",file=sys.stderr)
+            return 70
     if argv and argv[0] == "dispatch-inert-remove-recovery":
         if len(argv) != 4:
             return 64
