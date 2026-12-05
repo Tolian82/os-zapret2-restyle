@@ -1162,6 +1162,63 @@ def _auto_remove_cold_prepared_projection(terminal: dict, pin: dict) -> dict:
     return result
 
 
+def _auto_remove_cold_completed_chain(origin: dict, completed: list) -> tuple:
+    """Read-only exact provenance for completed cold cycles and their failures.
+
+    Each entry retains its final handoff and failed attempts separately.
+    The original recovery pin is never rewritten. This projection is not
+    a resource-journal writer and does not authorize retirement or Start.
+    """
+    if (type(origin) is not dict or type(origin.get("pending_record")) is not dict or
+            type(completed) is not list or len(completed) > 32):
+        raise SharedOperationError("invalid Auto Remove completed cold history")
+    pending = origin["pending_record"]
+    if origin != _auto_remove_recovery_handoff_pin(pending):
+        raise SharedOperationError("Auto Remove completed cold origin changed")
+    terminal = _auto_remove_recovery_terminal(pending)
+    restored = pending["auto_remove_recovery"]["restored_record"]
+    used = {restored["previous"]["id"],restored["detail"]["id"],terminal["detail"]["id"]}
+    for entry in completed:
+        if (type(entry) is not dict or set(entry) != {"handoff","failures"} or
+                type(entry["handoff"]) is not dict or
+                type(entry["handoff"].get("pending_record")) is not dict or
+                type(entry["failures"]) is not list or len(entry["failures"]) > 32):
+            raise SharedOperationError("invalid Auto Remove completed cold cycle")
+        final = entry["handoff"]["pending_record"]
+        if entry["handoff"] != _auto_remove_cold_handoff_pin(final):
+            raise SharedOperationError("Auto Remove completed cold handoff changed")
+        selected = final["auto_remove_cold_successor"]
+        for record in [*entry["failures"],final]:
+            _validate_record(record)
+            phase = AUTO_REMOVE_COLD_EPOCH_FINALIZING if record is final else AUTO_REMOVE_COLD_FAILED
+            if record["phase"] != phase:
+                raise SharedOperationError("Auto Remove completed cold outcome changed")
+            marker = record["auto_remove_cold_successor"]
+            identity = record["detail"]["id"]
+            projection = {**{k:v for k,v in record.items() if k not in
+                ("manifest","auto_remove_cold_activation","auto_remove_cold_staged")},
+                "phase":AUTO_REMOVE_COLD_PREPARED}
+            if (identity in used or
+                    marker["retired_tree_sha256"] != selected["retired_tree_sha256"] or
+                    marker["managed"] != selected["managed"] or
+                    projection != _auto_remove_cold_prepared_projection(terminal,marker)):
+                raise SharedOperationError("Auto Remove completed cold lineage changed")
+            used.add(identity)
+        terminal = _auto_remove_cold_terminal(final)
+    return terminal,frozenset(used)
+
+
+def _auto_remove_cold_after_terminal_projection(origin: dict, completed: list,
+                                                 actual: dict, selected: dict) -> dict:
+    """Project a fresh PREPARED from the last successful terminal, not FAILED."""
+    terminal,used = _auto_remove_cold_completed_chain(origin,completed)
+    if (not completed or actual != terminal or type(selected) is not dict or
+            type(selected.get("owner")) is not dict or
+            selected["owner"].get("id") in used):
+        raise SharedOperationError("Auto Remove completed cold successor refused")
+    return _auto_remove_cold_prepared_projection(terminal,selected)
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -6562,7 +6619,11 @@ def _native_attest_auto_remove_cold_terminal_stopped_locked(*, config_fd: int,
     if type(pin) is not dict or actual.get("phase") != "committed":
         raise SharedOperationError("Auto Remove cold terminal STOPPED requires committed WAL")
     pending = pin["pending_record"]
-    if pin != _auto_remove_cold_handoff_pin(pending) or actual != _auto_remove_cold_terminal(pending):
+    journal = witness["journal"]
+    terminal,_ = _auto_remove_cold_completed_chain(journal.get("auto_remove_handoff"),
+        [{"handoff":pin,"failures":journal.get("auto_remove_cold_failures",[])}])
+    if (actual != terminal or journal.get("auto_remove_cold_successor") !=
+            pending["auto_remove_cold_successor"]):
         raise SharedOperationError("Auto Remove cold terminal STOPPED projection changed")
     epoch = _attest_auto_remove_cold_stopped_locked(actual,pending=pending,**args)
     if (type(epoch) is not dict or epoch.get("generation") != actual["detail"]["id"] or

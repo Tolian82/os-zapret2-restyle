@@ -2585,6 +2585,54 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+        # Exact multi-cycle projection only: no resource journal or WAL writes.
+        origin_pin=initial["auto_remove_handoff"]
+        first_failed_id="e"*32
+        first_failed_pin={**selected,"owner":owner(first_failed_id)}
+        first_failed={**op._auto_remove_cold_prepared_projection(previous,first_failed_pin),
+            "phase":op.AUTO_REMOVE_COLD_FAILED,"manifest":pin(first_failed_id,"8"*64),
+            "auto_remove_cold_activation":pending["auto_remove_cold_activation"]}
+        cycle={"handoff":handoff,"failures":[first_failed]}
+        next_id="f"*32
+        next_selected={**selected,"owner":owner(next_id),
+            "prior_wal_sha256":op._auto_remove_checkpoint_digest(terminal)}
+        next_prepared=op._auto_remove_cold_after_terminal_projection(
+            origin_pin,[cycle],terminal,next_selected)
+        self.assertEqual(next_prepared["previous"],terminal["detail"])
+        self.assertEqual(next_prepared["previous_manifest"],terminal["manifest"])
+        next_pending={**next_prepared,"phase":op.AUTO_REMOVE_COLD_EPOCH_FINALIZING,
+            "manifest":pin(next_id,"8"*64),
+            "auto_remove_cold_activation":pending["auto_remove_cold_activation"],
+            "auto_remove_cold_staged":pending["auto_remove_cold_staged"]}
+        next_terminal=op._auto_remove_cold_terminal(next_pending)
+        second={"handoff":op._auto_remove_cold_handoff_pin(next_pending),"failures":[]}
+        cycles=[cycle,second]
+        image=copy.deepcopy(cycles)
+        self.assertEqual(op._auto_remove_cold_completed_chain(origin_pin,cycles),
+            (next_terminal,frozenset((OLD,NEW,RETRY,fresh,first_failed_id,next_id))))
+        self.assertEqual(cycles,image)
+        for exhausted in (OLD,NEW,RETRY,fresh,first_failed_id,next_id):
+            with self.subTest(completed_exhausted=exhausted):
+                with self.assertRaises((ValueError,RuntimeError)):
+                    op._auto_remove_cold_after_terminal_projection(origin_pin,cycles,
+                        next_terminal,{**next_selected,"owner":owner(exhausted),
+                        "prior_wal_sha256":op._auto_remove_checkpoint_digest(next_terminal)})
+        for bad in ([second,cycle],[cycle,cycle],
+                    [{**cycle,"failures":[first_failed,first_failed]}],
+                    [{**cycle,"failures":[pending]}],
+                    [{**cycle,"handoff":{**handoff,"committed_wal_sha256":"0"*64}}],
+                    [{**cycle,"failures":[{**first_failed,"previous":detail(NEW)}]}],
+                    [{**cycle,"failures":[{**first_failed,"auto_remove_cold_successor":
+                        {**first_failed_pin,"retired_tree_sha256":"0"*64}}]}]):
+            with self.subTest(completed_invalid=bad):
+                with self.assertRaises((ValueError,RuntimeError)):
+                    op._auto_remove_cold_completed_chain(origin_pin,bad)
+        with self.assertRaises((ValueError,RuntimeError)):
+            op._auto_remove_cold_after_terminal_projection(origin_pin,[cycle],first_failed,next_selected)
+        with self.assertRaises((ValueError,RuntimeError)):
+            op._auto_remove_cold_after_terminal_projection(origin_pin,[cycle],terminal,
+                {**next_selected,"prior_wal_sha256":"0"*64})
+
         # A cold terminal STOPPED is a previously successful generation,
         # not a failed launch. Retain the exact resource handoff and WAL.
         for fault in ("ok","pending","missing-pin","foreign-pin","epoch","proof","race","wrong-fd","wrong-queue"):
