@@ -1813,6 +1813,92 @@ class Coordinator(unittest.TestCase):
 
 
 
+    def test_auto_remove_fresh_recovery_locked_start_preimage(self):
+        import hashlib
+        import auto_detect_owner as owner
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        bound={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_PREPARED,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64}}
+        plan_sha="7"*64
+        witness=op._config_observation_witness(history["detail"],plan_sha,DIG)
+        original_config=source.transferred_saved_config_fd4
+        for fault in ("ok","unbound","digest","fd","config","history","history-late",
+                      "resource-race","kernel","wan","wal-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                start=({k:v for k,v in bound.items() if k!="manifest"} if fault=="unbound" else bound)
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                def reader(operation):
+                    self.assertEqual(operation,RETRY)
+                    record=self.store.read()
+                    op._validate_record(record)
+                    return record
+                def history_check(trial, seen, *, config_fd, queue_fd, verify_only):
+                    self.assertEqual((trial,seen,config_fd,queue_fd,verify_only),
+                        (NEW,witness,4,3,True))
+                    self.assertEqual(self.store.read(),bound)
+                    calls.append("history")
+                    if fault=="wal-race":
+                        self.store._persist_record({k:v for k,v in bound.items() if k!="manifest"})
+                    result=("resources-restored" if fault=="history" or
+                            (fault=="history-late" and len(calls)>1) else "resources-qualified")
+                    return {"result":result,"id":NEW}
+                def resources(actual, prior):
+                    self.assertEqual((actual,prior),(bound,history))
+                    return {"inode":len(calls) if fault=="resource-race" else 7}
+                def config_attest(xml,fd):
+                    self.assertEqual((xml,fd),(b"<config/>",4))
+                    if fault=="config":
+                        return (b"<changed/>", (1,2), None)
+                    return original_config(xml,fd)
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_recovery_prepared",reader),
+                    (q,"native_install_auto_remove_restore_locked",history_check),
+                    (op,"_attest_auto_remove_returned_history",resources),
+                    (seal,"verify_seal",lambda *a,**kw:{"sha256":{"plan.json":plan_sha}}),
+                    (owner,"_secure_bytes",lambda *a:b"<config/>"),
+                    (source,"transferred_saved_config_fd4",config_attest),
+                    (q,"_empty_kernel",lambda path:"changed" if fault=="kernel" and
+                        path.parent.name==RETRY else "native-managed-kernel-empty"),
+                    (q,"_sealed_candidate_wan",lambda *a,**kw:"em1" if fault=="wan" else "lo0")):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                if fault=="ok":
+                    record,proof=ek._native_auto_remove_recovery_start_preimage_locked(
+                        RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(record,bound)
+                    self.assertEqual(proof.previous_release_sha256,marker["restored_tree_sha256"])
+                    self.assertEqual(proof.old_state,"auto-remove-recovery-stopped")
+                    self.assertEqual(proof.retirement_state,"original-auto-remove-two-epochs-retired")
+                    self.assertEqual(proof.retired_ready_sha256,READY)
+                    self.assertEqual(proof.idle_producer,tuple(tuple(row) for row in marker["idle_producer"]))
+                    self.assertEqual((proof.authorization,proof.physical_transition_allowed,
+                        proof.promotion_allowed),("NONE",False,False))
+                    self.assertEqual(calls,["history","history"])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek._native_saved_start_preimage_locked(RETRY,DIG,config_fd=4,queue_fd=3)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek._native_auto_remove_recovery_start_preimage_locked(
+                            RETRY,"9"*64 if fault=="digest" else DIG,
+                            config_fd=4,queue_fd=2 if fault=="fd" else 3)
+                if fault!="wal-race":
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_fresh_recovery_root_binding(self):
         import hashlib
         import json

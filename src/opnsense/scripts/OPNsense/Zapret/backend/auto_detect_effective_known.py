@@ -2035,6 +2035,99 @@ def _managed_refusal_trace(error: BaseException) -> None:
         pass
 
 
+def _native_auto_remove_recovery_start_preimage_locked(operation: str, config_digest: str,
+                                                      *, config_fd: int, queue_fd: int) -> tuple:
+    """Private, nonauthorizing S11 preimage for a bound Remove recovery.
+
+    The original two-epoch attester runs under the already inherited FD3/FD4.
+    The actual fresh WAL remains authority; the historical trial is not a
+    committed owner. Do not advance, install, create an epoch or call Start.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_owner import _secure_bytes
+    from neutral_shared_apply_source_gate import transferred_saved_config_fd4
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, native_install_auto_remove_restore_locked,
+        _empty_kernel, _zero_processes, CHILD_PID, MONITOR_PID, DAEMON_PID,
+        _sealed_candidate_wan)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from shared_apply_operation import (
+        SharedApplyOperation, OP_ID, DIGEST, native_read_auto_remove_recovery_prepared,
+        _config_observation_witness, _attest_auto_remove_returned_history)
+    from shared_apply_seal import WORK, verify_seal
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest) or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    before = native_read_auto_remove_recovery_prepared(operation)
+    if (before["detail"]["base"] != config_digest or
+            before["detail"]["candidate"] != config_digest or
+            before.get("manifest", {}).get("schema") != 2 or store.read() != before):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_BOUND_REQUIRED")
+    history = before["auto_remove_recovery"]["restored_record"]
+    marker = history["auto_remove_restore"]
+    trial = history["detail"]["id"]
+    old, new = WORK / before["previous"]["id"], WORK / operation
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if native_read_auto_remove_recovery_prepared(operation) != before:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_WAL_CHANGED")
+        trial_seal = verify_seal(WORK / trial, owner=0)
+        witness = _config_observation_witness(history["detail"],
+            trial_seal["sha256"]["plan.json"], config_digest)
+        xml = _secure_bytes(new / "candidate.xml", 16777216, 0)
+        # Keep the exact saved-byte contract of the detached recovery build
+        # and S10 bind. Do not silently extend Boot metadata tolerance here.
+        try:
+            config = transferred_saved_config_fd4(xml, config_fd)
+        except (OSError, ValueError) as error:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_CONFIG_CHANGED") from error
+        if config[0] != xml:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_CONFIG_CHANGED")
+        receipt = native_install_auto_remove_restore_locked(trial, witness,
+            config_fd=config_fd, queue_fd=queue_fd, verify_only=True)
+        if receipt != {"result": "resources-qualified", "id": trial}:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_HISTORY_CHANGED")
+        resource = _attest_auto_remove_returned_history(before, history)
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        kernel = _empty_kernel(old / "release")
+        if _empty_kernel(new / "release") != kernel:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_KERNEL_CHANGED")
+        wan = _native_wan_locked(config_fd)
+        if (type(wan) is not str or not wan or
+                _sealed_candidate_wan(before, parent=WORK, owner_uid=0,
+                    config_fd=config_fd, inert=False) != wan):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_WAN_CHANGED")
+        if (native_read_auto_remove_recovery_prepared(operation) != before or
+                verify_seal(WORK / trial, owner=0) != trial_seal or
+                _secure_bytes(new / "candidate.xml", 16777216, 0) != xml or
+                transferred_saved_config_fd4(xml, config_fd) != config or
+                store.read() != before):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_EVIDENCE_CHANGED")
+        return config, trial_seal, resource, kernel, wan
+
+    first = observe()
+    if observe() != first:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_START_PREIMAGE_CHANGED")
+    # Use the S11 immutable receipt shape, but keep a dedicated stopped
+    # state and retirement tag: ordinary S11 must not accept this proof.
+    return before, QuiescentPreimage(
+        operation, before["manifest"]["root_sha256"], before["previous"]["id"],
+        marker["restored_tree_sha256"], config_digest, config_digest, first[4],
+        "auto-remove-recovery-stopped", first[3], "original-auto-remove-two-epochs-retired",
+        retired_ready_sha256=marker["previous_ready_sha256"],
+        idle_producer=tuple(tuple(row) for row in marker["idle_producer"]))
+
+
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,
                                         *, config_fd: int, queue_fd: int,
                                         phase: str = "prepared", changed: bool = False) -> tuple:
