@@ -2185,7 +2185,8 @@ def native_attest_saved_start_locked(operation: str, config_digest: str,
 
 
 def _native_begin_saved_start_locked(operation: str, config_digest: str,
-                                     *, config_fd: int, queue_fd: int) -> tuple:
+                                     *, config_fd: int, queue_fd: int,
+                                     remove_trial: bool = False) -> tuple:
     """Internal handoff for the joined physical Start coordinator.
 
     No public verb. Caller must keep original FD9/P2a/Config through launch,
@@ -2194,7 +2195,22 @@ def _native_begin_saved_start_locked(operation: str, config_digest: str,
     from shared_apply_operation import (SharedApplyOperation, _running_auto_recovery_attempt,
         _linked_learning_preimage)
 
+    if type(remove_trial) is not bool:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ACTIVATION_SCOPE")
+    resource = None
+    if remove_trial:
+        record, preimage, resource = _native_auto_remove_pristine_locked(
+            operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
+            phase="prepared")
+
     def observe():
+        if remove_trial:
+            observed, physical, current = _native_auto_remove_pristine_locked(
+                operation, config_digest, config_fd=config_fd, queue_fd=queue_fd,
+                phase="prepared")
+            if current != resource:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_ACTIVATION_RESOURCE_CHANGED")
+            return observed, physical
         return _native_saved_start_preimage_locked(
             operation, config_digest, config_fd=config_fd, queue_fd=queue_fd)
 
@@ -2212,6 +2228,11 @@ def _native_begin_saved_start_locked(operation: str, config_digest: str,
         expected["linked_learning"] = result["linked_learning"]
     if result != expected or store.read() != result:
         raise EffectiveKnownRefused("S11_NATIVE_ACTIVATING_READBACK_CHANGED")
+    if remove_trial:
+        if _native_auto_remove_pristine_locked(operation, config_digest,
+                config_fd=config_fd, queue_fd=queue_fd, phase="activating") != (
+                    result, preimage, resource):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_ACTIVATING_READBACK_CHANGED")
     return result, preimage
 
 
@@ -2244,6 +2265,45 @@ def _native_saved_start_pristine_locked(operation: str, config_digest: str, *,
     if observe() != first:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_CHANGED")
     return first
+
+
+def _native_auto_remove_pristine_locked(operation: str, config_digest: str, *,
+                                        config_fd: int, queue_fd: int, phase: str) -> tuple:
+    """Exact original locked stopped image plus the existing resource pin.
+
+    Reuse the saved Start preimage and its retirement/zero-cut checks.
+    This is inspection only. No ordinary caller may infer Remove scope
+    from an unchanged Config or the presence of a staged candidate.
+    """
+    from shared_apply_operation import SharedApplyOperation, native_attest_auto_remove_pending
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            phase not in ("prepared", "activating")):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ACTIVATION_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    resource = native_attest_auto_remove_pending(record, phase=phase)
+    current, physical = _native_saved_start_pristine_locked(
+        operation, config_digest, config_fd=config_fd, queue_fd=queue_fd, phase=phase)
+    if (current != record or native_attest_auto_remove_pending(record, phase=phase) != resource or
+            store.read() != record):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_ACTIVATION_RESOURCE_CHANGED")
+    return record, physical, resource
+
+
+def native_begin_auto_remove_locked(operation: str, config_digest: str, *,
+                                    config_fd: int, queue_fd: int) -> tuple:
+    """Private original ACTIVATING checkpoint; no physical launcher.
+
+    Not a public/CLI route. The original Remove caller is still fenced
+    until joined activation and both resource recovery paths are complete.
+    """
+    return _native_begin_saved_start_locked(operation, config_digest,
+        config_fd=config_fd, queue_fd=queue_fd, remove_trial=True)
 
 
 def native_guard_saved_start_shell_locked(operation: str, config_digest: str, wan: str,

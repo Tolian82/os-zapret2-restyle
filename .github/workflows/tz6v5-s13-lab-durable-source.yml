@@ -29,6 +29,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_effective_known.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
       - scripts/test-shared-apply-operation.py
+      - scripts/test-tz6v5-s11-saved-start-coordinator.py
       - scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
       - scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
@@ -115,6 +116,12 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/work/s13-bound-resource-remove ]] || git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage\.py$|^scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage\.py$)'; then
             python3 -m pip install idna
             python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests.test_remove_forward_pristine_cold_proof_is_not_rollback StoppedBoundPhysicalTests.test_remove_same_config_requires_live_forward_and_exact_resource_pin StoppedBoundPhysicalTests.test_remove_cold_original_restore_route StoppedBoundPhysicalTests.test_remove_pending_live_stop_before_cold_restore StoppedBoundPhysicalTests.test_remove_saved_kernel_cleanup_before_tree_restore StoppedBoundPhysicalTests.test_stopped_predecessor_marker_scope StoppedBoundPhysicalTests.test_stopped_saved_config_checkpoint_requires_same_physical_owner StoppedBoundPhysicalTests.test_stopped_bound_install_joins_one_original_actuator_and_pins_backup -v
+          fi
+          # The private Auto Remove checkpoint shares the original Saved Start
+          # coordinator. Test its real WAL and ordinary positive/negative paths.
+          if [[ "$GITHUB_REF" == refs/heads/work/s13-bound-resource-remove ]] || git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/backend/(auto_detect_effective_known|shared_apply_operation)\.py$|^scripts/test-tz6v5-s11-saved-start-coordinator\.py$)'; then
+            python3 -m pip install idna
+            python3 scripts/test-tz6v5-s11-saved-start-coordinator.py Coordinator.test_auto_remove_activating_checkpoint_retains_exact_resource_pin Coordinator.test_success_real_wal Coordinator.test_failed_start_restores_real_wal_and_retry_owner Coordinator.test_typed_failure_requires_restored_real_wal Coordinator.test_ambiguous_receipt_preserves_activating -v
           fi
           # Only changed setup callers need the existing install/rollback fixtures.
           if git diff --name-only HEAD^ HEAD | grep -Eq '(^src/opnsense/scripts/OPNsense/Zapret/setup(_transaction)?\.sh$|^scripts/test-(setup-runtime-transaction\.sh|g03-first-install\.sh|upstream-interruption-recovery\.py)$)'; then
