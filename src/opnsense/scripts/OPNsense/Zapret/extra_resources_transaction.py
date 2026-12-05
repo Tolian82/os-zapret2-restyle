@@ -1091,7 +1091,11 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         if is_remove and journal.get("phase") == "restarting" and "trial_binding" in journal:
             resume_auto = getattr(lifecycle,"recover_auto_remove_native_common_apply",None)
             if callable(resume_auto):
-                rollback = begin_remove_rollback(root,state)
+                # A durable handoff is already beyond reverse rename.
+                # Preserve the original restored-only guard instead of
+                # reopening the earlier quarantine/partial-return path.
+                rollback = (attest_auto_remove_returned_resources(root,state)
+                            if auto_handoff else begin_remove_rollback(root,state))
                 journal = rollback["journal"]
                 result = resume_auto(native_owner)
                 if result == "RESTORED":

@@ -2608,21 +2608,24 @@ def native_dispatch_auto_remove_recovery_fd9(old_id: str, page: str, candidate: 
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_SCOPE")
     require_lifecycle_lock()
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-    from extra_resources_transaction import attest_remove_rollback_resources
+    from extra_resources_transaction import (attest_remove_rollback_resources,
+        attest_auto_remove_returned_resources, _load_journal, _safe_state)
     root = Path("/usr/local/etc/zapret2")
     state = Path("/var/db/zapret2-restyle/extra-resources")
     old = {"id":old_id,"page":page,"candidate":candidate}
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    witness = attest_remove_rollback_resources(root,state)
-    journal = witness["journal"]
-    if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
-            witness["owner"] != old or journal.get("phase") != "restarting" or
-            journal.get("rollback_intent") is not True or store.read() != record or
-            attest_remove_rollback_resources(root,state) != witness):
-        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
+    _safe_state(state)
+    journal = _load_journal(state/"transaction")
     obligation = bool({"auto_remove_handoff","auto_remove_cold_successor",
         "auto_remove_cold_handoff","auto_remove_cold_failures"} & journal.keys())
+    attest = attest_auto_remove_returned_resources if obligation else attest_remove_rollback_resources
+    witness = attest(root,state)
+    if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
+            witness["owner"] != old or witness["journal"] != journal or journal.get("phase") != "restarting" or
+            journal.get("rollback_intent") is not True or store.read() != record or
+            attest(root,state) != witness or _load_journal(state/"transaction") != journal):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_DISPATCH_OWNER")
     phase = record["phase"]
     selected = phase in (AUTO_REMOVE_RESTORE_PHASES | AUTO_REMOVE_RECOVERY_PHASES | AUTO_REMOVE_COLD_PHASES)
     auto = record.get("manifest",{}).get("schema") == 2 or record.get("previous_manifest",{}).get("schema") == 2

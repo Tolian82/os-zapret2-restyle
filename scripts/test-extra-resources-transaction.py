@@ -104,6 +104,7 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
 
     def test_auto_remove_dispatch_receipt_is_exact(self):
         from extra_resources_operation import NativeLifecycle
+        from extra_resources_transaction import TransactionError as NativeTransactionError
         lifecycle = NativeLifecycle.__new__(NativeLifecycle)
         lifecycle.script=Path("/fake-native-service")
         owner={"id":"a"*32,"page":"strategies","candidate":"b"*64}
@@ -115,7 +116,7 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
             with self.subTest(output=output), patch.object(NativeLifecycle,"_run_joined_native",
                     return_value=SimpleNamespace(returncode=rc,stdout=output,stderr="")) as run:
                 if expected is None:
-                    with self.assertRaises(tx.TransactionError):
+                    with self.assertRaises(NativeTransactionError):
                         lifecycle.recover_auto_remove_native_common_apply(owner)
                 else:
                     self.assertEqual(lifecycle.recover_auto_remove_native_common_apply(owner),expected)
@@ -828,9 +829,14 @@ class TestExactReconciliation(unittest.TestCase):
         work=self.state/"transaction"
         raw=(work/"journal.json").read_bytes()
         for result in ("NOT_APPLICABLE","RESTORED","unknown"):
-            self.lifecycle.recover_auto_remove_native_common_apply=lambda old:result
+            calls=[]
+            def refuse(old):
+                calls.append(old)
+                return result
+            self.lifecycle.recover_auto_remove_native_common_apply=refuse
             with self.assertRaises(tx.TransactionError):
                 tx.recover(self.root,self.state,self.lifecycle)
+            self.assertEqual(calls,[witness["owner"]])
             self.assertEqual((work/"journal.json").read_bytes(),raw)
             self.assertEqual(self.lifecycle.starts,0)
         def finish(old):

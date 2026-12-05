@@ -2584,9 +2584,9 @@ class Coordinator(unittest.TestCase):
 
         # Production selector distinguishes the original committed trial
         # from a selected successor and never falls through on Auto.
-        for fault in ("legacy","selected","foreign","failed-retire","committed"):
+        for fault in ("legacy","selected","foreign","failed-retire","committed","handoff"):
             with self.subTest(dispatch=fault),contextlib.ExitStack() as stack:
-                start=copy.deepcopy(previous_pending if fault=="selected" else self.initial)
+                start=copy.deepcopy(previous if fault=="handoff" else previous_pending if fault=="selected" else self.initial)
                 start["phase"]=op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING if fault=="selected" else "committed"
                 if fault=="legacy":
                     start.pop("manifest"); start.pop("previous_manifest")
@@ -2596,7 +2596,13 @@ class Coordinator(unittest.TestCase):
                     "locations":{"lua/extra.lua":"quarantine"}}
                 stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
                     "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
-                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",return_value=witness))
+                if fault=="handoff":
+                    witness["journal"]["auto_remove_handoff"]=op._auto_remove_recovery_handoff_pin(previous_pending)
+                    witness["locations"]["lua/extra.lua"]="live"
+                stack.enter_context(patch.object(resources,"_safe_state"))
+                stack.enter_context(patch.object(resources,"_load_journal",return_value=witness["journal"]))
+                ordinary=stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",return_value=witness))
+                returned=stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",return_value=witness))
                 stack.enter_context(patch.object(op,"native_attest_auto_remove_rollback",return_value=witness))
                 def begin(trial):
                     self.assertEqual(trial,NEW)
@@ -2616,7 +2622,12 @@ class Coordinator(unittest.TestCase):
                         "NOT_APPLICABLE" if fault=="legacy" else "RESTORED")
                 self.assertEqual(transport.call_count,1 if fault in ("committed","failed-retire") else 0)
                 self.assertEqual(checkpoint.call_count,1 if fault=="committed" else 0)
-                self.assertEqual(continuation.call_count,1 if fault in ("committed","selected") else 0)
+                self.assertEqual(continuation.call_count,1 if fault in ("committed","selected","handoff") else 0)
+                if fault=="handoff":
+                    ordinary.assert_not_called()
+                    self.assertEqual(returned.call_count,2)
+                else:
+                    returned.assert_not_called()
 
         # FD9 continuation binds the actual selected generation before the
         # joined child. These doubles do not grant any native proof.
