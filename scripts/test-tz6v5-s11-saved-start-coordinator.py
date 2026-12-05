@@ -2793,17 +2793,22 @@ class Coordinator(unittest.TestCase):
                       "resume-pending","resume-committed","resume-preproof",
                       "resume-postproof","resume-completion","resume-drift","resume-unpinned",
                       "resume-committed-proof","cold-scope-ok","cold-scope-pending",
-                      "cold-scope-resource","cold-scope-proof"):
+                      "cold-scope-resource","cold-scope-proof",
+                      "retire-ok","retire-resume","retire-pending","retire-resource",
+                      "retire-config","retire-epoch","retire-kernel","retire-worker",
+                      "retire-receipt","retire-ready","retire-tree"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
                 recover_case=fault.startswith("recover-")
                 resume_case=fault.startswith("resume-")
                 cold_case=fault.startswith("cold-scope-")
+                retire_case=fault.startswith("retire-")
                 if (complete_case and fault!="complete-pending") or (
                         recover_case and fault!="recover-pending") or fault in (
                         "resume-committed","resume-completion","resume-committed-proof") or (
-                        cold_case and fault!="cold-scope-pending"):
+                        cold_case and fault!="cold-scope-pending") or (
+                        retire_case and fault!="retire-pending"):
                     actual=terminal
                 if fault=="recover-wal":
                     # A structurally valid but foreign committed generation.
@@ -2821,7 +2826,7 @@ class Coordinator(unittest.TestCase):
                              "recover-pending","recover-committed","recover-resource","recover-wal",
                              "resume-pending","resume-committed","resume-preproof","resume-postproof",
                              "resume-completion","resume-drift","resume-committed-proof",
-                             "cold-scope-ok","cold-scope-pending","cold-scope-resource","cold-scope-proof"):
+                             "cold-scope-ok","cold-scope-pending","cold-scope-resource","cold-scope-proof") or retire_case:
                     start["auto_remove_handoff"]=handoff
                 elif fault in ("foreign-pin","terminal-foreign","complete-foreign","recover-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
@@ -2832,7 +2837,7 @@ class Coordinator(unittest.TestCase):
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift","cold-scope-resource") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift","cold-scope-resource","retire-resource") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
@@ -2863,6 +2868,64 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if retire_case:
+                    import auto_detect_owner as auto_owner
+                    import auto_detect_minute as minute
+                    import auto_detect_epoch_receipts as epoch_mod
+                    from types import SimpleNamespace
+                    proof=SimpleNamespace(generation=RETRY,operation_id=RETRY,
+                        owner_candidate_sha256=DIG)
+                    config={"result":"prepared","snapshot":DIG,"enabled":"1",
+                            "changes":0,"base":DIG,"candidate":DIG,"fields":[]}
+                    if fault=="retire-config":
+                        config["enabled"]="0"
+                    receipt={"generation":RETRY,"pretraffic_sha256":
+                             "0"*64 if fault=="retire-epoch" else SEED}
+                    receipts=SimpleNamespace(verify_learning_stopped_epoch=lambda *a,**kw:receipt)
+                    events=[]
+                    def once():
+                        self.assertEqual(self.store.read(),terminal)
+                        events.append("worker")
+                        if fault=="retire-worker":
+                            return 69
+                        print("auto-detect-retire="+(
+                            "foreign" if fault=="retire-receipt" else
+                            "processed" if fault=="retire-ok" and events.count("worker")==1 else "idle"))
+                        return 0
+                    def ready():
+                        events.append("ready")
+                        print("auto-detect-retire="+("foreign" if fault=="retire-ready" else "ready"))
+                        return 0
+                    for mod,name,fn in (
+                        (auto_owner,"attest_learning_stopped_generation",lambda:proof),
+                        (wan,"_native_preflight",lambda *a:config),
+                        (wan,"_native_wan",lambda:"lo0"),
+                        (q,"_empty_kernel",lambda *a:"foreign" if fault=="retire-kernel" else "native-managed-kernel-empty"),
+                        (epoch_mod,"EpochReceipts",lambda **kw:receipts),
+                        (minute,"native_retire_once",once),
+                        (minute,"native_retired_ready",ready),
+                        (op,"_native_bound_terminal_acked_tree",
+                         lambda *a:None if fault=="retire-tree" else NEW_TREE)):
+                        stack.enter_context(patch.object(mod,name,side_effect=fn))
+                    with patch.object(locks,"assert_inherited_config_fd",
+                            side_effect=AssertionError("FD4 re-acquisition")), \
+                            patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                        def retire():
+                            return op._native_retire_auto_remove_recovery_cold_fd9(config_digest=DIG)
+                        if fault in ("retire-ok","retire-resume"):
+                            self.assertEqual(retire(),{"result":"retired","generation":RETRY,"tree_sha256":NEW_TREE})
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                retire()
+                    self.assertEqual(events,["worker","worker","ready"] if fault=="retire-ok" else
+                        ["worker","ready"] if fault in ("retire-resume","retire-ready","retire-tree") else
+                        ["worker"] if fault in ("retire-worker","retire-receipt") else [])
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if cold_case:
                     def stopped(current,*,pending,config_fd,config_digest,queue_fd):
                         self.assertEqual((current,pending,config_fd,config_digest,queue_fd),

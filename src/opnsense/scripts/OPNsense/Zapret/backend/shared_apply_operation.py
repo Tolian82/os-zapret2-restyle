@@ -5994,13 +5994,27 @@ def _native_read_auto_remove_recovery_handoff_locked(*, config_fd: int,
     The actual WAL alone selects pending versus committed. The snapshot
     cannot authorize Start, a terminal write, or resource deletion.
     """
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
+    return _native_read_auto_remove_recovery_handoff_fd9(
+        config_digest=config_digest,config_fd=config_fd)
+
+
+def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
+                                                    config_fd: int | None = None) -> tuple:
+    """Immutable correlation under setup.lock and FD9, no Config read.
+
+    The FD9-only retirement caller must independently verify saved Config
+    before and after the original P2a/P1 worker. Never acquire FD4 here.
+    """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
-            type(config_fd) is not int or config_fd != 4 or
-            type(queue_fd) is not int or queue_fd != 3):
+            (config_fd is not None and (type(config_fd) is not int or config_fd != 4)) or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest)):
         raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from extra_resources_transaction import attest_auto_remove_returned_resources
@@ -6011,7 +6025,8 @@ def _native_read_auto_remove_recovery_handoff_locked(*, config_fd: int,
     state = Path("/var/db/zapret2-restyle/extra-resources")
     def observe():
         require_lifecycle_lock()
-        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        if config_fd is not None:
+            assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
         actual = store.read()
         if (type(actual) is not dict or actual["phase"] not in
                 (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed") or
@@ -6141,6 +6156,96 @@ def _native_attest_auto_remove_recovery_cold_locked(*, config_fd: int,
             _native_read_auto_remove_recovery_handoff_locked(**args) != first):
         raise SharedOperationError("Auto Remove cold handoff evidence changed")
     return actual,pending,epoch
+
+
+def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str) -> dict:
+    """Resume original STOPPED P1/ACK and retirement, not a physical Start.
+
+    Caller owns setup.lock and FD9 only, with no inherited P2a/Config
+    lock. Original retirement owns those locks itself, and handles its
+    own durable partial cursor/ACK/retirement records. Never treat a
+    pending common WAL as a stopped committed owner.
+    """
+    import contextlib
+    import io
+    from auto_detect_epoch_receipts import EpochReceipts
+    from auto_detect_owner import attest_learning_stopped_generation
+    from auto_detect_minute import native_retire_once, native_retired_ready
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import (_zero_processes, _empty_kernel,
+        CHILD_PID, MONITOR_PID, DAEMON_PID)
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config, _native_wan
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    def handoff():
+        return _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)
+    first = handoff()
+    record,pending,_ = first
+    if record != _auto_remove_recovery_terminal(pending):
+        raise SharedOperationError("Auto Remove cold retirement requires committed WAL")
+    detail = record["detail"]
+    operation = detail["id"]
+    work = WORK/operation
+    pins = pending["auto_remove_recovery"]["staged"]
+    expected_wan = pending["auto_remove_recovery"]["activation"]["wan"]
+
+    def observe():
+        require_lifecycle_lock()
+        if handoff() != first:
+            raise SharedOperationError("Auto Remove cold retirement handoff changed")
+        verify_original_operation_pins(record=pending,parent=WORK,owner_uid=0)
+        config = _native_preflight(operation,"strategies")
+        _qualified_config(config,detail,True)
+        if _native_wan() != expected_wan:
+            raise SharedOperationError("Auto Remove cold retirement WAN changed")
+        _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+        proof = attest_learning_stopped_generation()
+        if (proof.generation != operation or proof.operation_id != operation or
+                proof.owner_candidate_sha256 != config_digest or
+                _empty_kernel(work/"release") not in
+                    ("native-kernel-absent","native-managed-kernel-empty")):
+            raise SharedOperationError("Auto Remove cold retirement owner changed")
+        epoch = EpochReceipts(owner_uid=0).verify_learning_stopped_epoch(proof,workspace=work)
+        if (epoch["generation"] != operation or
+                epoch["pretraffic_sha256"] != pins["pretraffic_sha256"] or
+                attest_learning_stopped_generation() != proof or
+                _native_preflight(operation,"strategies") != config or
+                _native_wan() != expected_wan or handoff() != first):
+            raise SharedOperationError("Auto Remove cold retirement evidence changed")
+        _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+        return proof,epoch,config
+
+    identity = observe()
+    if observe() != identity:
+        raise SharedOperationError("Auto Remove cold retirement preimage raced")
+    # Same bounded budget and receipt grammar as original S12. Do not
+    # restart the live launch or delete historical producer files here.
+    for _ in range(16):
+        if observe() != identity:
+            raise SharedOperationError("Auto Remove cold retirement owner raced")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = native_retire_once()
+        if rc != 0 or observe() != identity:
+            raise SharedOperationError("Auto Remove original retirement refused")
+        receipt = output.getvalue().splitlines()
+        if receipt == ["auto-detect-retire=processed"]:
+            continue
+        if receipt != ["auto-detect-retire=idle"]:
+            raise SharedOperationError("Auto Remove cold retirement receipt refused")
+        ready = io.StringIO()
+        with contextlib.redirect_stdout(ready):
+            rc = native_retired_ready()
+        if rc != 0 or ready.getvalue().splitlines() != ["auto-detect-retire=ready"]:
+            raise SharedOperationError("Auto Remove original retirement not ready")
+        tree = _native_bound_terminal_acked_tree(operation,config_digest,work,COMMON_ACTIVE,0)
+        if (type(tree) is not str or not DIGEST.fullmatch(tree) or
+                observe() != identity):
+            raise SharedOperationError("Auto Remove terminal retired tree changed")
+        return {"result":"retired","generation":operation,"tree_sha256":tree}
+    raise SharedOperationError("Auto Remove original retirement budget exhausted")
 
 
 def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
