@@ -128,3 +128,94 @@ jobs:
           python3 scripts/test-shared-apply-seal.py
           python3 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py scripts/test-p2e-original-shared-build.py
           python3 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_tz6v4_acked_projection OriginalSharedGeneration.test_tz6v4_partial_projection OriginalSharedGeneration.test_tz6v4_checkpointed_projection OriginalSharedGeneration.test_tz6v4_finished_progress_projection OriginalSharedGeneration.test_tz6v4_partial_progress_projection OriginalSharedGeneration.test_tz6v4_inflight_action_projection OriginalSharedGeneration.test_tz6v4_inflight_hardlink_projection OriginalSharedGeneration.test_tz6v4_inflight_detached_projection OriginalSharedGeneration.test_tz6v4_inflight_delete_intent_projection OriginalSharedGeneration.test_tz6v4_post_unlink_before_progress_projection -v
+
+  native-remove-recovery:
+    # One deliberately requested disposable S13-C acceptance cycle.
+    # No reusable TNAS guest, new dispatch credential, or product overlay.
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/work/s13-bound-resource-remove' &&
+      github.event.sender.id == 309637356 &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.head_commit.message == 'S13: launch disposable Remove recovery qualification'
+    needs: source
+    name: Native Remove before and after irreversible commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Fast host VM prerequisites (no product mutation)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst >/dev/null
+          echo S13_REMOVE_DISPOSABLE_HOST_PREFLIGHT=PASS
+      - name: One disposable OPNsense 26.7 original Remove recovery
+        timeout-minutes: 30
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            /bin/df -T /conf /var/db /usr/local/etc
+            test ! -e /root/zapret2-ci-tools/universal-v1
+            /usr/bin/timeout --foreground 180 pkg update -f
+            /usr/bin/timeout --foreground 180 pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            log=$(mktemp /tmp/s13-remove-recovery.XXXXXX)
+            if /usr/bin/timeout --foreground 1200 /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-remove-recovery >"$log" 2>&1; then
+              cat "$log"
+            else
+              rc=$?
+              cat "$log"
+              exit "$rc"
+            fi
+            /usr/local/bin/python3 - "$log" <<'PY'
+            import json, os, re, sys
+            from pathlib import Path
+            rows = Path(sys.argv[1]).read_text().splitlines()
+            prefix = "TZ6V4_SCHEMA3_NATIVE="
+            receipts = [json.loads(row[len(prefix):]) for row in rows if row.startswith(prefix)]
+            assert len(receipts) == 1
+            receipt = receipts[0]
+            assert receipt["status"] == "PASS_S13_NATIVE_REMOVE_INTERRUPTION_RECOVERY"
+            assert receipt["source_sha"] == os.environ["ZAPRET2_NATIVE_PROJECT_SHA"]
+            assert re.fullmatch(r"[a-f0-9]{32}", receipt["generation"])
+            for name in ("precommit_original_inode", "postcommit_forward_only",
+                         "terminal_stopped", "saved_config_preserved", "foreign_config_preserved",
+                         "foreign_ipfw_preserved", "controlled_process_interruptions"):
+                assert receipt[name] is True, name
+            assert receipt["actual_power_reboot"] is False
+            for name in ("PRECOMMIT_CUT", "PRECOMMIT_RESTORED", "POSTCOMMIT_CUT",
+                         "POSTCOMMIT_COMPLETED", "RECOVERY_FINAL_STOPPED"):
+                assert rows.count("S13_NATIVE_REMOVE_" + name + "=PASS") == 1, name
+            print("S13_REMOVE_DISPOSABLE_NATIVE_ORACLE=PASS")
+            PY
+            rm -f "$log"
