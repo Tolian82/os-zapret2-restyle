@@ -2582,6 +2582,118 @@ class Coordinator(unittest.TestCase):
                 if qdir.exists():
                     qdir.rmdir()
 
+        # Joined dispatcher uses the actual durable phase. The original
+        # physical/checkpoint/terminal handlers are doubled here; their
+        # independent real-WAL/receipt tests above remain unchanged.
+        for cold in (False,True):
+            epoch_record = pending if cold else previous_pending
+            terminal_record = terminal if cold else previous
+            selected_id = epoch_record["detail"]["id"]
+            phases = ((op.AUTO_REMOVE_COLD_PREPARED,op.AUTO_REMOVE_COLD_ACTIVATING,
+                op.AUTO_REMOVE_COLD_ACTIVATED,op.AUTO_REMOVE_COLD_EPOCH_FINALIZING) if cold else
+                (op.AUTO_REMOVE_RECOVERY_PREPARED,op.AUTO_REMOVE_RECOVERY_ACTIVATING,
+                op.AUTO_REMOVE_RECOVERY_ACTIVATED,op.AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING))
+            staged_record={**epoch_record,"phase":phases[2]}
+            claimed_record=copy.deepcopy(epoch_record)
+            claimed_record["phase"]=phases[1]
+            if cold:
+                claimed_record.pop("auto_remove_cold_staged")
+                unclaimed_record=copy.deepcopy(claimed_record)
+                unclaimed_record["auto_remove_cold_activation"].pop("launch_claimed")
+                prepared_record={k:v for k,v in unclaimed_record.items() if k!="auto_remove_cold_activation"}
+            else:
+                claimed_record["auto_remove_recovery"].pop("staged")
+                unclaimed_record=copy.deepcopy(claimed_record)
+                unclaimed_record["auto_remove_recovery"]["activation"].pop("launch_claimed")
+                prepared_record=copy.deepcopy(unclaimed_record)
+                prepared_record["auto_remove_recovery"].pop("activation")
+            prepared_record["phase"]=phases[0]
+            transfer_journal=copy.deepcopy(initial)
+            if not cold:
+                transfer_journal.pop("auto_remove_cold_successor")
+            pin_value=handoff if cold else op._auto_remove_recovery_handoff_pin(epoch_record)
+            pin_key="auto_remove_cold_handoff" if cold else "auto_remove_handoff"
+            transfer_journal.pop(pin_key,None)
+            for fault in ("prepared","unclaimed","claimed","activated","epoch","pinned",
+                          "committed","foreign-id","wrong-fd","bad-epoch","failed-join","foreign-pin"):
+                with self.subTest(joined=fault,cold=cold),contextlib.ExitStack() as stack:
+                    start={"prepared":prepared_record,"unclaimed":unclaimed_record,
+                        "claimed":claimed_record,"activated":staged_record,
+                        "committed":terminal_record}.get(fault,epoch_record)
+                    if fault=="failed-join":
+                        start=prepared_record
+                    self.store._persist_record(start)
+                    before=(self.store.root/"operation.json").read_bytes()
+                    journal=copy.deepcopy(transfer_journal)
+                    if fault in ("pinned","committed"):
+                        journal[pin_key]=pin_value
+                    if fault=="foreign-pin":
+                        journal[pin_key]={"foreign":True}
+                    events=[]
+                    def witness(*a,**kw):
+                        return {"journal":copy.deepcopy(journal)}
+                    def launch(operation,**kw):
+                        events.append("launch")
+                        self.assertEqual(operation,selected_id)
+                        if fault=="failed-join":
+                            raise ValueError("ambiguous receipt")
+                        self.store._persist_record(staged_record)
+                        return staged_record,None
+                    def checkpoint(record,**kw):
+                        events.append("checkpoint")
+                        self.assertEqual(record,staged_record)
+                        return self.store._persist_record(epoch_record)
+                    def finish_epoch(record,**kw):
+                        events.append("epoch")
+                        return {"generation":selected_id,"pretraffic_sha256":
+                            "0"*64 if fault=="bad-epoch" else SEED}
+                    def pin_handoff(record,**kw):
+                        events.append("pin")
+                        journal[pin_key]=pin_value
+                        return pin_value
+                    def resume(**kw):
+                        events.append("resume")
+                        if fault in ("foreign-pin","bad-epoch"):
+                            raise ValueError("independent terminal proof refused")
+                        self.store._persist_record(terminal_record)
+                        return "RESTORED"
+                    stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                        "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                    stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=witness))
+                    stack.enter_context(patch.object(op,"_attest_auto_remove_returned_history",side_effect=witness))
+                    stack.enter_context(patch.object(ek,"_native_execute_auto_remove_cold_start_locked" if cold else
+                        "_native_execute_auto_remove_recovery_start_locked",side_effect=launch))
+                    stack.enter_context(patch.object(self.store,"_record_native_auto_remove_cold_epoch_finalizing" if cold else
+                        "_record_native_auto_remove_recovery_epoch_finalizing",side_effect=checkpoint))
+                    stack.enter_context(patch.object(post,"native_finish_auto_remove_recovery_epoch_locked",side_effect=finish_epoch))
+                    stack.enter_context(patch.object(op,"native_pin_auto_remove_recovery_handoff_locked",side_effect=pin_handoff))
+                    stack.enter_context(patch.object(op,"_native_resume_auto_remove_cold_handoff_locked" if cold else
+                        "_native_resume_auto_remove_recovery_handoff_locked",side_effect=resume))
+                    def dispatch():
+                        return ek._native_resume_auto_remove_joined_locked(
+                            "0"*32 if fault=="foreign-id" else selected_id,DIG,
+                            config_fd=5 if fault=="wrong-fd" else 4,queue_fd=3)
+                    if fault in ("prepared","unclaimed","activated","epoch","pinned","committed"):
+                        self.assertEqual(dispatch(),"RESTORED")
+                        self.assertEqual(self.store.read(),terminal_record)
+                        expected=(["launch"] if fault in ("prepared","unclaimed") else [])
+                        if fault in ("prepared","unclaimed","activated"):
+                            expected.append("checkpoint")
+                        if not cold and fault!="committed":
+                            if fault!="pinned":
+                                expected.append("epoch")
+                            expected.append("pin")
+                        self.assertEqual(events,expected+["resume"])
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            dispatch()
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),before)
+                        self.assertEqual(events,["launch"] if fault=="failed-join" else
+                            (["resume"] if cold else ["epoch"] if fault=="bad-epoch" else [])
+                            if fault in ("foreign-pin","bad-epoch") else [])
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+
     def test_auto_remove_cold_epoch_checkpoint(self):
         import hashlib
         from dataclasses import replace

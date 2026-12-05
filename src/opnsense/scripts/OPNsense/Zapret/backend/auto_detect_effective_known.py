@@ -2585,6 +2585,124 @@ def _native_execute_auto_remove_recovery_start_locked(operation: str, config_dig
     return result,receipt
 
 
+def _native_resume_auto_remove_joined_locked(operation: str, config_digest: str, *,
+                                              config_fd: int, queue_fd: int) -> str:
+    """Original joined recovery from a selected and bound Remove generation.
+
+    The caller already owns setup.lock -> FD9 -> P2a -> Config. Construction,
+    retry transfer and cold retirement belong to the FD9 dispatcher, not this
+    function. A durable launch claim alone never admits a second launch.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import native_finish_auto_remove_recovery_epoch_locked
+    from shared_apply_operation import (
+        SharedApplyOperation, OP_ID, DIGEST, DEFAULT_ROOT,
+        AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        AUTO_REMOVE_RECOVERY_ACTIVATED, AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,
+        AUTO_REMOVE_COLD_PREPARED, AUTO_REMOVE_COLD_ACTIVATING,
+        AUTO_REMOVE_COLD_ACTIVATED, AUTO_REMOVE_COLD_EPOCH_FINALIZING,
+        _attest_auto_remove_returned_history, _auto_remove_recovery_handoff_pin,
+        _auto_remove_recovery_terminal, _auto_remove_cold_terminal,
+        native_pin_auto_remove_recovery_handoff_locked,
+        _native_resume_auto_remove_recovery_handoff_locked,
+        _native_resume_auto_remove_cold_handoff_locked)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(config_digest) is not str or not DIGEST.fullmatch(config_digest)):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        record = store.read()
+        if (store.root != DEFAULT_ROOT or store.owner != 0 or type(record) is not dict or
+                record["detail"]["id"] != operation or record["detail"]["page"] != "strategies" or
+                record["detail"]["candidate"] != config_digest or
+                record.get("manifest",{}).get("schema") != 2):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_OWNER")
+        return record
+
+    record = observe()
+    phase = record["phase"]
+    recovery_phases = (AUTO_REMOVE_RECOVERY_PREPARED,AUTO_REMOVE_RECOVERY_ACTIVATING,
+        AUTO_REMOVE_RECOVERY_ACTIVATED,AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING)
+    cold_phases = (AUTO_REMOVE_COLD_PREPARED,AUTO_REMOVE_COLD_ACTIVATING,
+        AUTO_REMOVE_COLD_ACTIVATED,AUTO_REMOVE_COLD_EPOCH_FINALIZING)
+    if phase == "committed":
+        # The actual original resource journal disambiguates terminal
+        # projections; never infer a running owner from COMMITTED alone.
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+        from extra_resources_transaction import attest_auto_remove_returned_resources
+        witness = attest_auto_remove_returned_resources(Path("/usr/local/etc/zapret2"),
+            Path("/var/db/zapret2-restyle/extra-resources"))
+        journal = witness["journal"]
+        if observe() != record:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_OWNER_CHANGED")
+        if "auto_remove_cold_handoff" in journal:
+            result = _native_resume_auto_remove_cold_handoff_locked(**args)
+        elif "auto_remove_handoff" in journal and not (
+                {"auto_remove_cold_successor","auto_remove_cold_failures"} & journal.keys()):
+            result = _native_resume_auto_remove_recovery_handoff_locked(**args)
+        else:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_TRANSFER_REQUIRED")
+        terminal = record
+    elif phase in recovery_phases or phase in cold_phases:
+        cold = phase in cold_phases
+        prepared,activating,activated,epoch = cold_phases if cold else recovery_phases
+        if phase in (prepared,activating):
+            marker = (record.get("auto_remove_cold_activation",{}) if cold else
+                record["auto_remove_recovery"].get("activation",{}))
+            if "launch_claimed" in marker:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_CLAIMED")
+            execute = (_native_execute_auto_remove_cold_start_locked if cold else
+                       _native_execute_auto_remove_recovery_start_locked)
+            record,_ = execute(operation,**args)
+            if observe() != record or record["phase"] != activated:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_ACTIVATED_CHANGED")
+        if record["phase"] == activated:
+            checkpoint = (store._record_native_auto_remove_cold_epoch_finalizing if cold else
+                          store._record_native_auto_remove_recovery_epoch_finalizing)
+            expected = {**record,"phase":epoch}
+            record = checkpoint(record,**args)
+            if record != expected or observe() != record:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_CHECKPOINT_CHANGED")
+        if record["phase"] != epoch or observe() != record:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_EPOCH_REQUIRED")
+        if cold:
+            terminal = _auto_remove_cold_terminal(record)
+            result = _native_resume_auto_remove_cold_handoff_locked(**args)
+        else:
+            terminal = _auto_remove_recovery_terminal(record)
+            history = record["auto_remove_recovery"]["restored_record"]
+            witness = _attest_auto_remove_returned_history(record,history)
+            pin = _auto_remove_recovery_handoff_pin(record)
+            existing = witness["journal"].get("auto_remove_handoff")
+            if existing is None:
+                data = native_finish_auto_remove_recovery_epoch_locked(record,**args)
+                if (type(data) is not dict or data.get("generation") != operation or
+                        data.get("pretraffic_sha256") != record["auto_remove_recovery"]["staged"]["pretraffic_sha256"] or
+                        observe() != record or _attest_auto_remove_returned_history(record,history) != witness):
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_EPOCH_CHANGED")
+            elif existing != pin:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_HANDOFF_CHANGED")
+            if native_pin_auto_remove_recovery_handoff_locked(record,**args) != pin or observe() != record:
+                raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_PIN_CHANGED")
+            result = _native_resume_auto_remove_recovery_handoff_locked(**args)
+    else:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_PHASE")
+    if result != "RESTORED" or observe() != terminal:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_JOIN_TERMINAL_CHANGED")
+    return result
+
+
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,
                                         *, config_fd: int, queue_fd: int,
                                         phase: str = "prepared", changed: bool = False) -> tuple:
