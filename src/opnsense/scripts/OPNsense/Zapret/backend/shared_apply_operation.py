@@ -48,6 +48,7 @@ RUNNING_AUTO_RETIRING = "running-auto-retiring"
 RUNNING_AUTO_RESTORE_REQUIRED = "running-auto-restore-required"
 AUTO_REMOVE_RESTORING = "auto-remove-restoring"
 AUTO_REMOVE_TREE_RESTORED = "auto-remove-tree-restored"
+AUTO_REMOVE_COLD_PREPARED = "auto-remove-cold-prepared"
 AUTO_REMOVE_RECOVERY_PREPARED = "auto-remove-recovery-prepared"
 AUTO_REMOVE_RECOVERY_ACTIVATING = "auto-remove-recovery-activating"
 AUTO_REMOVE_RECOVERY_ACTIVATED = "auto-remove-recovery-activated"
@@ -79,7 +80,8 @@ PHASES = frozenset((
     "found-files-writing", "found-files-written",
     "found-config-saving", "found-config-saved", FOUND_RESTORING, MANAGED_WRITING,
     MANAGED_CONFIG_SAVING, RUNNING_AUTO_RETIRING, RUNNING_AUTO_RESTORE_REQUIRED,
-    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, *AUTO_REMOVE_RECOVERY_PHASES,
+    AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED, AUTO_REMOVE_COLD_PREPARED,
+    *AUTO_REMOVE_RECOVERY_PHASES,
 ))
 TERMINAL = frozenset(("committed", "restored"))
 NEXT = {
@@ -1047,6 +1049,45 @@ def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
             "pending_record":json.loads(json.dumps(record,ensure_ascii=True))}
 
 
+def _validate_auto_remove_cold_prepared(record: dict) -> None:
+    """Bounded nonterminal cold transfer; no generic NEXT or live owner."""
+    marker = record["auto_remove_cold_successor"]
+    detail,prior = record["detail"],record.get("previous")
+    if (set(record) != {"schema","phase","detail","previous","previous_manifest",
+                        "auto_remove_cold_successor"} or
+            record["phase"] != AUTO_REMOVE_COLD_PREPARED or
+            type(prior) is not dict or record["previous_manifest"]["schema"] != 2 or
+            detail["page"] != "strategies" or prior["page"] != "strategies" or
+            detail["base"] != detail["candidate"] or detail["candidate"] != prior["candidate"] or
+            detail["changed_fields"] != [] or type(marker) is not dict or
+            set(marker) != {"owner","seal_sha256","prior_wal_sha256","retired_tree_sha256","managed"} or
+            marker["owner"] != {key:detail[key] for key in ("id","page","candidate")} or
+            any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key]) for key in
+                ("seal_sha256","prior_wal_sha256","retired_tree_sha256"))):
+        raise SharedOperationError("invalid Auto Remove cold PREPARED obligation")
+    managed = marker["managed"]
+    if (type(managed) is not list or len(managed) != 2 or
+            any(type(row) is not list or len(row) != 2 or
+                type(row[1]) is not str or not DIGEST.fullmatch(row[1]) for row in managed) or
+            [row[0] for row in managed] !=
+                ["managed/hostlist-youtube.txt","managed/hostlist-user.txt"]):
+        raise SharedOperationError("invalid Auto Remove cold PREPARED managed pins")
+
+
+def _auto_remove_cold_prepared_projection(terminal: dict, pin: dict) -> dict:
+    _validate_record(terminal)
+    if (terminal["phase"] != "committed" or
+            pin["prior_wal_sha256"] != _auto_remove_checkpoint_digest(terminal)):
+        raise SharedOperationError("Auto Remove cold PREPARED predecessor refused")
+    owner = pin["owner"]
+    result = {"schema":SCHEMA,"phase":AUTO_REMOVE_COLD_PREPARED,
+              "detail":{**owner,"base":owner["candidate"],"changed_fields":[]},
+              "previous":terminal["detail"],"previous_manifest":terminal["manifest"],
+              "auto_remove_cold_successor":pin}
+    _validate_record(result)
+    return result
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1065,7 +1106,8 @@ def _validate_record(record: object) -> dict:
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
-                     "auto_remove_restore", "auto_remove_recovery"}) not in allowed or
+                     "auto_remove_restore", "auto_remove_recovery",
+                     "auto_remove_cold_successor"}) not in allowed or
             ("failure" in record and (record.get("phase") not in
                                       ("committed", "requires-review", "restored") or
                                       "found" in record)) or
@@ -1117,7 +1159,8 @@ def _validate_record(record: object) -> dict:
             raise SharedOperationError("pinned found cannot mutate before candidate binding")
         if ("manifest" not in record and
                 record["phase"] not in ("prepared", "restored", RUNNING_AUTO_RETIRING,
-                                        RUNNING_AUTO_RESTORE_REQUIRED, AUTO_REMOVE_RECOVERY_PREPARED)):
+                                        RUNNING_AUTO_RESTORE_REQUIRED, AUTO_REMOVE_RECOVERY_PREPARED,
+                                        AUTO_REMOVE_COLD_PREPARED)):
             raise SharedOperationError("unbound successor of immutable root")
     if (record["phase"] in AUTO_REMOVE_RESTORE_PHASES) != ("auto_remove_restore" in record):
         raise SharedOperationError("Auto Remove restore phase lacks exact checkpoint")
@@ -1127,6 +1170,10 @@ def _validate_record(record: object) -> dict:
         raise SharedOperationError("Auto Remove fresh recovery lacks exact obligation")
     if "auto_remove_recovery" in record:
         _validate_auto_remove_recovery_prepared(record)
+    if (record["phase"] == AUTO_REMOVE_COLD_PREPARED) != ("auto_remove_cold_successor" in record):
+        raise SharedOperationError("Auto Remove cold PREPARED lacks exact obligation")
+    if "auto_remove_cold_successor" in record:
+        _validate_auto_remove_cold_prepared(record)
     if "found" in record and "manifest" in record:
         if record["phase"] in FOUND_RUNTIME_PHASES:
             raise SharedOperationError("bound Found runtime witness not integrated")
@@ -6002,7 +6049,8 @@ def _native_read_auto_remove_recovery_handoff_locked(*, config_fd: int,
 
 
 def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
-                                                    config_fd: int | None = None) -> tuple:
+                                                    config_fd: int | None = None,
+                                                    cold_prepared: bool = False) -> tuple:
     """Immutable correlation under setup.lock and FD9, no Config read.
 
     The FD9-only retirement caller must independently verify saved Config
@@ -6014,6 +6062,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
             (config_fd is not None and (type(config_fd) is not int or config_fd != 4)) or
+            type(cold_prepared) is not bool or
             type(config_digest) is not str or not DIGEST.fullmatch(config_digest)):
         raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -6030,7 +6079,8 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
         actual = store.read()
         if (type(actual) is not dict or actual["phase"] not in
-                (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed") or
+                ((AUTO_REMOVE_COLD_PREPARED,) if cold_prepared else
+                 (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed")) or
                 actual["detail"]["candidate"] != config_digest):
             raise SharedOperationError("Auto Remove handoff recovery WAL scope refused")
         witness = attest_auto_remove_returned_resources(root,state)
@@ -6040,12 +6090,16 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
             raise SharedOperationError("Auto Remove handoff recovery snapshot required")
         pending = pin["pending_record"]
         terminal = _auto_remove_recovery_terminal(pending)
-        if pin != _auto_remove_recovery_handoff_pin(pending) or actual not in (pending,terminal):
+        if pin != _auto_remove_recovery_handoff_pin(pending):
             raise SharedOperationError("Auto Remove handoff recovery WAL changed")
-        if "auto_remove_cold_successor" in journal:
-            if actual != terminal:
-                raise SharedOperationError("Auto Remove cold successor requires committed predecessor")
-            _validate_auto_remove_cold_successor(journal["auto_remove_cold_successor"],journal)
+        selected = journal.get("auto_remove_cold_successor")
+        if selected is not None:
+            _validate_auto_remove_cold_successor(selected,journal)
+        if cold_prepared:
+            if selected is None or actual != _auto_remove_cold_prepared_projection(terminal,selected):
+                raise SharedOperationError("Auto Remove cold PREPARED correlation refused")
+        elif actual not in (pending,terminal) or (selected is not None and actual != terminal):
+            raise SharedOperationError("Auto Remove handoff recovery WAL changed")
         history = pending["auto_remove_recovery"]["restored_record"]
         old = {key:history["previous"][key] for key in ("id","page","candidate")}
         if (witness["owner"] != old or journal.get("phase") != "restarting" or
@@ -6417,6 +6471,100 @@ def _native_pin_auto_remove_cold_successor_fd9(fresh: str, *, config_digest: str
             config_digest=config_digest) != (record,pending,expected) or observe()!=pin):
         raise SharedOperationError("Auto Remove cold successor pin readback uncertain")
     return pin
+
+
+def _native_read_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str) -> dict:
+    """Strict private readback; original resource obligation still present."""
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from neutral_root_stage import verify_original_operation_pins
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present, _zero_processes, _empty_kernel
+    from shared_apply_seal import WORK,SEAL,verify_seal
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+    from neutral_schema3_quiescent_preimage import DAEMON_PID
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(fresh) is not str or not OP_ID.fullmatch(fresh):
+        raise SharedOperationError("Auto Remove cold PREPARED identity refused")
+    def lineage():
+        return _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=config_digest,cold_prepared=True)
+    first = lineage()
+    record,pending,_ = first
+    if record["detail"]["id"] != fresh:
+        raise SharedOperationError("Auto Remove cold PREPARED owner refused")
+    pin = record["auto_remove_cold_successor"]
+    work,old = WORK/fresh,WORK/record["previous"]["id"]
+    def observe():
+        require_lifecycle_lock()
+        if lineage() != first:
+            raise SharedOperationError("Auto Remove cold PREPARED lineage changed")
+        verify_original_operation_pins(record=pending,parent=WORK,owner_uid=0)
+        verify_original_operation_pins(record=record,parent=WORK,owner_uid=0)
+        _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+        if _empty_kernel(old/"release") not in ("native-kernel-absent","native-managed-kernel-empty"):
+            raise SharedOperationError("Auto Remove cold PREPARED kernel changed")
+        name=COMMON_ACTIVE.name
+        if any(_present(path) for path in (EPOCH_ROOT/fresh,
+                COMMON_ACTIVE.parent/f".{name}.stage.{fresh}",
+                COMMON_ACTIVE.parent/f".{name}.old.{fresh}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{fresh}")):
+            raise SharedOperationError("Auto Remove cold PREPARED physical residue")
+        raw = _capture_file(work/SEAL,1024,0)
+        sealed = verify_seal(work,owner=0)
+        managed = verify_learning_retired_successor(old,work,config_digest,config_digest,
+                                                     pin["retired_tree_sha256"])
+        if (hashlib.sha256(raw).hexdigest()!=pin["seal_sha256"] or json.loads(raw)!=sealed or
+                sealed.get("id")!=fresh or managed!=tuple(tuple(row) for row in pin["managed"]) or
+                _capture_file(work/SEAL,1024,0)!=raw or verify_seal(work,owner=0)!=sealed or
+                lineage()!=first):
+            raise SharedOperationError("Auto Remove cold PREPARED immutable seal changed")
+        return raw,managed
+    evidence=observe()
+    if observe()!=evidence or lineage()!=first:
+        raise SharedOperationError("Auto Remove cold PREPARED evidence raced")
+    return record
+
+
+def _native_record_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: str) -> dict:
+    """Transfer the pinned successor through the sole common WAL writer.
+
+    Exact retries read the existing PREPARED; never repeat the write.
+    No generic prepared transition, root binding, Config save or Start.
+    """
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(fresh) is not str or not OP_ID.fullmatch(fresh):
+        raise SharedOperationError("Auto Remove cold transfer identity refused")
+    require_lifecycle_lock()
+    store=SharedApplyOperation(owner=0)
+    current=store.read()
+    if type(current) is dict and current["phase"]==AUTO_REMOVE_COLD_PREPARED:
+        return _native_read_auto_remove_cold_prepared_fd9(fresh,config_digest=config_digest)
+    first=_native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)
+    record,pending,witness=first
+    selected=witness["journal"].get("auto_remove_cold_successor")
+    if (record!=current or record!=_auto_remove_recovery_terminal(pending) or
+            type(selected) is not dict or selected["owner"]["id"]!=fresh):
+        raise SharedOperationError("Auto Remove cold transfer requires durable successor pin")
+    result=_auto_remove_cold_prepared_projection(record,selected)
+    def observe():
+        require_lifecycle_lock()
+        if _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)!=first:
+            raise SharedOperationError("Auto Remove cold transfer lineage changed")
+        # Existing pin function requalifies exact saved Config, terminal ACK
+        # and seal. Since the pin is already present it must not write.
+        if _native_pin_auto_remove_cold_successor_fd9(fresh,config_digest=config_digest)!=selected:
+            raise SharedOperationError("Auto Remove cold transfer pin changed")
+        verify_original_operation_pins(record=result,parent=WORK,owner_uid=0)
+        if store.read()!=record:
+            raise SharedOperationError("Auto Remove cold transfer WAL changed")
+    observe()
+    observe()
+    if store.read()!=record or store._persist_record(result)!=result:
+        raise SharedOperationError("Auto Remove cold transfer write uncertain")
+    if _native_read_auto_remove_cold_prepared_fd9(fresh,config_digest=config_digest)!=result:
+        raise SharedOperationError("Auto Remove cold transfer readback refused")
+    return result
 
 
 def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
@@ -8027,7 +8175,8 @@ def native_lifecycle_gate(action: str | None = None, *,
     if record is None:
         return {"state": "clear", "safe_to_mutate": True}
     phase = record["phase"]
-    if phase in AUTO_REMOVE_RESTORE_PHASES or phase in AUTO_REMOVE_RECOVERY_PHASES:
+    if (phase in AUTO_REMOVE_RESTORE_PHASES or phase in AUTO_REMOVE_RECOVERY_PHASES or
+            phase == AUTO_REMOVE_COLD_PREPARED):
         return {"state": "blocked", "reason": "auto-remove-restore-incomplete",
                 "phase": phase, "safe_to_mutate": False}
     if phase == RUNNING_AUTO_RETIRING or "running_auto_origin" in record:

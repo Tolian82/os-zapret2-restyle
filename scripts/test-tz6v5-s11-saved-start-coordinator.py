@@ -2801,7 +2801,9 @@ class Coordinator(unittest.TestCase):
                       "successor-pending","successor-resource","successor-xml","successor-plan",
                       "successor-residue","successor-projection","successor-retirement-race",
                       "successor-pin","successor-pin-retry","successor-pin-foreign",
-                      "successor-pin-race","successor-pin-refusal"):
+                      "successor-pin-race","successor-pin-refusal",
+                      "transfer-ok","transfer-retry","transfer-unpinned","transfer-foreign",
+                      "transfer-drift","transfer-postwrite"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
@@ -2809,7 +2811,8 @@ class Coordinator(unittest.TestCase):
                 resume_case=fault.startswith("resume-")
                 cold_case=fault.startswith("cold-scope-")
                 retire_case=fault.startswith("retire-")
-                successor_case=fault.startswith("successor-")
+                successor_case=fault.startswith(("successor-","transfer-"))
+                transfer_case=fault.startswith("transfer-")
                 if (complete_case and fault!="complete-pending") or (
                         recover_case and fault!="recover-pending") or fault in (
                         "resume-committed","resume-completion","resume-committed-proof") or (
@@ -2921,7 +2924,7 @@ class Coordinator(unittest.TestCase):
                         (wan,"_native_preflight",lambda *a:config)):
                         stack.enter_context(patch.object(mod,name,side_effect=fn))
                     sealed=fault in ("successor-sealed","successor-projection")
-                    pin_case=fault.startswith("successor-pin")
+                    pin_case=fault.startswith("successor-pin") or transfer_case
                     if pin_case:
                         sealed_bytes=json.dumps({"id":fresh}).encode()
                         (detached/seal.SEAL).write_bytes(sealed_bytes)
@@ -2934,6 +2937,52 @@ class Coordinator(unittest.TestCase):
                                 **selected,"seal_sha256":"0"*64}
                             writer(path,start)
                             before=path.read_bytes()
+                        if transfer_case:
+                            if fault!="transfer-unpinned":
+                                start["auto_remove_cold_successor"]=selected
+                                writer(path,start)
+                                before=path.read_bytes()
+                            projected=op._auto_remove_cold_prepared_projection(terminal,selected)
+                            if fault=="transfer-retry":
+                                self.store._persist_record(projected)
+                            original_select=resources._pin_auto_remove_cold_successor
+                            def pin_again(*,pin,attest):
+                                return original_select(self.t,state,pin=pin,attest=attest)
+                            stack.enter_context(patch.object(resources,"_pin_auto_remove_cold_successor",
+                                side_effect=lambda root,state_path,**kw:pin_again(**kw)))
+                            original_read=op._native_read_auto_remove_cold_prepared_fd9
+                            def read_prepared(*a,**kw):
+                                if fault=="transfer-postwrite":
+                                    raise ValueError("fixture lost readback")
+                                return original_read(*a,**kw)
+                            stack.enter_context(patch.object(op,"_native_read_auto_remove_cold_prepared_fd9",
+                                side_effect=read_prepared))
+                            if fault=="transfer-drift":
+                                stack.enter_context(patch.object(origin,"verify_learning_retired_successor",
+                                    return_value=managed[:1]))
+                            # No nested resource writes during exact pin retry.
+                            with patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                                def transfer():
+                                    return op._native_record_auto_remove_cold_prepared_fd9(
+                                        "e"*32 if fault=="transfer-foreign" else fresh,config_digest=DIG)
+                                if fault in ("transfer-ok","transfer-retry"):
+                                    self.assertEqual(transfer(),projected)
+                                else:
+                                    with self.assertRaises((ValueError,RuntimeError)):
+                                        transfer()
+                                self.assertEqual(persist.call_count,1 if fault in (
+                                    "transfer-ok","transfer-postwrite") else 0)
+                            self.assertEqual(writes.call_count,0 if fault=="transfer-unpinned" else 1)
+                            self.assertEqual(path.read_bytes(),before)
+                            committed=fault not in ("transfer-ok","transfer-retry","transfer-postwrite")
+                            self.assertEqual(self.store.read(),terminal if committed else projected)
+                            if not committed:
+                                self.assertIsNone(op.committed_owner(self.store.read()))
+                                self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
+                            self.assertEqual(self.config.read_bytes(),b"<config/>")
+                            self.assertEqual(self.calls,[])
+                            (detached/seal.SEAL).unlink()
+                            continue
                         original_select=resources._pin_auto_remove_cold_successor
                         def select(root,state_path,*,pin,attest):
                             self.assertEqual(pin,selected)
