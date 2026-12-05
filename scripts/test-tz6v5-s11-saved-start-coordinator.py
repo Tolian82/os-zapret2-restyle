@@ -2752,7 +2752,10 @@ class Coordinator(unittest.TestCase):
                         recover_case and fault!="recover-pending"):
                     actual=terminal
                 if fault=="recover-wal":
-                    actual={**terminal,"detail":detail(NEW)}
+                    # A structurally valid but foreign committed generation.
+                    # Refusal must come from the handoff reader, not the
+                    # original WAL writer's immutable binding validator.
+                    actual={**terminal,"detail":detail(NEW),"manifest":pin(NEW,NEW_ROOT)}
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 start=copy.deepcopy(journal)
