@@ -795,8 +795,22 @@ class TestExactReconciliation(unittest.TestCase):
         old=returned["owner"]
         trial=returned["journal"]["trial_binding"]["owner"]
         fresh=next(ch*32 for ch in "abc" if ch*32 not in (old["id"],trial["id"]))
-        pin={"owner":{"id":fresh,"page":"strategies","candidate":old["candidate"]},
-             "seal_sha256":"a"*64,"pending_wal_sha256":"b"*64,"committed_wal_sha256":"c"*64}
+        owner={"id":fresh,"page":"strategies","candidate":old["candidate"]}
+        # Resource-only fixture: full WAL schema is qualified by native coordinator tests.
+        pending={"phase":"auto-remove-recovery-epoch-finalizing","detail":owner,
+                 "manifest":{"seal_sha256":"a"*64},"auto_remove_recovery":{}}
+        terminal={key:value for key,value in pending.items() if key!="auto_remove_recovery"}
+        terminal["phase"]="committed"
+        def digest(value):
+            return tx.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode())
+        pin={"owner":owner,"seal_sha256":"a"*64,"pending_wal_sha256":digest(pending),
+             "committed_wal_sha256":digest(terminal),"pending_record":pending}
+        for bad in ({**pin,"pending_record":{**pending,"phase":"committed"}},
+                    {**pin,"pending_wal_sha256":"0"*64},
+                    {**pin,"committed_wal_sha256":"0"*64},
+                    {**pin,"pending_record":{**pending,"large":"x"*8192}}):
+            with self.assertRaises(tx.TransactionError):
+                tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=bad,attest=lambda:True)
         witness=tx._pin_auto_remove_recovery_handoff(self.root,self.state,pin=pin,attest=lambda:True)
         work=self.state/"transaction"
         journal=(work/"journal.json").read_bytes()

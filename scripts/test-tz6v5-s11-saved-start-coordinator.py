@@ -2741,12 +2741,18 @@ class Coordinator(unittest.TestCase):
                       "terminal-ok","terminal-unpinned","terminal-foreign","terminal-drift",
                       "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat",
                       "complete-ok","complete-unpinned","complete-foreign","complete-drift",
-                      "complete-proof","complete-uncertain","complete-pending","complete-fd"):
+                      "complete-proof","complete-uncertain","complete-pending","complete-fd",
+                      "complete-lost-memory","recover-pending","recover-committed",
+                      "recover-foreign","recover-snapshot","recover-resource","recover-wal"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
-                if complete_case and fault!="complete-pending":
+                recover_case=fault.startswith("recover-")
+                if (complete_case and fault!="complete-pending") or (
+                        recover_case and fault!="recover-pending"):
                     actual=terminal
+                if fault=="recover-wal":
+                    actual={**terminal,"detail":detail(NEW)}
                 self.store._persist_record(actual)
                 raw=(self.store.root/"operation.json").read_bytes()
                 start=copy.deepcopy(journal)
@@ -2754,16 +2760,19 @@ class Coordinator(unittest.TestCase):
                 if fault in ("retry","ordinary-recover","terminal-ok","terminal-drift",
                              "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat",
                              "complete-ok","complete-drift","complete-proof","complete-uncertain",
-                             "complete-pending","complete-fd"):
+                             "complete-pending","complete-fd","complete-lost-memory",
+                             "recover-pending","recover-committed","recover-resource","recover-wal"):
                     start["auto_remove_handoff"]=handoff
-                elif fault in ("foreign-pin","terminal-foreign","complete-foreign"):
+                elif fault in ("foreign-pin","terminal-foreign","complete-foreign","recover-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
+                elif fault=="recover-snapshot":
+                    start["auto_remove_handoff"]={**handoff,"pending_record":{**record,"phase":"committed"}}
                 writer(path,start)
                 before=path.read_bytes()
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift","complete-drift") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
@@ -2794,6 +2803,22 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if recover_case:
+                    def recover_handoff():
+                        return op._native_read_auto_remove_recovery_handoff_locked(
+                            config_fd=4,config_digest=DIG,queue_fd=3)
+                    with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                        if fault in ("recover-pending","recover-committed"):
+                            self.assertEqual(recover_handoff(),(actual,record,returned()))
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                recover_handoff()
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if complete_case:
                     def finish_resources(root,state_path,*,witness,attest):
                         self.assertEqual(witness,returned())
@@ -2806,15 +2831,16 @@ class Coordinator(unittest.TestCase):
                             patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
                         def complete():
                             return op._native_finish_auto_remove_recovery_resources_locked(terminal,
-                                pending=record,config_fd=5 if fault=="complete-fd" else 4,
+                                pending=None if fault=="complete-lost-memory" else record,
+                                config_fd=5 if fault=="complete-fd" else 4,
                                 config_digest=DIG,queue_fd=3)
-                        if fault=="complete-ok":
+                        if fault in ("complete-ok","complete-lost-memory"):
                             self.assertEqual(complete(),"RESTORED")
                         else:
                             with self.assertRaises((ValueError,RuntimeError)):
                                 complete()
                         self.assertEqual(finish_resource.call_count,
-                            1 if fault in ("complete-ok","complete-uncertain") else 0)
+                            1 if fault in ("complete-ok","complete-uncertain","complete-lost-memory") else 0)
                     self.assertEqual(writes.call_count,0)
                     self.assertEqual(path.read_bytes(),before)
                     self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)

@@ -1043,7 +1043,8 @@ def _auto_remove_recovery_handoff_pin(record: dict) -> dict:
     return {"owner":{key:record["detail"][key] for key in ("id","page","candidate")},
             "seal_sha256":record["manifest"]["seal_sha256"],
             "pending_wal_sha256":_auto_remove_checkpoint_digest(record),
-            "committed_wal_sha256":_auto_remove_checkpoint_digest(terminal)}
+            "committed_wal_sha256":_auto_remove_checkpoint_digest(terminal),
+            "pending_record":json.loads(json.dumps(record,ensure_ascii=True))}
 
 
 def _validate_record(record: object) -> dict:
@@ -5986,7 +5987,66 @@ def _native_finish_auto_remove_recovery_committed_locked(record: dict, *, config
     return terminal
 
 
-def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pending: dict,
+def _native_read_auto_remove_recovery_handoff_locked(*, config_fd: int,
+                                                       config_digest: str, queue_fd: int) -> tuple:
+    """Recover comparison provenance from the original resource journal.
+
+    The actual WAL alone selects pending versus committed. The snapshot
+    cannot authorize Start, a terminal write, or resource deletion.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import attest_auto_remove_returned_resources
+    store = SharedApplyOperation(owner=0)
+    if store.root != DEFAULT_ROOT or store.owner != 0:
+        raise SharedOperationError("Auto Remove handoff recovery original WAL required")
+    root = Path("/usr/local/etc/zapret2")
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+        actual = store.read()
+        if (type(actual) is not dict or actual["phase"] not in
+                (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed") or
+                actual["detail"]["candidate"] != config_digest):
+            raise SharedOperationError("Auto Remove handoff recovery WAL scope refused")
+        witness = attest_auto_remove_returned_resources(root,state)
+        journal = witness["journal"]
+        pin = journal.get("auto_remove_handoff")
+        if type(pin) is not dict or type(pin.get("pending_record")) is not dict:
+            raise SharedOperationError("Auto Remove handoff recovery snapshot required")
+        pending = pin["pending_record"]
+        terminal = _auto_remove_recovery_terminal(pending)
+        if pin != _auto_remove_recovery_handoff_pin(pending) or actual not in (pending,terminal):
+            raise SharedOperationError("Auto Remove handoff recovery WAL changed")
+        history = pending["auto_remove_recovery"]["restored_record"]
+        old = {key:history["previous"][key] for key in ("id","page","candidate")}
+        if (witness["owner"] != old or journal.get("phase") != "restarting" or
+                journal.get("rollback_intent") is not True or
+                set(witness["locations"].values()) != {"live"}):
+            raise SharedOperationError("Auto Remove handoff recovery resources changed")
+        _remove_trial_binding(journal,history["detail"],bound=True,
+                              manifest=history["manifest"],native=True)
+        correlated = {**witness,"journal":{key:value for key,value in journal.items()
+            if key != "auto_remove_handoff"}}
+        if (_auto_remove_resource_scope_sha256(history,correlated) !=
+                history["auto_remove_restore"]["resource_scope_sha256"] or store.read() != actual):
+            raise SharedOperationError("Auto Remove handoff recovery history changed")
+        return actual,pending,witness
+    first = observe()
+    if observe() != first or store.read() != first[0]:
+        raise SharedOperationError("Auto Remove handoff recovery evidence raced")
+    return first
+
+
+def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pending: dict | None = None,
                                                          config_fd: int, config_digest: str,
                                                          queue_fd: int) -> str:
     """Close the original resource transaction in the joined live recovery.
@@ -6007,6 +6067,11 @@ def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pendin
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
     store = SharedApplyOperation(owner=0)
+    if pending is None:
+        actual,pending,_ = _native_read_auto_remove_recovery_handoff_locked(
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if actual != record:
+            raise SharedOperationError("Auto Remove resource completion recovered WAL changed")
     if (type(record) is not dict or type(pending) is not dict or
             store.root != DEFAULT_ROOT or store.owner != 0 or store.read() != record or
             record != _auto_remove_recovery_terminal(pending) or

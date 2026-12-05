@@ -140,7 +140,7 @@ def _validate_trial_binding(binding: object, old_owner: dict) -> dict:
 def _validate_auto_remove_handoff(pin: object, journal: dict) -> dict:
     """Correlation only: the original common WAL remains runtime authority."""
     if type(pin) is not dict or set(pin) != {
-            "owner","seal_sha256","pending_wal_sha256","committed_wal_sha256"}:
+            "owner","seal_sha256","pending_wal_sha256","committed_wal_sha256","pending_record"}:
         raise TransactionError("invalid Auto Remove recovery handoff")
     old = _validate_native_owner(journal["native_owner"])
     trial = _validate_trial_binding(journal["trial_binding"],old)
@@ -152,6 +152,30 @@ def _validate_auto_remove_handoff(pin: object, journal: dict) -> dict:
             any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
                 for key in ("seal_sha256","pending_wal_sha256","committed_wal_sha256"))):
         raise TransactionError("foreign Auto Remove recovery handoff")
+    # A bounded immutable comparison snapshot, not an alternative WAL.
+    # The native caller independently validates the complete original
+    # schema and compares the *actual* WAL with its exact projection.
+    pending = pin["pending_record"]
+    if (type(pending) is not dict or
+            pending.get("phase") != "auto-remove-recovery-epoch-finalizing" or
+            type(pending.get("auto_remove_recovery")) is not dict or
+            type(pending.get("detail")) is not dict or
+            {key:pending["detail"].get(key) for key in owner} != owner or
+            type(pending.get("manifest")) is not dict or
+            pending["manifest"].get("seal_sha256") != pin["seal_sha256"]):
+        raise TransactionError("invalid Auto Remove recovery handoff snapshot")
+    terminal = {key:value for key,value in pending.items() if key != "auto_remove_recovery"}
+    terminal["phase"] = "committed"
+    def canonical(value):
+        return (json.dumps(value,sort_keys=True,separators=(",",":"),
+                           ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")
+    try:
+        raw = canonical(pending)
+        if (len(raw) > 8192 or sha256(raw) != pin["pending_wal_sha256"] or
+                sha256(canonical(terminal)) != pin["committed_wal_sha256"]):
+            raise TransactionError("Auto Remove recovery handoff snapshot changed")
+    except (ValueError,TypeError,RecursionError) as exc:
+        raise TransactionError("invalid Auto Remove recovery handoff snapshot") from exc
     return dict(pin)
 
 
