@@ -3068,24 +3068,27 @@ def native_attest_auto_remove_pending(record: dict, *, phase: str) -> dict:
     return first
 
 
-def native_attest_auto_remove_rollback(record: dict) -> dict:
+def native_attest_auto_remove_rollback(record: dict, *, committed_stop: bool = False) -> dict:
     """Exact bound Auto resource rollback evidence, not a physical permit.
 
     The resource owner must have durably selected rollback. Preserve the
     original trial pin and inode proof even after common WAL restoration.
     This narrow gate does not select a successor or authorize Start.
+    Only the dedicated committed Stop scope may admit its existing transient
+    stop_cleanup marker; the pristine rollback default is unchanged.
     """
     from voice_ipfw_adapter import require_lifecycle_lock
-    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+    if (type(committed_stop) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1"):
         raise SharedOperationError("original Auto Remove rollback owner required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     if (type(record) is not dict or store.read() != record or
-            set(record) != {"schema", "phase", "detail", "previous",
-                            "manifest", "previous_manifest"} or
-            record["phase"] not in ("prepared", "activating", "restored") or
+            set(record) - ({"stop_cleanup"} if committed_stop else set()) != {
+                "schema", "phase", "detail", "previous", "manifest", "previous_manifest"} or
+            record["phase"] not in (("committed",) if committed_stop else
+                                    ("prepared", "activating", "restored")) or
             record["manifest"]["schema"] != 2 or record["previous_manifest"]["schema"] != 2 or
             record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
             record["detail"]["changed_fields"] != [] or
@@ -3114,6 +3117,47 @@ def native_attest_auto_remove_rollback(record: dict) -> dict:
     if observe() != first or store.read() != record:
         raise SharedOperationError("Auto Remove rollback witness raced")
     return first
+
+
+
+def native_auto_remove_stop_scope(operation: str, *, retired: bool = False) -> str:
+    """Private Remove Stop correlation, never a second physical or P1 owner."""
+    import contextlib
+    import io
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(retired) is not bool):
+        raise SharedOperationError("Auto Remove Stop scope refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("detail", {}).get("id") != operation or
+            record.get("phase") != "committed" or
+            (retired and "stop_cleanup" in record)):
+        raise SharedOperationError("Auto Remove Stop owner refused")
+    resource = native_attest_auto_remove_rollback(record, committed_stop=True)
+    if set(resource["locations"].values()) != {"quarantine"}:
+        raise SharedOperationError("Auto Remove Stop original quarantine required")
+    if retired:
+        from auto_detect_minute import native_retired_ready
+        from neutral_schema3_quiescent_preimage import (
+            _zero_processes, CHILD_PID, MONITOR_PID, DAEMON_PID)
+        native_bound_terminal_stop_noop(operation)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = native_retired_ready()
+        if rc != 0 or output.getvalue().splitlines() != ["auto-detect-retire=ready"]:
+            raise SharedOperationError("Auto Remove Stop retirement incomplete")
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+    if (store.read() != record or native_attest_auto_remove_rollback(
+            record, committed_stop=True) != resource or store.read() != record):
+        raise SharedOperationError("Auto Remove Stop witness changed")
+    # The original Stop alone may write and clear its existing cleanup marker.
+    # All other common and resource fields must remain identical end to end.
+    identity = {"wal": {k: v for k, v in record.items() if k != "stop_cleanup"},
+                "resource": resource}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
 def native_attest_inert_remove_pending(record: dict) -> str:
@@ -6811,6 +6855,10 @@ def main(argv: list[str]) -> int:
     bound_saved_start_record_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-saved-start-record"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_remove_stop_request = (
+        len(argv) == 4 and argv[1] == "native-gate" and argv[2] in (
+            "common-auto-remove-stop-scope", "common-auto-remove-stop-retired") and
+        bool(OP_ID.fullmatch(argv[3])))
     bound_auto_stop_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-auto-stop"] and
         bool(OP_ID.fullmatch(argv[3])))
@@ -6906,7 +6954,7 @@ def main(argv: list[str]) -> int:
     cold_restore = (len(argv) == 4 or cold_bound_only) and argv[1] in (
         "finish-activated", "finish-activating", "finish-remove-saved"
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
-    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_auto_stop_request or bound_stop_noop_request or
+    if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_remove_stop_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
             bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
@@ -7006,6 +7054,9 @@ def main(argv: list[str]) -> int:
         elif pending_auto_stop_request:
             action = argv[2][len("common-pending-auto-stop-"):]
             print("pending-auto-stop=" + native_bound_pending_auto_stop_step(argv[3], argv[4], action))
+        elif bound_remove_stop_request:
+            print(native_auto_remove_stop_scope(argv[3],
+                retired=argv[2] == "common-auto-remove-stop-retired"))
         elif bound_auto_stop_request:
             native_bound_auto_stop_gate(argv[3])
         elif bound_stop_noop_request:

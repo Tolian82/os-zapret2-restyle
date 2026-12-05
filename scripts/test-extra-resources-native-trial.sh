@@ -211,3 +211,50 @@ for fault in ok failed foreign status inspect drift unsupported; do
     [ "$fault" = ok ] || [ ! -s "$TMP/output" ] || fail "refused trial produced receipt"
 done
 echo 'PASS: real saved common trial shell stages, native runtime, exact commit/rollback and refusal'
+
+# Dedicated committed Auto retirement borrows the exact original Stop once.
+sed -n '/^extra_resources_native_retire_auto_trial_service()$/,/^}$/p' "$SOURCE" > "$TMP/retire.sh"
+sh -n "$TMP/retire.sh" || fail "Auto Remove retirement wrapper syntax"
+. "$TMP/retire.sh"
+EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1
+preflight_shared_apply_journal() {
+    [ "$2" = "$NEW" ] || return 69
+    case "$1" in
+        common-auto-remove-stop-scope)
+            [ "$RETIRE_FAULT" != scope ] || return 69
+            printf '%s\n' "$HASH" ;;
+        common-auto-remove-stop-retired)
+            [ "$RETIRE_FAULT" != retired ] || return 69
+            if [ "$RETIRE_FAULT" = drift ]; then printf '%064d\n' 0; else printf '%s\n' "$HASH"; fi ;;
+        *) return 69 ;;
+    esac
+}
+shared_apply_stop_service() {
+    [ "$1" = "committed $NEW strategies" ] && [ "$2" = remove-rollback ] || return 69
+    echo protected-stop >> "$LOG"
+    [ "$RETIRE_FAULT" != stop ] || return 70
+    if [ "$RETIRE_FAULT" = receipt ]; then
+        printf 'native-common-stopped=%s\n' "$OLD"
+    else
+        printf 'native-common-stopped=%s\n' "$NEW"
+    fi
+}
+for RETIRE_FAULT in ok scope stop receipt retired drift context foreign; do
+    : > "$LOG"
+    EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1
+    RETIRE_ID="$NEW"
+    case "$RETIRE_FAULT" in context) EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=0 ;; foreign) RETIRE_ID="$OLD" ;; esac
+    rc=0
+    result=$(extra_resources_native_retire_auto_trial_service "$RETIRE_ID") || rc=$?
+    case "$RETIRE_FAULT" in
+        ok) [ "$rc" = 0 ] && [ "$result" = "native-auto-remove-retired=$NEW" ] || fail "retirement receipt" ;;
+        scope|foreign) [ "$rc" = 69 ] && [ ! -s "$LOG" ] && [ -z "$result" ] || fail "retirement admission" ;;
+        context) [ "$rc" = 75 ] && [ ! -s "$LOG" ] && [ -z "$result" ] || fail "retirement context" ;;
+        *) [ "$rc" = 70 ] && [ -z "$result" ] || fail "uncertain retirement receipt" ;;
+    esac
+    case "$RETIRE_FAULT" in
+        scope|context|foreign) ;;
+        *) [ "$(grep -Fxc protected-stop "$LOG")" = 1 ] || fail "retirement replay" ;;
+    esac
+done
+echo 'PASS: committed Auto Remove protected Stop wrapper, exact retirement receipt and refusal'

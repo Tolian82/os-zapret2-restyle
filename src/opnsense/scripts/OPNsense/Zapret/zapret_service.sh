@@ -573,6 +573,10 @@ ordinary_inherited_lifecycle_dispatch()
             strategy_lab_authorize_transition_service stop || return $?
             stop_service
             ;;
+        extra-resources-native-retire-auto-trial)
+            [ "$#" -eq 2 ] || return 64
+            extra_resources_native_retire_auto_trial_service "$2"
+            ;;
         extra-resources-native-recover-prepared)
             [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
             [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 75
@@ -1431,6 +1435,7 @@ shared_apply_stop_service()
     # the public runtime-failure dispatch NEVER permits it as a callback.
     _shared_stop_failed_pid=
     _shared_stop_operator=0
+    _shared_stop_remove=0
     _shared_stop_force=0
     _shared_stop_force_result=
     _shared_stop_pending_auto=
@@ -1439,6 +1444,10 @@ shared_apply_stop_service()
         _shared_stop_pending_auto="${2#pending-auto:}"
         case "$_shared_stop_pending_auto" in ""|*[!a-f0-9]*) return 69 ;; esac
         [ "${#_shared_stop_pending_auto}" -eq 32 ] || return 69
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = remove-rollback ]; then
+        # Dedicated resource rollback, never an operator or force request.
+        _shared_stop_remove=1
         set -- "$1"
     elif [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
         _shared_stop_operator=1
@@ -1471,6 +1480,11 @@ shared_apply_stop_service()
     case "$_shared_stop_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_stop_id}" -eq 32 ] || return 69
     case "$_shared_stop_page" in voice|strategies) ;; *) return 69 ;; esac
+    if [ "$_shared_stop_remove" = 1 ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        _shared_stop_remove_scope=$(preflight_shared_apply_journal common-auto-remove-stop-scope \
+            "$_shared_stop_id") || return 69
+    fi
     # Only the exact committed journal owner may be stopped. A stale sealed
     # work directory with otherwise identical compiled files is not authority.
     # This is read-only under the original FD9, NOT a new Config writer.
@@ -1500,8 +1514,9 @@ shared_apply_stop_service()
     # empty owned IPFW, complete N archive or original journal readbacks.
     # This is a read-only POSITIVE gate under the inherited original FD9.
     # Automatic Restart, callbacks, force, partial Stop and Voice cannot
-    # borrow this route. Refusal keeps their existing fail-closed behavior.
-    if [ "$_shared_stop_operator" = 1 ] &&
+    # borrow this route. The separate pinned Remove rollback is the only
+    # private graceful exception. Refusal retains fail-closed behavior.
+    if { [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; } &&
        [ "$_shared_stop_force" = 0 ] &&
        [ "$_shared_stop_page" = strategies ]; then
         _shared_stop_noop=$(preflight_shared_apply_journal \
@@ -1551,7 +1566,7 @@ shared_apply_stop_service()
             esac
         elif preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
             :
-        elif [ "$_shared_stop_operator" = 1 ]; then
+        elif [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; then
             # An interrupted graceful Stop may have removed its monitor
             # but not its original child. Only the separate complete
             # original FD9 partial-owner gate can admit a retry.
@@ -1703,6 +1718,10 @@ shared_apply_stop_service()
         _shared_stop_old_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 69
     fi
     # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
+    if [ "$_shared_stop_remove" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-stop-scope "$_shared_stop_id")" = \
+            "$_shared_stop_remove_scope" ] || return 69
+    fi
     if [ -n "$_shared_stop_pending_auto" ]; then
         _shared_stop_pending_action="${_shared_stop_pending_phase#pending-auto-stop=}"
         [ "$(preflight_shared_apply_journal "common-pending-auto-stop-$_shared_stop_pending_action" \
@@ -1830,7 +1849,8 @@ shared_apply_stop_service()
     # removal only for objects attested to this precise common release.
     # Failure retains committed ownership; no blind rule/table sweep.
     _shared_stop_cleanup=0
-    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_operator" = 1 ]; then
+    if [ "$_shared_stop_bound" = 1 ] &&
+       { [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; }; then
         # The same original journal pins the exact exited owner BEFORE
         # the first deletion. Retry uses the existing install/commit
         # backend, with only the independently verified remaining suffix.
@@ -5131,6 +5151,26 @@ shared_apply_record_service()
 # Native committed owners need the existing read-only full-runtime/IPFW
 # witness, never legacy PID-plus-any-divert status.
 
+# Private completed Auto Remove retirement, not a Start or WAL rollback.
+extra_resources_native_retire_auto_trial_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 75
+    _extra_retire_id="$1"
+    case "$_extra_retire_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_extra_retire_id}" -eq 32 ] || return 69
+    _extra_retire_before=$(preflight_shared_apply_journal common-auto-remove-stop-scope \
+        "$_extra_retire_id") || return 69
+    _extra_retire_reply=$(shared_apply_stop_service \
+        "committed $_extra_retire_id strategies" remove-rollback) || return 70
+    [ "$(printf '%s\n' "$_extra_retire_reply" | tail -n 1)" = "native-common-stopped=$_extra_retire_id" ] || return 70
+    _extra_retire_after=$(preflight_shared_apply_journal common-auto-remove-stop-retired \
+        "$_extra_retire_id") || return 70
+    [ "$_extra_retire_after" = "$_extra_retire_before" ] || return 70
+    printf 'native-auto-remove-retired=%s\n' "$_extra_retire_id"
+}
+
 # Cold interruption at PREPARED: original Apply has durably recorded the
 # candidate but has NOT invoked apply_runtime_activate. Reuse the canonical
 # common recover-prepared under original FD9 only after proving the EXACT old
@@ -7136,7 +7176,7 @@ case "${1:-}" in
     upstream-service-status|upstream-service-stop|upstream-service-start)
         ordinary_inherited_lifecycle_dispatch "$@"
         ;;
-    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
+    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-retire-auto-trial|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
         strategy_lab_internal_dispatch "$@"
         ;;
     strategy-lab-package-check|strategy-lab-cold-boot|strategy-lab-cold-stopped)

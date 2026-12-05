@@ -1489,6 +1489,103 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
         self.reply = success
 
+
+    def test_auto_remove_committed_retirement_scope(self):
+        import json
+        import auto_detect_minute as minute
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
+            "src/opnsense/scripts/OPNsense/Zapret"))
+        import extra_resources_transaction as resources
+        initial = {**copy.deepcopy(self.initial), "phase":"committed"}
+        owner = {key:initial["previous"][key] for key in ("id","page","candidate")}
+        binding = {"owner":{key:initial["detail"][key] for key in ("id","page","candidate")},
+                   "seal_sha256":initial["manifest"]["seal_sha256"]}
+        journal = {"schema":1,"mode":"remove","phase":"restarting",
+                   "native_owner":owner,"previous":{"lua/extra.lua":"1"*64},
+                   "incoming":{},"source_commit":"2"*40,"trial_binding":binding,
+                   "rollback_intent":True}
+        original = {"owner":owner,"journal":journal,"upstream":{"lua/upstream.lua":"3"*64},
+                    "locations":{"lua/extra.lua":"quarantine"}}
+        cleanup = {"schema":1,"stage":"cleanup","operation_id":NEW,"candidate_sha256":DIG,
+                   "pid":321,"started":"Mon Nov 30 12:00:00 2026","argv_sha256":"8"*64,
+                   "epoch_sha256":"9"*64,"seal_sha256":binding["seal_sha256"],
+                   "observed_at":"2026-12-05T05:00:00Z"}
+        for fault in ("ok","resume-cleanup","cleanup-not-finished","force-intent","missing-context",
+                      "missing-intent","committing","wrong-pin","foreign-id","returned-inode",
+                      "precommit","terminal-refusal","fd-refusal","resource-race","wal-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                current = copy.deepcopy(initial)
+                if fault in ("resume-cleanup","cleanup-not-finished"):
+                    current["stop_cleanup"] = cleanup
+                if fault == "force-intent":
+                    current["stop_force"] = {**{k:v for k,v in cleanup.items()
+                                               if k != "seal_sha256"}, "stage":"intent"}
+                if fault == "precommit":
+                    current["phase"] = "activated"
+                self.store._persist_record(current)
+                path = self.t / "retirement-resource.json"
+                path.write_text(json.dumps(original))
+                wal = (self.store.root/"operation.json").read_bytes()
+                raw = path.read_bytes()
+                calls = []
+                reads = []
+                def witness(*args):
+                    result = json.loads(path.read_text())
+                    reads.append(1)
+                    if fault == "missing-intent":
+                        result["journal"].pop("rollback_intent")
+                    if fault == "committing":
+                        result["journal"]["phase"]="committing"
+                    if fault == "wrong-pin":
+                        result["journal"]["trial_binding"]["seal_sha256"]="9"*64
+                    if fault == "returned-inode":
+                        result["locations"]["lua/extra.lua"]="live"
+                    if fault == "resource-race" and len(reads)>2:
+                        result["upstream"]["lua/foreign.lua"]="4"*64
+                    return result
+                def terminal(operation):
+                    self.assertEqual(operation,NEW)
+                    calls.append("terminal")
+                    if fault == "terminal-refusal":
+                        raise op.SharedOperationError("terminal fixture refused")
+                    if fault == "wal-race":
+                        self.store._persist_record({**initial,"stop_cleanup":cleanup})
+                def ready():
+                    calls.append("ready")
+                    if fault == "fd-refusal":
+                        return 69
+                    print("auto-detect-retire=ready")
+                    return 0
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0" if fault=="missing-context" else "1"}))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                                                  side_effect=witness))
+                stack.enter_context(patch.object(op,"_native_remove_seal_digest",
+                                                  return_value=binding["seal_sha256"]))
+                stack.enter_context(patch.object(op,"native_bound_terminal_stop_noop",side_effect=terminal))
+                stack.enter_context(patch.object(minute,"native_retired_ready",side_effect=ready))
+                if fault in ("ok","resume-cleanup"):
+                    token = op.native_auto_remove_stop_scope(NEW)
+                    self.assertRegex(token,r"^[a-f0-9]{64}$")
+                    self.assertEqual(calls,[])
+                    if fault == "resume-cleanup":
+                        self.store._persist_record(initial)
+                    self.assertEqual(op.native_auto_remove_stop_scope(NEW,retired=True),token)
+                    self.assertEqual(calls,["terminal","ready"])
+                    self.assertEqual(self.store.read(),initial)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_attest_auto_remove_rollback(initial)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_auto_remove_stop_scope(OLD if fault=="foreign-id" else NEW,retired=True)
+                    if fault not in ("terminal-refusal","fd-refusal","resource-race","wal-race"):
+                        self.assertEqual(calls,[])
+                    if fault != "wal-race":
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),wal)
+                self.assertEqual(path.read_bytes(),raw)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
     def test_auto_remove_pristine_rollback_retains_resource_obligation(self):
         import json
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] /
