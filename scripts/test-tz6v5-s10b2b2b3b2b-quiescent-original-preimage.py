@@ -2529,6 +2529,110 @@ class StoppedBoundPhysicalTests(unittest.TestCase):
                 self.assertFalse(proof.promotion_allowed)
                 self.assertFalse(proof.physical_transition_allowed)
 
+    def test_remove_forward_pristine_cold_proof_is_not_rollback(self):
+        import json
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        old, op, base, resource = "a"*32, "b"*32, "c"*64, "d"*64
+        old_hash, new_hash = "1"*64, "2"*64
+        record = {"schema":1,"phase":"activating",
+            "previous":{"id":old,"page":"strategies","candidate":base},
+            "detail":{"id":op,"page":"strategies","base":base,"candidate":base,
+                      "changed_fields":[]},
+            "previous_manifest":{"schema":1}, "manifest":{"schema":1,"root_sha256":"e"*64},
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":resource}}
+        store = Mock(read=Mock(return_value=record))
+        with TemporaryDirectory() as tmp, ExitStack() as stack:
+            stack.enter_context(patch.object(sys,"platform","freebsd15"))
+            stack.enter_context(patch.object(os,"geteuid",return_value=0))
+            stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+            stack.enter_context(patch.object(gate,"COMMON_ACTIVE",Path(tmp)/"runtime-v2"))
+            pending = stack.enter_context(patch("shared_apply_operation.native_attest_inert_remove_pending",
+                return_value=resource))
+            rollback = stack.enter_context(patch("shared_apply_operation.native_attest_inert_remove_rollback",
+                side_effect=AssertionError("forward must not borrow rollback")))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch("neutral_root_stage._original_plan_matches",return_value=True))
+            root = stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                return_value=json.dumps({"service":{"enabled":True,"target_mode":"list"}}).encode()))
+            stack.enter_context(patch("shared_apply_seal.verify_seal",
+                side_effect=lambda work, **kw: {"sha256":{
+                    "release":old_hash if work.name == old else new_hash}}))
+            stack.enter_context(patch.object(gate,"inspect_inert_release",return_value="inactive"))
+            stack.enter_context(patch.object(gate,"_cold_locked_producer",return_value=(None,None)))
+            stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                side_effect=lambda *a, **kw: nullcontext()))
+            stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+            trees = stack.enter_context(patch.object(gate,"_cold_recovery_trees",
+                return_value=(old_hash,None,None,None)))
+            stack.enter_context(patch.object(gate,"_full_prior_tree",return_value=old_hash))
+            stack.enter_context(patch.object(gate,"shared_release_manifest",
+                return_value={"rule_base":19000,"rule_max":19099}))
+            kernel = stack.enter_context(patch.object(gate,"_empty_kernel",
+                return_value="native-managed-kernel-empty"))
+            processes = stack.enter_context(patch.object(gate,"_zero_processes"))
+            stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                return_value="tun0"))
+            stack.enter_context(patch("auto_detect_owner._secure_bytes",
+                return_value=b'{"capture":{"wan":"tun0"}}'))
+
+            def forward():
+                return gate.native_guard_stopped_bound_shell_locked(op,base,"1")
+
+            # Real joined guard, including the previously refusing cold
+            # verifier; no mocking either of those production functions.
+            proof = forward()
+            self.assertEqual(proof.previous_release_sha256,old_hash)
+            self.assertEqual(proof.kernel_state,"native-managed-kernel-empty")
+            self.assertFalse(proof.physical_transition_allowed)
+            self.assertGreater(pending.call_count,4)
+            rollback.assert_not_called()
+            self.assertEqual(store.read(),record)
+
+            def cold(**opts):
+                return gate.attest_inert_bound_cold_recovery(record,
+                    config_fd=4,config_digest=base,**opts)
+
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                cold(restored=True)
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                cold(restored=False,remove_forward=True)
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                cold(restored=True,remove_forward=True,remove_rollback=True)
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate.attest_inert_bound_cold_recovery(record,restored=True,
+                    config_fd=4,config_digest="0"*64,remove_forward=True)
+            pending.return_value = "0"*64
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                forward()
+            pending.return_value = resource
+            trees.return_value = (old_hash,new_hash,None,None)
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                forward()
+            trees.return_value = (old_hash,None,None,None)
+            kernel.side_effect = VoiceFirewallError("foreign rule")
+            with self.assertRaises(VoiceFirewallError):
+                forward()
+            kernel.side_effect = None
+            processes.side_effect = gate.QuiescentPreimageRefused("foreign process")
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                forward()
+            processes.side_effect = None
+            root.side_effect = lambda detail, **kw: json.dumps({"service":{
+                "enabled":True,"target_mode":"list" if detail["id"] == old else "all"}}).encode()
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                forward()
+            root.side_effect = None
+            activated = {**record,"phase":"activated","stopped_predecessor":{
+                **record["stopped_predecessor"],"running_sha256":"f"*64}}
+            store.read.return_value = activated
+            with self.assertRaises(gate.QuiescentPreimageRefused):
+                gate.attest_inert_bound_cold_recovery(activated,restored=True,
+                    config_fd=4,config_digest=base,remove_forward=True)
+            rollback.assert_not_called()
+
     def test_stopped_recovery_parent_retains_original_idle_queue_until_php_returns(self):
         import hashlib
         import json

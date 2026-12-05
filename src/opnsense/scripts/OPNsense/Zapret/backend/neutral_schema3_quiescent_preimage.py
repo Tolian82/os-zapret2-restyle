@@ -915,8 +915,12 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                                      config_digest: str | None = None,
                                      queue_fd: int | None = None,
                                      running_cold: bool = False,
-                                     remove_rollback: bool = False) -> None:
+                                     remove_rollback: bool = False,
+                                     remove_forward: bool = False) -> None:
     """Qualify the existing original ordinary cold recovery route.
+
+    Forward Remove borrows only the pristine old-tree observation under
+    original FD9/FD4, not the resource rollback authority or recovery phases.
 
     Explicit running_cold is only the original locked RUNNING WAL route:
     both sealed All/List releases and EMPTY physical kernel are required.
@@ -954,6 +958,9 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
               if remove_rollback else ("activating", "activated", "config-saved")
               if running_cold else ("activating", "activated"))
     if (type(running_cold) is not bool or type(remove_rollback) is not bool or
+            type(remove_forward) is not bool or
+            (remove_forward and (running_cold or remove_rollback or not restored or
+                                 not locked or config_fd != 4)) or
             (running_cold and not locked) or
             (remove_rollback and (running_cold or not locked or config_fd != 4)) or
             type(restored) is not bool or type(record) is not dict or
@@ -975,6 +982,17 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                  "remove_trial_sha256" not in marker)):
             raise QuiescentPreimageRefused("S13_REMOVE_COLD_PIN_REQUIRED")
         resource = native_attest_inert_remove_rollback(record)
+    elif remove_forward:
+        from shared_apply_operation import (_validate_stopped_predecessor,
+                                            native_attest_inert_remove_pending)
+        if (record["phase"] != "activating" or type(marker) is not dict or
+                "remove_trial_sha256" not in marker or
+                record.get("previous_manifest", {}).get("schema") != 1):
+            raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_SCOPE_REQUIRED")
+        _validate_stopped_predecessor(record)
+        resource = marker["remove_trial_sha256"]
+        if native_attest_inert_remove_pending(record) != resource:
+            raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_RESOURCE_CHANGED")
     elif "remove_trial_sha256" in marker:
         raise QuiescentPreimageRefused("S13_REMOVE_COLD_EXPLICIT_SCOPE_REQUIRED")
     if running_cold:
@@ -992,6 +1010,11 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                         detail["changed_fields"] != [] or
                         native_attest_inert_remove_rollback(record) != resource):
                     raise QuiescentPreimageRefused("S13_REMOVE_COLD_CONFIG_OR_RESOURCE_CHANGED")
+            elif remove_forward:
+                if (config_digest != detail["base"] or config_digest != detail["candidate"] or
+                        detail["changed_fields"] != [] or
+                        native_attest_inert_remove_pending(record) != resource):
+                    raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_RESOURCE_CHANGED")
             elif running_cold:
                 equal = detail["base"] == detail["candidate"]
                 if ((equal and (detail["changed_fields"] != [] or
@@ -1029,12 +1052,12 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                 continue
             if inspect_inert_release(work / "release", owner_uid=0) != "inactive":
                 raise QuiescentPreimageRefused("BOUND_COLD_RECOVERY_SOURCE_CHANGED")
-        if running_cold or remove_rollback:
+        if running_cold or remove_rollback or remove_forward:
             old_root = json.loads(_verify_original_pinned_root(
                 detail=old, binding=record["previous_manifest"], parent=WORK, owner_uid=0))
             new_root = json.loads(_verify_original_pinned_root(
                 detail=new, binding=record["manifest"], parent=WORK, owner_uid=0))
-            if (not remove_rollback and old["candidate"] == new["candidate"] and
+            if (running_cold and old["candidate"] == new["candidate"] and
                     (new["changed_fields"] != [] or new_root["service"]["enabled"] is not True or
                      seals[0]["sha256"]["release"] != seals[1]["sha256"]["release"])):
                 raise QuiescentPreimageRefused("RUNNING_COLD_UNCHANGED_RESTART_SCOPE")
@@ -1044,7 +1067,7 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
                         for root in (old_root, new_root)) or
                     (running_cold and seals[0]["sha256"]["release"] != record["running_predecessor"]["release_sha256"])):
                 raise QuiescentPreimageRefused("RUNNING_COLD_PIN_CHANGED")
-            if remove_rollback and (new_root["service"]["enabled"] is not True or
+            if (remove_rollback or remove_forward) and (new_root["service"]["enabled"] is not True or
                     old_root["service"]["target_mode"] != new_root["service"]["target_mode"]):
                 raise QuiescentPreimageRefused("S13_REMOVE_COLD_MODE_CHANGED")
             from auto_detect_destination_commit import (
@@ -1093,6 +1116,16 @@ def attest_inert_bound_cold_recovery(record: dict, *, restored: bool,
             seals[1]["sha256"]["release"], phase=record["phase"],
             restored=restored, owner_uid=0)
         kernel = active_hash = None
+        if remove_forward:
+            old_hash, new_hash = (seal["sha256"]["release"] for seal in seals)
+            if trees != (old_hash, None, None, None) or _present(archived):
+                raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_NOT_PRISTINE")
+            if any((shared_release_manifest(work / "release")["rule_base"],
+                    shared_release_manifest(work / "release")["rule_max"]) != (19000, 19099)
+                   for work in (old_work, new_work)):
+                raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_KERNEL_SCOPE")
+            if _empty_kernel(old_work / "release") != _empty_kernel(new_work / "release"):
+                raise QuiescentPreimageRefused("S13_REMOVE_FORWARD_COLD_KERNEL_CHANGED")
         if remove_rollback:
             old_hash, new_hash = (seal["sha256"]["release"] for seal in seals)
             if record["phase"] == "prepared" and trees != (old_hash, None, None, None):
@@ -2292,7 +2325,8 @@ def native_guard_stopped_bound_shell_locked(operation: str, candidate: str,
         # Existing complete cold proof: both pins, actual old tree, empty
         # kernel/census, original Config lock and no unowned producer bytes.
         attest_inert_bound_cold_recovery(record, restored=True, config_fd=config_fd,
-            config_digest=detail["base"], queue_fd=queue_fd)
+            config_digest=detail["base"], queue_fd=queue_fd,
+            **({} if remove_pin is None else {"remove_forward": True}))
         roots = [json.loads(_verify_original_pinned_root(detail=d, binding=p,
                     parent=WORK, owner_uid=0))
                  for d, p in ((prior, record["previous_manifest"]),
