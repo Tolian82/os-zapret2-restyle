@@ -573,7 +573,7 @@ ordinary_inherited_lifecycle_dispatch()
             strategy_lab_authorize_transition_service stop || return $?
             stop_service
             ;;
-        extra-resources-native-build-auto-recovery|extra-resources-native-join-auto-recovery)
+        extra-resources-native-build-auto-recovery|extra-resources-native-build-auto-cold|extra-resources-native-join-auto-recovery)
             [ "$#" -eq 2 ] || return 64
             [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
             [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] &&
@@ -583,6 +583,8 @@ ordinary_inherited_lifecycle_dispatch()
             case "$1" in
                 extra-resources-native-build-auto-recovery)
                     shared_apply_auto_remove_recovery_build_service "$2" ;;
+                extra-resources-native-build-auto-cold)
+                    shared_apply_auto_remove_cold_build_service "$2" ;;
                 extra-resources-native-join-auto-recovery)
                     (
                         _auto_remove_join_queue=/var/db/zapret2-auto-detect/worker.lock
@@ -7282,7 +7284,7 @@ case "${1:-}" in
     upstream-service-status|upstream-service-stop|upstream-service-start)
         ordinary_inherited_lifecycle_dispatch "$@"
         ;;
-    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-retire-auto-trial|extra-resources-native-recover-prepared|extra-resources-native-restore-previous|extra-resources-native-build-auto-recovery|extra-resources-native-join-auto-recovery)
+    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-retire-auto-trial|extra-resources-native-recover-prepared|extra-resources-native-restore-previous|extra-resources-native-build-auto-recovery|extra-resources-native-build-auto-cold|extra-resources-native-join-auto-recovery)
         strategy_lab_internal_dispatch "$@"
         ;;
     strategy-lab-package-check|strategy-lab-cold-boot|strategy-lab-cold-stopped)

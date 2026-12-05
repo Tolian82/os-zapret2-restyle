@@ -2677,7 +2677,9 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
         _attest_auto_remove_returned_history, native_attest_auto_remove_rollback,
         native_bound_auto_remove_recovery_record_prepared,
         _native_read_auto_remove_recovery_handoff_fd9, _native_record_auto_remove_cold_prepared_fd9,
-        _auto_remove_recovery_terminal, _auto_remove_cold_terminal)
+        _auto_remove_recovery_terminal, _auto_remove_cold_terminal,
+        _native_retire_auto_remove_recovery_cold_fd9, _native_pin_auto_remove_cold_successor_fd9)
+    from voice_live_inspect import examine_shared
     from voice_ipfw_adapter import require_lifecycle_lock
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
@@ -2747,9 +2749,45 @@ def native_resume_auto_remove_selected_fd9(old_id: str, candidate: str) -> str:
             actual,pending,proof = _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate)
             if actual != record or actual != _auto_remove_recovery_terminal(pending) or proof != witness:
                 raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TERMINAL")
-            if "auto_remove_cold_successor" in journal:
+            selected = journal.get("auto_remove_cold_successor")
+            if selected is None:
+                # Status selects only a candidate route. The retirement
+                # worker separately proves STOPPED, exact epoch, Config,
+                # WAN, zero processes and empty managed kernel. Never infer
+                # STOPPED from a failed running join or a lost receipt.
+                status = examine_shared(record)
+                if (type(status) is not dict or status.get("source") != "native-common" or
+                        status.get("config_digest") != candidate or status.get("state") not in ("ready","stopped") or
+                        observe() != record or returned(record) != witness):
+                    raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_TERMINAL_STATE")
+                if status["state"] == "stopped":
+                    prior = record["detail"]["id"]
+                    retired = _native_retire_auto_remove_recovery_cold_fd9(config_digest=candidate)
+                    if (type(retired) is not dict or set(retired) != {"result","generation","tree_sha256"} or
+                            retired["result"] != "retired" or retired["generation"] != prior or
+                            type(retired["tree_sha256"]) is not str or not DIGEST.fullmatch(retired["tree_sha256"]) or
+                            observe() != record or returned(record) != witness):
+                        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_RETIRE_CHANGED")
+                    output = call("extra-resources-native-build-auto-cold",prior,180)
+                    match = re.fullmatch(rb"auto-remove-cold-sealed=([a-f0-9]{32})\n",output)
+                    if match is None or observe() != record or returned(record) != witness:
+                        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_BUILD_RECEIPT")
+                    fresh = match[1].decode("ascii")
+                    history = pending["auto_remove_recovery"]["restored_record"]
+                    if fresh in (old_id,prior,history["detail"]["id"]):
+                        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_BUILD_ID")
+                    selected = _native_pin_auto_remove_cold_successor_fd9(fresh,config_digest=candidate)
+                    expected = {**witness,"journal":{**journal,"auto_remove_cold_successor":selected}}
+                    if (type(selected) is not dict or selected.get("owner") !=
+                            {"id":fresh,"page":"strategies","candidate":candidate} or
+                            selected.get("retired_tree_sha256") != retired["tree_sha256"] or
+                            observe() != record or returned(record) != expected or
+                            _native_read_auto_remove_recovery_handoff_fd9(config_digest=candidate) !=
+                                (record,pending,expected)):
+                        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_PIN_CHANGED")
+            if selected is not None:
                 # The durable pin survives a lost WAL receipt. Never rebuild.
-                fresh = journal["auto_remove_cold_successor"]["owner"]["id"]
+                fresh = selected["owner"]["id"]
                 record = _native_record_auto_remove_cold_prepared_fd9(fresh,config_digest=candidate)
                 if observe() != record or record["phase"] != AUTO_REMOVE_COLD_PREPARED or record["detail"]["id"] != fresh:
                     raise EffectiveKnownRefused("S13_AUTO_REMOVE_FD9_COLD_TRANSFER_CHANGED")
