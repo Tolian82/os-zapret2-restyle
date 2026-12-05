@@ -598,7 +598,9 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         retired = record.get("previous_manifest", {}).get("schema") == 2
         prior_idle = preimage.idle_producer
         if _auto_remove_recovery and (saved or config_fd != 4 or queue_fd != 3 or
-                not learning or not retired or _auto_remove_recovery_preimage(record) != preimage):
+                not learning or not retired or
+                record["auto_remove_recovery"]["activation"].get("launch_claimed") is not True or
+                _auto_remove_recovery_preimage(record) != preimage):
             raise QuiescentPreimageRefused("AUTO_REMOVE_RECOVERY_STAGED_PREIMAGE_REQUIRED")
         if "linked_learning" in record:
             from shared_apply_operation import _linked_learning_preimage

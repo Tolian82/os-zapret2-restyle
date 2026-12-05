@@ -2232,6 +2232,68 @@ def _native_claim_auto_remove_recovery_start_locked(operation: str, config_diges
     return result,preimage
 
 
+def _native_execute_auto_remove_recovery_start_locked(operation: str, config_digest: str, *,
+                                                       config_fd: int, queue_fd: int) -> tuple:
+    """Join the one original actuator; return only a private ACTIVATED proof.
+
+    The shell guard consumes the claim under borrowed FD9/FD3/FD4.
+    A nonzero, malformed, missing or timed-out receipt never authorizes
+    replay, cleanup, RESTORED, resource completion, or ordinary Start.
+    The original resource coordinator is not admitted until epoch/terminal
+    reconciliation and failed-attempt recovery are complete.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _run_bound_restore_joined, StagedBoundRuntimeReceipt, SCRIPT)
+    from shared_apply_operation import (
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_PREPARED, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        AUTO_REMOVE_RECOVERY_ACTIVATED, _auto_remove_recovery_preimage)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3 or
+            type(actual) is not dict or actual["phase"] not in (
+                AUTO_REMOVE_RECOVERY_PREPARED,AUTO_REMOVE_RECOVERY_ACTIVATING) or
+            actual["detail"]["id"] != operation or actual["detail"]["candidate"] != config_digest or
+            "launch_claimed" in actual["auto_remove_recovery"].get("activation",{})):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_EXECUTE_SCOPE")
+    record, preimage = _native_begin_auto_remove_recovery_start_locked(
+        operation,config_digest,config_fd=config_fd,queue_fd=queue_fd)
+    if (record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+            "launch_claimed" in record["auto_remove_recovery"]["activation"] or
+            _auto_remove_recovery_preimage(record) != preimage or
+            store.read() != record):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_EXECUTE_SCOPE")
+    if _native_auto_remove_recovery_start_preimage_locked(
+            operation,config_digest,config_fd=config_fd,queue_fd=queue_fd,
+            activating=True) != (record,preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_EXECUTE_PREIMAGE_CHANGED")
+    marker = record["auto_remove_recovery"]
+    claimed = {**record,"auto_remove_recovery":{**marker,
+        "activation":{**marker["activation"],"launch_claimed":True}}}
+    command = ("/bin/sh",str(SCRIPT/"zapret_service.sh"),
+        "shared-apply-auto-remove-recovery-physical",operation,config_digest,
+        preimage.verified_wan_device,"--inherited-queue")
+    reply = _run_bound_restore_joined(command,pass_fds=(9,config_fd,queue_fd),
+        budget=120,capture_output=True)
+    if (reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n" or
+            store.read() != claimed):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_PHYSICAL_OUTCOME_PENDING")
+    result, receipt = store._record_native_auto_remove_recovery_activated(claimed,
+        preimage=preimage,config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+    if (type(result) is not dict or result["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATED or
+            _auto_remove_recovery_preimage(result) != preimage or
+            store.read() != result or type(receipt) is not StagedBoundRuntimeReceipt or
+            result != {**claimed,"phase":AUTO_REMOVE_RECOVERY_ACTIVATED,
+                "auto_remove_recovery":{**claimed["auto_remove_recovery"],
+                    "staged":result["auto_remove_recovery"]["staged"]}} or
+            receipt.pretraffic_sha256 != result["auto_remove_recovery"]["staged"]["pretraffic_sha256"] or
+            receipt.release_sha256 != result["auto_remove_recovery"]["staged"]["release_sha256"]):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_EXECUTE_READBACK_CHANGED")
+    return result,receipt
+
+
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,
                                         *, config_fd: int, queue_fd: int,
                                         phase: str = "prepared", changed: bool = False) -> tuple:
@@ -3422,6 +3484,17 @@ def main(argv: list[str] | None = None) -> int:
                 subprocess.SubprocessError):
             print("ERROR: original saved Start failed or outcome uncertain", file=sys.stderr)
             return 70
+    if argv and argv[0] == "guard-auto-remove-recovery-shell":
+        if len(argv) != 5 or argv[4] != "--inherited-queue":
+            return 64
+        try:
+            _native_claim_auto_remove_recovery_start_locked(argv[1],argv[2],argv[3],
+                config_fd=4,queue_fd=3)
+            print("auto-remove-recovery-shell=claimed")
+            return 0
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError,AttributeError):
+            print("ERROR: original Auto Remove recovery physical guard refused",file=sys.stderr)
+            return 69
     if argv and argv[0] == "guard-saved-start-shell":
         if len(argv) != 5 or argv[4] != "--inherited-queue":
             return 64

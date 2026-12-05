@@ -299,3 +299,67 @@ for BUILD_FAULT in ok context malformed same stage rejected failed; do
     esac
 done
 echo 'PASS: Auto Remove fresh detached renderer exact receipt and refusals'
+
+# Exact original physical shell dispatch. No kernel/process mutation here.
+sed -n '/^service_dispatch()$/,/^}$/p' "$SOURCE" > "$TMP/physical-dispatch.sh"
+sh -n "$TMP/physical-dispatch.sh" || fail "original physical dispatch syntax"
+. "$TMP/physical-dispatch.sh"
+BACKUP_ROOT="$TMP/backups"
+CLAIM="$TMP/claim"
+export CLAIM
+cat > "$TMP/fakepython" <<'SH'
+#!/bin/sh
+[ "$2" = guard-auto-remove-recovery-shell ] &&
+[ "$3" = "$NEW" ] && [ "$4" = "$HASH" ] &&
+[ "$5" = lo0 ] && [ "$6" = --inherited-queue ] || exit 69
+( : <&4 ) 2>/dev/null && ( : <&3 ) 2>/dev/null && ( : <&9 ) 2>/dev/null || exit 69
+[ "${PHYSICAL_FAULT:-}" != guard ] && [ ! -e "$CLAIM" ] || exit 69
+: > "$CLAIM"
+if [ "$PHYSICAL_FAULT" = receipt ]; then
+    echo saved-start-shell=qualified
+else
+    echo auto-remove-recovery-shell=claimed
+fi
+SH
+chmod 700 "$TMP/fakepython"
+apply_runtime_activate() {
+    [ "$#" = 5 ] && [ "$1" = "/var/db/zapret2/shared-work/$NEW/release" ] &&
+    [ "$2" = 1 ] && [ "$3" = "$NEW" ] && [ "$4" = "$HASH" ] &&
+    [ "$5" = --inherited-queue ] || fail "wrong original physical invocation"
+    if ( : <&4 ) 2>/dev/null; then fail "Config FD4 leaked to actuator"; fi
+    [ -f "$CLAIM" ] || fail "actuator invoked without consumed claim"
+    echo original-physical >> "$LOG"
+    if [ "$PHYSICAL_FAULT" = physical ]; then
+        APPLY_ACTIVATION_STEP=D16; APPLY_EARLY_ENGINE_FAILURE=no-live-pid
+        return 70
+    fi
+    APPLY_PHASE=activated; APPLY_NEW_RUNNING=1; APPLY_OLD_RUNNING=0
+    APPLY_IPFW_INSTALLED=1; APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$NEW"
+    APPLY_OLD=-; APPLY_NEW="$ACTIVE_DIR"
+    [ "$PHYSICAL_FAULT" != backup ] || APPLY_BACKUP=foreign
+}
+for PHYSICAL_FAULT in ok guard receipt physical backup context; do
+    : > "$LOG"
+    rm -f "$CLAIM"
+    EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1
+    [ "$PHYSICAL_FAULT" != context ] || EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=0
+    export PHYSICAL_FAULT
+    rc=0
+    result=$(service_dispatch shared-apply-auto-remove-recovery-physical "$NEW" "$HASH" lo0 --inherited-queue 9</dev/null 4</dev/null 3</dev/null) || rc=$?
+    case "$PHYSICAL_FAULT" in
+        ok) [ "$rc" = 0 ] && [ "$result" = saved-start-physical=activated ] || fail "physical success receipt" ;;
+        physical) [ "$rc" = 70 ] && [ "$result" = saved-start-physical=failed:D16:70:no-live-pid ] || fail "physical failure receipt" ;;
+        backup) [ "$rc" = 70 ] && [ -z "$result" ] || fail "foreign backup receipt" ;;
+        *) [ "$rc" = 69 ] && [ -z "$result" ] || fail "physical guard receipt" ;;
+    esac
+    case "$PHYSICAL_FAULT" in
+        ok|physical|backup)
+            [ "$(grep -Fxc original-physical "$LOG")" = 1 ] || fail "physical count"
+            rc=0
+            result=$(service_dispatch shared-apply-auto-remove-recovery-physical "$NEW" "$HASH" lo0 --inherited-queue 9</dev/null 4</dev/null 3</dev/null) || rc=$?
+            [ "$rc" = 69 ] && [ -z "$result" ] &&
+            [ "$(grep -Fxc original-physical "$LOG")" = 1 ] || fail "consumed attempt replay" ;;
+        *) [ ! -s "$LOG" ] || fail "unqualified physical invocation" ;;
+    esac
+done
+echo 'PASS: original Auto Remove recovery physical dispatch, closed FD4, exact claim and no replay'

@@ -6098,7 +6098,7 @@ service_dispatch()
                 shared_apply_first_running_base_stop_service "$@"
             fi
             ;;
-        shared-apply-saved-start-physical|shared-apply-changed-auto-physical)
+        shared-apply-saved-start-physical|shared-apply-changed-auto-physical|shared-apply-auto-remove-recovery-physical)
             # Private inherited FD9/FD3/FD4 only, never acquire another lock.
             [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ] || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -6107,10 +6107,18 @@ service_dispatch()
             [ "${#3}" -eq 64 ] || return 64
             [ -x "$PYTHON_RUNTIME" ] || return 69
             _s11_guard_verb=guard-saved-start-shell
-            [ "$1" != shared-apply-changed-auto-physical ] || _s11_guard_verb=guard-changed-auto-shell
+            _s11_guard_expected=saved-start-shell=qualified
+            case "$1" in
+                shared-apply-changed-auto-physical) _s11_guard_verb=guard-changed-auto-shell ;;
+                shared-apply-auto-remove-recovery-physical)
+                    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+                    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+                    _s11_guard_verb=guard-auto-remove-recovery-shell
+                    _s11_guard_expected=auto-remove-recovery-shell=claimed ;;
+            esac
             _s11_physical_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
                 "$_s11_guard_verb" "$2" "$3" "$4" "$5") || return 69
-            [ "$_s11_physical_guard" = saved-start-shell=qualified ] || return 69
+            [ "$_s11_physical_guard" = "$_s11_guard_expected" ] || return 69
             _s11_physical_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
             # Same original actuator and launcher; native child must not
             # inherit Config FD4. FD3/FD9 are closed by existing launcher.

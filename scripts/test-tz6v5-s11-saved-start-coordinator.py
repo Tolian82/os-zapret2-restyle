@@ -1960,6 +1960,91 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+    def test_auto_remove_fresh_recovery_joined_physical_start(self):
+        import hashlib
+        from dataclasses import replace
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        activation={"wan":"lo0","kernel":"native-managed-kernel-empty"}
+        record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATING,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64,"activation":activation}}
+        claimed={**record,"auto_remove_recovery":{**record["auto_remove_recovery"],
+            "activation":{**activation,"launch_claimed":True}}}
+        preimage=op._auto_remove_recovery_preimage(record)
+        good=replace(self.staged,generation=RETRY,root_sha256="8"*64,
+            backup_sha256=marker["restored_tree_sha256"])
+        expected={**claimed,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED,
+            "auto_remove_recovery":{**claimed["auto_remove_recovery"],"staged":{
+                "running_sha256":"9"*64,"pretraffic_sha256":SEED,"release_sha256":NEW_TREE}}}
+        for fault in ("ok","refused","typed-failure","ambiguous","timeout","no-claim",
+                      "preimage","staged","replay","activated-replay"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=claimed if fault=="replay" else expected if fault=="activated-replay" else record
+                self.store._persist_record(start)
+                calls=[]
+                def observe(operation,digest,**kw):
+                    self.assertEqual((operation,digest,kw),(RETRY,DIG,
+                        {"config_fd":4,"queue_fd":3,"activating":True}))
+                    actual=self.store.read()
+                    if actual["phase"]!=op.AUTO_REMOVE_RECOVERY_ACTIVATING:
+                        raise ValueError("not pristine")
+                    if fault=="preimage":
+                        raise ValueError("preimage changed")
+                    return actual,preimage
+                stack.enter_context(patch.object(ek,"_native_auto_remove_recovery_start_preimage_locked",
+                    side_effect=observe))
+                def launch(command,**kw):
+                    self.assertEqual(command[-5:],("shared-apply-auto-remove-recovery-physical",
+                        RETRY,DIG,"lo0","--inherited-queue"))
+                    self.assertEqual(kw,{"pass_fds":(9,4,3),"budget":120,"capture_output":True})
+                    self.assertEqual(self.store.read(),record)
+                    calls.append("launch")
+                    if fault=="refused":
+                        return subprocess.CompletedProcess(command,69,b"",b"")
+                    if fault!="no-claim":
+                        self.assertEqual(ek._native_claim_auto_remove_recovery_start_locked(
+                            RETRY,DIG,"lo0",config_fd=4,queue_fd=3),(claimed,preimage))
+                    if fault=="timeout":
+                        raise subprocess.TimeoutExpired(command,120)
+                    if fault=="typed-failure":
+                        return subprocess.CompletedProcess(command,70,
+                            b"saved-start-physical=failed:D16:70:no-live-pid\n",b"")
+                    if fault=="ambiguous":
+                        return subprocess.CompletedProcess(command,0,b"foreign\n",b"")
+                    return subprocess.CompletedProcess(command,0,b"saved-start-physical=activated\n",b"")
+                stack.enter_context(patch.object(q,"_run_bound_restore_joined",side_effect=launch))
+                stack.enter_context(patch.object(q,"attest_bound_quiescent_staged_under_fd9",
+                    return_value=replace(good,pretraffic_sha256=None) if fault=="staged" else good))
+                stack.enter_context(patch.object(q,"_first_running_digest",return_value="9"*64))
+                def execute():
+                    return ek._native_execute_auto_remove_recovery_start_locked(
+                        RETRY,DIG,config_fd=4,queue_fd=3)
+                if fault=="ok":
+                    self.assertEqual(execute(),(expected,good))
+                    self.assertEqual(self.store.read(),expected)
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        execute()
+                else:
+                    with self.assertRaises((ValueError,RuntimeError,subprocess.TimeoutExpired)):
+                        execute()
+                    self.assertEqual(self.store.read(),expected if fault=="activated-replay" else
+                        record if fault in ("refused","no-claim","preimage") else claimed)
+                self.assertEqual(calls,[] if fault in ("preimage","replay","activated-replay") else ["launch"])
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_fresh_recovery_staged_physical_attester(self):
         import hashlib
         import json
@@ -1981,7 +2066,7 @@ class Coordinator(unittest.TestCase):
                "auto_remove_recovery":{"schema":1,"restored_record":history,
                    "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
                    "candidate_seal_sha256":"5"*64,
-                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty"}}}
+                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True}}}
         preimage=op._auto_remove_recovery_preimage(record)
         staged={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED,
                 "auto_remove_recovery":{**record["auto_remove_recovery"],"staged":{
@@ -2062,7 +2147,7 @@ class Coordinator(unittest.TestCase):
                "auto_remove_recovery":{"schema":1,"restored_record":history,
                    "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
                    "candidate_seal_sha256":"5"*64,
-                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty"}}}
+                   "activation":{"wan":"lo0","kernel":"native-managed-kernel-empty","launch_claimed":True}}}
         preimage=op._auto_remove_recovery_preimage(record)
         good=replace(self.staged,generation=RETRY,root_sha256="8"*64,
                      backup_sha256=marker["restored_tree_sha256"])

@@ -974,7 +974,8 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
             raise SharedOperationError("invalid Auto Remove fresh ACTIVATING preimage")
     if activated:
         staged = marker["staged"]
-        if (type(staged) is not dict or set(staged) != {
+        if (activation.get("launch_claimed") is not True or
+                type(staged) is not dict or set(staged) != {
                 "running_sha256","pretraffic_sha256","release_sha256"} or
                 any(type(value) is not str or not DIGEST.fullmatch(value) for value in staged.values())):
             raise SharedOperationError("invalid Auto Remove fresh ACTIVATED pins")
@@ -1983,6 +1984,7 @@ class SharedApplyOperation:
                 type(queue_fd) is not int or queue_fd != 3 or
                 type(record) is not dict or self.read() != record or
                 record["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+                record["auto_remove_recovery"]["activation"].get("launch_claimed") is not True or
                 config_digest != record["detail"]["candidate"] or
                 _auto_remove_recovery_preimage(record) != preimage):
             raise SharedOperationError("Auto Remove recovery activated scope refused")
