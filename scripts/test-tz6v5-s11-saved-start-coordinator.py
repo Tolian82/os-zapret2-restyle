@@ -21,6 +21,9 @@ import auto_detect_original_lock_handoff as locks
 import auto_detect_origin_map as origin
 import auto_detect_post_drop as post
 import neutral_root_stage as roots
+# Keep the real dispatcher for the focused pin tests; Coordinator.setUp
+# doubles this entry for the orchestration tests only.
+_ORIGINAL_VERIFY_OPERATION_PINS = roots.verify_original_operation_pins
 import neutral_shared_apply_source_gate as source
 import neutral_schema3_previous_physical as physical
 import neutral_schema3_quiescent_preimage as q
@@ -1933,6 +1936,8 @@ class Coordinator(unittest.TestCase):
         managed=tuple((name,after) for name,_,after in marker["managed_postimages"])
         for fault in ("pins-ok","trial-pin","fresh-seal","managed-projection"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(roots,"verify_original_operation_pins",
+                    new=_ORIGINAL_VERIFY_OPERATION_PINS))
                 seen=[]
                 def pinned(*,detail,binding,parent,owner_uid):
                     self.assertEqual((parent,owner_uid),(seal.WORK,0))
