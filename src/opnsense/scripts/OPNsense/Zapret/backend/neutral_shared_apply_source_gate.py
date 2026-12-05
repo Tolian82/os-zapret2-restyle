@@ -4702,6 +4702,18 @@ def native_first_auto_gui_handoff_fd9(operation: str, raw_pipe: bytes,
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if "--auto-remove-trial" in args:
+        if len(args) != 2 or args[1] != "--auto-remove-trial":
+            return 64
+        try:
+            result = native_run_auto_remove_sealed_fd9(args[0])
+            if result["phase"] != "committed" or result["detail"]["id"] != args[0]:
+                raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_OUTCOME")
+            print("native-remove-applied=" + args[0])
+            return 0
+        except (ValueError,RuntimeError,OSError,TypeError,KeyError,IndexError,subprocess.SubprocessError) as error:
+            print("ORIGINAL_SOURCE_GATE_REFUSAL="+_stopped_refusal_code(error),file=sys.stderr)
+            return 70
     if "--inert-remove-trial" in args:
         if len(args) != 2 or args[1] != "--inert-remove-trial":
             return 64

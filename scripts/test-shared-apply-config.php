@@ -487,7 +487,11 @@ try {
 foreach ([['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-recovery-join',$id,'strategies','--queue-fd=4'],
           ['auto-remove-recovery-join',$id,'voice','--queue-fd=3'],
-          ['auto-remove-recovery-join',$id,'strategies','--queue-fd=3','foreign']] as $args) {
+          ['auto-remove-recovery-join',$id,'strategies','--queue-fd=3','foreign'],
+          ['auto-remove-trial-join',$id,'strategies'],
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=4'],
+          ['auto-remove-trial-join',$id,'voice','--queue-fd=3'],
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=3','foreign']] as $args) {
     must(Worker::main(array_merge(['shared_apply_config.php'],$args))===64,
         'Auto Remove joined private CLI accepted foreign descriptor/page');
 }

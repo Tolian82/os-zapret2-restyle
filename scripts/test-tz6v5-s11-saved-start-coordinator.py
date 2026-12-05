@@ -2795,6 +2795,81 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(self.config.read_bytes(),b"<config/>")
                     self.assertEqual(self.calls,[])
 
+    def test_auto_remove_forward_fd9_join(self):
+        import hashlib
+        import io
+        old={"schema":1,"phase":"committed","detail":detail(OLD),"manifest":pin(OLD,OLD_ROOT)}
+        prepared={k:v for k,v in self.initial.items() if k!="manifest"}
+        bound=copy.deepcopy(self.initial)
+        terminal={**bound,"phase":"committed"}
+        owner={k:old["detail"][k] for k in ("id","page","candidate")}
+        witness={"owner":owner,"journal":{"trial_binding":{"owner":detail(NEW)}},
+            "upstream":{"lua/upstream.lua":"1"*64}}
+        xml=b"<config/>"
+        sealed={"id":NEW,"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}
+        for fault in ("ok","foreign","mode","prepared-changed","bind-changed",
+                      "queue","wrong-fd","wrong-receipt","lost-terminal","not-running","replay"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                self.store._persist_record(terminal if fault=="replay" else old)
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"0" if fault=="foreign" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0"}))
+                stack.enter_context(patch.object(op,"native_remove_trial_context",return_value=owner))
+                stack.enter_context(patch.object(source,"verify_seal",return_value=sealed))
+                stack.enter_context(patch.object(source,"_read",return_value=xml))
+                stack.enter_context(patch.object(source,"_resume_saved_start_frame",return_value=b"frame"))
+                stack.enter_context(patch.object(source,"decode_pipe",return_value={"mode":b"list" if fault=="mode" else b"auto"}))
+                stack.enter_context(patch.object(op,"native_attest_auto_remove_pending",return_value=witness))
+                def record(ident):
+                    self.assertEqual(ident,NEW)
+                    self.store._persist_record(prepared)
+                    return {**prepared,"phase":"activating"} if fault=="prepared-changed" else prepared
+                write=stack.enter_context(patch.object(op,"native_bound_auto_remove_record_prepared",side_effect=record))
+                def bind(ident,raw):
+                    self.assertEqual((ident,raw),(NEW,b"frame"))
+                    if fault!="bind-changed": self.store._persist_record(bound)
+                binding=stack.enter_context(patch.object(source,"native_bind_auto_remove_prepared_fd9",side_effect=bind))
+                held=[]
+                class Queue:
+                    root=q.PRODUCER_ROOT if fault!="queue" else self.t/"foreign"
+                    uid=0
+                    locked_fd=4 if fault=="wrong-fd" else 3
+                    @contextlib.contextmanager
+                    def exclusive(self,*,existing_only):
+                        if not existing_only: raise AssertionError("queue initialized")
+                        held.append(True)
+                        try: yield
+                        finally: held.pop()
+                stack.enter_context(patch.object(post,"_original_epoch_queue",
+                    return_value=(Queue(),types.SimpleNamespace(root=q.EPOCH_ROOT))))
+                def join(command,**kw):
+                    self.assertEqual(held,[True])
+                    self.assertEqual(kw["pass_fds"],(9,3))
+                    self.assertEqual(command[-4:],("auto-remove-trial-join",NEW,"strategies","--queue-fd=3"))
+                    self.assertEqual(self.store.read(),bound)
+                    if fault!="lost-terminal": self.store._persist_record(terminal)
+                    return types.SimpleNamespace(returncode=0,stdout=b"bad\n" if fault=="wrong-receipt" else
+                        ('{"result":"auto-remove-trial-committed","id":"'+NEW+'"}\n').encode())
+                child=stack.enter_context(patch.object(q,"_run_bound_restore_joined",side_effect=join))
+                def running(ident,page):
+                    self.assertEqual(held,[])
+                    self.assertEqual((ident,page),(NEW,"strategies"))
+                    return "stopped" if fault=="not-running" else "running"
+                attest=stack.enter_context(patch.object(op,"native_bound_start_preflight",side_effect=running))
+                out=io.StringIO(); err=io.StringIO()
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                rc=source.main([NEW,"--auto-remove-trial"])
+                self.assertEqual(rc,0 if fault=="ok" else 70)
+                self.assertEqual(out.getvalue(),"native-remove-applied="+NEW+"\n" if fault=="ok" else "")
+                self.assertEqual(write.call_count,0 if fault in ("foreign","mode","replay") else 1)
+                self.assertEqual(binding.call_count,0 if fault in ("foreign","mode","replay","prepared-changed") else 1)
+                self.assertEqual(child.call_count,1 if fault in ("ok","wrong-receipt","lost-terminal","not-running") else 0)
+                self.assertEqual(attest.call_count,1 if fault in ("ok","not-running") else 0)
+                self.assertEqual(held,[])
+                self.assertEqual(self.config.read_bytes(),xml)
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_forward_join_cli(self):
         import io
         for fault in ("ok","missing","wrong-queue","foreign-context","restore","nonterminal","uncertain"):
