@@ -757,6 +757,8 @@ class TestExactReconciliation(unittest.TestCase):
                 tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
         split=tx.attest_remove_rollback_resources(self.root,self.state)
         self.assertEqual(set(split["locations"].values()),{"live","quarantine"})
+        with self.assertRaises(tx.TransactionError):
+            tx.attest_auto_remove_returned_resources(self.root,self.state)
         self.assertEqual(journal_path.read_bytes(),pinned)
         with self.assertRaisesRegex(tx.TransactionError,"witness changed"):
             tx._return_auto_remove_inodes(self.root,self.state,original,attest=lambda:True)
@@ -765,6 +767,9 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertEqual({name:(self.root/name).stat().st_ino for name in old_inodes},old_inodes)
         self.assertEqual(journal_path.read_bytes(),pinned)
         self.assertEqual(tx._return_auto_remove_inodes(self.root,self.state,returned,attest=lambda:True),returned)
+        with patch.object(tx,"_restore_remove",side_effect=AssertionError("read-only rename")), \
+                patch.object(tx,"_sync_dir",side_effect=AssertionError("read-only sync")):
+            self.assertEqual(tx.attest_auto_remove_returned_resources(self.root,self.state),returned)
         self.assertFalse(self.lifecycle.running)
         self.assertEqual(self.lifecycle.starts,0)
         self.assertTrue(q.is_dir())

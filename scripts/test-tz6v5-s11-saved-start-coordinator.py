@@ -1520,17 +1520,21 @@ class Coordinator(unittest.TestCase):
         work=seal.WORK
         _,_,_,_,parked,archive=seal._retired_remove_restore_paths(record,active)
         positives=("pristine","parked","backed-up","installed","returned-prefix","returned-all")
-        for fault in (*positives,"bad-witness","old-history","trial-history","idle","wrong-ack",
+        verify_cases=("verify-ok","verify-partial","verify-wrong-phase","verify-metadata")
+        for fault in (*positives,*verify_cases,"bad-witness","old-history","trial-history","idle","wrong-ack",
                       "foreign-found","found-drift","busy-fd","wrong-tree","guard-race",
                       "lost-receipt","return-failure","tree-wal-lost","already-restored-wrong-layout"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
-                resumed=fault in ("returned-prefix","returned-all","already-restored-wrong-layout")
+                verify_only=fault in verify_cases
+                resumed=fault in ("returned-prefix","returned-all","already-restored-wrong-layout",
+                    "verify-ok","verify-partial","verify-metadata")
                 self.store._persist_record(finished if resumed else record)
-                state=["installed" if fault in ("returned-prefix","returned-all") else
+                state=["installed" if fault in ("returned-prefix","returned-all","verify-ok","verify-partial","verify-metadata") else
                     fault if fault in ("parked","backed-up","installed") else "pristine"]
                 calls=[]; projections=[]
-                locations={"lua/one.lua":"live" if fault in ("returned-prefix","returned-all") else "quarantine",
-                           "files/fake/two.bin":"live" if fault=="returned-all" else "quarantine"}
+                locations={"lua/one.lua":"live" if fault in ("returned-prefix","returned-all","verify-ok","verify-partial","verify-metadata") else "quarantine",
+                           "files/fake/two.bin":"live" if fault in ("returned-all","verify-ok","verify-metadata") else "quarantine"}
+                initial_bytes=(self.store.root/"operation.json").read_bytes()
                 parent=self
                 class Queue:
                     root=q.PRODUCER_ROOT
@@ -1650,6 +1654,12 @@ class Coordinator(unittest.TestCase):
                     locations["files/fake/two.bin"]="live"
                     self.assertTrue(attest())
                     return {"locations":dict(locations)}
+                def verify_returned(root,state):
+                    held()
+                    calls.append("verify")
+                    if fault=="verify-metadata" or set(locations.values())!={"live"}:
+                        raise ValueError("fixture incomplete original resources")
+                    return {"locations":dict(locations)}
                 def ready(root,gen,uid):
                     return READY if gen==OLD else SEED
                 for mod,name,fn in (
@@ -1661,6 +1671,7 @@ class Coordinator(unittest.TestCase):
                     (op,"native_read_auto_remove_restore_checkpoint",read),
                     (op,"native_attest_auto_remove_rollback",resource),
                     (resources,"_return_auto_remove_inodes",returned),
+                    (resources,"attest_auto_remove_returned_resources",verify_returned),
                     (seal,"verify_seal",lambda *a,**kw:{"sha256":{"plan.json":plan_sha}}),
                     (seal,"_attest_retired_remove_restore_layout",lambda *a,**kw:state[0]),
                     (seal,"_project_learning_tree",project),
@@ -1676,7 +1687,19 @@ class Coordinator(unittest.TestCase):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
                 stack.enter_context(patch.object(q,"WORK",work))
                 stack.enter_context(patch.object(q,"COMMON_ACTIVE",active))
-                if fault in positives:
+                if verify_only:
+                    if fault=="verify-ok":
+                        self.assertEqual(q.native_install_auto_remove_restore_locked(NEW,witness,
+                            config_fd=4,queue_fd=3,verify_only=True),{"result":"resources-qualified","id":NEW})
+                        self.assertEqual(calls,["fd","verify","verify"])
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            q.native_install_auto_remove_restore_locked(NEW,witness,
+                                config_fd=4,queue_fd=3,verify_only=True)
+                    self.assertNotIn("install",calls)
+                    self.assertNotIn("return",calls)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),initial_bytes)
+                elif fault in positives:
                     self.assertEqual(q.native_install_auto_remove_restore_locked(NEW,witness,
                         config_fd=4,queue_fd=3),{"result":"resources-restored","id":NEW})
                     self.assertEqual(calls,["fd","return","fd"] if resumed else
@@ -1696,7 +1719,8 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual(calls.count("return"),1 if fault=="return-failure" else 0)
                 self.assertFalse(queue.held or gui[0])
                 self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_TREE_RESTORED if
-                    fault in (*positives,"return-failure","tree-wal-lost","already-restored-wrong-layout")
+                    fault in (*positives,"return-failure","tree-wal-lost","already-restored-wrong-layout",
+                              "verify-ok","verify-partial","verify-metadata")
                     else op.AUTO_REMOVE_RESTORING)
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
 
@@ -1715,9 +1739,12 @@ class Coordinator(unittest.TestCase):
         record = {**self.initial,"phase":op.AUTO_REMOVE_RESTORING,"auto_remove_restore":marker}
         finished={**record,"phase":op.AUTO_REMOVE_TREE_RESTORED}
         for fault in ("ok","resumed","wrong-fd","wrong-root","idle","wrong-receipt",
-                      "child-failure","wal-race","no-tree-checkpoint","partial-return"):
+                      "child-failure","wal-race","no-tree-checkpoint","partial-return",
+                      "verify-ok","verify-wrong-phase","verify-partial","verify-wrong-receipt"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
-                self.store._persist_record(finished if fault=="resumed" else record)
+                verify_only=fault.startswith("verify-")
+                self.store._persist_record(finished if fault in ("resumed","verify-ok","verify-partial","verify-wrong-receipt") else record)
+                initial_bytes=(self.store.root/"operation.json").read_bytes()
                 parent = self
                 class Queue:
                     root = q.PRODUCER_ROOT if fault!="wrong-root" else parent.t
@@ -1741,9 +1768,14 @@ class Coordinator(unittest.TestCase):
                     return self.store.read()
                 def joined(command, **kw):
                     self.assertTrue(queue.held)
-                    self.assertEqual(command[-4:],["auto-remove-restore-tree",NEW,"strategies","--queue-fd=3"])
+                    self.assertEqual(command[-4:],["auto-remove-verify-restored" if verify_only
+                        else "auto-remove-restore-tree",NEW,"strategies","--queue-fd=3"])
                     self.assertEqual(kw,{"budget":180,"pass_fds":(9,3),"capture_output":True})
                     calls.append(command)
+                    if verify_only:
+                        return subprocess.CompletedProcess(command,0,
+                            (json.dumps({"result":"resources-restored" if fault=="verify-wrong-receipt"
+                                else "resources-qualified","id":NEW},separators=(",",":"))+"\n").encode(),b"")
                     if fault=="wal-race":
                         self.store._persist_record({**finished,"auto_remove_restore":{**marker,
                             "restored_tree_sha256":"9"*64}})
@@ -1755,21 +1787,110 @@ class Coordinator(unittest.TestCase):
                 for mod,name,fn in (
                     (op,"native_read_auto_remove_restore_checkpoint",read),
                     (op,"native_attest_auto_remove_rollback",lambda *a,**kw:{"locations":
-                        {"lua/one.lua":"quarantine" if fault=="partial-return" else "live"}}),
+                        {"lua/one.lua":"quarantine" if fault in ("partial-return","verify-partial") else "live"}}),
                     (post,"_original_epoch_queue",lambda:(queue,receipts)),
                     (q,"_verify_idle_producer",lambda *a:() if fault=="idle" else idle),
                     (q,"_run_bound_restore_joined",joined)):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
-                if fault in ("ok","resumed"):
-                    self.assertEqual(ek.native_auto_remove_restore_tree_original_fd9(NEW),
-                                     {"result":"resources-restored","id":NEW})
+                if fault in ("ok","resumed","verify-ok"):
+                    self.assertEqual(ek.native_auto_remove_restore_tree_original_fd9(NEW,verify_only=verify_only),
+                                     {"result":"resources-qualified" if verify_only else "resources-restored","id":NEW})
                 else:
                     with self.assertRaises((ValueError,RuntimeError)):
-                        ek.native_auto_remove_restore_tree_original_fd9(NEW)
+                        ek.native_auto_remove_restore_tree_original_fd9(NEW,verify_only=verify_only)
+                if verify_only:
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),initial_bytes)
                 self.assertFalse(queue.held)
-                self.assertEqual(len(calls),0 if fault in ("wrong-fd","wrong-root","idle") else 1)
+                self.assertEqual(len(calls),0 if fault in ("wrong-fd","wrong-root","idle","verify-wrong-phase") else 1)
                 self.assertEqual(self.store.read()["phase"],op.AUTO_REMOVE_TREE_RESTORED if
-                    fault in ("ok","resumed","wrong-receipt","wal-race","partial-return") else op.AUTO_REMOVE_RESTORING)
+                    fault in ("ok","resumed","wrong-receipt","wal-race","partial-return",
+                    "verify-ok","verify-partial","verify-wrong-receipt") else op.AUTO_REMOVE_RESTORING)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+
+
+    def test_auto_remove_fresh_recovery_candidate_gate(self):
+        import hashlib
+        import json
+        import shared_apply_render as render
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        finished={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        managed=tuple((name,after) for name,_,after in marker["managed_postimages"])
+        config={"result":"prepared","snapshot":DIG,"enabled":"1","changes":0,
+                "base":DIG,"candidate":DIG,"fields":[]}
+        work=seal.WORK/RETRY
+        work.mkdir(parents=True)
+        for fault in ("build","sealed","same-id","old-id","pending","history-refused",
+                      "epoch-residue","backup-residue","foreign-source","changed-plan",
+                      "changed-xml","config-drift","lost-managed","seal-drift","history-race"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                self.store._persist_record({**finished,"phase":op.AUTO_REMOVE_RESTORING}
+                    if fault=="pending" else finished)
+                raw=(self.store.root/"operation.json").read_bytes()
+                plan={"result":"prepared","page":"strategies","dependencies":DIG,
+                      "changed_fields":[],"candidate":{"general":{"enabled":"1"},
+                      "hostlist":{"mode":"auto"}}}
+                if fault=="changed-plan":
+                    plan["changed_fields"]=["general.enabled"]
+                (work/"plan.json").write_text(json.dumps(plan))
+                (work/"candidate.xml").write_bytes(b"<foreign/>" if fault=="changed-xml" else b"<config/>")
+                sealed=fault in ("sealed","lost-managed","seal-drift")
+                if fault=="foreign-source":
+                    (work/"foreign").touch()
+                if fault=="epoch-residue":
+                    (q.EPOCH_ROOT/RETRY).mkdir()
+                backup=live.COMMON_ACTIVE.with_name("runtime-v2-backups")/f"runtime-v2-{RETRY}"
+                if fault=="backup-residue":
+                    backup.mkdir(parents=True)
+                def clear():
+                    if fault=="foreign-source": (work/"foreign").unlink()
+                    if fault=="epoch-residue": (q.EPOCH_ROOT/RETRY).rmdir()
+                    if fault=="backup-residue": backup.rmdir()
+                stack.callback(clear)
+                history_calls=[]; seal_calls=[]; projection_calls=[]
+                def history(operation,*,verify_only):
+                    self.assertEqual((operation,verify_only),(NEW,True))
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    history_calls.append(operation)
+                    if fault=="history-refused" or (fault=="history-race" and len(history_calls)>1):
+                        return {"result":"resources-restored","id":NEW}
+                    return {"result":"resources-qualified","id":NEW}
+                def project(old,new,base,candidate,tree):
+                    self.assertEqual((old,new,base,candidate,tree),
+                        (seal.WORK/OLD,work,DIG,DIG,marker["restored_tree_sha256"]))
+                    projection_calls.append(tree)
+                    return managed[:1] if fault=="lost-managed" else managed
+                def sealed_read(*a,**kw):
+                    seal_calls.append(1)
+                    return {"id":RETRY,"signature":len(seal_calls) if fault=="seal-drift" else 1}
+                def capture(path,limit,owner_uid=None):
+                    data=path.read_bytes()
+                    self.assertLessEqual(len(data),limit)
+                    return data
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_restore_checkpoint",lambda *a,**kw:self.store.read()),
+                    (ek,"native_auto_remove_restore_tree_original_fd9",history),
+                    (render,"regular",lambda path,*a,**kw:path.stat()),
+                    (origin,"_capture_file",capture),
+                    (origin,"verify_learning_retired_successor",project),
+                    (wan,"_native_preflight",lambda *a:{**config,"enabled":"0"} if fault=="config-drift" else config),
+                    (seal,"verify_seal",sealed_read)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                fresh=NEW if fault=="same-id" else OLD if fault=="old-id" else RETRY
+                if fault in ("build","sealed"):
+                    self.assertIsNone(op.native_bound_auto_remove_recovery_candidate_gate(NEW,fresh,sealed=sealed))
+                    self.assertEqual(history_calls,[NEW,NEW])
+                    self.assertEqual(len(projection_calls),3 if sealed else 0)
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op.native_bound_auto_remove_recovery_candidate_gate(NEW,fresh,sealed=sealed)
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
 
     def test_auto_remove_retired_restore_checkpoint(self):

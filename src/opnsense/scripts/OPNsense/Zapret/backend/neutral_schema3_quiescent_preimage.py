@@ -1354,7 +1354,8 @@ def _install_auto_remove_restore_tree_locked(record: dict, *, config_fd: int,
 
 
 def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
-                                              config_fd: int, queue_fd: int) -> dict:
+                                              config_fd: int, queue_fd: int,
+                                              verify_only: bool = False) -> dict:
     """Original Config-held physical recovery of a durably retired trial.
 
     Both historical epoch receipts are genuine, but neither is a live or
@@ -1385,9 +1386,10 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
         verify_seal, _retired_remove_restore_paths, _attest_retired_remove_restore_layout,
         _project_learning_tree)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from extra_resources_transaction import _return_auto_remove_inodes
+    from extra_resources_transaction import (
+        _return_auto_remove_inodes, attest_auto_remove_returned_resources)
 
-    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+    if (type(verify_only) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(witness) is not str or not DIGEST.fullmatch(witness) or
             type(config_fd) is not int or config_fd != 4 or
@@ -1396,6 +1398,8 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
+    if verify_only and record["phase"] != AUTO_REMOVE_TREE_RESTORED:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORED_READONLY_PHASE")
     detail, prior = record["detail"], record["previous"]
     marker = record["auto_remove_restore"]
     old, trial = WORK / prior["id"], WORK / operation
@@ -1515,6 +1519,17 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
                 _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != "installed"):
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_TREE_RESTORED_REQUIRED")
         resource = native_attest_auto_remove_rollback(record, restore_checkpoint=True)
+        if verify_only:
+            # Fresh candidate build is strictly read-only. Even a partially
+            # returned inode set must refuse, never repair through this gate.
+            returned = attest_auto_remove_returned_resources(Path("/usr/local/etc/zapret2"),
+                Path("/var/db/zapret2-restyle/extra-resources"))
+            if (resource != returned or set(returned["locations"].values()) != {"live"} or
+                    not guard() or attest_auto_remove_returned_resources(
+                        Path("/usr/local/etc/zapret2"),
+                        Path("/var/db/zapret2-restyle/extra-resources")) != returned):
+                raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORED_READONLY_CHANGED")
+            return {"result":"resources-qualified", "id":operation}
         returned = _return_auto_remove_inodes(Path("/usr/local/etc/zapret2"),
             Path("/var/db/zapret2-restyle/extra-resources"), resource, attest=guard)
         drained()

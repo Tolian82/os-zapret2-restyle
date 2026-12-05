@@ -1732,7 +1732,7 @@ def _native_inert_recover_original_fd9(operation: str, *, running: bool) -> dict
 
 
 
-def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
+def native_auto_remove_restore_tree_original_fd9(operation: str, *, verify_only: bool = False) -> dict:
     """Join original queue -> PHP Config -> tree and inode return, still nonterminal."""
     from neutral_schema3_quiescent_preimage import (
         _run_bound_restore_joined, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
@@ -1741,13 +1741,17 @@ def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
         OP_ID, AUTO_REMOVE_TREE_RESTORED, native_read_auto_remove_restore_checkpoint,
         native_attest_auto_remove_rollback)
     from voice_ipfw_adapter import require_lifecycle_lock
-    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+    if (type(verify_only) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation)):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_NATIVE_REQUIRED")
     require_lifecycle_lock()
     record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
     idle = tuple(tuple(row) for row in record["auto_remove_restore"]["idle_producer"])
     expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
+    if verify_only and record != expected:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_VERIFY_PHASE_REQUIRED")
+    result = "resources-qualified" if verify_only else "resources-restored"
+    action = "auto-remove-verify-restored" if verify_only else "auto-remove-restore-tree"
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_QUEUE_REQUIRED")
@@ -1757,11 +1761,11 @@ def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_PREIMAGE_CHANGED")
         command = ["/usr/local/bin/php",
             "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
-            "auto-remove-restore-tree", operation, "strategies", "--queue-fd=3"]
+            action, operation, "strategies", "--queue-fd=3"]
         reply = _run_bound_restore_joined(command, budget=180,
             pass_fds=(9,3), capture_output=True)
         if (reply.returncode != 0 or reply.stdout !=
-                (json.dumps({"result":"resources-restored","id":operation},separators=(",",":"))+"\n").encode() or
+                (json.dumps({"result":result,"id":operation},separators=(",",":"))+"\n").encode() or
                 native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected or
                 _verify_idle_producer(queue, receipts) != idle):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_OUTCOME_UNCERTAIN")
@@ -1770,7 +1774,7 @@ def native_auto_remove_restore_tree_original_fd9(operation: str) -> dict:
                 native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_REQUIRED")
     require_lifecycle_lock()
-    return {"result":"resources-restored","id":operation}
+    return {"result":result,"id":operation}
 
 
 def native_inert_remove_recover_original_fd9(operation: str) -> dict:
@@ -3427,12 +3431,13 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):
             print("ERROR: original Remove recovery dispatch requires journal review", file=sys.stderr)
             return 69
-    if argv and argv[0] == "install-auto-remove-restore-locked":
+    if argv and argv[0] in ("install-auto-remove-restore-locked","verify-auto-remove-restored-locked"):
         if len(argv) != 4 or argv[3] != "--inherited-queue":
             return 64
         try:
             from neutral_schema3_quiescent_preimage import native_install_auto_remove_restore_locked
-            reply = native_install_auto_remove_restore_locked(argv[1], argv[2], config_fd=4, queue_fd=3)
+            reply = native_install_auto_remove_restore_locked(argv[1], argv[2], config_fd=4, queue_fd=3,
+                verify_only=argv[0] == "verify-auto-remove-restored-locked")
             print(json.dumps(reply, separators=(",",":")))
             return 0
         except (ValueError, RuntimeError, OSError, KeyError, TypeError):

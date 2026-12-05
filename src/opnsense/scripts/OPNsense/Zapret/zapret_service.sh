@@ -3731,6 +3731,29 @@ shared_apply_running_auto_recovery_build_service()
     [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_recovery_id" ] || return 69
     printf 'running-auto-recovery-sealed=%s\n' "$_running_recovery_id"
 }
+
+# Private detached recovery renderer only; the actual Remove WAL stays
+# tree-restored. No source receipt authorizes a fresh Start by itself.
+shared_apply_auto_remove_recovery_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+        [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _auto_remove_recovery_trial="$1"
+    _auto_remove_recovery_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_auto_remove_recovery_stage" in
+        prepared-id=*) _auto_remove_recovery_id="${_auto_remove_recovery_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_auto_remove_recovery_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_auto_remove_recovery_id}" -eq 32 ] &&
+        [ "$_auto_remove_recovery_id" != "$_auto_remove_recovery_trial" ] || return 69
+    shared_apply_prepare_service "$_auto_remove_recovery_id" "bound-auto-remove-recovery:$_auto_remove_recovery_trial" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_auto_remove_recovery_id" ] || return 69
+    printf 'auto-remove-recovery-sealed=%s\n' "$_auto_remove_recovery_id"
+}
 shared_apply_saved_start_join_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -4478,6 +4501,7 @@ shared_apply_prepare_service()
 {
     _shared_prepare_receipt=
     [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
+    _shared_auto_remove_recovery=
     _shared_running_auto_recovery=
     _shared_running_auto_rebuild=
     _shared_running_changed_owner=
@@ -4488,6 +4512,10 @@ shared_apply_prepare_service()
             _shared_running_auto_rebuild="${2#bound-running-auto-rebuild:}"
             case "$_shared_running_auto_rebuild" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#_shared_running_auto_rebuild}" -eq 32 ] || return 64 ;;
+        bound-auto-remove-recovery:*)
+            _shared_auto_remove_recovery="${2#bound-auto-remove-recovery:}"
+            case "$_shared_auto_remove_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_auto_remove_recovery}" -eq 32 ] || return 64 ;;
         bound-running-auto-recovery:*)
             _shared_running_auto_recovery="${2#bound-running-auto-recovery:}"
             case "$_shared_running_auto_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -4511,6 +4539,9 @@ shared_apply_prepare_service()
         _shared_running_changed_owner="${_shared_running_build#running-auto-changed-owner=}"
         case "$_shared_running_changed_owner" in ""|*[!a-f0-9]*) return 69 ;; esac
         [ "${#_shared_running_changed_owner}" -eq 32 ] || return 69
+    elif [ -n "$_shared_auto_remove_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-recovery-build \
+            "$_shared_auto_remove_recovery" "$1")" = auto-remove-recovery-candidate=qualified ] || return 69
     elif [ -n "$_shared_running_auto_recovery" ]; then
         [ "$(preflight_shared_apply_journal common-running-auto-recovery-build \
             "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || return 69
@@ -4725,6 +4756,13 @@ shared_apply_prepare_service()
     elif [ "${2:-}" = bound-running-changed-auto ]; then
         [ "$(preflight_shared_apply_journal common-running-auto-changed-sealed "$1")" = \
             "running-auto-changed-owner=$_shared_running_changed_owner" ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_auto_remove_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-recovery-sealed \
+            "$_shared_auto_remove_recovery" "$1")" = auto-remove-recovery-candidate=qualified ] || {
             _shared_prepare_receipt=preflight-rejected=seal
             printf '%s\n' "$_shared_prepare_receipt"
             return 0

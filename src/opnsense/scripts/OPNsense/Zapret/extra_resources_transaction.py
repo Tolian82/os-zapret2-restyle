@@ -487,6 +487,30 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
 
 
 
+def _auto_remove_original_metadata(state: Path, work: Path) -> bytes | None:
+    previous = work / "previous-installed.json"
+    installed = state / "installed.json"
+    if previous.is_symlink() or installed.is_symlink():
+        raise TransactionError("Auto Remove metadata unsafe")
+    if previous.is_file():
+        if not installed.is_file() or installed.read_bytes() != previous.read_bytes():
+            raise TransactionError("Auto Remove original metadata changed")
+        return previous.read_bytes()
+    if previous.exists() or installed.exists():
+        raise TransactionError("Auto Remove unexpected metadata")
+    return None
+
+
+def attest_auto_remove_returned_resources(root: Path, state: Path) -> dict:
+    """Read-only check; no resource return, metadata write or fsync."""
+    first = attest_remove_rollback_resources(root, state, restored=True)
+    metadata = _auto_remove_original_metadata(state, state / "transaction")
+    if (attest_remove_rollback_resources(root, state, restored=True) != first or
+            _auto_remove_original_metadata(state, state / "transaction") != metadata):
+        raise TransactionError("Auto Remove restored resource evidence changed")
+    return first
+
+
 def _return_auto_remove_inodes(root: Path, state: Path, witness: dict, *, attest) -> dict:
     """Original resource writer, selected only by the native tree-restored WAL.
 
@@ -502,20 +526,8 @@ def _return_auto_remove_inodes(root: Path, state: Path, witness: dict, *, attest
         raise TransactionError("Auto Remove resource witness changed before return")
     journal = current["journal"]
     work = state / "transaction"
-    previous_metadata = work / "previous-installed.json"
-    installed_metadata = state / "installed.json"
-
     def metadata():
-        if previous_metadata.is_symlink() or installed_metadata.is_symlink():
-            raise TransactionError("Auto Remove metadata unsafe")
-        if previous_metadata.is_file():
-            if (not installed_metadata.is_file() or
-                    installed_metadata.read_bytes() != previous_metadata.read_bytes()):
-                raise TransactionError("Auto Remove original metadata changed")
-            return previous_metadata.read_bytes()
-        if previous_metadata.exists() or installed_metadata.exists():
-            raise TransactionError("Auto Remove unexpected metadata")
-        return None
+        return _auto_remove_original_metadata(state, work)
 
     original = metadata()
     if (attest() is not True or metadata() != original or

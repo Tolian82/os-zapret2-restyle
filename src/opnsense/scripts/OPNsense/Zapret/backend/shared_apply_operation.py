@@ -5481,6 +5481,95 @@ def native_bound_running_auto_rebuild_record_prepared(operation: str, fresh: str
     return result
 
 
+
+def native_bound_auto_remove_recovery_candidate_gate(operation: str, fresh: str,
+                                                     *, sealed: bool = False) -> None:
+    """Qualify a fresh detached saved-Config successor of restored Auto Remove.
+
+    The pending original WAL remains authoritative. Never select the old or
+    retired trial as a committed owner. Do not write a WAL, bind, or Start.
+    The original Config/P2a/target-locked reader proves the complete restored
+    layout, both archives, Found, idle producer, all-PID FD census and all
+    original resource inodes before and after the detached source checks.
+    """
+    from auto_detect_effective_known import native_auto_remove_restore_tree_original_fd9
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
+    from neutral_schema3_saved_wan_preimage import _native_preflight
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            any(type(value) is not str or not OP_ID.fullmatch(value) for value in (operation,fresh)) or
+            type(sealed) is not bool or operation == fresh):
+        raise SharedOperationError("Auto Remove recovery candidate scope refused")
+    require_lifecycle_lock()
+    record = native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True)
+    if record["phase"] != AUTO_REMOVE_TREE_RESTORED or fresh == record["previous"]["id"]:
+        raise SharedOperationError("Auto Remove recovery requires returned original tree")
+    marker = record["auto_remove_restore"]
+    prior = record["previous"]
+    digest = prior["candidate"]
+    work, old = WORK / fresh, WORK / prior["id"]
+    expected_managed = tuple((name,after) for name,_,after in marker["managed_postimages"])
+    expected_config = {"result":"prepared","snapshot":digest,"enabled":"1",
+                       "changes":0,"base":digest,"candidate":digest,"fields":[]}
+
+    def history():
+        require_lifecycle_lock()
+        if (native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True) != record or
+                native_auto_remove_restore_tree_original_fd9(operation,verify_only=True) !=
+                {"result":"resources-qualified","id":operation} or
+                native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True) != record):
+            raise SharedOperationError("Auto Remove recovery restored proof changed")
+
+    def observe():
+        require_lifecycle_lock()
+        if native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True) != record:
+            raise SharedOperationError("Auto Remove recovery candidate WAL changed")
+        regular(WORK,0,directory=True)
+        regular(work,0,directory=True)
+        name = COMMON_ACTIVE.name
+        if any(_present(path) for path in (EPOCH_ROOT/fresh,
+                COMMON_ACTIVE.parent/f".{name}.stage.{fresh}",
+                COMMON_ACTIVE.parent/f".{name}.old.{fresh}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{fresh}")):
+            raise SharedOperationError("Auto Remove recovery fresh generation residue")
+        if not sealed and set(os.listdir(work)) != {"candidate.xml","plan.json"}:
+            raise SharedOperationError("Auto Remove recovery detached source required")
+        plan = _capture_file(work/"plan.json",65536,0)
+        xml = _capture_file(work/"candidate.xml",16777216,0)
+        live = _capture_file(CONFIG_PATH,16777216)
+        _saved_start_plan_scope(json.loads(plan),digest)
+        config = _native_preflight(fresh,"strategies")
+        if live != xml or config != expected_config:
+            raise SharedOperationError("Auto Remove recovery saved Config changed")
+        signature = None
+        if sealed:
+            signature = verify_seal(work,owner=0)
+            if (verify_learning_retired_successor(old,work,digest,digest,
+                    marker["restored_tree_sha256"]) != expected_managed or
+                    verify_seal(work,owner=0) != signature):
+                raise SharedOperationError("Auto Remove recovery successor lost managed data")
+        if (_capture_file(work/"plan.json",65536,0) != plan or
+                _capture_file(work/"candidate.xml",16777216,0) != xml or
+                _capture_file(CONFIG_PATH,16777216) != live or
+                _native_preflight(fresh,"strategies") != config or
+                native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True) != record):
+            raise SharedOperationError("Auto Remove recovery candidate sources raced")
+        return plan,xml,config,signature
+
+    history()
+    first=observe()
+    if observe() != first:
+        raise SharedOperationError("Auto Remove recovery candidate evidence raced")
+    history()
+    if observe() != first:
+        raise SharedOperationError("Auto Remove recovery candidate changed after history")
+
+
 def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str,
                                                        *, sealed: bool = False) -> None:
     """Original saved-unchanged detached recovery build, no WAL transition.
@@ -7116,6 +7205,9 @@ def main(argv: list[str]) -> int:
         argv[2] in ("common-running-auto-rebuild-build", "common-running-auto-rebuild-sealed",
                     "common-running-auto-rebuild-record") and
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
+    auto_remove_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-auto-remove-recovery-build","common-auto-remove-recovery-sealed") and
+        all(OP_ID.fullmatch(value) for value in argv[3:5]))
     running_auto_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-running-auto-recovery-build", "common-running-auto-recovery-sealed",
                     "common-running-auto-recovery-record") and
@@ -7244,7 +7336,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_remove_stop_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
+            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_recovery_build or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -7329,6 +7421,10 @@ def main(argv: list[str]) -> int:
                 native_bound_running_auto_rebuild_gate(argv[3], argv[4],
                     sealed=argv[2] == "common-running-auto-rebuild-sealed")
                 print("running-auto-rebuild-candidate=qualified")
+        elif auto_remove_recovery_build:
+            native_bound_auto_remove_recovery_candidate_gate(argv[3], argv[4],
+                sealed=argv[2] == "common-auto-remove-recovery-sealed")
+            print("auto-remove-recovery-candidate=qualified")
         elif running_auto_recovery_build:
             if argv[2] == "common-running-auto-recovery-record":
                 record = native_bound_running_auto_recovery_record_prepared(argv[3], argv[4])

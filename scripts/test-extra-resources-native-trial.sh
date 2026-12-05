@@ -258,3 +258,44 @@ for RETIRE_FAULT in ok scope stop receipt retired drift context foreign; do
     esac
 done
 echo 'PASS: committed Auto Remove protected Stop wrapper, exact retirement receipt and refusal'
+
+# Fresh successor renderer must remain detached and use only the explicit
+# Remove recovery build route, never the ordinary public Start path.
+sed -n '/^shared_apply_auto_remove_recovery_build_service()$/,/^}$/p' "$SOURCE" > "$TMP/recovery-build.sh"
+sh -n "$TMP/recovery-build.sh" || fail "Auto Remove recovery renderer syntax"
+. "$TMP/recovery-build.sh"
+shared_apply_saved_start_stage_service() {
+    echo stage >> "$LOG"
+    case "$BUILD_FAULT" in
+        stage) return 69 ;;
+        same) printf 'prepared-id=%s\n' "$OLD" ;;
+        malformed) printf 'invalid\n' ;;
+        *) printf 'prepared-id=%s\n' "$NEW" ;;
+    esac
+}
+shared_apply_prepare_service() {
+    [ "$1" = "$NEW" ] && [ "$2" = "bound-auto-remove-recovery:$OLD" ] || fail "wrong detached build route"
+    echo build >> "$LOG"
+    _shared_prepare_receipt="prepared-id=$1"
+    case "$BUILD_FAULT" in
+        rejected) _shared_prepare_receipt=preflight-rejected=seal ;;
+        failed) return 70 ;;
+    esac
+}
+for BUILD_FAULT in ok context malformed same stage rejected failed; do
+    : > "$LOG"
+    EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=1
+    [ "$BUILD_FAULT" != context ] || EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE=0
+    rc=0
+    result=$(shared_apply_auto_remove_recovery_build_service "$OLD") || rc=$?
+    case "$BUILD_FAULT" in
+        ok) [ "$rc" = 0 ] && [ "$result" = "auto-remove-recovery-sealed=$NEW" ] || fail "detached build receipt" ;;
+        failed) [ "$rc" = 70 ] && [ -z "$result" ] || fail "failed build receipt" ;;
+        *) [ "$rc" = 69 ] && [ -z "$result" ] || fail "refused build receipt" ;;
+    esac
+    case "$BUILD_FAULT" in
+        ok|rejected|failed) [ "$(grep -Fxc build "$LOG")" = 1 ] || fail "build replay" ;;
+        *) ! grep -Fqx build "$LOG" || fail "unadmitted detached build" ;;
+    esac
+done
+echo 'PASS: Auto Remove fresh detached renderer exact receipt and refusals'
