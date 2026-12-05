@@ -3,10 +3,13 @@
 import ast
 import contextlib
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -67,7 +70,7 @@ class RemoveFixture(unittest.TestCase):
                                _release_hash=lambda *a: "seal")
         self.enterContext(patch.dict(sys.modules, {"extra_resources_reconcile": reconcile, "shared_apply_seal": seal}))
         self.enterContext(patch.object(sys, "path", list(sys.path)))
-        env = dict(os=os, sys=sys, json=json, re=re, ET=ET, Path=Path, HERE=here, SERVICE=service,
+        env = dict(os=os, sys=sys, json=json, re=re, stat=stat, ET=ET, Path=Path, HERE=here, SERVICE=service,
                    ACTIVE=self.active, CONFIG=self.config, JOURNAL=self.wal, module=lambda name: self.fixture,
                    require=self.require, committed_id=lambda: json.loads(self.wal.read_text())["detail"]["id"],
                    config_identity=lambda st: (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
@@ -102,6 +105,8 @@ class RemoveFixture(unittest.TestCase):
             if self.fault == "plan" and self.path.exists():
                 report["inventory_sha256"] = "e" * 64
             return SimpleNamespace(returncode=0, stdout="extra-resources-remove-plan=" + json.dumps(report) + "\n")
+        if action in ("remove-test-interrupt", "remove-test-commit-interrupt", "recover-test"):
+            return self.interruption(action)
         self.assertEqual(argv[1:], ("remove-test", "1" * 64))
         self.assertEqual(self.path.read_bytes(), self.fixture.FIXTURE)
         if self.fault in ("refused", "private"):
@@ -120,6 +125,92 @@ class RemoveFixture(unittest.TestCase):
             self.rules = (["19000 changed"], self.rules[1])
         return SimpleNamespace(returncode=0, stdout=json.dumps({"status":"REMOVED", "lua":1,
                                "bin":0, "removed":1, "restarted":True}))
+
+    def interruption(self, action):
+        pending = self.state / "transaction"
+        quarantine = self.root / ".extra-resources-remove-quarantine"
+        held = quarantine / self.resource
+        journal_path = pending / "journal.json"
+        if action == "recover-test":
+            journal = json.loads(journal_path.read_bytes())
+            if journal["phase"] == "restarting":
+                held.rename(self.path)
+                if self.fault == "inode":
+                    # Retain original inode while creating a different file.
+                    self.path.rename(self.root / "old-inode")
+                    self.path.write_bytes(self.fixture.FIXTURE)
+                self.pid = 13
+                self.rules = (["19000 owned"], ["65535 foreign"])
+                receipt = "RESTORED"
+            else:
+                receipt = "REMOVED"
+                if self.fault == "new-owner":
+                    self.wal.write_bytes(b"{}")
+            shutil.rmtree(pending)
+            shutil.rmtree(quarantine)
+            return SimpleNamespace(returncode=0, stdout=receipt + "\n", stderr="")
+        info = self.path.lstat()
+        identity = {"dev":info.st_dev,"ino":info.st_ino,"mode":stat.S_IMODE(info.st_mode),
+                    "uid":info.st_uid,"gid":info.st_gid,"size":info.st_size,
+                    "mtime_ns":info.st_mtime_ns,"flags":getattr(info,"st_flags",0)}
+        pending.mkdir()
+        held.parent.mkdir(parents=True)
+        self.path.rename(held)
+        old_owner = {key:self.prior["detail"][key] for key in ("id","page","candidate")}
+        journal = {"mode":"remove","phase":"restarting","native_owner":old_owner,"incoming":{},
+                   "previous":{self.resource:hashlib.sha256(self.fixture.FIXTURE).hexdigest()},
+                   "original_inodes":{self.resource:identity}}
+        if action == "remove-test-interrupt":
+            self.pid = None
+            self.rules = ([], ["65535 foreign"])
+            marker = "OWNER_ACCEPTANCE_INTERRUPTED_AFTER_QUARANTINE"
+            if self.fault == "marker":
+                marker = "UNEXPECTED_INTERRUPTION"
+        else:
+            journal["phase"] = "committing"
+            new = {key:self.next["detail"][key] for key in ("id","page","candidate")}
+            journal.update(new_native_owner=new,trial_binding={"owner":new})
+            self.wal.write_text(json.dumps(self.next))
+            self.pid = 14
+            held.unlink()
+            marker = "OWNER_ACCEPTANCE_INTERRUPTED_AFTER_FIRST_COMMITTED_INODE"
+            if self.fault == "phase":
+                journal["phase"] = "restarting"
+        journal_path.write_text(json.dumps(journal))
+        return SimpleNamespace(returncode=130,stdout="",stderr="KeyboardInterrupt: " + marker + "\n")
+
+    def test_interruption_recovery_exact_old_inode_and_new_owner(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.trial("list",self.prior,recovery=True),self.next)
+        self.assertEqual(self.calls,["plan","plan","remove-test-interrupt","recover-test",
+                         "plan","remove-test-commit-interrupt","recover-test","plan"])
+
+    def test_interruption_marker_refusal_does_not_recover(self):
+        self.fault = "marker"
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                RuntimeError,"S13_REMOVE_RECOVERY_EXPECTED_CUT"):
+            self.trial("list",self.prior,recovery=True)
+        self.assertNotIn("recover-test",self.calls)
+
+    def test_rollback_copy_is_not_original_inode(self):
+        self.fault = "inode"
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                RuntimeError,"S13_REMOVE_RECOVERY_OLD_OWNER_CHANGED"):
+            self.trial("list",self.prior,recovery=True)
+        self.assertNotIn("remove-test-commit-interrupt",self.calls)
+
+    def test_wrong_commit_phase_refused_before_recovery(self):
+        self.fault = "phase"
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                RuntimeError,"S13_REMOVE_RECOVERY_CUT_STATE"):
+            self.trial("list",self.prior,recovery=True)
+        self.assertEqual(self.calls.count("recover-test"),1)
+
+    def test_forward_owner_drift_not_success(self):
+        self.fault = "new-owner"
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(
+                RuntimeError,"S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED"):
+            self.trial("list",self.prior,recovery=True)
 
     def invoke(self):
         with contextlib.redirect_stdout(io.StringIO()):

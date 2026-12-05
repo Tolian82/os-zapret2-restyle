@@ -1047,7 +1047,7 @@ echo "accepted\n";
     return logical, device
 
 
-def native_list_remove_trial(mode: str, prior: dict) -> dict:
+def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False) -> dict:
     """One real saved-Config Remove; only an unused, exclusive test Lua file.
 
     The established reusable context and clean native build precede this
@@ -1122,8 +1122,93 @@ def native_list_remove_trial(mode: str, prior: dict) -> dict:
             (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
             stopped_list_kernel_census() == before_rules, "S13_REMOVE_NATIVE_PLAN_MUTATED_OWNER")
     print("S13_NATIVE_REMOVE_" + mode.upper() + "_PREIMAGE=PASS", flush=True)
-    reply = command(str(launcher), "remove-test", witness, timeout=420)
-    if reply.returncode != 0:
+    if recovery:
+        # Existing owner-only interruption hooks, never an installed overlay.
+        # Both decisions use the same scratch inode and one native setup.
+        import hashlib
+        def inode(p):
+            st = p.lstat()
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                    "S13_REMOVE_RECOVERY_INODE_SCOPE")
+            return {"dev":st.st_dev,"ino":st.st_ino,"mode":stat.S_IMODE(st.st_mode),
+                    "uid":st.st_uid,"gid":st.st_gid,"size":st.st_size,
+                    "mtime_ns":st.st_mtime_ns,"flags":getattr(st,"st_flags",0)}
+        original_inode = inode(path)
+        old_owner = {key:prior["detail"][key] for key in ("id","page","candidate")}
+        resource_digest = hashlib.sha256(fixture.FIXTURE).hexdigest()
+        pending = state / "transaction"
+        quarantine = root / ".extra-resources-remove-quarantine"
+        held = quarantine / fixture.RESOURCE
+        old_wal = JOURNAL.read_bytes()
+
+        def cut(action, marker, phase):
+            reply = command(str(launcher), action, witness, timeout=420)
+            require(reply.returncode != 0 and reply.stdout == "" and
+                    reply.stderr.splitlines().count("KeyboardInterrupt: " + marker) == 1,
+                    "S13_REMOVE_RECOVERY_EXPECTED_CUT:" + phase)
+            journal = json.loads((pending / "journal.json").read_bytes())
+            require(journal["mode"] == "remove" and journal["phase"] == phase and
+                    journal["native_owner"] == old_owner and journal["incoming"] == {} and
+                    journal["previous"] == {fixture.RESOURCE:resource_digest} and
+                    journal["original_inodes"] == {fixture.RESOURCE:original_inode} and
+                    not os.path.lexists(path) and reconcile.installed_resources(root) == upstream and
+                    (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved,
+                    "S13_REMOVE_RECOVERY_CUT_STATE:" + phase)
+            return journal
+
+        def recover_exact(receipt):
+            answer = command(str(launcher), "recover-test", timeout=420)
+            require(answer.returncode == 0 and answer.stdout == receipt + "\n",
+                    "S13_REMOVE_RECOVERY_RECEIPT:" + receipt)
+            require(not any(os.path.lexists(p) for p in (pending, quarantine,
+                        state / "installed.json")) and
+                    (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
+                    stopped_list_kernel_census() == before_rules,
+                    "S13_REMOVE_RECOVERY_FINAL_SCOPE:" + receipt)
+
+        journal = cut("remove-test-interrupt", "OWNER_ACCEPTANCE_INTERRUPTED_AFTER_QUARANTINE",
+                      "restarting")
+        require("trial_binding" not in journal and "new_native_owner" not in journal and
+                "rollback_intent" not in journal and held.read_bytes() == fixture.FIXTURE and
+                inode(held) == original_inode and JOURNAL.read_bytes() == old_wal and
+                check_process(False) is None and stopped_list_kernel_census() == ([], before_rules[1]),
+                "S13_REMOVE_RECOVERY_PRECOMMIT_STATE")
+        print("S13_NATIVE_REMOVE_PRECOMMIT_CUT=PASS", flush=True)
+        recover_exact("RESTORED")
+        restored_pid = check_process(True)
+        require(restored_pid is not None and restored_pid != old_pid and
+                JOURNAL.read_bytes() == old_wal and inode(path) == original_inode and
+                path.read_bytes() == fixture.FIXTURE and
+                _release_hash(ACTIVE, 0) == verify_seal(WORK / old_id, owner=0)["sha256"]["release"],
+                "S13_REMOVE_RECOVERY_OLD_OWNER_CHANGED")
+        renewed, witness = plan(1)
+        require(renewed["upstream"] == upstream, "S13_REMOVE_RECOVERY_RESTORED_PLAN_CHANGED")
+        print("S13_NATIVE_REMOVE_PRECOMMIT_RESTORED=PASS", flush=True)
+
+        old_pid = restored_pid
+        journal = cut("remove-test-commit-interrupt",
+                      "OWNER_ACCEPTANCE_INTERRUPTED_AFTER_FIRST_COMMITTED_INODE", "committing")
+        cut_wal = JOURNAL.read_bytes()
+        new = json.loads(cut_wal)
+        cut_pid = check_process(True)
+        new_owner = {key:new["detail"][key] for key in ("id","page","candidate")}
+        require(new["phase"] == "committed" and new_owner["id"] != old_id and
+                new_owner["candidate"] == old_owner["candidate"] and new["previous"] == prior["detail"] and
+                new["previous_manifest"] == prior["manifest"] and
+                journal["new_native_owner"] == new_owner and
+                journal["trial_binding"]["owner"] == new_owner and "rollback_intent" not in journal and
+                not os.path.lexists(held) and cut_pid is not None and cut_pid != old_pid and
+                stopped_list_kernel_census() == before_rules and
+                _release_hash(ACTIVE, 0) == verify_seal(WORK / new_owner["id"], owner=0)["sha256"]["release"],
+                "S13_REMOVE_RECOVERY_COMMIT_STATE")
+        print("S13_NATIVE_REMOVE_POSTCOMMIT_CUT=PASS", flush=True)
+        recover_exact("REMOVED")
+        require(JOURNAL.read_bytes() == cut_wal and check_process(True) == cut_pid,
+                "S13_REMOVE_RECOVERY_NEW_OWNER_CHANGED")
+        print("S13_NATIVE_REMOVE_POSTCOMMIT_COMPLETED=PASS", flush=True)
+    else:
+        reply = command(str(launcher), "remove-test", witness, timeout=420)
+    if not recovery and reply.returncode != 0:
         # Preserve only finite diagnostic tokens and an independent physical
         # snapshot, never arbitrary worker stderr, Config, argv or raw WAL.
         raw = reply.stderr if isinstance(reply.stderr, str) else ""
@@ -1137,8 +1222,9 @@ def native_list_remove_trial(mode: str, prior: dict) -> dict:
             "worker_rc": reply.returncode, "checkpoint": code,
             "status": _running_status_failure_diagnostic(status)}, sort_keys=True), flush=True)
         raise Refused("S13_REMOVE_NATIVE_TRIAL_REFUSED:rc=" + str(reply.returncode))
-    require(json.loads(reply.stdout) == {"status": "REMOVED", "lua": 1, "bin": 0,
-            "removed": 1, "restarted": True}, "S13_REMOVE_NATIVE_TERMINAL_RECEIPT")
+    if not recovery:
+        require(json.loads(reply.stdout) == {"status": "REMOVED", "lua": 1, "bin": 0,
+                "removed": 1, "restarted": True}, "S13_REMOVE_NATIVE_TERMINAL_RECEIPT")
     final_id, final_pid = committed_id(), check_process(True)
     current = json.loads(JOURNAL.read_bytes())
     require(final_id != old_id and final_pid is not None and final_pid != old_pid and
@@ -1161,7 +1247,8 @@ def native_list_remove_trial(mode: str, prior: dict) -> dict:
 
 
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
-                        reusable: bool = False, remove_trial: bool = False) -> dict:
+                        reusable: bool = False, remove_trial: bool = False,
+                        remove_recovery: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -1172,7 +1259,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
-    require((not reusable or not first_on) and (not remove_trial or reusable), "NCE_LIST_MODE_CONFLICT")
+    require((not reusable or not first_on) and (not remove_trial or reusable) and
+            (not remove_recovery or not any((reusable, first_on, remove_trial))), "NCE_LIST_MODE_CONFLICT")
     if reusable:
         foreign_config = reusable_config_projection()
         node = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
@@ -1301,6 +1389,29 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    if remove_recovery:
+        # Dedicated disposable guest, no TNAS reusable fault route.
+        foreign_config = reusable_config_projection()
+        apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
+                            "hostlist":{"mode":"list"}}, False, "list")
+        apply("REMOVE_RECOVERY_LIST", {"general":{"enabled":"1"},
+                  "hostlist":{"mode":"list"}}, True, "list", stop_after=False)
+        previous = native_list_remove_trial("list", previous, recovery=True)
+        saved = CONFIG.read_bytes(), config_identity(CONFIG.lstat())
+        wal = JOURNAL.read_bytes()
+        service_action("stop")
+        require(check_process(False) is None and JOURNAL.read_bytes() == wal and
+                (CONFIG.read_bytes(), config_identity(CONFIG.lstat())) == saved and
+                reusable_config_projection() == foreign_config,
+                "S13_REMOVE_RECOVERY_FINAL_STOP_DRIFT")
+        kernel(False)
+        print("S13_NATIVE_REMOVE_RECOVERY_FINAL_STOPPED=PASS", flush=True)
+        return {"status":"PASS_S13_NATIVE_REMOVE_INTERRUPTION_RECOVERY", "source_sha":head,
+                "generation":previous["detail"]["id"], "precommit_original_inode":True,
+                "postcommit_forward_only":True, "terminal_stopped":True,
+                "saved_config_preserved":True, "foreign_config_preserved":True,
+                "foreign_ipfw_preserved":True, "actual_power_reboot":False,
+                "controlled_process_interruptions":True}
     if remove_trial:
         # One clean installed fixture, both inert modes, no unrelated matrix.
         apply("FIRST_OFF", {"general":{"waninterface":"lo0","enabled":"0"},
@@ -4062,8 +4173,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_change: bool = False, running_auto_diagnostic: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
-            running_auto_recovery_reboot: bool = False, reusable_remove: bool = False) -> dict:
-    require(not reusable_remove or not any((crash, start_preflight, start_physical, stopped_p2c,
+            running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
+            remove_recovery: bool = False) -> dict:
+    require(not (reusable_remove and remove_recovery), "NCE_REMOVE_MODE_CONFLICT")
+    if remove_recovery:
+        require(os.environ.get("ZAPRET2_S13_REMOVE_DISPOSABLE_FAULT") == "1" and
+                not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S13_REMOVE_FAULT_DISPOSABLE_REQUIRED")
+    require(not (reusable_remove or remove_recovery) or not any((crash, start_preflight, start_physical, stopped_p2c,
             stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
             retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
             running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
@@ -4149,6 +4266,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     require(baseline.returncode == 0, "CANARY_NATIVE_PHP_MODEL_UNREADABLE")
     saved = json.loads(baseline.stdout)
     require(isinstance(saved, str), "CANARY_IPSET_GUI_BASELINE_INVALID")
+    if remove_recovery:
+        return stopped_list_matrix(head, saved, remove_recovery=True)
     if reusable_remove:
         return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
     if reusable_list:
@@ -6164,7 +6283,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6182,6 +6301,7 @@ def main() -> int:
                          auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],
                          reusable_list=sys.argv[1:] == ["--native-reusable-list"],
                          reusable_remove=sys.argv[1:] == ["--native-reusable-remove"],
+                         remove_recovery=sys.argv[1:] == ["--native-remove-recovery"],
                          retired_disable=sys.argv[1:] == ["--native-retired-disable"],
                          retired_enable=sys.argv[1:] in (["--native-retired-enable"], ["--native-retired-enable-saved"]),
                          retired_enable_saved=sys.argv[1:] == ["--native-retired-enable-saved"],
