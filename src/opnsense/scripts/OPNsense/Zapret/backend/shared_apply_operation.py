@@ -6121,6 +6121,35 @@ def _native_finish_auto_remove_recovery_resources_locked(record: dict, *, pendin
     return result
 
 
+def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
+                                                         config_digest: str, queue_fd: int) -> str:
+    """Continue an interrupted handoff while the exact engine is still live.
+
+    The real WAL selects the next step. No caller-supplied historical
+    record, second launch, cold boot, fallback Stop or resource rollback.
+    All physical and historical checks remain in the original qualified
+    terminal and resource functions. Failures propagate without replay.
+    """
+    args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
+    actual,pending,_ = _native_read_auto_remove_recovery_handoff_locked(**args)
+    expected = _auto_remove_recovery_terminal(pending)
+    if actual == pending:
+        terminal = _native_finish_auto_remove_recovery_committed_locked(actual,**args)
+        if terminal != expected:
+            raise SharedOperationError("Auto Remove handoff continuation terminal changed")
+    elif actual == expected:
+        terminal = actual
+    else:
+        raise SharedOperationError("Auto Remove handoff continuation WAL refused")
+    actual_again,pending_again,_ = _native_read_auto_remove_recovery_handoff_locked(**args)
+    if actual_again != terminal or pending_again != pending:
+        raise SharedOperationError("Auto Remove handoff continuation evidence changed")
+    result = _native_finish_auto_remove_recovery_resources_locked(terminal,pending=pending,**args)
+    if result != "RESTORED":
+        raise SharedOperationError("Auto Remove handoff continuation result refused")
+    return result
+
+
 def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
     """Strict PREPARED-only entry: original S10/build callers cannot resume activation."""
     return _native_read_auto_remove_recovery_pristine(fresh, phase=AUTO_REMOVE_RECOVERY_PREPARED)

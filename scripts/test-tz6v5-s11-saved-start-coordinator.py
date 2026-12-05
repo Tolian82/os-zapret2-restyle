@@ -2743,13 +2743,18 @@ class Coordinator(unittest.TestCase):
                       "complete-ok","complete-unpinned","complete-foreign","complete-drift",
                       "complete-proof","complete-uncertain","complete-pending","complete-fd",
                       "complete-lost-memory","recover-pending","recover-committed",
-                      "recover-foreign","recover-snapshot","recover-resource","recover-wal"):
+                      "recover-foreign","recover-snapshot","recover-resource","recover-wal",
+                      "resume-pending","resume-committed","resume-preproof",
+                      "resume-postproof","resume-completion","resume-drift","resume-unpinned",
+                      "resume-committed-proof"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
                 recover_case=fault.startswith("recover-")
+                resume_case=fault.startswith("resume-")
                 if (complete_case and fault!="complete-pending") or (
-                        recover_case and fault!="recover-pending"):
+                        recover_case and fault!="recover-pending") or fault in (
+                        "resume-committed","resume-completion","resume-committed-proof"):
                     actual=terminal
                 if fault=="recover-wal":
                     # A structurally valid but foreign committed generation.
@@ -2764,7 +2769,9 @@ class Coordinator(unittest.TestCase):
                              "terminal-preproof","terminal-postproof","terminal-postresource","terminal-repeat",
                              "complete-ok","complete-drift","complete-proof","complete-uncertain",
                              "complete-pending","complete-fd","complete-lost-memory",
-                             "recover-pending","recover-committed","recover-resource","recover-wal"):
+                             "recover-pending","recover-committed","recover-resource","recover-wal",
+                             "resume-pending","resume-committed","resume-preproof","resume-postproof",
+                             "resume-completion","resume-drift","resume-committed-proof"):
                     start["auto_remove_handoff"]=handoff
                 elif fault in ("foreign-pin","terminal-foreign","complete-foreign","recover-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
@@ -2775,13 +2782,13 @@ class Coordinator(unittest.TestCase):
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
                 def attest(*a,**kw):
                     self.assertEqual(self.store.read(),actual)
-                    if fault in ("proof-refused","terminal-preproof") or (fault=="postwrite-proof" and
+                    if fault in ("proof-refused","terminal-preproof","resume-preproof") or (fault=="postwrite-proof" and
                             "auto_remove_handoff" in resources._load_journal(work)):
                         raise ValueError("final proof refused")
                     return {"generation":RETRY,"pretraffic_sha256":SEED}
@@ -2789,7 +2796,7 @@ class Coordinator(unittest.TestCase):
                     self.assertEqual((current,pending,config_fd,config_digest,queue_fd),
                                      (terminal,record,4,DIG,3))
                     self.assertEqual(self.store.read(),terminal)
-                    if fault in ("terminal-postproof","complete-proof"):
+                    if fault in ("terminal-postproof","complete-proof","resume-postproof","resume-committed-proof"):
                         raise ValueError("committed physical proof refused")
                     return {"generation":RETRY,"pretraffic_sha256":SEED}
                 stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
@@ -2806,6 +2813,35 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if resume_case:
+                    def finish_resources(root,state_path,*,witness,attest):
+                        self.assertEqual(self.store.read(),terminal)
+                        self.assertEqual(witness,returned())
+                        self.assertTrue(attest())
+                        if fault=="resume-completion":
+                            raise ValueError("fixture resource completion refused")
+                        return "RESTORED"
+                    with patch.object(resources,"_finish_auto_remove_recovery_handoff",
+                            side_effect=finish_resources) as finish_resource, \
+                            patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                        def resume():
+                            return op._native_resume_auto_remove_recovery_handoff_locked(
+                                config_fd=4,config_digest=DIG,queue_fd=3)
+                        if fault in ("resume-pending","resume-committed"):
+                            self.assertEqual(resume(),"RESTORED")
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                resume()
+                        published=fault in ("resume-pending","resume-postproof")
+                        self.assertEqual(persist.call_count,1 if published else 0)
+                        self.assertEqual(finish_resource.call_count,1 if fault in (
+                            "resume-pending","resume-committed","resume-completion") else 0)
+                    self.assertEqual(self.store.read(),terminal if published else actual)
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if recover_case:
                     def recover_handoff():
                         return op._native_read_auto_remove_recovery_handoff_locked(
