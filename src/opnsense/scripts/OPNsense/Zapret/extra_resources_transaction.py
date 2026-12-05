@@ -690,7 +690,7 @@ def _pin_auto_remove_cold_handoff(root: Path, state: Path, *, pin: dict, attest)
 
 
 def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: dict,
-                                         attest) -> str:
+                                         attest, _cold: bool = False) -> str:
     """Close returned resources only after independently proven new RUNNING.
 
     Original setup.lock and FD9 remain held. Never remove live resources,
@@ -700,9 +700,14 @@ def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: di
     """
     before = attest_auto_remove_returned_resources(root,state)
     journal = before["journal"]
-    pin = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
-    if "auto_remove_cold_successor" in journal:
-        raise TransactionError("Auto Remove cold successor completion required")
+    if type(_cold) is not bool:
+        raise TransactionError("invalid Auto Remove completion scope")
+    if _cold:
+        pin = _validate_auto_remove_cold_handoff(journal.get("auto_remove_cold_handoff"),journal)
+    else:
+        pin = _validate_auto_remove_handoff(journal.get("auto_remove_handoff"),journal)
+        if {"auto_remove_cold_successor","auto_remove_cold_handoff"} & journal.keys():
+            raise TransactionError("Auto Remove cold successor completion required")
     work = state/"transaction"
     retired = state/(".retired-remove-"+pin["owner"]["id"])
     if (before != witness or retired.exists() or retired.is_symlink() or

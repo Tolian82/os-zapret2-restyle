@@ -6910,6 +6910,117 @@ def _native_record_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: s
     return result
 
 
+def _native_finish_auto_remove_cold_resources_locked(record: dict, *, config_fd: int,
+                                                       config_digest: str, queue_fd: int) -> str:
+    """Detach returned resources only for the actual committed cold owner.
+
+    Recover comparison provenance from the original resource journal, never
+    from a caller's old in-memory record. No common WAL or Config write.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_post_drop import _attest_auto_remove_cold_committed_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+            os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE") != "1" or
+            type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove cold resource completion lock scope refused")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            store.root != DEFAULT_ROOT or store.owner != 0 or store.read() != record or
+            record["detail"]["candidate"] != config_digest):
+        raise SharedOperationError("Auto Remove cold resource completion WAL scope refused")
+    def lineage():
+        current,prior,witness = _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=config_digest,config_fd=config_fd,cold_prepared=True,cold_terminal=True)
+        pin = witness["journal"].get("auto_remove_cold_handoff")
+        if type(pin) is not dict or current != record or store.read() != record:
+            raise SharedOperationError("Auto Remove cold resource completion lineage changed")
+        pending = pin["pending_record"]
+        if pin != _auto_remove_cold_handoff_pin(pending) or _auto_remove_cold_terminal(pending) != record:
+            raise SharedOperationError("Auto Remove cold resource completion projection changed")
+        return pending,prior,witness
+
+    pending,prior,witness = lineage()
+    def observe():
+        if lineage() != (pending,prior,witness):
+            raise SharedOperationError("Auto Remove cold resource completion provenance changed")
+        data = _attest_auto_remove_cold_committed_locked(record,pending=pending,
+            config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd)
+        if (type(data) is not dict or data.get("generation") != record["detail"]["id"] or
+                data.get("pretraffic_sha256") != pending["auto_remove_cold_staged"]["pretraffic_sha256"] or
+                lineage() != (pending,prior,witness) or store.read() != record):
+            raise SharedOperationError("Auto Remove cold resource completion evidence changed")
+        return data
+
+    first = observe()
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import _finish_auto_remove_recovery_handoff
+    result = _finish_auto_remove_recovery_handoff(Path("/usr/local/etc/zapret2"),
+        Path("/var/db/zapret2-restyle/extra-resources"),witness=witness,
+        attest=lambda:observe() == first,_cold=True)
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
+    if (result != "RESTORED" or store.read() != record or
+            _attest_auto_remove_cold_committed_locked(record,pending=pending,
+                config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd) != first or
+            store.read() != record):
+        raise SharedOperationError("Auto Remove cold resource completion readback uncertain")
+    return result
+
+
+def _native_resume_auto_remove_cold_handoff_locked(*, config_fd: int,
+                                                    config_digest: str, queue_fd: int) -> str:
+    """Resume exact pending epoch/terminal or committed cold resource handoff.
+
+    Never enters Physical Start; a durable claim alone is not enough.
+    An existing final pin requires independent RUNNING proof, not repairs.
+    """
+    from auto_detect_post_drop import native_finish_auto_remove_cold_epoch_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise SharedOperationError("Auto Remove cold resume lock scope refused")
+    require_lifecycle_lock()
+    args = {"config_fd":config_fd,"config_digest":config_digest,"queue_fd":queue_fd}
+    def lineage():
+        return _native_read_auto_remove_recovery_handoff_fd9(
+            config_digest=config_digest,config_fd=config_fd,cold_prepared=True,cold_terminal=True)
+    actual,prior,witness = lineage()
+    pin = witness["journal"].get("auto_remove_cold_handoff")
+    if actual["phase"] == AUTO_REMOVE_COLD_EPOCH_FINALIZING:
+        pending = actual
+        if pin is None:
+            data = native_finish_auto_remove_cold_epoch_locked(pending,**args)
+            if (type(data) is not dict or data.get("generation") != pending["detail"]["id"] or
+                    data.get("pretraffic_sha256") != pending["auto_remove_cold_staged"]["pretraffic_sha256"] or
+                    lineage() != (actual,prior,witness)):
+                raise SharedOperationError("Auto Remove cold resume epoch evidence changed")
+        pin = native_pin_auto_remove_cold_handoff_locked(pending,**args)
+        if pin != _auto_remove_cold_handoff_pin(pending):
+            raise SharedOperationError("Auto Remove cold resume pin changed")
+        expected_witness = {**witness,"journal":{**witness["journal"],"auto_remove_cold_handoff":pin}}
+        if lineage() != (pending,prior,expected_witness):
+            raise SharedOperationError("Auto Remove cold resume pending lineage changed")
+        terminal = _native_finish_auto_remove_cold_committed_locked(pending,**args)
+        if terminal != _auto_remove_cold_terminal(pending):
+            raise SharedOperationError("Auto Remove cold resume terminal changed")
+    elif actual["phase"] == "committed" and type(pin) is dict:
+        pending = pin["pending_record"]
+        expected_witness = witness
+        terminal = actual
+        if pin != _auto_remove_cold_handoff_pin(pending) or terminal != _auto_remove_cold_terminal(pending):
+            raise SharedOperationError("Auto Remove cold resume committed projection refused")
+    else:
+        raise SharedOperationError("Auto Remove cold resume phase refused")
+    if lineage() != (terminal,prior,expected_witness):
+        raise SharedOperationError("Auto Remove cold resume terminal lineage changed")
+    return _native_finish_auto_remove_cold_resources_locked(terminal,**args)
+
+
 def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
                                                          config_digest: str, queue_fd: int) -> str:
     """Continue an interrupted handoff while the exact engine is still live.

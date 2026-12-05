@@ -2304,6 +2304,89 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+        # Reuse the same durable fixture, but actually detach the transaction
+        # directory using the original resource writer and real filesystem.
+        root.mkdir()
+        (root/"lua").mkdir()
+        live_resource=root/"lua/extra.lua"
+        live_resource.write_bytes(b"returned-original")
+        inode=live_resource.stat().st_ino
+        for fault in ("epoch","pending","committed","legacy","foreign","proof",
+                      "quarantine","lost-terminal","lost-detach","claimed"):
+            with self.subTest(resume=fault),contextlib.ExitStack() as stack:
+                work.mkdir(exist_ok=True)
+                qdir=resources._quarantine_path(root)
+                qdir.mkdir(exist_ok=True)
+                if fault=="quarantine":
+                    (qdir/"foreign").write_bytes(b"foreign")
+                start=pending if fault in ("epoch","pending","lost-terminal") else terminal
+                if fault=="claimed":
+                    start={**pending,"phase":op.AUTO_REMOVE_COLD_ACTIVATING}
+                    start.pop("auto_remove_cold_staged")
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                journal=copy.deepcopy(initial)
+                if fault not in ("epoch","claimed"):
+                    journal["auto_remove_cold_handoff"]=handoff
+                if fault=="foreign":
+                    journal["auto_remove_cold_handoff"]={**handoff,"committed_wal_sha256":"0"*64}
+                resources._json_write(work/"journal.json",journal)
+                before=(work/"journal.json").read_bytes()
+                def returned(*a):
+                    current=resources._load_journal(work)
+                    if "auto_remove_cold_handoff" in current:
+                        resources._validate_auto_remove_cold_handoff(current["auto_remove_cold_handoff"],current)
+                    return {"journal":current,"owner":owner(OLD),"locations":{"lua/extra.lua":"live"}}
+                def lineage(**kw):
+                    actual=self.store.read()
+                    return actual,previous_pending,returned()
+                def committed_proof(*a,**kw):
+                    if fault=="proof" or fault=="lost-terminal" or (fault=="lost-detach" and not work.exists()):
+                        raise ValueError("committed evidence refused")
+                    self.assertEqual(self.store.read(),terminal)
+                    return data
+                original_pin=resources._pin_auto_remove_cold_handoff
+                original_finish=resources._finish_auto_remove_recovery_handoff
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch.object(resources,"attest_auto_remove_returned_resources",side_effect=returned))
+                stack.enter_context(patch.object(resources,"_pin_auto_remove_cold_handoff",
+                    side_effect=lambda r,s,**kw:original_pin(root,state,**kw)))
+                stack.enter_context(patch.object(resources,"_finish_auto_remove_recovery_handoff",
+                    side_effect=lambda r,s,**kw:original_finish(root,state,**kw)))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",side_effect=lineage))
+                stack.enter_context(patch.object(post,"native_attest_auto_remove_cold_running_locked",return_value=data))
+                stack.enter_context(patch.object(post,"_attest_auto_remove_cold_committed_locked",side_effect=committed_proof))
+                epoch=stack.enter_context(patch.object(post,"native_finish_auto_remove_cold_epoch_locked",return_value=data))
+                args=dict(config_fd=4,config_digest=DIG,queue_fd=3)
+                with patch.object(resources,"_json_write",wraps=resources._json_write) as writes, patch.object(self.store,"_persist_record",wraps=self.store._persist_record) as persist:
+                    if fault in ("epoch","pending","committed"):
+                        self.assertEqual(op._native_resume_auto_remove_cold_handoff_locked(**args),"RESTORED")
+                    elif fault=="legacy":
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            original_finish(root,state,witness=returned(),attest=lambda:True)
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            op._native_resume_auto_remove_cold_handoff_locked(**args)
+                    self.assertEqual(epoch.call_count,1 if fault=="epoch" else 0)
+                    self.assertEqual(writes.call_count,1 if fault=="epoch" else 0)
+                    self.assertEqual(persist.call_count,1 if fault in ("epoch","pending","lost-terminal") else 0)
+                detached=fault in ("epoch","pending","committed","lost-detach")
+                self.assertEqual(work.exists(),not detached)
+                self.assertEqual(self.store.read(),terminal if fault!="claimed" else start)
+                if not detached:
+                    self.assertEqual((work/"journal.json").read_bytes(),before)
+                if fault not in ("epoch","pending","lost-terminal"):
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertEqual(live_resource.stat().st_ino,inode)
+                self.assertEqual(live_resource.read_bytes(),b"returned-original")
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+                if fault=="quarantine":
+                    (qdir/"foreign").unlink()
+                if qdir.exists():
+                    qdir.rmdir()
+
     def test_auto_remove_cold_epoch_checkpoint(self):
         import hashlib
         from dataclasses import replace
