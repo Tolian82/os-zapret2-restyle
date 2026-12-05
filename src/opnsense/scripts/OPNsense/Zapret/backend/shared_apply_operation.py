@@ -6926,6 +6926,112 @@ def _native_record_auto_remove_cold_prepared_fd9(fresh: str, *, config_digest: s
     return result
 
 
+def native_auto_remove_cold_build_gate(operation: str, fresh: str, *, sealed: bool = False) -> dict:
+    """FD9-only detached build qualification for retired or failed cold Remove.
+
+    Reuse the original saved-unchanged renderer. This is not a Start permit:
+    the joined Config/P2a preflight must still be repeated before transfer.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_quiescent_preimage import (_cold_locked_producer, _empty_kernel,
+        _zero_processes, _reject_cold_recovery_residue, EPOCH_ROOT, _present,
+        CHILD_PID, MONITOR_PID, DAEMON_PID)
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config, _native_wan
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK,SEAL,verify_seal,_release_hash
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(sealed) is not bool or any(type(value) is not str or not OP_ID.fullmatch(value)
+            for value in (operation,fresh)) or operation == fresh):
+        raise SharedOperationError("Auto Remove cold build identity refused")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record["detail"]["id"] != operation or
+            record["phase"] not in ("committed",AUTO_REMOVE_COLD_FAILED)):
+        raise SharedOperationError("Auto Remove cold build owner refused")
+    digest = record["detail"]["candidate"]
+    if record["phase"] == "committed":
+        return _native_qualify_auto_remove_cold_successor_fd9(fresh,config_digest=digest,sealed=sealed)
+    def lineage():
+        return _native_read_auto_remove_recovery_handoff_fd9(config_digest=digest,cold_prepared=True)
+    first = lineage()
+    actual,prior,witness = first
+    journal = witness["journal"]
+    failures = journal.get("auto_remove_cold_failures",[])
+    if actual != record or "auto_remove_cold_handoff" in journal:
+        raise SharedOperationError("Auto Remove cold build FAILED lineage refused")
+    retired = _auto_remove_recovery_terminal(prior)
+    history = prior["auto_remove_recovery"]["restored_record"]
+    if fresh in {operation,retired["detail"]["id"],history["detail"]["id"],
+                history["previous"]["id"],*(item["detail"]["id"] for item in failures)}:
+        raise SharedOperationError("Auto Remove cold build generation consumed")
+    if failures and failures[-1] == record:
+        # A durable pin is already a sealed candidate; never rebuild it.
+        raise SharedOperationError("Auto Remove cold build retry already pinned")
+    preimage = _auto_remove_cold_preimage(record)
+    old,work = WORK/record["previous"]["id"],WORK/fresh
+    managed_pin = tuple(tuple(row) for row in record["auto_remove_cold_successor"]["managed"])
+    detail = {"base":digest,"candidate":digest,"changed_fields":[]}
+    name = COMMON_ACTIVE.name
+    artifacts = (EPOCH_ROOT/fresh,COMMON_ACTIVE.parent/f".{name}.stage.{fresh}",
+        COMMON_ACTIVE.parent/f".{name}.old.{fresh}",
+        COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{fresh}")
+    def observe():
+        require_lifecycle_lock()
+        if lineage() != first or _native_read_auto_remove_cold_prepared_fd9(
+                operation,config_digest=digest,failed=True) != record:
+            raise SharedOperationError("Auto Remove cold build failed WAL changed")
+        regular(WORK,0,directory=True)
+        regular(work,0,directory=True)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if any(_present(path) for path in artifacts) or (
+                not sealed and set(os.listdir(work)) != {"candidate.xml","plan.json"}):
+            raise SharedOperationError("Auto Remove cold build detached source required")
+        plan = _capture_file(work/"plan.json",65536,0)
+        xml = _capture_file(work/"candidate.xml",16777216,0)
+        current = _capture_file(CONFIG_PATH,16777216)
+        _saved_start_plan_scope(json.loads(plan),digest)
+        config = _native_preflight(fresh,"strategies")
+        _qualified_config(config,detail,True)
+        if xml != current or _native_wan() != preimage.verified_wan_device:
+            raise SharedOperationError("Auto Remove cold build Config changed")
+        queue,_ = _original_epoch_queue()
+        with queue.exclusive(existing_only=True):
+            if (queue.locked_fd != 3 or _cold_locked_producer(record,3) !=
+                    ((preimage.retired_ready_sha256,preimage.idle_producer),preimage.idle_producer)):
+                raise SharedOperationError("Auto Remove cold build retired producer changed")
+            _zero_processes((CHILD_PID,MONITOR_PID,DAEMON_PID))
+            if (_release_hash(COMMON_ACTIVE,0) != preimage.previous_release_sha256 or
+                    _empty_kernel(old/"release") != preimage.kernel_state or
+                    lineage() != first):
+                raise SharedOperationError("Auto Remove cold build STOPPED image changed")
+        signature = managed = None
+        if sealed:
+            raw = _capture_file(work/SEAL,1024,0)
+            signature = verify_seal(work,owner=0)
+            managed = verify_learning_retired_successor(old,work,digest,digest,preimage.previous_release_sha256)
+            if (json.loads(raw) != signature or signature.get("id") != fresh or
+                    managed != managed_pin or _capture_file(work/SEAL,1024,0) != raw or
+                    verify_seal(work,owner=0) != signature):
+                raise SharedOperationError("Auto Remove cold build sealed projection changed")
+        if (_capture_file(work/"plan.json",65536,0) != plan or
+                _capture_file(work/"candidate.xml",16777216,0) != xml or
+                _capture_file(CONFIG_PATH,16777216) != current or
+                _native_preflight(fresh,"strategies") != config or
+                _native_wan() != preimage.verified_wan_device or
+                lineage() != first or store.read() != record):
+            raise SharedOperationError("Auto Remove cold build evidence changed")
+        return plan,xml,config,signature,managed
+    evidence = observe()
+    if observe() != evidence:
+        raise SharedOperationError("Auto Remove cold build evidence raced")
+    return {"generation":fresh,"previous":record["previous"]["id"],
+            "tree_sha256":preimage.previous_release_sha256,"sealed":sealed,"managed":evidence[4]}
+
+
 def _native_retry_auto_remove_cold_prepared_locked(fresh: str, *, config_digest: str,
                                                     config_fd: int, queue_fd: int) -> dict:
     """Transfer a sealed fresh successor after a proven failed cold attempt.
@@ -8949,6 +9055,9 @@ def main(argv: list[str]) -> int:
         argv[2] in ("common-running-auto-rebuild-build", "common-running-auto-rebuild-sealed",
                     "common-running-auto-rebuild-record") and
         all(OP_ID.fullmatch(value) for value in argv[3:5]))
+    auto_remove_cold_build = (len(argv) == 5 and argv[1] == "native-gate" and
+        argv[2] in ("common-auto-remove-cold-build","common-auto-remove-cold-sealed") and
+        all(OP_ID.fullmatch(value) for value in argv[3:5]))
     auto_remove_recovery_build = (len(argv) == 5 and argv[1] == "native-gate" and
         argv[2] in ("common-auto-remove-recovery-build","common-auto-remove-recovery-sealed",
                     "common-auto-remove-recovery-record") and
@@ -9083,7 +9192,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_remove_stop_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_recovery_build or auto_remove_recovery_read or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
+            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_cold_build or auto_remove_recovery_build or auto_remove_recovery_read or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -9168,6 +9277,10 @@ def main(argv: list[str]) -> int:
                 native_bound_running_auto_rebuild_gate(argv[3], argv[4],
                     sealed=argv[2] == "common-running-auto-rebuild-sealed")
                 print("running-auto-rebuild-candidate=qualified")
+        elif auto_remove_cold_build:
+            native_auto_remove_cold_build_gate(argv[3],argv[4],
+                sealed=argv[2] == "common-auto-remove-cold-sealed")
+            print("auto-remove-cold-candidate=qualified")
         elif auto_remove_recovery_build:
             if argv[2]=="common-auto-remove-recovery-record":
                 record=native_bound_auto_remove_recovery_record_prepared(argv[3],argv[4])

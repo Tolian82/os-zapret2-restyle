@@ -2332,6 +2332,62 @@ class Coordinator(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
                 self.assertEqual(self.calls,[])
 
+        # FD9-only detached build qualification. The existing queue and
+        # immutable sources are verified before and after the renderer.
+        from unittest.mock import MagicMock
+        import shared_apply_render as render
+        for fault in ("detached","sealed","consumed","pinned","producer","tree","config","foreign-seal"):
+            with self.subTest(build=fault),contextlib.ExitStack() as stack:
+                self.store._persist_record(failed)
+                wal=(self.store.root/"operation.json").read_bytes()
+                journal=copy.deepcopy(initial)
+                if fault=="pinned":
+                    journal["auto_remove_cold_failures"]=[failed]
+                    journal["auto_remove_cold_successor"]=next_pin
+                witness={"journal":journal}
+                queue=MagicMock()
+                queue.locked_fd=3
+                stack.enter_context(patch.object(post,"_original_epoch_queue",return_value=(queue,None)))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_handoff_fd9",
+                    return_value=(failed,previous_pending,witness)))
+                stack.enter_context(patch.object(op,"_native_read_auto_remove_cold_prepared_fd9",return_value=failed))
+                stack.enter_context(patch.object(render,"regular",return_value=None))
+                stack.enter_context(patch.object(q,"_reject_cold_recovery_residue",return_value=None))
+                stack.enter_context(patch.object(q,"_present",return_value=False))
+                stack.enter_context(patch.object(q,"_cold_locked_producer",return_value=(None,None) if fault=="producer" else ((READY,preimage.idle_producer),preimage.idle_producer)))
+                stack.enter_context(patch.object(seal,"_release_hash",return_value=TREE if fault=="tree" else NEW_TREE))
+                stack.enter_context(patch.object(wan,"_native_preflight",return_value={}))
+                stack.enter_context(patch.object(wan,"_qualified_config",return_value=None))
+                stack.enter_context(patch.object(wan,"_native_wan",return_value="lo0"))
+                stack.enter_context(patch.object(op,"_saved_start_plan_scope",return_value=None))
+                stack.enter_context(patch.object(op.os,"listdir",return_value=["candidate.xml","plan.json"]))
+                def capture_build(path,*args,**kw):
+                    if path.name==seal.SEAL:
+                        return raw_seal
+                    if path.name=="plan.json":
+                        return b"{}"
+                    if path==locks.CONFIG_PATH and fault=="config":
+                        return b"<foreign/>"
+                    return b"<config/>"
+                stack.enter_context(patch.object(origin,"_capture_file",side_effect=capture_build))
+                stack.enter_context(patch.object(seal,"verify_seal",return_value={"id":successor if fault!="foreign-seal" else "0"*32}))
+                stack.enter_context(patch.object(origin,"verify_learning_retired_successor",
+                    return_value=tuple(tuple(row) for row in selected["managed"])))
+                sealed=fault in ("sealed","foreign-seal")
+                def build():
+                    return op.native_auto_remove_cold_build_gate(fresh,fresh if fault=="consumed" else successor,sealed=sealed)
+                with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")), patch.object(resources,"_json_write",side_effect=AssertionError("resource write")):
+                    if fault in ("detached","sealed"):
+                        self.assertEqual(build(),{"generation":successor,"previous":previous["detail"]["id"],
+                            "tree_sha256":NEW_TREE,"sealed":sealed,
+                            "managed":tuple(tuple(row) for row in selected["managed"]) if sealed else None})
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            build()
+                self.assertEqual((self.store.root/"operation.json").read_bytes(),wal)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
+
     def test_auto_remove_cold_terminal_handoff(self):
         import hashlib
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src/opnsense/scripts/OPNsense/Zapret"))

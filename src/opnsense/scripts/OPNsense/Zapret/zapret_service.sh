@@ -3754,6 +3754,27 @@ shared_apply_auto_remove_recovery_build_service()
     [ "${_shared_prepare_receipt:-}" = "prepared-id=$_auto_remove_recovery_id" ] || return 69
     printf 'auto-remove-recovery-sealed=%s\n' "$_auto_remove_recovery_id"
 }
+# Cold Remove detached builder, never a public Start admission.
+shared_apply_auto_remove_cold_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+        [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _auto_remove_cold_prior="$1"
+    _auto_remove_cold_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_auto_remove_cold_stage" in
+        prepared-id=*) _auto_remove_cold_id="${_auto_remove_cold_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_auto_remove_cold_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_auto_remove_cold_id}" -eq 32 ] &&
+        [ "$_auto_remove_cold_id" != "$_auto_remove_cold_prior" ] || return 69
+    shared_apply_prepare_service "$_auto_remove_cold_id" "bound-auto-remove-cold:$_auto_remove_cold_prior" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_auto_remove_cold_id" ] || return 69
+    printf 'auto-remove-cold-sealed=%s\n' "$_auto_remove_cold_id"
+}
 shared_apply_saved_start_join_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -4502,6 +4523,7 @@ shared_apply_prepare_service()
     _shared_prepare_receipt=
     [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
     _shared_auto_remove_recovery=
+    _shared_auto_remove_cold=
     _shared_running_auto_recovery=
     _shared_running_auto_rebuild=
     _shared_running_changed_owner=
@@ -4512,6 +4534,10 @@ shared_apply_prepare_service()
             _shared_running_auto_rebuild="${2#bound-running-auto-rebuild:}"
             case "$_shared_running_auto_rebuild" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#_shared_running_auto_rebuild}" -eq 32 ] || return 64 ;;
+        bound-auto-remove-cold:*)
+            _shared_auto_remove_cold="${2#bound-auto-remove-cold:}"
+            case "$_shared_auto_remove_cold" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_auto_remove_cold}" -eq 32 ] || return 64 ;;
         bound-auto-remove-recovery:*)
             _shared_auto_remove_recovery="${2#bound-auto-remove-recovery:}"
             case "$_shared_auto_remove_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
@@ -4539,6 +4565,9 @@ shared_apply_prepare_service()
         _shared_running_changed_owner="${_shared_running_build#running-auto-changed-owner=}"
         case "$_shared_running_changed_owner" in ""|*[!a-f0-9]*) return 69 ;; esac
         [ "${#_shared_running_changed_owner}" -eq 32 ] || return 69
+    elif [ -n "$_shared_auto_remove_cold" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-cold-build \
+            "$_shared_auto_remove_cold" "$1")" = auto-remove-cold-candidate=qualified ] || return 69
     elif [ -n "$_shared_auto_remove_recovery" ]; then
         [ "$(preflight_shared_apply_journal common-auto-remove-recovery-build \
             "$_shared_auto_remove_recovery" "$1")" = auto-remove-recovery-candidate=qualified ] || return 69
@@ -4756,6 +4785,13 @@ shared_apply_prepare_service()
     elif [ "${2:-}" = bound-running-changed-auto ]; then
         [ "$(preflight_shared_apply_journal common-running-auto-changed-sealed "$1")" = \
             "running-auto-changed-owner=$_shared_running_changed_owner" ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_auto_remove_cold" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-cold-sealed \
+            "$_shared_auto_remove_cold" "$1")" = auto-remove-cold-candidate=qualified ] || {
             _shared_prepare_receipt=preflight-rejected=seal
             printf '%s\n' "$_shared_prepare_receipt"
             return 0
