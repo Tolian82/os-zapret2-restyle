@@ -191,6 +191,16 @@ class TestNativeRecoveryReceipt(unittest.TestCase):
                     self.assertEqual(call.kwargs["pass_fds"], (9,))
                     self.assertEqual(call.kwargs["timeout"], 180)
 
+        # Auto admission uses the same original read-only RUNNING owner
+        # gate only after the exact inert schema mismatch.
+        mismatch = (69,"","ERROR: shared Apply operation cannot advance: bound List Apply requires ordinary terminal schema1")
+        with patch("extra_resources_operation.subprocess.run",side_effect=[
+                SimpleNamespace(returncode=code,stdout=output,stderr=error)
+                for code,output,error in (refusal,mismatch,(0,"bound-no-change-owner="+"a"*32+"\n",""))]) as runner:
+            lifecycle.assert_remove_trial_admitted()
+            self.assertEqual([call.args[0][-1] for call in runner.call_args_list],
+                ["common-apply","common-bound-list-running-stage","common-bound-no-change-stage"])
+
     def test_fresh_native_remove_trial_requires_full_success_receipt(self):
         from extra_resources_operation import NativeLifecycle
         from extra_resources_transaction import TransactionError as NativeTransactionError
@@ -458,8 +468,8 @@ class TestExactReconciliation(unittest.TestCase):
         plan = make_remove_plan(self.root, self.state / "installed.json", config)
         return plan, config
 
-    def trial_route(self, *, fail=False, crash=False):
-        old_owner = {"id": "a"*32, "page": "voice", "candidate": "b"*64}
+    def trial_route(self, *, fail=False, crash=False, old_page="voice"):
+        old_owner = {"id": "a"*32, "page": old_page, "candidate": "b"*64}
         new_owner = {"id": "c"*32, "page": "strategies", "candidate": "b"*64}
         self.lifecycle.current_common_owner = dict(old_owner)
         self.lifecycle.assert_remove_trial_admitted = lambda: None
@@ -1346,6 +1356,54 @@ class TestExactReconciliation(unittest.TestCase):
         self.assertFalse(journal.exists())
         self.assertFalse(q.exists())
         self.assertEqual(getattr(self.lifecycle, "native_restore_calls", 0), 0)
+
+    def test_auto_remove_committing_cold_successor_preserves_forward_decision(self):
+        plan, config = self.removal_plan()
+        self.trial_route(old_page="strategies")
+        with self.assertRaisesRegex(KeyboardInterrupt,"AFTER_FIRST_COMMITTED_INODE"):
+            tx.remove_with_native_trial(plan["witness"]["inventory_sha256"],
+                self.root,self.state,self.lifecycle,config=config,
+                acceptance_fault="interrupt-after-first-committed-inode")
+        work=self.state/"transaction"
+        initial=tx.attest_auto_remove_forward_resources(self.root,self.state,initial=True)
+        journal=initial["journal"]
+        old,new=journal["native_owner"],journal["new_native_owner"]
+        record={"phase":"committed","detail":{**new,"base":new["candidate"],"changed_fields":[]},
+                "previous":old,"manifest":{"schema":2,"seal_sha256":journal["trial_binding"]["seal_sha256"]},
+                "previous_manifest":{"schema":2}}
+        pinned=tx._pin_auto_remove_forward_base(self.root,self.state,record=record,attest=lambda:True)
+        self.assertEqual(pinned["journal"]["phase"],"committing")
+        self.assertNotIn("rollback_intent",pinned["journal"])
+        selected={"owner":{**new,"id":"d"*32},"seal_sha256":"5"*64,
+            "prior_wal_sha256":pinned["journal"]["auto_remove_forward_base"]["wal_sha256"],
+            "retired_tree_sha256":"6"*64,
+            "managed":[["managed/hostlist-youtube.txt","1"*64],["managed/hostlist-user.txt","2"*64]]}
+        witness=tx._pin_auto_remove_cold_successor(self.root,self.state,pin=selected,attest=lambda:True)
+        pending={"phase":"auto-remove-cold-epoch-finalizing","detail":selected["owner"],
+            "manifest":{"seal_sha256":selected["seal_sha256"]},
+            "auto_remove_cold_successor":selected,"auto_remove_cold_activation":{"launch_claimed":True},
+            "auto_remove_cold_staged":{}}
+        terminal={k:v for k,v in pending.items() if k not in
+            ("auto_remove_cold_successor","auto_remove_cold_activation","auto_remove_cold_staged")}
+        terminal["phase"]="committed"
+        def digest(value):
+            return tx.sha256((json.dumps(value,sort_keys=True,separators=(",",":"))+"\n").encode())
+        handoff={"owner":selected["owner"],"seal_sha256":selected["seal_sha256"],
+                 "pending_wal_sha256":digest(pending),"committed_wal_sha256":digest(terminal),
+                 "pending_record":pending}
+        witness=tx._pin_auto_remove_cold_handoff(self.root,self.state,pin=handoff,attest=lambda:True)
+        with self.assertRaises(tx.TransactionError):
+            tx._return_auto_remove_inodes(self.root,self.state,witness,attest=lambda:True)
+        def finish(owner):
+            self.assertEqual(owner,old)
+            return tx._finish_auto_remove_recovery_handoff(self.root,self.state,
+                witness=witness,attest=lambda:True,_cold=True)
+        self.lifecycle.recover_committing_auto_remove_native_common_apply=finish
+        self.assertEqual(tx.recover(self.root,self.state,self.lifecycle),"REMOVED")
+        self.assertFalse(work.exists())
+        self.assertFalse((self.root/"lua/orphan.lua").exists())
+        self.assertFalse((self.state/"installed.json").exists())
+        self.assertEqual(config.read_text(),"<opnsense><saved/></opnsense>\n")
 
     def committed_remove_cut(self):
         """Run real fixture through new-owner commit, crash during inode deletion."""

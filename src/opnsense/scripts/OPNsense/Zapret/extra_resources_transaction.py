@@ -225,9 +225,53 @@ def _validate_auto_remove_early_base(pin: object, journal: dict) -> dict:
     return dict(pin)
 
 
+def _auto_remove_forward_scope(witness: dict) -> str:
+    """Bind the irreversible decision, not the progress of its cleanup."""
+    journal = {key:value for key,value in witness["journal"].items()
+               if not key.startswith("auto_remove_")}
+    return sha256((json.dumps({**witness,"journal":journal},sort_keys=True,
+        separators=(",",":"),ensure_ascii=True,allow_nan=False)+"\n").encode("ascii"))
+
+
+def _validate_auto_remove_forward_base(pin: object, journal: dict) -> dict:
+    if (type(pin) is not dict or set(pin) != {"record","wal_sha256","resource_sha256","trial","direction"} or
+            pin["direction"] != "forward" or type(pin["record"]) is not dict or
+            any(type(pin[key]) is not str or re.fullmatch(r"[a-f0-9]{64}",pin[key]) is None
+                for key in ("wal_sha256","resource_sha256")) or
+            journal.get("phase") != "committing" or "rollback_intent" in journal or
+            {"auto_remove_early_base","auto_remove_handoff"} & journal.keys()):
+        raise TransactionError("invalid Auto Remove forward base")
+    old = _validate_native_owner(journal["native_owner"])
+    new = _validate_native_owner(journal["new_native_owner"])
+    binding = _validate_trial_binding(journal.get("trial_binding"),old)
+    record = pin["record"]
+    detail,prior,manifest = record.get("detail"),record.get("previous"),record.get("manifest")
+    if (binding != pin["trial"] or binding["owner"] != new or
+            record.get("phase") != "committed" or type(detail) is not dict or
+            type(prior) is not dict or type(manifest) is not dict or
+            {key:detail.get(key) for key in new} != new or
+            {key:prior.get(key) for key in old} != old or
+            detail.get("base") != old["candidate"] or detail.get("changed_fields") != [] or
+            manifest.get("schema") != 2 or manifest.get("seal_sha256") != binding["seal_sha256"] or
+            type(record.get("previous_manifest")) is not dict or record["previous_manifest"].get("schema") != 2 or
+            {"found","failure","stop_force","stop_cleanup"} & record.keys()):
+        raise TransactionError("foreign Auto Remove forward owner")
+    raw = (json.dumps(record,sort_keys=True,separators=(",",":"),
+        ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")
+    if len(raw)>8192 or sha256(raw)!=pin["wal_sha256"]:
+        raise TransactionError("Auto Remove forward base WAL changed")
+    return dict(pin)
+
+
 def _auto_remove_cold_predecessor(journal: dict) -> tuple:
     """Validate archived cycles in order, preserving the original recovery pin."""
-    if "auto_remove_early_base" in journal:
+    if "auto_remove_forward_base" in journal:
+        forward = _validate_auto_remove_forward_base(journal["auto_remove_forward_base"],journal)
+        record = forward["record"]
+        handoff = {"owner":journal["new_native_owner"],"committed_wal_sha256":forward["wal_sha256"],
+            "pending_record":{"detail":record["detail"],"manifest":record["manifest"]}}
+        used = {record["detail"]["id"],record["previous"]["id"]}
+    elif "auto_remove_early_base" in journal:
         early = _validate_auto_remove_early_base(journal["auto_remove_early_base"],journal)
         record = early["record"]
         restored = record["phase"] == "restored"
@@ -772,6 +816,102 @@ def attest_auto_remove_returned_resources(root: Path, state: Path) -> dict:
     return first
 
 
+def attest_auto_remove_forward_resources(root: Path, state: Path, *, initial: bool = False) -> dict:
+    """Read-only irreversible COMMITTING witness: never return deleted inodes."""
+    work = state/"transaction"
+    _safe_state(state)
+    if type(initial) is not bool or work.is_symlink() or not work.is_dir():
+        raise TransactionError("unsafe Auto Remove forward transaction")
+    def observe():
+        journal = _load_journal(work)
+        required = {"schema","mode","phase","previous","incoming","source_commit",
+                    "native_owner","original_inodes","trial_binding","new_native_owner"}
+        extensions = {"auto_remove_forward_base","auto_remove_cold_successor",
+                      "auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"}
+        if (set(journal)-extensions != required or journal["mode"]!="remove" or
+                journal["phase"]!="committing" or journal["incoming"] or not journal["previous"] or
+                (initial and extensions & journal.keys()) or
+                (not initial and "auto_remove_forward_base" not in journal)):
+            raise TransactionError("Auto Remove forward decision required")
+        old = _validate_native_owner(journal["native_owner"])
+        new = _validate_native_owner(journal["new_native_owner"])
+        if _validate_trial_binding(journal["trial_binding"],old)["owner"]!=new:
+            raise TransactionError("Auto Remove forward binding changed")
+        if not initial:
+            _validate_auto_remove_forward_base(journal["auto_remove_forward_base"],journal)
+            if ("auto_remove_cold_completed" in journal and "auto_remove_cold_successor" not in journal):
+                raise TransactionError("Auto Remove forward history lacks successor")
+            if "auto_remove_cold_successor" in journal:
+                _validate_auto_remove_cold_successor(journal["auto_remove_cold_successor"],journal)
+            if "auto_remove_cold_failures" in journal:
+                _validate_auto_remove_cold_failures(journal)
+            if "auto_remove_cold_handoff" in journal:
+                _validate_auto_remove_cold_handoff(journal["auto_remove_cold_handoff"],journal)
+        previous = journal["previous"]
+        inodes = _validate_remove_inodes(journal["original_inodes"],previous)
+        if _remove_head(root,"git")!=journal["source_commit"]:
+            raise TransactionError("Auto Remove forward upstream changed")
+        upstream = tracked_resources(root)
+        if set(upstream)&set(previous) or installed_resources(root)!=upstream:
+            raise TransactionError("Auto Remove forward upstream resources changed")
+        q = _inspect_quarantine(root,previous)
+        for name,digest in sorted(previous.items()):
+            _verified_staging(work,"backup",name,digest)
+            source = q/name if q is not None else None
+            if source is not None and (source.exists() or source.is_symlink()):
+                if (source.is_symlink() or _remove_inode(source)!=inodes[name] or
+                        sha256(source.read_bytes())!=digest or _remove_inode(source)!=inodes[name]):
+                    raise TransactionError("Auto Remove forward quarantine inode changed")
+        metadata,backup = state/"installed.json",work/"previous-installed.json"
+        if (metadata.is_symlink() or backup.is_symlink() or
+                (backup.exists() and not backup.is_file()) or
+                (metadata.exists() and (not metadata.is_file() or not backup.is_file() or
+                 metadata.read_bytes()!=backup.read_bytes()))):
+            raise TransactionError("Auto Remove forward metadata changed")
+        # A missing inode/metadata is legitimate only after COMMITTING.
+        # This stable witness does not authorize reverse rename or cleanup.
+        result = {"owner":old,"journal":journal,"upstream":upstream,
+                  "locations":{name:"discard-only" for name in previous}}
+        if not initial and _auto_remove_forward_scope(result)!=journal["auto_remove_forward_base"]["resource_sha256"]:
+            raise TransactionError("Auto Remove forward resource scope changed")
+        return result
+    first = observe()
+    if observe()!=first:
+        raise TransactionError("Auto Remove forward evidence changed")
+    return first
+
+
+def attest_auto_remove_cold_resources(root: Path, state: Path) -> dict:
+    """Distinguish the existing rollback and irreversible forward contexts."""
+    try:
+        return attest_auto_remove_returned_resources(root,state)
+    except TransactionError:
+        journal = _load_journal(state/"transaction")
+        if journal.get("phase")!="committing" or "auto_remove_forward_base" not in journal:
+            raise
+        return attest_auto_remove_forward_resources(root,state)
+
+
+def _pin_auto_remove_forward_base(root: Path, state: Path, *, record: dict, attest) -> dict:
+    before = attest_auto_remove_forward_resources(root,state,initial=True)
+    journal = before["journal"]
+    pin = {"record":record,"wal_sha256":sha256((json.dumps(record,sort_keys=True,
+        separators=(",",":"),ensure_ascii=True,allow_nan=False)+"\n").encode("ascii")),
+        "resource_sha256":_auto_remove_forward_scope(before),"trial":journal["trial_binding"],
+        "direction":"forward"}
+    updated = {**journal,"auto_remove_forward_base":pin}
+    _validate_auto_remove_forward_base(pin,updated)
+    if (not callable(attest) or attest() is not True or
+            attest_auto_remove_forward_resources(root,state,initial=True)!=before):
+        raise TransactionError("Auto Remove forward base preimage changed")
+    _json_write(state/"transaction/journal.json",updated)
+    result = {**before,"journal":updated}
+    if (attest_auto_remove_forward_resources(root,state)!=result or attest() is not True or
+            attest_auto_remove_forward_resources(root,state)!=result):
+        raise TransactionError("Auto Remove forward base outcome uncertain")
+    return result
+
+
 def _pin_auto_remove_early_base(root: Path, state: Path, *, record: dict, attest) -> dict:
     """Select rollback before returning any inode, using the existing journal."""
     journal = _load_journal(state/"transaction")
@@ -831,19 +971,19 @@ def _pin_auto_remove_recovery_handoff(root: Path, state: Path, *, pin: dict, att
 
 def _pin_auto_remove_cold_successor(root: Path, state: Path, *, pin: dict, attest) -> dict:
     """Bind one qualified cold successor before any common WAL transfer."""
-    before = attest_auto_remove_returned_resources(root,state)
+    before = attest_auto_remove_cold_resources(root,state)
     journal = before["journal"]
     pin = _validate_auto_remove_cold_successor(pin,journal)
     if "auto_remove_cold_successor" in journal and journal["auto_remove_cold_successor"] != pin:
         raise TransactionError("Auto Remove cold successor already differs")
     if (not callable(attest) or attest() is not True or
-            attest_auto_remove_returned_resources(root,state) != before):
+            attest_auto_remove_cold_resources(root,state) != before):
         raise TransactionError("Auto Remove cold successor evidence changed")
     result = {**before,"journal":{**journal,"auto_remove_cold_successor":pin}}
     if "auto_remove_cold_successor" not in journal:
         _json_write(state/"transaction/journal.json",result["journal"])
-    if (attest_auto_remove_returned_resources(root,state) != result or
-            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+    if (attest_auto_remove_cold_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_cold_resources(root,state) != result):
         raise TransactionError("Auto Remove cold successor pin outcome uncertain")
     return result
 
@@ -854,7 +994,7 @@ def _pin_auto_remove_cold_retry(root: Path, state: Path, *, failed: dict, pin: d
     An atomic resource-journal write precedes common WAL transfer. On a
     retry the old failed snapshot and exact selected pin are immutable.
     """
-    before = attest_auto_remove_returned_resources(root,state)
+    before = attest_auto_remove_cold_resources(root,state)
     journal = before["journal"]
     pin = _validate_auto_remove_cold_successor(pin,journal)
     history = _validate_auto_remove_cold_failures(journal)
@@ -872,31 +1012,31 @@ def _pin_auto_remove_cold_retry(root: Path, state: Path, *, failed: dict, pin: d
         _validate_auto_remove_cold_failures(updated)
         result = {**before,"journal":updated}
     if (not callable(attest) or attest() is not True or
-            attest_auto_remove_returned_resources(root,state) != before):
+            attest_auto_remove_cold_resources(root,state) != before):
         raise TransactionError("Auto Remove cold retry evidence changed")
     if result != before:
         _json_write(state/"transaction/journal.json",result["journal"])
-    if (attest_auto_remove_returned_resources(root,state) != result or
-            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+    if (attest_auto_remove_cold_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_cold_resources(root,state) != result):
         raise TransactionError("Auto Remove cold retry pin outcome uncertain")
     return result
 
 
 def _pin_auto_remove_cold_handoff(root: Path, state: Path, *, pin: dict, attest) -> dict:
     """Original resource writer; retain the selected cold successor."""
-    before = attest_auto_remove_returned_resources(root,state)
+    before = attest_auto_remove_cold_resources(root,state)
     journal = before["journal"]
     pin = _validate_auto_remove_cold_handoff(pin,journal)
     if "auto_remove_cold_handoff" in journal and journal["auto_remove_cold_handoff"] != pin:
         raise TransactionError("Auto Remove cold handoff already differs")
     if (not callable(attest) or attest() is not True or
-            attest_auto_remove_returned_resources(root,state) != before):
+            attest_auto_remove_cold_resources(root,state) != before):
         raise TransactionError("Auto Remove cold handoff evidence changed")
     result = {**before,"journal":{**journal,"auto_remove_cold_handoff":pin}}
     if "auto_remove_cold_handoff" not in journal:
         _json_write(state/"transaction/journal.json",result["journal"])
-    if (attest_auto_remove_returned_resources(root,state) != result or
-            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+    if (attest_auto_remove_cold_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_cold_resources(root,state) != result):
         raise TransactionError("Auto Remove cold handoff outcome uncertain")
     return result
 
@@ -909,7 +1049,7 @@ def _pin_auto_remove_cold_after_terminal(root: Path, state: Path, *, completed: 
     the exact terminal STOPPED WAL, ACK retirement and fresh sealed root
     on both sides, under original setup.lock/FD9. No WAL write or Start.
     """
-    before = attest_auto_remove_returned_resources(root,state)
+    before = attest_auto_remove_cold_resources(root,state)
     journal = before["journal"]
     history = journal.get("auto_remove_cold_completed",[])
     if type(completed) is not dict or set(completed) != {"handoff","failures"}:
@@ -932,29 +1072,32 @@ def _pin_auto_remove_cold_after_terminal(root: Path, state: Path, *, completed: 
         _validate_auto_remove_cold_successor(pin,updated)
         result = {**before,"journal":updated}
     if (not callable(attest) or attest() is not True or
-            attest_auto_remove_returned_resources(root,state) != before):
+            attest_auto_remove_cold_resources(root,state) != before):
         raise TransactionError("Auto Remove completed cold successor evidence changed")
     if result != before:
         _json_write(state/"transaction/journal.json",result["journal"])
-    if (attest_auto_remove_returned_resources(root,state) != result or
-            attest() is not True or attest_auto_remove_returned_resources(root,state) != result):
+    if (attest_auto_remove_cold_resources(root,state) != result or
+            attest() is not True or attest_auto_remove_cold_resources(root,state) != result):
         raise TransactionError("Auto Remove completed cold successor outcome uncertain")
     return result
 
 
 def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: dict,
                                          attest, _cold: bool = False) -> str:
-    """Close returned resources only after independently proven new RUNNING.
+    """Close only after independently proven new RUNNING.
 
-    Original setup.lock and FD9 remain held. Never remove live resources,
-    change metadata, write another journal or start/stop the engine.
-    The original transaction directory is detached atomically after
-    empty quarantine cleanup, then retired backup deletion is best effort.
+    Original setup.lock and FD9 remain held. Rollback removes only empty
+    quarantine; forward completion invokes the original irreversible
+    discard routine. Neither path removes live resources, writes Config
+    or starts/stops the engine. Both detach the original transaction.
     """
-    before = attest_auto_remove_returned_resources(root,state)
+    before = attest_auto_remove_cold_resources(root,state)
     journal = before["journal"]
     if type(_cold) is not bool:
         raise TransactionError("invalid Auto Remove completion scope")
+    forward = "auto_remove_forward_base" in journal
+    if forward and not _cold:
+        raise TransactionError("Auto Remove forward completion requires cold successor")
     if _cold:
         pin = _validate_auto_remove_cold_handoff(journal.get("auto_remove_cold_handoff"),journal)
     else:
@@ -965,9 +1108,14 @@ def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: di
     retired = state/(".retired-remove-"+pin["owner"]["id"])
     if (before != witness or retired.exists() or retired.is_symlink() or
             not callable(attest) or attest() is not True or
-            attest_auto_remove_returned_resources(root,state) != before):
+            attest_auto_remove_cold_resources(root,state) != before):
         raise TransactionError("Auto Remove recovery completion evidence changed")
     previous = journal["previous"]
+    if forward:
+        # Same irreversible cleanup and journal detachment as normal Remove.
+        _complete_remove_discard(root,state,work,journal,retired,
+            attest=lambda: attest_auto_remove_forward_resources(root,state)==before and attest() is True)
+        return "REMOVED"
     # All original resource inodes must already be live. Only an EMPTY
     # quarantine (permitted subdirectories) may be removed.
     q = _inspect_quarantine(root,previous)
@@ -977,8 +1125,8 @@ def _finish_auto_remove_recovery_handoff(root: Path, state: Path, *, witness: di
     # Also persist a previously completed quarantine removal before
     # detaching the journal on a retry.
     _sync_dir(root)
-    if (attest_auto_remove_returned_resources(root,state) != before or
-            attest() is not True or attest_auto_remove_returned_resources(root,state) != before or
+    if (attest_auto_remove_cold_resources(root,state) != before or
+            attest() is not True or attest_auto_remove_cold_resources(root,state) != before or
             retired.exists() or retired.is_symlink()):
         raise TransactionError("Auto Remove recovery completion raced")
     os.replace(work,retired)
@@ -1191,6 +1339,25 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
         raise TransactionError("committed Remove native owner is not attested")
     verify_binding()
 
+    def attest():
+        lifecycle.assert_started()
+        if _validate_native_owner(capture()) != new_owner:
+            raise TransactionError("committed native owner drifted during finalization")
+        verify_binding()
+        return _load_journal(work)==journal
+    _complete_remove_discard(root,state,work,journal,retired,attest=attest,
+                             acceptance_fault=acceptance_fault)
+
+
+def _complete_remove_discard(root: Path,state: Path,work: Path,journal: dict,retired: Path,
+                             *,attest,acceptance_fault: str | None = None) -> None:
+    """The original irreversible file deletion and terminal journal detach."""
+    if journal.get("phase")!="committing" or "rollback_intent" in journal or not callable(attest) or attest() is not True:
+        raise TransactionError("committed Remove discard witness refused")
+    previous = journal["previous"]
+    inodes = _validate_remove_inodes(journal["original_inodes"],previous)
+    q = _inspect_quarantine(root,previous)
+    installed_file = state/"installed.json"
     if installed_file.exists():
         installed_file.unlink()
         _sync_dir(state)
@@ -1214,16 +1381,18 @@ def _finish_committing_remove(root: Path, state: Path, work: Path,
     _clear_quarantine(root, previous)
     if installed_resources(root) != tracked_resources(root):
         raise TransactionError("post-commit upstream resources changed")
-    lifecycle.assert_started()
-    if _validate_native_owner(capture()) != new_owner:
+    if (attest() is not True or _load_journal(work)!=journal or
+            retired.exists() or retired.is_symlink()):
         raise TransactionError("committed native owner drifted during finalization")
-    verify_binding()
+    _sync_dir(root)
 
     # Atomic detachment from the pending journal path is a durable terminal
     # receipt. A crash while deleting retired backups cannot block Start or
     # make an already committed removal look like an unproven rollback.
     os.replace(work, retired)
     _sync_dir(state)
+    if work.exists() or work.is_symlink() or _load_journal(retired)!=journal:
+        raise TransactionError("committed Remove detachment uncertain")
     try:
         shutil.rmtree(retired)
         _sync_dir(state)
@@ -1249,7 +1418,11 @@ def recover(root: Path, state: Path, lifecycle) -> str:
     auto_handoff = bool({"auto_remove_handoff","auto_remove_cold_successor",
         "auto_remove_cold_handoff","auto_remove_cold_failures","auto_remove_cold_completed"} & journal.keys())
     early = "auto_remove_early_base" in journal
-    if (auto_handoff or early) and (not is_remove or journal.get("phase") != "restarting" or
+    forward = "auto_remove_forward_base" in journal
+    if forward and (not is_remove or journal.get("phase")!="committing" or early or
+            "auto_remove_handoff" in journal or "rollback_intent" in journal):
+        raise TransactionError("invalid Auto Remove forward obligation")
+    if not forward and (auto_handoff or early) and (not is_remove or journal.get("phase") != "restarting" or
             journal.get("rollback_intent") is not True or ("trial_binding" not in journal and not early) or
             not callable(getattr(lifecycle,"recover_auto_remove_native_common_apply",None))):
         raise TransactionError("AUTO_REMOVE_RECOVERY_HANDOFF_PENDING")
@@ -1265,6 +1438,18 @@ def recover(root: Path, state: Path, lifecycle) -> str:
         _validate_trial_binding(journal["trial_binding"], native_owner)
     if is_remove and journal.get("phase") == "committing":
         try:
+            resume = getattr(lifecycle,"recover_committing_auto_remove_native_common_apply",None)
+            if callable(resume):
+                result = resume(native_owner)
+                if result=="REMOVED":
+                    if (work.exists() or work.is_symlink() or _quarantine_path(root).exists() or
+                            _quarantine_path(root).is_symlink() or installed_resources(root)!=tracked_resources(root)):
+                        raise TransactionError("Auto Remove forward completion retained resources")
+                    return result
+                if result!="NOT_APPLICABLE" or forward or _load_journal(work)!=journal:
+                    raise TransactionError("Auto Remove forward obligation pending")
+            elif forward:
+                raise TransactionError("Auto Remove forward recovery route unavailable")
             _finish_committing_remove(root, state, work, journal, lifecycle)
             return "REMOVED"
         except Exception as exc:

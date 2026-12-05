@@ -123,6 +123,15 @@ class NativeLifecycle:
             bound = observe("common-bound-list-running-stage")
             if bound.returncode == 0 and not bound.stdout and not bound.stderr:
                 return
+            # Only the typed schema mismatch can select the already
+            # qualified original RUNNING Auto owner. Never fallback from
+            # an unknown/incomplete List observation or transport failure.
+            if (bound.returncode == 69 and not bound.stdout and bound.stderr.strip() ==
+                    "ERROR: shared Apply operation cannot advance: bound List Apply requires ordinary terminal schema1"):
+                auto = observe("common-bound-no-change-stage")
+                if (auto.returncode == 0 and not auto.stderr and
+                        re.fullmatch(r"bound-no-change-owner=[a-f0-9]{32}\n",auto.stdout)):
+                    return
         raise TransactionError(reason)
 
     def start_trial_native_common_apply(self) -> str:
@@ -161,7 +170,15 @@ class NativeLifecycle:
             raise TransactionError("committed native Remove binding not attested")
 
     def recover_auto_remove_native_common_apply(self, owner: dict) -> str:
-        """Join only the original Auto rollback dispatcher under borrowed FD9."""
+        """Only pre-commit rollback may return RESTORED."""
+        return self._recover_auto_remove(owner,terminal="RESTORED")
+
+    def recover_committing_auto_remove_native_common_apply(self, owner: dict) -> str:
+        """Only irreversible completion may return REMOVED."""
+        return self._recover_auto_remove(owner,terminal="REMOVED")
+
+    def _recover_auto_remove(self, owner: dict, *, terminal: str) -> str:
+        """Join the same original resource dispatcher under borrowed FD9."""
         from extra_resources_transaction import _validate_native_owner
         old = _validate_native_owner(owner)
         environment = dict(os.environ)
@@ -172,7 +189,7 @@ class NativeLifecycle:
              old["id"],old["page"],old["candidate"]],
             environment=environment,budget=900)
         if result.returncode == 0:
-            for receipt in ("NOT_APPLICABLE","RESTORED"):
+            for receipt in ("NOT_APPLICABLE",terminal):
                 if result.stdout == "native-auto-remove-dispatch="+receipt+"\n":
                     return receipt
         raise TransactionError("RESTORE_FAILED: Auto Remove recovery outcome uncertain")

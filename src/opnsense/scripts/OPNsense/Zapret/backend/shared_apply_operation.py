@@ -1212,6 +1212,29 @@ def _auto_remove_early_origin(origin: dict) -> tuple:
     return record,frozenset(used)
 
 
+def _auto_remove_forward_origin(origin: dict) -> tuple:
+    """The committed trial is the irreversible predecessor, not the old owner."""
+    if (type(origin) is not dict or set(origin)!={"record","wal_sha256","resource_sha256","trial","direction"} or
+            origin["direction"]!="forward" or type(origin["record"]) is not dict or
+            any(type(origin[key]) is not str or not DIGEST.fullmatch(origin[key])
+                for key in ("wal_sha256","resource_sha256"))):
+        raise SharedOperationError("invalid Auto Remove forward origin")
+    record = origin["record"]
+    _validate_record(record)
+    if (set(record)!={"schema","phase","detail","previous","manifest","previous_manifest"} or
+            record["phase"]!="committed" or record["manifest"]["schema"]!=2 or
+            record["previous_manifest"]["schema"]!=2 or
+            record["detail"]["page"]!=record["previous"]["page"] or record["detail"]["page"]!="strategies" or
+            record["detail"]["base"]!=record["detail"]["candidate"] or
+            record["detail"]["candidate"]!=record["previous"]["candidate"] or
+            record["detail"]["changed_fields"]!=[] or
+            origin["trial"]!={"owner":{key:record["detail"][key] for key in ("id","page","candidate")},
+                              "seal_sha256":record["manifest"]["seal_sha256"]} or
+            _auto_remove_checkpoint_digest(record)!=origin["wal_sha256"]):
+        raise SharedOperationError("Auto Remove forward original lineage changed")
+    return record,frozenset((record["detail"]["id"],record["previous"]["id"]))
+
+
 def _auto_remove_cold_completed_chain(origin: dict, completed: list) -> tuple:
     """Read-only exact provenance for completed cold cycles and their failures.
 
@@ -1222,7 +1245,8 @@ def _auto_remove_cold_completed_chain(origin: dict, completed: list) -> tuple:
     if type(origin) is not dict or type(completed) is not list or len(completed) > 32:
         raise SharedOperationError("invalid Auto Remove completed cold history")
     if "record" in origin:
-        terminal,identities = _auto_remove_early_origin(origin)
+        terminal,identities = (_auto_remove_forward_origin(origin) if "direction" in origin
+                               else _auto_remove_early_origin(origin))
         used = set(identities)
     else:
         pending = origin.get("pending_record")
@@ -6449,6 +6473,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
         raise SharedOperationError("Auto Remove handoff recovery lock scope refused")
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from extra_resources_transaction import (attest_auto_remove_returned_resources,
+        attest_auto_remove_cold_resources,_validate_auto_remove_forward_base,_auto_remove_forward_scope,
         _validate_auto_remove_cold_successor, _validate_auto_remove_cold_handoff,
         _validate_auto_remove_cold_failures,_validate_auto_remove_early_base,_auto_remove_early_scope)
     store = SharedApplyOperation(owner=0)
@@ -6467,11 +6492,22 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
                  (AUTO_REMOVE_RECOVERY_EPOCH_FINALIZING,"committed")) or
                 actual["detail"]["candidate"] != config_digest):
             raise SharedOperationError("Auto Remove handoff recovery WAL scope refused")
-        witness = attest_auto_remove_returned_resources(root,state)
+        witness = (attest_auto_remove_cold_resources(root,state) if cold_prepared
+                   else attest_auto_remove_returned_resources(root,state))
         journal = witness["journal"]
         early = journal.get("auto_remove_early_base")
         completed = journal.get("auto_remove_cold_completed",[])
-        if early is not None:
+        forward = journal.get("auto_remove_forward_base")
+        if forward is not None:
+            _validate_auto_remove_forward_base(forward,journal)
+            pending,_ = _auto_remove_forward_origin(forward)
+            if not cold_prepared or _auto_remove_forward_scope(witness)!=forward["resource_sha256"]:
+                raise SharedOperationError("Auto Remove forward resource correlation refused")
+            old = {key:pending["previous"][key] for key in ("id","page","candidate")}
+            _remove_trial_binding(journal,pending["detail"],bound=True,
+                                  manifest=pending["manifest"],native=True)
+            terminal,used = _auto_remove_cold_completed_chain(forward,completed)
+        elif early is not None:
             _validate_auto_remove_early_base(early,journal)
             pending,_ = _auto_remove_early_origin(early)
             if not cold_prepared or _auto_remove_early_scope(witness)!=early["resource_sha256"]:
@@ -6515,7 +6551,7 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
                 if final_pin is None:
                     # Atomic archive + next pin survived, WAL transfer did not.
                     if (failures or actual != terminal or
-                            (not (completed or early is not None)) or
+                            (not (completed or early is not None or forward is not None)) or
                             (completed and selected is None)):
                         raise SharedOperationError("Auto Remove archived cold terminal correlation refused")
                     projected = None
@@ -6535,11 +6571,13 @@ def _native_read_auto_remove_recovery_handoff_fd9(*, config_digest: str,
                 raise SharedOperationError("Auto Remove cold PREPARED correlation refused")
         elif completed or failures or final_pin is not None or actual not in (pending,terminal) or (selected is not None and actual != terminal):
             raise SharedOperationError("Auto Remove handoff recovery WAL changed")
-        if (witness["owner"] != old or journal.get("phase") != "restarting" or
-                journal.get("rollback_intent") is not True or
-                set(witness["locations"].values()) != {"live"}):
+        if (witness["owner"]!=old or
+                (forward is not None and (journal.get("phase")!="committing" or
+                    "rollback_intent" in journal or set(witness["locations"].values())!={"discard-only"})) or
+                (forward is None and (journal.get("phase")!="restarting" or
+                    journal.get("rollback_intent") is not True or set(witness["locations"].values())!={"live"}))):
             raise SharedOperationError("Auto Remove handoff recovery resources changed")
-        if early is None:
+        if early is None and forward is None:
             _remove_trial_binding(journal,history["detail"],bound=True,
                                   manifest=history["manifest"],native=True)
             correlated = {**witness,"journal":{key:value for key,value in journal.items()
@@ -6811,7 +6849,15 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
         if handoff()!=first:
             raise SharedOperationError("Auto Remove early retired lineage changed")
         return result
-    if _cold_terminal:
+    forward_initial = ("auto_remove_forward_base" in journal and not
+        ({"auto_remove_cold_handoff","auto_remove_cold_completed"} & journal.keys()))
+    if forward_initial:
+        if record!=pending or record!=journal["auto_remove_forward_base"]["record"]:
+            raise SharedOperationError("Auto Remove forward retirement original WAL changed")
+        from neutral_schema3_quiescent_preimage import _sealed_candidate_wan
+        expected_wan = _sealed_candidate_wan(record,parent=WORK,owner_uid=0,config_fd=None,inert=False)
+        pins = None
+    elif _cold_terminal:
         journal = witness["journal"]
         pin = journal.get("auto_remove_cold_handoff")
         if pin is None and journal.get("auto_remove_cold_completed"):
@@ -6837,7 +6883,7 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
         if handoff() != first:
             raise SharedOperationError("Auto Remove cold retirement handoff changed")
         verify_original_operation_pins(record=pending,parent=WORK,owner_uid=0)
-        if _cold_terminal:
+        if _cold_terminal and not forward_initial:
             selected = pending["auto_remove_cold_successor"]
             backup = COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{COMMON_ACTIVE.name}-{operation}"
             if (_release_hash(backup,0) != selected["retired_tree_sha256"] or
@@ -6858,7 +6904,7 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
             raise SharedOperationError("Auto Remove cold retirement owner changed")
         epoch = EpochReceipts(owner_uid=0).verify_learning_stopped_epoch(proof,workspace=work)
         if (epoch["generation"] != operation or
-                epoch["pretraffic_sha256"] != pins["pretraffic_sha256"] or
+                (pins is not None and epoch["pretraffic_sha256"] != pins["pretraffic_sha256"]) or
                 attest_learning_stopped_generation() != proof or
                 _native_preflight(operation,"strategies") != config or
                 _native_wan() != expected_wan or handoff() != first):
@@ -6918,7 +6964,8 @@ def _auto_remove_cold_base_chain(journal: dict, *, include_final: bool = False) 
         completed = [*completed,{"handoff":journal["auto_remove_cold_handoff"],
             "failures":journal.get("auto_remove_cold_failures",[])}]
     return _auto_remove_cold_completed_chain(
-        journal.get("auto_remove_early_base",journal.get("auto_remove_handoff")),completed)
+        journal.get("auto_remove_forward_base",journal.get("auto_remove_early_base",
+            journal.get("auto_remove_handoff"))),completed)
 
 
 def _native_read_auto_remove_cold_base_fd9(*, config_digest: str) -> tuple:
@@ -6926,11 +6973,11 @@ def _native_read_auto_remove_cold_base_fd9(*, config_digest: str) -> tuple:
     from voice_ipfw_adapter import require_lifecycle_lock
     require_lifecycle_lock()
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-    from extra_resources_transaction import attest_auto_remove_returned_resources
-    witness = attest_auto_remove_returned_resources(Path("/usr/local/etc/zapret2"),
+    from extra_resources_transaction import attest_auto_remove_cold_resources
+    witness = attest_auto_remove_cold_resources(Path("/usr/local/etc/zapret2"),
         Path("/var/db/zapret2-restyle/extra-resources"))
     journal = witness["journal"]
-    cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed","auto_remove_early_base"} & journal.keys())
+    cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed","auto_remove_early_base","auto_remove_forward_base"} & journal.keys())
     first = _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest,
         **({"cold_prepared":True,"cold_terminal":True} if cold else {}))
     if first[2] != witness or first[0].get("phase") not in ("committed","restored"):
@@ -6962,7 +7009,7 @@ def _native_qualify_auto_remove_cold_successor_fd9(fresh: str, *, config_digest:
     record,pending,witness = first
     journal = witness["journal"]
     terminal,used = _auto_remove_cold_base_chain(journal,include_final=True)
-    cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed","auto_remove_early_base"} & journal.keys())
+    cold = bool({"auto_remove_cold_handoff","auto_remove_cold_completed","auto_remove_early_base","auto_remove_forward_base"} & journal.keys())
     if record != terminal or fresh in used:
         raise SharedOperationError("Auto Remove cold successor requires fresh committed lineage")
     selected = (None if "auto_remove_cold_handoff" in journal else
@@ -7502,7 +7549,8 @@ def _native_finish_auto_remove_cold_resources_locked(record: dict, *, config_fd:
         attest=lambda:observe() == first,_cold=True)
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd,CONFIG_PATH,owner_uid=None)
-    if (result != "RESTORED" or store.read() != record or
+    expected_result = "REMOVED" if "auto_remove_forward_base" in witness["journal"] else "RESTORED"
+    if (result != expected_result or store.read() != record or
             _attest_auto_remove_cold_committed_locked(record,pending=pending,
                 config_fd=config_fd,config_digest=config_digest,queue_fd=queue_fd) != first or
             store.read() != record):
