@@ -2796,7 +2796,10 @@ class Coordinator(unittest.TestCase):
                       "cold-scope-resource","cold-scope-proof",
                       "retire-ok","retire-resume","retire-pending","retire-resource",
                       "retire-config","retire-epoch","retire-kernel","retire-worker",
-                      "retire-receipt","retire-ready","retire-tree"):
+                      "retire-receipt","retire-ready","retire-tree","retire-verify","retire-verify-ready",
+                      "retire-verify-tree","successor-build","successor-sealed","successor-reused",
+                      "successor-pending","successor-resource","successor-xml","successor-plan",
+                      "successor-residue","successor-projection","successor-retirement-race"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 actual={**record,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATED} if fault=="wrong-phase" else record
                 complete_case=fault.startswith("complete-")
@@ -2804,11 +2807,13 @@ class Coordinator(unittest.TestCase):
                 resume_case=fault.startswith("resume-")
                 cold_case=fault.startswith("cold-scope-")
                 retire_case=fault.startswith("retire-")
+                successor_case=fault.startswith("successor-")
                 if (complete_case and fault!="complete-pending") or (
                         recover_case and fault!="recover-pending") or fault in (
                         "resume-committed","resume-completion","resume-committed-proof") or (
                         cold_case and fault!="cold-scope-pending") or (
-                        retire_case and fault!="retire-pending"):
+                        retire_case and fault!="retire-pending") or (
+                        successor_case and fault!="successor-pending"):
                     actual=terminal
                 if fault=="recover-wal":
                     # A structurally valid but foreign committed generation.
@@ -2826,7 +2831,7 @@ class Coordinator(unittest.TestCase):
                              "recover-pending","recover-committed","recover-resource","recover-wal",
                              "resume-pending","resume-committed","resume-preproof","resume-postproof",
                              "resume-completion","resume-drift","resume-committed-proof",
-                             "cold-scope-ok","cold-scope-pending","cold-scope-resource","cold-scope-proof") or retire_case:
+                             "cold-scope-ok","cold-scope-pending","cold-scope-resource","cold-scope-proof") or retire_case or successor_case:
                     start["auto_remove_handoff"]=handoff
                 elif fault in ("foreign-pin","terminal-foreign","complete-foreign","recover-foreign"):
                     start["auto_remove_handoff"]={**handoff,"pending_wal_sha256":"0"*64}
@@ -2837,7 +2842,7 @@ class Coordinator(unittest.TestCase):
                 def returned(*a):
                     current=resources._load_journal(work)
                     witness={**original,"journal":current,"locations":{"lua/extra.lua":"live"}}
-                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift","cold-scope-resource","retire-resource") or (
+                    if fault in ("resource-drift","terminal-drift","complete-drift","recover-resource","resume-drift","cold-scope-resource","retire-resource","successor-resource") or (
                             fault=="terminal-postresource" and self.store.read()==terminal):
                         witness["upstream"]={**witness["upstream"],"lua/foreign.lua":"4"*64}
                     return witness
@@ -2868,6 +2873,65 @@ class Coordinator(unittest.TestCase):
                 def execute():
                     return op.native_pin_auto_remove_recovery_handoff_locked(actual,
                         config_fd=5 if fault=="wrong-fd" else 4,config_digest=DIG,queue_fd=3)
+                if successor_case:
+                    import shared_apply_render as render
+                    fresh="d"*32
+                    detached=seal.WORK/fresh
+                    detached.mkdir(parents=True,exist_ok=True)
+                    plan={"result":"prepared","page":"strategies","dependencies":DIG,
+                          "changed_fields":[],"candidate":{"general":{"enabled":"1"},
+                          "hostlist":{"mode":"auto"}}}
+                    if fault=="successor-plan":
+                        plan["candidate"]["hostlist"]["mode"]="list"
+                    (detached/"plan.json").write_text(json.dumps(plan))
+                    (detached/"candidate.xml").write_bytes(
+                        b"<foreign/>" if fault=="successor-xml" else b"<config/>")
+                    residue=q.EPOCH_ROOT/fresh
+                    if fault=="successor-residue":
+                        residue.mkdir()
+                        stack.callback(residue.rmdir)
+                    events=[]
+                    def retirement(*,config_digest,verify_only):
+                        self.assertEqual((config_digest,verify_only),(DIG,True))
+                        events.append("retired")
+                        return {"result":"retired","generation":RETRY,"tree_sha256":
+                            TREE if fault=="successor-retirement-race" and len(events)>1 else NEW_TREE}
+                    managed=(("managed/hostlist-youtube.txt","3"*64),("managed/hostlist-user.txt","4"*64))
+                    def project(old,new,base,candidate,tree):
+                        self.assertEqual((old,new,base,candidate,tree),
+                            (seal.WORK/RETRY,detached,DIG,DIG,NEW_TREE))
+                        events.append("project")
+                        return managed[:1] if fault=="successor-projection" else managed
+                    config={"result":"prepared","snapshot":DIG,"enabled":"1",
+                            "changes":0,"base":DIG,"candidate":DIG,"fields":[]}
+                    for mod,name,fn in (
+                        (op,"_native_retire_auto_remove_recovery_cold_fd9",retirement),
+                        (render,"regular",lambda path,*a,**kw:path.stat()),
+                        (origin,"verify_learning_retired_successor",project),
+                        (seal,"verify_seal",lambda *a,**kw:{"id":fresh}),
+                        (wan,"_native_preflight",lambda *a:config)):
+                        stack.enter_context(patch.object(mod,name,side_effect=fn))
+                    sealed=fault in ("successor-sealed","successor-projection")
+                    with patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
+                        def qualify():
+                            return op._native_qualify_auto_remove_cold_successor_fd9(
+                                RETRY if fault=="successor-reused" else fresh,
+                                config_digest=DIG,sealed=sealed)
+                        if fault in ("successor-build","successor-sealed"):
+                            self.assertEqual(qualify(),{"generation":fresh,"previous":RETRY,
+                                "tree_sha256":NEW_TREE,"sealed":sealed,
+                                "managed":managed if sealed else None})
+                            self.assertEqual(events.count("retired"),2)
+                            self.assertEqual(events.count("project"),3 if sealed else 0)
+                        else:
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                qualify()
+                    self.assertEqual(writes.call_count,0)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    self.assertEqual(self.calls,[])
+                    continue
                 if retire_case:
                     import auto_detect_owner as auto_owner
                     import auto_detect_minute as minute
@@ -2894,7 +2958,7 @@ class Coordinator(unittest.TestCase):
                         return 0
                     def ready():
                         events.append("ready")
-                        print("auto-detect-retire="+("foreign" if fault=="retire-ready" else "ready"))
+                        print("auto-detect-retire="+("foreign" if fault in ("retire-ready","retire-verify-ready") else "ready"))
                         return 0
                     for mod,name,fn in (
                         (auto_owner,"attest_learning_stopped_generation",lambda:proof),
@@ -2905,20 +2969,22 @@ class Coordinator(unittest.TestCase):
                         (minute,"native_retire_once",once),
                         (minute,"native_retired_ready",ready),
                         (op,"_native_bound_terminal_acked_tree",
-                         lambda *a:None if fault=="retire-tree" else NEW_TREE)):
+                         lambda *a:None if fault in ("retire-tree","retire-verify-tree") else NEW_TREE)):
                         stack.enter_context(patch.object(mod,name,side_effect=fn))
                     with patch.object(locks,"assert_inherited_config_fd",
                             side_effect=AssertionError("FD4 re-acquisition")), \
                             patch.object(self.store,"_persist_record",side_effect=AssertionError("WAL write")):
                         def retire():
-                            return op._native_retire_auto_remove_recovery_cold_fd9(config_digest=DIG)
-                        if fault in ("retire-ok","retire-resume"):
+                            return op._native_retire_auto_remove_recovery_cold_fd9(
+                                config_digest=DIG,verify_only=fault.startswith("retire-verify"))
+                        if fault in ("retire-ok","retire-resume","retire-verify"):
                             self.assertEqual(retire(),{"result":"retired","generation":RETRY,"tree_sha256":NEW_TREE})
                         else:
                             with self.assertRaises((ValueError,RuntimeError)):
                                 retire()
                     self.assertEqual(events,["worker","worker","ready"] if fault=="retire-ok" else
                         ["worker","ready"] if fault in ("retire-resume","retire-ready","retire-tree") else
+                        ["ready"] if fault in ("retire-verify","retire-verify-ready") else
                         ["worker"] if fault in ("retire-worker","retire-receipt") else [])
                     self.assertEqual(writes.call_count,0)
                     self.assertEqual(path.read_bytes(),before)

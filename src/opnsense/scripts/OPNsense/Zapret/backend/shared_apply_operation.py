@@ -6158,7 +6158,8 @@ def _native_attest_auto_remove_recovery_cold_locked(*, config_fd: int,
     return actual,pending,epoch
 
 
-def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str) -> dict:
+def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str,
+                                                    verify_only: bool = False) -> dict:
     """Resume original STOPPED P1/ACK and retirement, not a physical Start.
 
     Caller owns setup.lock and FD9 only, with no inherited P2a/Config
@@ -6179,6 +6180,8 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str) -> dict:
     from voice_live_inspect import COMMON_ACTIVE
     from voice_ipfw_adapter import require_lifecycle_lock
 
+    if type(verify_only) is not bool:
+        raise SharedOperationError("Auto Remove cold retirement mode refused")
     def handoff():
         return _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)
     first = handoff()
@@ -6220,6 +6223,21 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str) -> dict:
     identity = observe()
     if observe() != identity:
         raise SharedOperationError("Auto Remove cold retirement preimage raced")
+    if verify_only:
+        # The original full terminal projection uses existing_only P2a.
+        # Prove this BEFORE the general retired-ready reader, so a missing
+        # queue or incomplete retirement cannot be initialized here.
+        tree = _native_bound_terminal_acked_tree(operation,config_digest,work,COMMON_ACTIVE,0)
+        if type(tree) is not str or not DIGEST.fullmatch(tree) or observe() != identity:
+            raise SharedOperationError("Auto Remove terminal retired tree changed")
+        ready = io.StringIO()
+        with contextlib.redirect_stdout(ready):
+            rc = native_retired_ready()
+        if (rc != 0 or ready.getvalue().splitlines() != ["auto-detect-retire=ready"] or
+                _native_bound_terminal_acked_tree(operation,config_digest,work,COMMON_ACTIVE,0) != tree or
+                observe() != identity):
+            raise SharedOperationError("Auto Remove terminal retirement proof changed")
+        return {"result":"retired","generation":operation,"tree_sha256":tree}
     # Same bounded budget and receipt grammar as original S12. Do not
     # restart the live launch or delete historical producer files here.
     for _ in range(16):
@@ -6246,6 +6264,96 @@ def _native_retire_auto_remove_recovery_cold_fd9(*, config_digest: str) -> dict:
             raise SharedOperationError("Auto Remove terminal retired tree changed")
         return {"result":"retired","generation":operation,"tree_sha256":tree}
     raise SharedOperationError("Auto Remove original retirement budget exhausted")
+
+
+def _native_qualify_auto_remove_cold_successor_fd9(fresh: str, *, config_digest: str,
+                                                       sealed: bool = False) -> dict:
+    """Read-only detached S11 successor admission of a cold retired handoff.
+
+    The old committed generation and resource journal remain authoritative.
+    In contrast to an unchanged sealed Start, terminal ACK may legitimately
+    update the two managed HOSTLISTs. Reuse the original retired-successor
+    projection against the independently qualified full terminal tree.
+    No PREPARED transition, binding, epoch, Config save or Start here.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH
+    from auto_detect_origin_map import _capture_file, verify_learning_retired_successor
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
+    from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+    from shared_apply_render import regular
+    from shared_apply_seal import WORK, verify_seal
+    from voice_live_inspect import COMMON_ACTIVE
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if type(fresh) is not str or not OP_ID.fullmatch(fresh) or type(sealed) is not bool:
+        raise SharedOperationError("Auto Remove cold successor scope refused")
+    first = _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest)
+    record,pending,_ = first
+    history = pending["auto_remove_recovery"]["restored_record"]
+    if (record != _auto_remove_recovery_terminal(pending) or
+            fresh in (record["detail"]["id"],history["detail"]["id"],history["previous"]["id"])):
+        raise SharedOperationError("Auto Remove cold successor requires fresh committed lineage")
+    prior = record["detail"]["id"]
+    work,old = WORK/fresh,WORK/prior
+    detail = {"base":config_digest,"candidate":config_digest,"changed_fields":[]}
+    def retirement():
+        require_lifecycle_lock()
+        if _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest) != first:
+            raise SharedOperationError("Auto Remove cold successor handoff changed")
+        retired = _native_retire_auto_remove_recovery_cold_fd9(
+            config_digest=config_digest,verify_only=True)
+        if (type(retired) is not dict or set(retired) != {"result","generation","tree_sha256"} or
+                retired["result"] != "retired" or retired["generation"] != prior or
+                type(retired["tree_sha256"]) is not str or not DIGEST.fullmatch(retired["tree_sha256"]) or
+                _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest) != first):
+            raise SharedOperationError("Auto Remove cold successor retirement changed")
+        return retired
+    retired = retirement()
+    def observe():
+        require_lifecycle_lock()
+        if _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest) != first:
+            raise SharedOperationError("Auto Remove cold successor WAL changed")
+        regular(WORK,0,directory=True)
+        regular(work,0,directory=True)
+        name = COMMON_ACTIVE.name
+        if any(_present(path) for path in (EPOCH_ROOT/fresh,
+                COMMON_ACTIVE.parent/f".{name}.stage.{fresh}",
+                COMMON_ACTIVE.parent/f".{name}.old.{fresh}",
+                COMMON_ACTIVE.with_name("runtime-v2-backups")/f"{name}-{fresh}")):
+            raise SharedOperationError("Auto Remove cold successor physical residue")
+        if not sealed and set(os.listdir(work)) != {"candidate.xml","plan.json"}:
+            raise SharedOperationError("Auto Remove cold successor detached source required")
+        plan = _capture_file(work/"plan.json",65536,0)
+        xml = _capture_file(work/"candidate.xml",16777216,0)
+        current = _capture_file(CONFIG_PATH,16777216)
+        _saved_start_plan_scope(json.loads(plan),config_digest)
+        config = _native_preflight(fresh,"strategies")
+        _qualified_config(config,detail,True)
+        if xml != current:
+            raise SharedOperationError("Auto Remove cold successor Config differs")
+        signature = managed = None
+        if sealed:
+            signature = verify_seal(work,owner=0)
+            managed = verify_learning_retired_successor(old,work,config_digest,config_digest,
+                                                         retired["tree_sha256"])
+            if (type(signature) is not dict or signature.get("id") != fresh or
+                    type(managed) is not tuple or len(managed) != 2 or
+                    tuple(row[0] for row in managed) !=
+                        ("managed/hostlist-youtube.txt","managed/hostlist-user.txt") or
+                    any(type(row[1]) is not str or not DIGEST.fullmatch(row[1]) for row in managed) or
+                    verify_seal(work,owner=0) != signature):
+                raise SharedOperationError("Auto Remove cold successor sealed projection changed")
+        if (_capture_file(work/"plan.json",65536,0) != plan or
+                _capture_file(work/"candidate.xml",16777216,0) != xml or
+                _capture_file(CONFIG_PATH,16777216) != current or
+                _native_preflight(fresh,"strategies") != config or
+                _native_read_auto_remove_recovery_handoff_fd9(config_digest=config_digest) != first):
+            raise SharedOperationError("Auto Remove cold successor source changed")
+        return plan,xml,config,signature,managed
+    evidence = observe()
+    if observe() != evidence or retirement() != retired or observe() != evidence:
+        raise SharedOperationError("Auto Remove cold successor evidence raced")
+    return {"generation":fresh,"previous":prior,"tree_sha256":retired["tree_sha256"],
+            "sealed":sealed,"managed":evidence[4]}
 
 
 def _native_resume_auto_remove_recovery_handoff_locked(*, config_fd: int,
