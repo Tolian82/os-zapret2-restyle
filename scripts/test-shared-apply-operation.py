@@ -1387,6 +1387,131 @@ class TestJournal(unittest.TestCase):
                 self.assertEqual(result["id" if phase == "prepared" else "trial"], trial["id"])
                 self.assertEqual(store.read(), record)
 
+    def test_bound_auto_remove_prepared_pins_resource_before_original_wal(self):
+        import copy
+        import os
+        import shared_apply_operation as op
+        import shared_apply_seal as seal
+        import shared_apply_render as render
+        import auto_detect_original_lock_handoff as locks
+        import neutral_root_stage as roots
+        import neutral_schema3_saved_wan_preimage as native
+        import voice_ipfw_adapter as ipfw
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+
+        for case in ("ok", "missing-lock-scope", "already-pinned", "resource-race",
+                     "sealed-refusal", "wrong-pin", "pinned-resource-race"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                store = SharedApplyOperation(root / "wal")
+                old = {**detail("a"*32), "page":"strategies", "base":"b"*64, "changed_fields":[]}
+                new = {"id":"c"*32, "page":"strategies", "base":old["candidate"],
+                       "candidate":old["candidate"], "changed_fields":[]}
+                owner = {key:old[key] for key in ("id","page","candidate")}
+                binding = {"owner":{key:new[key] for key in ("id","page","candidate")},
+                           "seal_sha256":"e"*64}
+                oldpin = {"schema":2, "generation":old["id"], "root_sha256":"d"*64,
+                          "seal_sha256":"f"*64, "candidate_sha256":old["candidate"]}
+                predecessor = {"schema":1,"phase":"committed","detail":old,"manifest":oldpin}
+                store._persist_record(predecessor)
+                state = root / "resources"
+                (state / "transaction").mkdir(parents=True)
+                journal = state / "transaction/journal.json"
+                resource = {"schema":1,"mode":"remove","phase":"restarting",
+                            "previous":{"lua/extra.lua":"1"*64},"incoming":{},
+                            "source_commit":"2"*40,"native_owner":owner}
+                if case == "already-pinned":
+                    resource["trial_binding"] = binding
+                journal.write_text(json.dumps(resource))
+                config = root / "config.xml"
+                work = root / "work" / new["id"]
+                work.mkdir(parents=True)
+                candidate = work / "candidate.xml"
+                config.write_bytes(b"<config/>")
+                candidate.write_bytes(config.read_bytes())
+                # Translate only the two test XML inodes and Config parent
+                # to the native root ownership expected by this gate.
+                # All byte/descriptor, WAL and fsync operations remain real.
+                real_lstat, real_fstat = Path.lstat, os.fstat
+                xml_inodes = {(p.stat().st_dev,p.stat().st_ino) for p in (config,candidate)}
+                class RootStat:
+                    st_uid = st_gid = 0
+                    def __init__(self, value):
+                        self.value = value
+                    def __getattr__(self, name):
+                        return getattr(self.value, name)
+                def lstat(path, *args, **kwargs):
+                    info = real_lstat(path,*args,**kwargs)
+                    return RootStat(info) if path in (config,root,candidate) else info
+                def fstat(fd):
+                    info = real_fstat(fd)
+                    return RootStat(info) if (info.st_dev,info.st_ino) in xml_inodes else info
+                context = op.native_remove_trial_context
+                prepared = op.native_remove_prepared_trial
+                raw_seal = {"sha256":{"release":"3"*64},"id":new["id"]}
+                observations = []
+                pin_calls = []
+                def resource_observe(*args):
+                    observations.append(1)
+                    result = {"owner":owner,"journal":json.loads(journal.read_text()),
+                              "upstream":{"lua/upstream.lua":"4"*64}}
+                    if case == "resource-race" and len(observations) > 1:
+                        result["upstream"]["lua/other.lua"] = "5"*64
+                    if case == "pinned-resource-race" and pin_calls:
+                        result["upstream"]["lua/other.lua"] = "5"*64
+                    return copy.deepcopy(result)
+                def pin_trial(operation):
+                    self.assertEqual(operation,new["id"])
+                    self.assertEqual(store.read(),predecessor)
+                    value = json.loads(journal.read_text())
+                    self.assertNotIn("trial_binding",value)
+                    pin_calls.append(operation)
+                    value["trial_binding"] = ({**binding,"seal_sha256":"6"*64}
+                                              if case == "wrong-pin" else binding)
+                    journal.write_text(json.dumps(value))
+                def sealed(operation):
+                    self.assertEqual(operation,new["id"])
+                    if case == "sealed-refusal":
+                        raise SharedOperationError("sealed predecessor differs")
+                for mod,name,value in (
+                    (op.sys,"platform","freebsd15"), (os,"geteuid",lambda:0),
+                    (op,"SharedApplyOperation",lambda *a,**kw:store),
+                    (op,"native_bound_saved_start_sealed_gate",sealed),
+                    (op,"native_remove_trial_context",lambda:context(store.root,state)),
+                    (op,"native_remove_prepared_trial",lambda:prepared(store.root,state)),
+                    (op,"native_pin_remove_trial",pin_trial),
+                    (op,"_native_remove_seal_digest",lambda operation:binding["seal_sha256"]),
+                    (resources,"attest_quarantined_remove_trial",resource_observe),
+                    (roots,"verify_original_operation_pins",lambda **kw:None),
+                    (ipfw,"require_lifecycle_lock",lambda:None),
+                    (seal,"WORK",work.parent), (seal,"verify_seal",lambda *a,**kw:raw_seal),
+                    (render,"regular",lambda path,*a,**kw:RootStat(real_lstat(path))),
+                    (locks,"CONFIG_PATH",config), (native,"_native_preflight",lambda *a:{
+                        "base":old["candidate"],"candidate":old["candidate"],
+                        "enabled":"1","fields":[]}),
+                    (Path,"lstat",lstat), (os,"fstat",fstat)):
+                    stack.enter_context(patch.object(mod,name,value))
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0" if case == "missing-lock-scope" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                expected = {"schema":1,"phase":"prepared","detail":new,
+                            "previous":old,"previous_manifest":oldpin}
+                if case == "ok":
+                    self.assertEqual(op.native_bound_auto_remove_record_prepared(new["id"]),expected)
+                    self.assertEqual(store.read(),expected)
+                    self.assertEqual(json.loads(journal.read_text())["trial_binding"],binding)
+                    self.assertEqual(pin_calls,[new["id"]])
+                    with self.assertRaises(SharedOperationError):
+                        op.native_bound_auto_remove_record_prepared(new["id"])
+                    self.assertEqual(pin_calls,[new["id"]])
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        op.native_bound_auto_remove_record_prepared(new["id"])
+                    self.assertEqual(store.read(),predecessor)
+                    self.assertEqual(len(pin_calls),1 if case in ("wrong-pin","pinned-resource-race") else 0)
+                self.assertEqual(config.read_bytes(),b"<config/>")
+
     def test_remove_binding_cli_refuses_non_native_owner(self):
         for command in (["remove-pin-trial", "a"*32],
                         ["remove-verify-committed", "a"*32, "b"*64]):

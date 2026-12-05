@@ -6220,7 +6220,19 @@ def native_bound_changed_auto_record_prepared(operation: str) -> dict:
     return _native_bound_auto_successor_record_prepared(operation, changed=True)
 
 
-def _native_bound_auto_successor_record_prepared(operation: str, *, changed: bool) -> dict:
+def native_bound_auto_remove_record_prepared(operation: str) -> dict:
+    """Private resource-pinned Auto successor PREPARED, never a Start permit.
+
+    The caller must already hold setup.lock -> original FD9 and have
+    quarantined the exact extras. No public dispatcher invokes this entry
+    until both resource recovery directions have been qualified.
+    """
+    return _native_bound_auto_successor_record_prepared(operation, changed=False,
+                                                       remove_trial=True)
+
+
+def _native_bound_auto_successor_record_prepared(operation: str, *, changed: bool,
+                                                  remove_trial: bool = False) -> dict:
     """The ONE original FD9 WAL PREPARED transition for sealed stopped Auto.
 
     The immutable source is independently checked twice before the first
@@ -6240,6 +6252,11 @@ def _native_bound_auto_successor_record_prepared(operation: str, *, changed: boo
             type(operation) is not str or not OP_ID.fullmatch(operation)):
         raise SharedOperationError("saved Start PREPARED requires original root FD9")
     require_lifecycle_lock()
+    if (type(remove_trial) is not bool or
+            (remove_trial and (changed or
+             os.environ.get("EXTRA_RESOURCES_SETUP_LOCK_OWNER") != "1" or
+             os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL") != "1"))):
+        raise SharedOperationError("Auto Remove PREPARED scope refused")
     store = SharedApplyOperation(owner=0)
     predecessor = store.read()
     prior = committed_owner(predecessor)
@@ -6254,6 +6271,27 @@ def _native_bound_auto_successor_record_prepared(operation: str, *, changed: boo
                 predecessor.get("previous", {}).get("id"))):
         raise SharedOperationError("saved Start PREPARED requires terminal Auto predecessor")
     work = WORK / operation
+    resource_before = None
+    if remove_trial:
+        # A retired committed Auto owner is not an ordinary inert rollback.
+        # Do not admit a restored/failed or already-pinned resource retry.
+        if predecessor["phase"] != "committed":
+            raise SharedOperationError("Auto Remove PREPARED requires committed predecessor")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from extra_resources_transaction import attest_quarantined_remove_trial
+        resource_root = Path("/usr/local/etc/zapret2")
+        resource_state = Path("/var/db/zapret2-restyle/extra-resources")
+        old_owner = {key: prior[key] for key in ("id", "page", "candidate")}
+
+        def resource_observe():
+            require_lifecycle_lock()
+            return attest_quarantined_remove_trial(resource_root, resource_state)
+
+        resource_before = resource_observe()
+        if (resource_before["owner"] != old_owner or
+                "trial_binding" in resource_before["journal"] or
+                native_remove_trial_context() != old_owner or store.read() != predecessor):
+            raise SharedOperationError("Auto Remove PREPARED resource preimage refused")
 
     def observe() -> tuple:
         require_lifecycle_lock()
@@ -6349,6 +6387,25 @@ def _native_bound_auto_successor_record_prepared(operation: str, *, changed: boo
     detail = {"id": operation, "page": "strategies",
               "base": prior["candidate"], "candidate": first[4]["candidate"] if changed else prior["candidate"],
               "changed_fields": ["general.autorestart"] if changed else []}
+    if remove_trial:
+        # Existing full-tree saved-Start proof above is mandatory: only
+        # identity rebinding is allowed. Correlate the existing resource
+        # journal to that exact seal BEFORE the sole common WAL write.
+        binding = {"owner": {key: detail[key] for key in ("id", "page", "candidate")},
+                   "seal_sha256": _native_remove_seal_digest(operation)}
+        if (resource_observe() != resource_before or
+                verify_seal(work, owner=0) != first[3] or store.read() != predecessor):
+            raise SharedOperationError("Auto Remove PREPARED resource or seal raced")
+        native_pin_remove_trial(operation)
+        expected_resource = {**resource_before, "journal": {
+            **resource_before["journal"], "trial_binding": binding}}
+        if (resource_observe() != expected_resource or observe() != first or
+                resource_observe() != expected_resource or
+                _native_remove_seal_digest(operation) != binding["seal_sha256"] or
+                store.read() != predecessor):
+            # Keep the durable resource pin for explicit recovery. Never
+            # retry the pin or substitute an uncorrelated ordinary Start.
+            raise SharedOperationError("Auto Remove PREPARED pinned preimage changed")
     # This is exactly the existing original journal's fsync writer. Its
     # PREPARED pin remains old-generation-only until S11-B qualifies the
     # separate native bound root binding and physical activation.
@@ -6360,6 +6417,11 @@ def _native_bound_auto_successor_record_prepared(operation: str, *, changed: boo
     verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
     if verify_seal(work, owner=0) != first[3]:
         raise SharedOperationError("saved Start PREPARED sealed successor changed")
+    if remove_trial and (resource_observe() != expected_resource or
+            native_remove_prepared_trial() != {
+                "id": operation, "phase": "prepared", "old": old_owner} or
+            store.read() != expected):
+        raise SharedOperationError("Auto Remove PREPARED post-fsync correlation changed")
     return written
 
 
