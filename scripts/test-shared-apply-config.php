@@ -494,7 +494,9 @@ foreach ([['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-recovery-join',$id,'voice','--queue-fd=3'],
           ['auto-remove-recovery-join',$id,'strategies','--queue-fd=3','foreign'],
           ['auto-remove-trial-join',$id,'strategies'],
-          ['auto-remove-trial-join',$id,'strategies','--queue-fd=4'],
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=2'],
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=9'],
+          ['auto-remove-trial-join',$id,'strategies','--queue-fd=1025'],
           ['auto-remove-trial-join',$id,'voice','--queue-fd=3'],
           ['auto-remove-trial-join',$id,'strategies','--queue-fd=3','foreign'],
           ['auto-remove-cold-retry',$id,'strategies'],
@@ -503,6 +505,12 @@ foreach ([['auto-remove-recovery-join',$id,'strategies'],
           ['auto-remove-cold-retry',$id,'strategies','--queue-fd=3','foreign']] as $args) {
     must(Worker::main(array_merge(['shared_apply_config.php'],$args))===64,
         'Auto Remove joined private CLI accepted foreign descriptor/page');
+}
+// A non-FD3 outer handoff is valid syntax, not native authority.
+// On Linux it must still stop at the existing BSD/root/FD9 gate.
+if (PHP_OS_FAMILY !== 'BSD') {
+    must(Worker::main(['shared_apply_config.php','auto-remove-trial-join',$id,'strategies','--queue-fd=4'])===70,
+        'Auto Remove valid alternate outer descriptor rejected as CLI syntax');
 }
 echo "S13_REMOVE_RECOVERY_CONFIG_JOIN=PASS\n";
 

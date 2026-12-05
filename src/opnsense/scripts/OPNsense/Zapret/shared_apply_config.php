@@ -1408,7 +1408,12 @@ final class SharedApplyConfigWorker
         $expectedCount = ($queueSave || $queueRetry) ? 6 :
             ((in_array($action, ['found-save', 'found-bound-save'], true) ||
                 $queueOther) ? 5 : 4);
-        if (((in_array($action, ['saved-start-locked-execute', 'saved-start-locked-reconcile', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback'], true) || $changedAuto) && (!$queueOther || $queueFd !== 3)) ||
+        // Only this outer trial handoff borrows a dynamically numbered OFD.
+        // openOriginalFoundQueue verifies it; originalLockedFileEvidence
+        // maps the same stream to the locked Python child's fixed FD3.
+        if (($action === 'auto-remove-trial-join' &&
+                (!$queueOther || $queueFd < 3 || $queueFd > 1024 || $queueFd === 9)) ||
+            ((in_array($action, ['saved-start-locked-execute', 'saved-start-locked-reconcile', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback'], true) || $changedAuto) && (!$queueOther || $queueFd !== 3)) ||
             ($changedAuto && $argv[3] !== 'strategies') ||
             ($retry && (!$queueRetry || $argv[3] !== 'strategies')) || count($argv) !== $expectedCount ||
             !in_array($action, ['preflight', 'save', 'saved', 'managed-save', 'managed-apply', 'first-disabled-apply', 'first-enabled-apply', 'running-bound-apply', 'running-bound-recover', 'stopped-bound-apply', 'stopped-bound-recover', 'inert-remove-recover', 'auto-remove-restore-tree', 'auto-remove-verify-restored', 'auto-remove-recovery-join', 'auto-remove-trial-join', 'auto-remove-cold-retry', 'auto-remove-pristine-rollback',

@@ -4363,18 +4363,24 @@ def native_run_auto_remove_sealed_fd9(operation: str) -> dict:
         raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_QUEUE")
     expected = {**bound,"phase":"committed"}
     with queue.exclusive(existing_only=True):
-        if (queue.locked_fd != 3 or store.read() != bound or
+        # The parent's acquired P2a OFD need not have descriptor number 3.
+        # Original PHP verifies that exact descriptor and maps the same OFD
+        # to its locked child's fixed FD3, alongside Config FD4 and FD9.
+        fd = queue.locked_fd
+        if type(fd) is not int or not 3 <= fd <= 1024 or fd == 9:
+            raise OriginalSourceGateRefused("S13_REMOVE_TRIAL_QUEUE_FD")
+        if (store.read() != bound or
                 native_attest_auto_remove_pending(bound,phase="prepared") != witness):
-            raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_PREJOIN_CHANGED")
+            raise OriginalSourceGateRefused("S13_REMOVE_TRIAL_PREJOIN_CHANGED")
         reply = _run_bound_restore_joined(("/usr/local/bin/php",
             "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
-            "auto-remove-trial-join",operation,"strategies","--queue-fd=3"),
-            pass_fds=(9,3),budget=180,capture_output=True)
+            "auto-remove-trial-join",operation,"strategies",f"--queue-fd={fd}"),
+            pass_fds=(9,fd),budget=180,capture_output=True)
         if (reply.returncode != 0 or reply.stdout !=
                 (json.dumps({"result":"auto-remove-trial-committed","id":operation},separators=(",",":"))+"\n").encode() or
                 store.read() != expected or native_attest_auto_remove_pending(expected,phase="committed") != witness):
             raise OriginalSourceGateRefused("S13_AUTO_REMOVE_SEALED_JOIN_UNCERTAIN")
-    # Start observer may acquire P2a itself. Never call it while holding FD3.
+    # Start observer may acquire P2a itself. Never call it while holding P2a.
     require_lifecycle_lock()
     if (native_bound_start_preflight(operation,"strategies") != "running" or
             store.read() != expected or native_attest_auto_remove_pending(expected,phase="committed") != witness or

@@ -3216,7 +3216,7 @@ class Coordinator(unittest.TestCase):
             "upstream":{"lua/upstream.lua":"1"*64}}
         xml=b"<config/>"
         sealed={"id":NEW,"sha256":{"candidate.xml":hashlib.sha256(xml).hexdigest()}}
-        for fault in ("ok","foreign","mode","prepared-changed","bind-changed",
+        for fault in ("ok","alternate-fd","foreign","mode","prepared-changed","bind-changed",
                       "queue","wrong-fd","wrong-receipt","lost-terminal","not-running","replay"):
             with self.subTest(fault=fault),contextlib.ExitStack() as stack:
                 self.store._persist_record(terminal if fault=="replay" else old)
@@ -3242,7 +3242,7 @@ class Coordinator(unittest.TestCase):
                 class Queue:
                     root=q.PRODUCER_ROOT if fault!="queue" else self.t/"foreign"
                     uid=0
-                    locked_fd=4 if fault=="wrong-fd" else 3
+                    locked_fd=9 if fault=="wrong-fd" else 4 if fault=="alternate-fd" else 3
                     @contextlib.contextmanager
                     def exclusive(self,*,existing_only):
                         if not existing_only: raise AssertionError("queue initialized")
@@ -3253,8 +3253,9 @@ class Coordinator(unittest.TestCase):
                     return_value=(Queue(),types.SimpleNamespace(root=q.EPOCH_ROOT))))
                 def join(command,**kw):
                     self.assertEqual(held,[True])
-                    self.assertEqual(kw["pass_fds"],(9,3))
-                    self.assertEqual(command[-4:],("auto-remove-trial-join",NEW,"strategies","--queue-fd=3"))
+                    fd=4 if fault=="alternate-fd" else 3
+                    self.assertEqual(kw["pass_fds"],(9,fd))
+                    self.assertEqual(command[-4:],("auto-remove-trial-join",NEW,"strategies",f"--queue-fd={fd}"))
                     self.assertEqual(self.store.read(),bound)
                     if fault!="lost-terminal": self.store._persist_record(terminal)
                     return types.SimpleNamespace(returncode=0,stdout=b"bad\n" if fault=="wrong-receipt" else
@@ -3269,12 +3270,15 @@ class Coordinator(unittest.TestCase):
                 stack.enter_context(contextlib.redirect_stdout(out))
                 stack.enter_context(contextlib.redirect_stderr(err))
                 rc=source.main([NEW,"--auto-remove-trial"])
-                self.assertEqual(rc,0 if fault=="ok" else 70)
-                self.assertEqual(out.getvalue(),"native-remove-applied="+NEW+"\n" if fault=="ok" else "")
+                success=fault in ("ok","alternate-fd")
+                self.assertEqual(rc,0 if success else 70)
+                self.assertEqual(out.getvalue(),"native-remove-applied="+NEW+"\n" if success else "")
+                if fault=="wrong-fd":
+                    self.assertIn("S13_REMOVE_TRIAL_QUEUE_FD",err.getvalue())
                 self.assertEqual(write.call_count,0 if fault in ("foreign","mode","replay") else 1)
                 self.assertEqual(binding.call_count,0 if fault in ("foreign","mode","replay","prepared-changed") else 1)
-                self.assertEqual(child.call_count,1 if fault in ("ok","wrong-receipt","lost-terminal","not-running") else 0)
-                self.assertEqual(attest.call_count,1 if fault in ("ok","not-running") else 0)
+                self.assertEqual(child.call_count,1 if fault in ("ok","alternate-fd","wrong-receipt","lost-terminal","not-running") else 0)
+                self.assertEqual(attest.call_count,1 if fault in ("ok","alternate-fd","not-running") else 0)
                 self.assertEqual(held,[])
                 self.assertEqual(self.config.read_bytes(),xml)
                 self.assertEqual(self.calls,[])
