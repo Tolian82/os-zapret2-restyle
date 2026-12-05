@@ -2904,7 +2904,14 @@ class Coordinator(unittest.TestCase):
                         return managed[:1] if fault=="successor-projection" else managed
                     config={"result":"prepared","snapshot":DIG,"enabled":"1",
                             "changes":0,"base":DIG,"candidate":DIG,"fields":[]}
+                    # Portable runner owns fixture files as its real UID.
+                    # Preserve the original reader's inode/mode/size checks.
+                    capture=origin._capture_file
+                    real_uid=self.config.stat().st_uid
+                    def capture_fixture(path,limit,owner_uid=None):
+                        return capture(path,limit,real_uid if owner_uid==0 else owner_uid)
                     for mod,name,fn in (
+                        (origin,"_capture_file",capture_fixture),
                         (op,"_native_retire_auto_remove_recovery_cold_fd9",retirement),
                         (render,"regular",lambda path,*a,**kw:path.stat()),
                         (origin,"verify_learning_retired_successor",project),
