@@ -2984,8 +2984,8 @@ class Coordinator(unittest.TestCase):
                             self.assertEqual(self.calls,[])
                             if fault=="transfer-ok":
                                 import neutral_root_bound_preflight as bound
-                                binding={**pin(fresh,NEW_ROOT),"seal_sha256":selected["seal_sha256"]}
-                                pinned={**projected,"manifest":binding}
+                                cold_binding={**pin(fresh,NEW_ROOT),"seal_sha256":selected["seal_sha256"]}
+                                pinned={**projected,"manifest":cold_binding}
                                 good=roots.PreparedRootReceipt(fresh,NEW_ROOT,selected["seal_sha256"],DIG)
                                 src=types.SimpleNamespace(effective=object(),native=object(),
                                     original_seal_sha256=selected["seal_sha256"])
@@ -3008,8 +3008,8 @@ class Coordinator(unittest.TestCase):
                                     (roots,"attest_staged_schema3_candidate",lambda **kw:good),
                                     (roots,"_verify_original_pinned_root",lambda **kw:None)):
                                     stack.enter_context(patch.object(mod,name,side_effect=fn))
-                                for bad in ({**pinned,"manifest":{**binding,"schema":1}},
-                                            {**pinned,"manifest":{**binding,"seal_sha256":"9"*64}},
+                                for bad in ({**pinned,"manifest":{**cold_binding,"schema":1}},
+                                            {**pinned,"manifest":{**cold_binding,"seal_sha256":"9"*64}},
                                             {**pinned,"phase":"prepared"}):
                                     with self.assertRaises((ValueError,RuntimeError)):
                                         op._validate_record(bad)
