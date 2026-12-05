@@ -2370,6 +2370,68 @@ def native_finish_auto_remove_pristine_rollback_locked(operation: str, config_di
     return result
 
 
+def _native_auto_remove_failed_launch_locked(record: dict, preimage, resource: dict, *,
+                                              config_fd: int, queue_fd: int) -> None:
+    """Handle a joined, explicit failed actuator receipt only.
+
+    The caller retains the original in-flight preimage and FD9/FD3/FD4.
+    A lost receipt or a later failed epoch finalizer cannot enter this
+    route. The existing resource journal selects rollback once; a failed
+    cleanup retains that intent and the real common WAL for recovery.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, native_attest_auto_remove_pending,
+        native_attest_auto_remove_rollback)
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_quiescent_preimage import EPOCH_ROOT, _present
+    from auto_detect_post_drop import native_discard_linked_zero_cut_locked
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if (type(config_fd) is not int or config_fd != 4 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            store.read() != record or native_attest_auto_remove_pending(
+                record, phase="activating") != resource):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_OWNER_CHANGED")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extra_resources_transaction import begin_remove_rollback
+    runtime = Path("/usr/local/etc/zapret2")
+    state = Path("/var/db/zapret2-restyle/extra-resources")
+    expected = {**resource, "journal": {**resource["journal"], "rollback_intent": True},
+                "locations": {name: "quarantine" for name in resource["journal"]["previous"]}}
+    if begin_remove_rollback(runtime, state, expected_trial=resource) != expected:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_INTENT_CHANGED")
+    # This is the same joined resource owner and the same inherited locks.
+    # Limit the private RESTORE scope to the dedicated rollback checkpoint.
+    previous = os.environ.get("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE")
+    os.environ["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = "1"
+    try:
+        if native_attest_auto_remove_rollback(record) != expected:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_INTENT_CHANGED")
+        if _present(EPOCH_ROOT / record["detail"]["id"]):
+            # Existing zero-cut cleanup independently proves the exact
+            # old tree, kernel, retired ACK, seed, empty bytes and global
+            # drained FD census before its narrowly owned mutations.
+            native_discard_linked_zero_cut_locked(record, preimage,
+                config_fd=config_fd, queue_fd=queue_fd)
+        if native_attest_auto_remove_rollback(record) != expected:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_INTENT_CHANGED")
+        detail = record["detail"]
+        if _native_saved_start_pristine_locked(detail["id"], detail["base"],
+                config_fd=config_fd, queue_fd=queue_fd, phase="activating") != (record, preimage):
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_FAILED_LAUNCH_PREIMAGE_CHANGED")
+        native_finish_auto_remove_pristine_rollback_locked(
+            detail["id"], detail["base"], config_fd=config_fd, queue_fd=queue_fd)
+    finally:
+        if previous is None:
+            os.environ.pop("EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE", None)
+        else:
+            os.environ["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"] = previous
+
+
 def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
                                                 config_fd: int, queue_fd: int) -> dict:
     """Terminal RESTORED only after an exact stopped-image readback.
@@ -2470,10 +2532,11 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
             reply.stdout)
         if failure is not None or reply.stdout == b"saved-start-physical=failed\n":
             if remove_trial:
-                # The actuator may have restored the old physical tree,
-                # but the resource transaction and retired Auto epoch
-                # still need dedicated recovery. Do not publish the
-                # ordinary Saved Start RESTORED result.
+                _native_auto_remove_failed_launch_locked(record, preimage, resource,
+                    config_fd=config_fd, queue_fd=queue_fd)
+                # The common WAL now proves old STOPPED only. Returning
+                # success or the ordinary Saved Start restored receipt
+                # would lose the still-pending resource/Start obligation.
                 raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_REQUIRED")
             # The marker itself does not prove restoration. A refusal from
             # the existing restore path must supersede the actuator cause.

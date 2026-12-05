@@ -486,15 +486,19 @@ def attest_remove_rollback_resources(root: Path, state: Path, *,
     return first
 
 
-def begin_remove_rollback(root: Path, state: Path) -> dict:
-    """Select rollback once in the existing resource journal before mutation."""
+def begin_remove_rollback(root: Path, state: Path, *, expected_trial: dict | None = None) -> dict:
+    """Select rollback once; a joined failed trial must match its original witness."""
     work = state / "transaction"
     current = _load_journal(work)
     if "rollback_intent" in current:
+        if expected_trial is not None:
+            raise TransactionError("joined Remove rollback intent already selected")
         return attest_remove_rollback_resources(root, state)
     before = attest_quarantined_remove_trial(root, state)
     if "trial_binding" not in before["journal"] or before["journal"] != current:
         raise TransactionError("Remove rollback trial binding required")
+    if expected_trial is not None and (type(expected_trial) is not dict or before != expected_trial):
+        raise TransactionError("joined Remove rollback trial witness changed")
     journal = {**current, "rollback_intent": True}
     _json_write(work / "journal.json", journal)
     result = attest_remove_rollback_resources(root, state)

@@ -1347,20 +1347,32 @@ class Coordinator(unittest.TestCase):
         resource = {"schema":1,"mode":"remove","phase":"restarting",
                     "native_owner":owner,"previous":{"lua/extra.lua":"1"*64},
                     "incoming":{},"source_commit":"2"*40,"trial_binding":binding}
-        path.write_text(json.dumps(resource))
-        original = path.read_bytes()
         prepared = op.native_remove_prepared_trial
+        begin = resources.begin_remove_rollback
+        failed_launches = ("typed-failure","zero-cut","nonempty-cut","intent-race",
+                           "preimage-drift")
         launcher = q._run_bound_restore_joined
         epoch = post.native_finish_linked_bound_learning_epoch_locked
         success = self.reply
-        for fault in ("ok","shell-refusal","typed-failure","ambiguous",
+        for fault in ("ok","shell-refusal",*failed_launches,"ambiguous",
                       "launch-drift","activated-drift","epoch-drift","committed-drift"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
                 self.store._persist_record(copy.deepcopy(self.initial))
+                path.write_text(json.dumps(resource))
+                original = path.read_bytes()
                 self.calls.clear()
                 self.reply = success
                 observations = []
                 drift = [False]
+                selected = []
+                cleanup_calls = []
+                successor = q.EPOCH_ROOT / NEW
+                def remove_fixture():
+                    if successor.exists():
+                        for item in successor.iterdir():
+                            item.unlink()
+                        successor.rmdir()
+                stack.callback(remove_fixture)
                 def witness(*args):
                     phase = self.store.read()["phase"]
                     observations.append(phase)
@@ -1370,6 +1382,29 @@ class Coordinator(unittest.TestCase):
                             fault == "committed-drift" and phase == "committed"):
                         result["upstream"]["lua/other.lua"] = "4"*64
                     return copy.deepcopy(result)
+                def rollback_witness(*args, **kw):
+                    result = witness()
+                    self.assertIs(result["journal"]["rollback_intent"],True)
+                    result["locations"] = {"lua/extra.lua":"quarantine"}
+                    return result
+                def select(root, ignored, *, expected_trial=None):
+                    self.assertEqual(self.store.read()["phase"],"activating")
+                    if fault == "intent-race":
+                        drift[0] = True
+                    answer = begin(root,state,expected_trial=expected_trial)
+                    selected.append(answer)
+                    return answer
+                def discard(record, preimage, **kw):
+                    self.assertEqual(record,self.store.read())
+                    self.assertEqual(preimage,self.preimage)
+                    self.assertEqual(kw,{"config_fd":4,"queue_fd":3})
+                    self.assertIs(json.loads(path.read_text())["rollback_intent"],True)
+                    self.assertEqual(os.environ["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"],"1")
+                    cleanup_calls.append(1)
+                    if fault == "nonempty-cut":
+                        raise ek.EffectiveKnownRefused("nonempty fixture: zero-cut refused")
+                    self.assertEqual((successor/"pretraffic.json").read_bytes(),b"")
+                    remove_fixture()
                 def launch(command, **kw):
                     if fault == "shell-refusal":
                         with patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0"}):
@@ -1383,22 +1418,34 @@ class Coordinator(unittest.TestCase):
                     result = launcher(command,**kw)
                     if fault == "launch-drift":
                         drift[0] = True
+                    if fault in ("zero-cut","nonempty-cut"):
+                        successor.mkdir()
+                        (successor/"pretraffic.json").write_bytes(
+                            b"" if fault=="zero-cut" else b"retained nonempty evidence")
+                    if fault == "preimage-drift":
+                        different = tuple((row[0],row[1]+10,row[2],row[3]) for row in self.idle)
+                        stack.enter_context(patch.object(q,"_cold_locked_producer",
+                            return_value=((READY,different),different)))
                     return result
                 def finalize(*args, **kw):
                     result = epoch(*args,**kw)
                     if fault == "epoch-drift":
                         drift[0] = True
                     return result
-                if fault == "typed-failure":
+                if fault in failed_launches:
                     self.reply = subprocess.CompletedProcess([],70,
                         b"saved-start-physical=failed:D16:1:no-live-pid\n",b"")
                 if fault == "ambiguous":
                     self.reply = subprocess.CompletedProcess([],70,b"",b"")
                 stack.enter_context(patch.dict(os.environ,{
                     "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
-                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0"}))
                 for mod,name,value in (
                     (resources,"attest_quarantined_remove_trial",witness),
+                    (resources,"attest_remove_rollback_resources",rollback_witness),
+                    (resources,"begin_remove_rollback",select),
+                    (post,"native_discard_linked_zero_cut_locked",discard),
                     (op,"native_remove_prepared_trial",lambda:prepared(self.store.root,state)),
                     (op,"_native_remove_seal_digest",lambda operation:binding["seal_sha256"]),
                     (q,"_run_bound_restore_joined",launch),
@@ -1415,7 +1462,8 @@ class Coordinator(unittest.TestCase):
                         ek.native_execute_auto_remove_locked(NEW,DIG,config_fd=4,queue_fd=3)
                     self.assertNotIsInstance(caught.exception,ek.SavedStartPhysicalRestored)
                     expected = {"activated-drift":"activated","epoch-drift":"epoch-finalizing",
-                                "committed-drift":"committed"}.get(fault,"activating")
+                                "committed-drift":"committed","typed-failure":"restored",
+                                "zero-cut":"restored"}.get(fault,"activating")
                     self.assertEqual(self.store.read()["phase"],expected)
                     self.assertEqual(self.calls,[] if fault == "shell-refusal" else
                         ["launch","ipfw","epoch"] if fault in ("epoch-drift","committed-drift") else
@@ -1425,7 +1473,19 @@ class Coordinator(unittest.TestCase):
                 with self.assertRaises((ValueError,RuntimeError)):
                     ek.native_execute_auto_remove_locked(NEW,DIG,config_fd=4,queue_fd=3)
                 self.assertEqual(self.calls,before)
-                self.assertEqual(path.read_bytes(),original)
+                if fault in ("typed-failure","zero-cut","nonempty-cut","preimage-drift"):
+                    self.assertEqual(json.loads(path.read_bytes()),{**resource,"rollback_intent":True})
+                    self.assertEqual(len(selected),1)
+                else:
+                    self.assertEqual(path.read_bytes(),original)
+                    self.assertEqual(selected,[])
+                self.assertEqual(cleanup_calls,[1] if fault in ("zero-cut","nonempty-cut") else [])
+                self.assertEqual(os.environ["EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE"],"0")
+                if fault == "nonempty-cut":
+                    self.assertEqual((successor/"pretraffic.json").read_bytes(),
+                                     b"retained nonempty evidence")
+                else:
+                    self.assertFalse(successor.exists())
                 self.assertEqual(self.config.read_bytes(),b"<config/>")
         self.reply = success
 
