@@ -1812,6 +1812,128 @@ class Coordinator(unittest.TestCase):
 
 
 
+
+    def test_auto_remove_fresh_recovery_root_binding(self):
+        import hashlib
+        import json
+        import neutral_root_bound_preflight as bound
+        empty=hashlib.sha256(b"").hexdigest()
+        initial={**self.initial,"phase":"committed"}
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        fresh={ "schema":1,"phase":op.AUTO_REMOVE_RECOVERY_PREPARED,"detail":detail(RETRY),
+            "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+            "auto_remove_recovery":{"schema":1,"restored_record":history,
+                "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                "candidate_seal_sha256":"5"*64}}
+        manifest=pin(RETRY,"8"*64)
+        pinned={**fresh,"manifest":manifest}
+        work=seal.WORK/RETRY
+        work.mkdir(parents=True)
+        (work/"candidate.xml").write_bytes(b"<config/>")
+        config={"result":"prepared","snapshot":DIG,"enabled":"1","changes":0,
+                "base":DIG,"candidate":DIG,"fields":[]}
+        good=roots.PreparedRootReceipt(RETRY,manifest["root_sha256"],manifest["seal_sha256"],DIG)
+        for fault in ("ok","staged","bound","wrong-mode","wrong-seal","history","history-after",
+                      "config","config-xml","receipt","post-bind","wrong-trial"):
+            with self.subTest(fault=fault), contextlib.ExitStack() as stack:
+                start=pinned if fault=="bound" else fresh
+                self.store._persist_record(start)
+                before=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                src=types.SimpleNamespace(effective=object(),native=object(),
+                    original_seal_sha256=manifest["seal_sha256"])
+                def reader(operation):
+                    self.assertEqual(operation,RETRY)
+                    record=self.store.read()
+                    op._validate_record(record)
+                    return record
+                def joined(trial,*,verify_only):
+                    self.assertEqual((trial,verify_only),(NEW,True))
+                    actual,old=op._native_auto_remove_verification_scope(trial)
+                    self.assertEqual(actual,self.store.read())
+                    self.assertEqual(old,history)
+                    if fault=="history" or (fault=="history-after" and actual==pinned):
+                        return {"result":"resources-restored","id":NEW}
+                    return {"result":"resources-qualified","id":NEW}
+                def capture(path,limit,uid=None):
+                    if path==work/"candidate.xml" and fault=="config-xml":
+                        return b"<foreign/>"
+                    return path.read_bytes()
+                def verify(**kwargs):
+                    calls.append("attest")
+                    if fault=="post-bind" and self.store.read()==pinned:
+                        raise ValueError("fixture lost post-bind proof")
+                    if fault=="wrong-seal":
+                        return roots.PreparedRootReceipt(RETRY,good.root_sha256,"9"*64,DIG)
+                    return good
+                def bind_root(operation,raw,*,resume_staged):
+                    self.assertEqual((operation,raw,resume_staged),(RETRY,b"frame",True))
+                    calls.append("bind")
+                    self.assertEqual(roots._journal(RETRY,journal_root=self.store.root,
+                        owner_uid=0),(fresh,DIG))
+                    record=self.store.bind_prepared_manifest(RETRY,effective=src.effective,
+                        native=src.native,mode="list" if fault=="wrong-mode" else "auto",
+                        enabled=True,schema3=fault!="wrong-mode",shared_work_parent=seal.WORK)
+                    self.assertEqual(record,pinned)
+                    return src, (roots.PreparedRootReceipt(RETRY,"9"*64,good.original_seal_sha256,DIG)
+                        if fault=="receipt" else good)
+                def bound_source(operation,raw,digest,*,bound_record):
+                    self.assertEqual((operation,raw,digest,bound_record),(RETRY,b"frame",DIG,pinned))
+                    calls.append("bound-read")
+                    return src
+                for mod,name,fn in (
+                    (op,"native_read_auto_remove_recovery_prepared",reader),
+                    (ek,"native_auto_remove_restore_tree_original_fd9",joined),
+                    (origin,"_capture_file",capture),
+                    (wan,"_native_preflight",lambda *a:{**config,"enabled":"0"} if fault=="config" else config),
+                    (source,"_resume_saved_start_frame",lambda xml:b"frame"),
+                    (source,"native_bind_original_prepared_fd9",bind_root),
+                    (source,"native_original_bound_effective_fd9",bound_source),
+                    (bound,"_attest_bound_candidate",lambda **kw:good),
+                    (roots,"attest_staged_schema3_candidate",verify),
+                    (roots,"_verify_original_pinned_root",lambda **kw:None)):
+                    stack.enter_context(patch.object(mod,name,side_effect=fn))
+                if fault=="wrong-trial":
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op._native_auto_remove_verification_scope(OLD)
+                elif fault in ("ok","staged","bound"):
+                    if fault=="staged":
+                        # Native wrapper always selects resume_staged; the
+                        # actual existing sibling writer is tested separately.
+                        (work/"manifest.json").write_text("{}")
+                        stack.callback((work/"manifest.json").unlink)
+                    self.assertEqual(source.native_bind_auto_remove_recovery_prepared_fd9(RETRY),pinned)
+                    if fault=="bound":
+                        self.assertEqual(calls,["bound-read"])
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),before)
+                    else:
+                        self.assertEqual(calls,["bind","attest","attest"])
+                    self.assertIsNone(op.committed_owner(pinned))
+                    self.assertFalse(op.native_lifecycle_gate("common-apply",
+                        root=self.store.root)["safe_to_mutate"])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        self.store.advance("activating",detail(RETRY))
+                else:
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        source.native_bind_auto_remove_recovery_prepared_fd9(RETRY)
+                    if fault in ("history-after","receipt","post-bind"):
+                        self.assertEqual(self.store.read(),pinned)
+                    else:
+                        self.assertEqual((self.store.root/"operation.json").read_bytes(),before)
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+        for bad in ({**pinned,"manifest":{**manifest,"schema":1}},
+                    {**pinned,"manifest":{**manifest,"seal_sha256":"9"*64}},
+                    {**pinned,"phase":"prepared"}):
+            with self.assertRaises((ValueError,RuntimeError)):
+                op._validate_record(bad)
+
     def test_auto_remove_fresh_recovery_wal_transfer(self):
         import hashlib
         import json

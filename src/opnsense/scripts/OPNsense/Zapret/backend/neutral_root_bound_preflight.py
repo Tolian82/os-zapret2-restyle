@@ -21,7 +21,7 @@ from neutral_root_stage import (
 )
 from shared_apply_operation import (
     SharedApplyOperation, SharedOperationError, _validate_manifest_binding,
-    DEFAULT_ROOT,
+    DEFAULT_ROOT, AUTO_REMOVE_RECOVERY_PREPARED,
 )
 from shared_apply_seal import WORK
 from voice_ipfw_adapter import require_lifecycle_lock
@@ -58,7 +58,7 @@ def _attest_bound_candidate(*, generation: str, effective: EffectiveSnapshot,
     try:
         original = SharedApplyOperation(journal_root, owner=owner_uid)
         before = original.read()
-        if (type(before) is not dict or before.get("phase") != "prepared" or
+        if (type(before) is not dict or before.get("phase") not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
                 ("found" in before) != (found_plan_sha256 is not None) or
                 (found_plan_sha256 is not None and
                  (type(found_plan_sha256) is not str or
@@ -67,6 +67,11 @@ def _attest_bound_candidate(*, generation: str, effective: EffectiveSnapshot,
                 type(before.get("detail")) is not dict or
                 before["detail"].get("id") != generation):
             raise BoundRootRefused("ORIGINAL_BOUND_PREPARED_REQUIRED")
+        if before["phase"]==AUTO_REMOVE_RECOVERY_PREPARED:
+            from shared_apply_operation import native_read_auto_remove_recovery_prepared
+            if (not schema3 or mode!="auto" or enabled is not True or
+                    native_read_auto_remove_recovery_prepared(generation)!=before):
+                raise BoundRootRefused("ORIGINAL_AUTO_REMOVE_BOUND_ROOT_SCOPE")
         binding = _validate_manifest_binding(
             before["manifest"], before["detail"])
         if (type(schema3) is not bool or

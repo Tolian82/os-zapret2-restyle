@@ -1381,7 +1381,8 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     from shared_apply_operation import (
         OP_ID, DIGEST, AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED,
         _config_observation_witness, native_read_auto_remove_restore_checkpoint,
-        _native_finish_auto_remove_tree_restore_locked, native_attest_auto_remove_rollback)
+        _native_finish_auto_remove_tree_restore_locked, native_attest_auto_remove_rollback,
+        _native_auto_remove_verification_scope, _attest_auto_remove_returned_history)
     from shared_apply_seal import (
         verify_seal, _retired_remove_restore_paths, _attest_retired_remove_restore_layout,
         _project_learning_tree)
@@ -1397,7 +1398,11 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
         raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_NATIVE_SCOPE")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-    record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
+    actual = None
+    if verify_only:
+        actual, record = _native_auto_remove_verification_scope(operation)
+    else:
+        record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
     if verify_only and record["phase"] != AUTO_REMOVE_TREE_RESTORED:
         raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORED_READONLY_PHASE")
     detail, prior = record["detail"], record["previous"]
@@ -1419,14 +1424,16 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     def scope():
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-        if native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != record:
+        if ((verify_only and _native_auto_remove_verification_scope(operation)!=(actual,record)) or
+                (not verify_only and native_read_auto_remove_restore_checkpoint(operation,
+                    allow_tree_restored=True)!=record)):
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_WAL_CHANGED")
         _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
 
     with queue.inherited_exclusive(queue_fd), writer.exclusive_targets():
         def observe():
             scope()
-            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            verify_original_operation_pins(record=actual if verify_only else record, parent=WORK, owner_uid=0)
             verify_learning_start_successor(old, trial, detail["candidate"])
             if verify_seal(trial, owner=0)["sha256"]["plan.json"] != plan_sha:
                 raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_PLAN_CHANGED")
@@ -1518,7 +1525,9 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
         if (record["phase"] != AUTO_REMOVE_TREE_RESTORED or not guard() or
                 _attest_retired_remove_restore_layout(record, old, trial, active, owner=0) != "installed"):
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_TREE_RESTORED_REQUIRED")
-        resource = native_attest_auto_remove_rollback(record, restore_checkpoint=True)
+        resource = (_attest_auto_remove_returned_history(actual,record)
+                    if verify_only and actual!=record else
+                    native_attest_auto_remove_rollback(record,restore_checkpoint=True))
         if verify_only:
             # Fresh candidate build is strictly read-only. Even a partially
             # returned inode set must refuse, never repair through this gate.

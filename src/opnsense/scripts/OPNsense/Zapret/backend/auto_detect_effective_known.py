@@ -1739,25 +1739,34 @@ def native_auto_remove_restore_tree_original_fd9(operation: str, *, verify_only:
     from auto_detect_post_drop import _original_epoch_queue
     from shared_apply_operation import (
         OP_ID, AUTO_REMOVE_TREE_RESTORED, native_read_auto_remove_restore_checkpoint,
-        native_attest_auto_remove_rollback)
+        native_attest_auto_remove_rollback, _native_auto_remove_verification_scope,
+        _attest_auto_remove_returned_history)
     from voice_ipfw_adapter import require_lifecycle_lock
     if (type(verify_only) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation)):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_NATIVE_REQUIRED")
     require_lifecycle_lock()
-    record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
+    actual=None
+    if verify_only:
+        actual,record=_native_auto_remove_verification_scope(operation)
+    else:
+        record=native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True)
     idle = tuple(tuple(row) for row in record["auto_remove_restore"]["idle_producer"])
     expected = {**record,"phase":AUTO_REMOVE_TREE_RESTORED}
     if verify_only and record != expected:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_VERIFY_PHASE_REQUIRED")
     result = "resources-qualified" if verify_only else "resources-restored"
     action = "auto-remove-verify-restored" if verify_only else "auto-remove-restore-tree"
+    def matches(history):
+        if verify_only:
+            return _native_auto_remove_verification_scope(operation)==(actual,history)
+        return native_read_auto_remove_restore_checkpoint(operation,allow_tree_restored=True)==history
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_QUEUE_REQUIRED")
     with queue.exclusive(existing_only=True):
         if (queue.locked_fd != 3 or _verify_idle_producer(queue, receipts) != idle or
-                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != record):
+                not matches(record)):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_PREIMAGE_CHANGED")
         command = ["/usr/local/bin/php",
             "/usr/local/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php",
@@ -1766,12 +1775,13 @@ def native_auto_remove_restore_tree_original_fd9(operation: str, *, verify_only:
             pass_fds=(9,3), capture_output=True)
         if (reply.returncode != 0 or reply.stdout !=
                 (json.dumps({"result":result,"id":operation},separators=(",",":"))+"\n").encode() or
-                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected or
+                not matches(expected) or
                 _verify_idle_producer(queue, receipts) != idle):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_TREE_OUTCOME_UNCERTAIN")
-        resource = native_attest_auto_remove_rollback(expected, restore_checkpoint=True)
-        if (set(resource["locations"].values()) != {"live"} or
-                native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True) != expected):
+        resource = (_attest_auto_remove_returned_history(actual,expected)
+                    if verify_only and actual!=expected else
+                    native_attest_auto_remove_rollback(expected,restore_checkpoint=True))
+        if (set(resource["locations"].values()) != {"live"} or not matches(expected)):
             raise EffectiveKnownRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_REQUIRED")
     require_lifecycle_lock()
     return {"result":result,"id":operation}

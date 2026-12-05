@@ -944,7 +944,7 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
     This dedicated phase has no generic NEXT transition or binding authority.
     """
     marker = record["auto_remove_recovery"]
-    if (set(record) != {"schema","phase","detail","previous","previous_manifest",
+    if (set(record)-{"manifest"} != {"schema","phase","detail","previous","previous_manifest",
                         "auto_remove_recovery"} or
             record["phase"] != AUTO_REMOVE_RECOVERY_PREPARED or
             type(marker) is not dict or set(marker) != {
@@ -953,6 +953,9 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
                 for key in ("restored_wal_sha256","candidate_seal_sha256"))):
         raise SharedOperationError("invalid Auto Remove fresh PREPARED obligation")
+    if "manifest" in record and (record["manifest"]["schema"] != 2 or
+            record["manifest"]["seal_sha256"] != marker["candidate_seal_sha256"]):
+        raise SharedOperationError("Auto Remove fresh root binding changed")
     history = marker["restored_record"]
     # Bound recursion: only the exact old checkpoint shape can be nested.
     if (type(history) is not dict or set(history) != {
@@ -2170,7 +2173,9 @@ class SharedApplyOperation:
         if not isinstance(work_parent, Path):
             raise SharedOperationError("original shared-work parent required")
         before = self.read()
-        if (before is None or before["phase"] != "prepared" or
+        remove_recovery = (type(before) is dict and
+                           before.get("phase")==AUTO_REMOVE_RECOVERY_PREPARED)
+        if (before is None or before["phase"] not in ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
                 before["detail"]["id"] != generation or
                 "manifest" in before or
                 ("found" in before) != (found_plan_sha256 is not None) or
@@ -2178,6 +2183,9 @@ class SharedApplyOperation:
                  (type(found_plan_sha256) is not str or
                   before["found"]["plan_sha256"] != found_plan_sha256))):
             raise SharedOperationError("original PREPARED unbound journal required")
+        if remove_recovery and (not schema3 or mode!="auto" or enabled is not True or
+                native_read_auto_remove_recovery_prepared(generation)!=before):
+            raise SharedOperationError("Auto Remove original S10 binding scope refused")
         # Existing original S10a staging/attestation and the existing journal
         # writer are shared. Only the source verifier differs: schema-2 MUST
         # prove real postpromotion refs rather than reusing S08d's old argv.
@@ -2214,6 +2222,10 @@ class SharedApplyOperation:
                 not schema3 or not enabled or
                 receipt.original_seal_sha256 != _running_auto_candidate_seal_sha256(before)):
             raise SharedOperationError("RUNNING Auto PREPARED root scope refused")
+        if remove_recovery and (
+                receipt.original_seal_sha256!=before["auto_remove_recovery"]["candidate_seal_sha256"] or
+                native_read_auto_remove_recovery_prepared(generation)!=before):
+            raise SharedOperationError("Auto Remove original S10 receipt refused")
         root = {"schema": 2 if schema3 else 1, "generation": generation,
                 "root_sha256": receipt.root_sha256,
                 "seal_sha256": receipt.original_seal_sha256,
@@ -2235,7 +2247,8 @@ class SharedApplyOperation:
                     parent=work_parent, owner_uid=self.owner)
         except (RootStageRefused, OSError, ValueError):
             raise SharedOperationError("post-bind S10 root reattestation refused") from None
-        if rechecked != receipt or self.read() != result:
+        if (rechecked != receipt or self.read() != result or
+                (remove_recovery and native_read_auto_remove_recovery_prepared(generation)!=result)):
             raise SharedOperationError("original immutable root changed after binding")
         return result
 
@@ -5711,6 +5724,32 @@ def native_read_auto_remove_recovery_prepared(fresh: str) -> dict:
     if observe()!=first or store.read()!=record:
         raise SharedOperationError("Auto Remove fresh PREPARED evidence raced")
     return record
+
+
+
+def _native_auto_remove_verification_scope(trial: str) -> tuple[dict,dict]:
+    """Original read-only scope for the PHP joined historical attester.
+
+    The actual fresh WAL can own a staged/bound successor. Its nested
+    snapshot is strictly historical and never passed as actual authority.
+    """
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store=SharedApplyOperation(owner=0)
+    actual=store.read()
+    if type(actual) is dict and actual.get("phase")==AUTO_REMOVE_RECOVERY_PREPARED:
+        fresh=actual["detail"]["id"]
+        checked=native_read_auto_remove_recovery_prepared(fresh)
+        if checked!=actual:
+            raise SharedOperationError("Auto Remove fresh verification WAL changed")
+        history=actual["auto_remove_recovery"]["restored_record"]
+        if history["detail"]["id"]!=trial:
+            raise SharedOperationError("Auto Remove historical trial changed")
+        return actual,history
+    history=native_read_auto_remove_restore_checkpoint(trial,allow_tree_restored=True)
+    if store.read()!=history:
+        raise SharedOperationError("Auto Remove historical verification WAL changed")
+    return history,history
 
 
 def native_bound_auto_remove_recovery_record_prepared(operation: str, fresh: str) -> dict:

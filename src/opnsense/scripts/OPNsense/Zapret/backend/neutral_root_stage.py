@@ -28,7 +28,8 @@ from neutral_root_manifest import RootCandidate
 from neutral_root_refs import (attest_sealed_original, SealedRefsRefused,
                                _open_parent, _open_dir, _verify_dir_still,
                                _identity)
-from shared_apply_operation import SharedApplyOperation, DEFAULT_ROOT, SharedOperationError
+from shared_apply_operation import (SharedApplyOperation, DEFAULT_ROOT, SharedOperationError,
+    AUTO_REMOVE_RECOVERY_PREPARED)
 from shared_apply_seal import WORK, verify_seal, SharedBundleError
 from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -59,7 +60,8 @@ def _journal(generation: str, *, journal_root: Path, owner_uid: int,
              found_plan_sha256: str | None = None) -> tuple[dict, str]:
     try:
         record = SharedApplyOperation(journal_root, owner=owner_uid).read()
-        if (type(record) is not dict or record.get("phase") != "prepared" or
+        if (type(record) is not dict or record.get("phase") not in
+                ("prepared",AUTO_REMOVE_RECOVERY_PREPARED) or
                 type(record.get("detail")) is not dict or
                 record["detail"].get("id") != generation or
                 ("found" in record) != (found_plan_sha256 is not None) or
@@ -67,6 +69,11 @@ def _journal(generation: str, *, journal_root: Path, owner_uid: int,
                  (type(found_plan_sha256) is not str or
                   record["found"]["plan_sha256"] != found_plan_sha256))):
             raise RootStageRefused("ORIGINAL_PREPARED_OWNER_REQUIRED")
+        if record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED:
+            from shared_apply_operation import native_read_auto_remove_recovery_prepared
+            if (found_plan_sha256 is not None or owner_uid!=0 or
+                    native_read_auto_remove_recovery_prepared(generation)!=record):
+                raise RootStageRefused("ORIGINAL_AUTO_REMOVE_ROOT_OWNER_REQUIRED")
         # The original sealed candidate hash must be this same operation's
         # immutable candidate. Exact record validation stays with original code.
         candidate_sha = record["detail"]["candidate"]
@@ -137,6 +144,9 @@ def _original_preflight(*, generation: str, root_bytes: bytes,
         raise RootStageRefused("ORIGINAL_ROOT_SOURCE_MODE_INVALID")
     before, candidate_sha = _journal(generation, journal_root=journal_root,
                                      owner_uid=owner_uid, found_plan_sha256=found_plan_sha256)
+    if before["phase"]==AUTO_REMOVE_RECOVERY_PREPARED and (
+            not schema3 or mode!="auto" or enabled is not True):
+        raise RootStageRefused("ORIGINAL_AUTO_REMOVE_ROOT_SCHEMA_REQUIRED")
     try:
         if schema3:
             # Same S10a writer and one original seal, with the REAL final
@@ -205,6 +215,11 @@ def attest_prepared_source_root(*, source, candidate_sha256: str,
             not _original_plan_matches(parent=parent, generation=generation,
                                        journal=record, owner_uid=owner_uid)):
         raise RootStageRefused("ORIGINAL_PREPARED_SOURCE_IDENTITY_MISMATCH")
+    if record["phase"]==AUTO_REMOVE_RECOVERY_PREPARED and (
+            source.mode!="auto" or enabled is not True or
+            source.final_args_sha256==source.original_args_sha256 or
+            source.original_seal_sha256!=record["auto_remove_recovery"]["candidate_seal_sha256"]):
+        raise RootStageRefused("ORIGINAL_AUTO_REMOVE_SOURCE_SCOPE")
     if source.mode == "auto" and source.native_candidate_sha256 != digest:
         raise RootStageRefused("ORIGINAL_AUTO_CANDIDATE_IDENTITY_MISMATCH")
     work = parent / generation
