@@ -1386,7 +1386,7 @@ def _install_auto_remove_restore_tree_locked(record: dict, *, config_fd: int,
 
 
 def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
-                                              config_fd: int, queue_fd: int,
+                                              config_fd: int | None, queue_fd: int,
                                               verify_only: bool = False) -> dict:
     """Original Config-held physical recovery of a durably retired trial.
 
@@ -1412,6 +1412,7 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     from auto_detect_origin_map import verify_learning_start_successor
     from shared_apply_operation import (
         OP_ID, DIGEST, AUTO_REMOVE_RESTORING, AUTO_REMOVE_TREE_RESTORED,
+        AUTO_REMOVE_RECOVERY_ACTIVATING,
         _config_observation_witness, native_read_auto_remove_restore_checkpoint,
         _native_finish_auto_remove_tree_restore_locked, native_attest_auto_remove_rollback,
         _native_auto_remove_verification_scope, _attest_auto_remove_returned_history)
@@ -1422,19 +1423,26 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
     from extra_resources_transaction import (
         _return_auto_remove_inodes, attest_auto_remove_returned_resources)
 
+    after_config_handoff = config_fd is None
     if (type(verify_only) is not bool or not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(operation) is not str or not OP_ID.fullmatch(operation) or
             type(witness) is not str or not DIGEST.fullmatch(witness) or
-            type(config_fd) is not int or config_fd != 4 or
+            (not verify_only if after_config_handoff else
+             (type(config_fd) is not int or config_fd != 4)) or
             type(queue_fd) is not int or queue_fd != 3):
         raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_NATIVE_SCOPE")
     require_lifecycle_lock()
-    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if not after_config_handoff:
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     actual = None
     if verify_only:
         actual, record = _native_auto_remove_verification_scope(operation)
     else:
         record = native_read_auto_remove_restore_checkpoint(operation, allow_tree_restored=True)
+    if after_config_handoff and (actual == record or
+            actual["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+            actual["auto_remove_recovery"]["activation"].get("launch_claimed") is not True):
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORE_HANDOFF_CLAIM_REQUIRED")
     if verify_only and record["phase"] != AUTO_REMOVE_TREE_RESTORED:
         raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESTORED_READONLY_PHASE")
     detail, prior = record["detail"], record["previous"]
@@ -1455,7 +1463,8 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
 
     def scope():
         require_lifecycle_lock()
-        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if not after_config_handoff:
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if ((verify_only and _native_auto_remove_verification_scope(operation)!=(actual,record)) or
                 (not verify_only and native_read_auto_remove_restore_checkpoint(operation,
                     allow_tree_restored=True)!=record)):
@@ -1578,6 +1587,53 @@ def native_install_auto_remove_restore_locked(operation: str, witness: str, *,
                 native_attest_auto_remove_rollback(record, restore_checkpoint=True) != returned):
             raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RESOURCE_RETURN_CHANGED")
         return {"result":"resources-restored", "id":operation}
+
+
+def native_auto_remove_recovery_retired_ready(*, queue_fd: int) -> None:
+    """Original actuator's stopped preflight after its Config FD4 closes.
+
+    The durable claim proves the earlier Config-held gate consumed the
+    attempt. Repeat the same complete historical read-only proof under
+    original FD9/P2a; never acquire Config, repair, or issue another claim.
+    """
+    import sys
+    from shared_apply_operation import (
+        AUTO_REMOVE_RECOVERY_ACTIVATING, _native_read_auto_remove_recovery_pristine,
+        _auto_remove_recovery_preimage, _config_observation_witness)
+    from shared_apply_seal import verify_seal
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(queue_fd) is not int or queue_fd != 3):
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_SCOPE")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if (type(actual) is not dict or actual["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+            actual["auto_remove_recovery"]["activation"].get("launch_claimed") is not True):
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_CLAIM_REQUIRED")
+    fresh = actual["detail"]["id"]
+    preimage = _auto_remove_recovery_preimage(actual)
+    history = actual["auto_remove_recovery"]["restored_record"]
+    trial = history["detail"]["id"]
+    def observe():
+        require_lifecycle_lock()
+        if _native_read_auto_remove_recovery_pristine(fresh,
+                phase=AUTO_REMOVE_RECOVERY_ACTIVATING) != actual:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_WAL_CHANGED")
+        trial_seal = verify_seal(WORK/trial,owner=0)
+        witness = _config_observation_witness(history["detail"],
+            trial_seal["sha256"]["plan.json"],actual["detail"]["candidate"])
+        if native_install_auto_remove_restore_locked(trial,witness,
+                config_fd=None,queue_fd=queue_fd,verify_only=True) != {
+                    "result":"resources-qualified","id":trial}:
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_HISTORY_CHANGED")
+        if (_empty_kernel(WORK/fresh/"release") != preimage.kernel_state or
+                _empty_kernel(WORK/history["previous"]["id"]/"release") != preimage.kernel_state or
+                verify_seal(WORK/trial,owner=0) != trial_seal or store.read() != actual):
+            raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_EVIDENCE_CHANGED")
+        return trial_seal
+    first = observe()
+    if observe() != first:
+        raise QuiescentPreimageRefused("S13_AUTO_REMOVE_RETIRED_READY_RACED")
 
 
 def _restore_bound_parked_cold_locked(record: dict, *, config_fd: int,

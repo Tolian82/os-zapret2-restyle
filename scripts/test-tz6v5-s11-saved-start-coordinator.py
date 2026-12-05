@@ -1526,19 +1526,33 @@ class Coordinator(unittest.TestCase):
         _,_,_,_,parked,archive=seal._retired_remove_restore_paths(record,active)
         positives=("pristine","parked","backed-up","installed","returned-prefix","returned-all")
         verify_cases=("verify-ok","verify-partial","verify-wrong-phase","verify-metadata")
-        for fault in (*positives,*verify_cases,"bad-witness","old-history","trial-history","idle","wrong-ack",
+        handoff_cases=("handoff-ok","handoff-no-claim","handoff-mutation","handoff-busy")
+        for fault in (*positives,*verify_cases,*handoff_cases,"bad-witness","old-history","trial-history","idle","wrong-ack",
                       "foreign-found","found-drift","busy-fd","wrong-tree","guard-race",
                       "lost-receipt","return-failure","tree-wal-lost","already-restored-wrong-layout"):
             with self.subTest(fault=fault), contextlib.ExitStack() as stack:
-                verify_only=fault in verify_cases
-                resumed=fault in ("returned-prefix","returned-all","already-restored-wrong-layout",
+                handoff=fault in handoff_cases
+                verify_only=fault in verify_cases or (handoff and fault!="handoff-mutation")
+                resumed=handoff or fault in ("returned-prefix","returned-all","already-restored-wrong-layout",
                     "verify-ok","verify-partial","verify-metadata")
-                self.store._persist_record(finished if resumed else record)
-                state=["installed" if fault in ("returned-prefix","returned-all","verify-ok","verify-partial","verify-metadata") else
+                activation={"wan":"lo0","kernel":"native-managed-kernel-empty"}
+                if fault!="handoff-no-claim":
+                    activation["launch_claimed"]=True
+                handoff_record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATING,
+                    "detail":detail(RETRY),"previous":finished["previous"],
+                    "previous_manifest":finished["previous_manifest"],
+                    "manifest":pin(RETRY,"8"*64),
+                    "auto_remove_recovery":{"schema":1,"restored_record":finished,
+                        "restored_wal_sha256":op._auto_remove_checkpoint_digest(finished),
+                        "candidate_seal_sha256":"5"*64,"activation":activation}}
+                self.store._persist_record(handoff_record if handoff else (finished if resumed else record))
+                state=["installed" if handoff or fault in ("returned-prefix","returned-all","verify-ok","verify-partial","verify-metadata") else
                     fault if fault in ("parked","backed-up","installed") else "pristine"]
                 calls=[]; projections=[]
                 locations={"lua/one.lua":"live" if fault in ("returned-prefix","returned-all","verify-ok","verify-partial","verify-metadata") else "quarantine",
                            "files/fake/two.bin":"live" if fault in ("returned-all","verify-ok","verify-metadata") else "quarantine"}
+                if handoff:
+                    locations={name:"live" for name in locations}
                 initial_bytes=(self.store.root/"operation.json").read_bytes()
                 parent=self
                 class Queue:
@@ -1577,7 +1591,8 @@ class Coordinator(unittest.TestCase):
                     self.assertTrue(queue.held and gui[0])
                 def old_history(r,qu,re,ready):
                     held()
-                    self.assertEqual((r,qu,re,ready),(self.store.read(),queue,receipts,READY))
+                    self.assertEqual((r,qu,re,ready),(finished if handoff else self.store.read(),
+                        queue,receipts,READY))
                     if fault=="old-history":
                         raise ValueError("fixture history refused")
                 def completed(re,qu,gen,**kw):
@@ -1611,7 +1626,7 @@ class Coordinator(unittest.TestCase):
                     held()
                     self.assertIs(owner,proof.owner)
                     self.assertTrue(attest_owner())
-                    return fd.FDState.BUSY if fault=="busy-fd" else fd.FDState.DRAINED
+                    return fd.FDState.BUSY if fault in ("busy-fd","handoff-busy") else fd.FDState.DRAINED
                 def retire(re,qu,pr,folder,*,attest,inspect,repair):
                     held()
                     self.assertFalse(repair)
@@ -1692,6 +1707,30 @@ class Coordinator(unittest.TestCase):
                     stack.enter_context(patch.object(mod,name,side_effect=fn))
                 stack.enter_context(patch.object(q,"WORK",work))
                 stack.enter_context(patch.object(q,"COMMON_ACTIVE",active))
+                if handoff:
+                    config_guard=stack.enter_context(patch.object(locks,"assert_inherited_config_fd",
+                        side_effect=AssertionError("Config accessed after handoff")))
+                    stack.enter_context(patch.object(op,"_native_auto_remove_verification_scope",
+                        return_value=(handoff_record,finished)))
+                    resource_guard=stack.enter_context(patch.object(op,"_attest_auto_remove_returned_history",
+                        return_value={"locations":dict(locations)}))
+                    def check():
+                        return q.native_install_auto_remove_restore_locked(NEW,witness,
+                            config_fd=None,queue_fd=3,verify_only=verify_only)
+                    if fault=="handoff-ok":
+                        self.assertEqual(check(),{"result":"resources-qualified","id":NEW})
+                        resource_guard.assert_called_once_with(handoff_record,finished)
+                        self.assertEqual(calls,["fd","verify","verify"])
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            check()
+                    self.assertNotIn("install",calls)
+                    self.assertNotIn("return",calls)
+                    config_guard.assert_not_called()
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),initial_bytes)
+                    self.assertFalse(queue.held or gui[0])
+                    self.assertEqual(self.config.read_bytes(),b"<config/>")
+                    continue
                 if verify_only:
                     if fault=="verify-ok":
                         self.assertEqual(q.native_install_auto_remove_restore_locked(NEW,witness,
@@ -1814,6 +1853,112 @@ class Coordinator(unittest.TestCase):
 
 
 
+
+    def test_auto_remove_fresh_recovery_single_attempt_and_retired_ready(self):
+        import hashlib
+        import auto_detect_minute as minute
+        from unittest.mock import MagicMock
+        empty=hashlib.sha256(b"").hexdigest()
+        marker={"schema":1,"operation_id":NEW,"previous_id":OLD,"candidate_sha256":DIG,
+                "resource_scope_sha256":"5"*64,"previous_tree_sha256":TREE,
+                "trial_tree_sha256":NEW_TREE,"restored_tree_sha256":"6"*64,
+                "managed_postimages":[["managed/hostlist-youtube.txt","1"*64,"2"*64],
+                    ["managed/hostlist-user.txt","3"*64,"4"*64]],
+                "previous_ready_sha256":READY,"trial_ready_sha256":SEED,
+                "idle_producer":[[1,2,0,empty],[1,3,0,empty]]}
+        history={**self.initial,"phase":op.AUTO_REMOVE_TREE_RESTORED,"auto_remove_restore":marker}
+        activation={"wan":"lo0","kernel":"native-managed-kernel-empty"}
+        record={"schema":1,"phase":op.AUTO_REMOVE_RECOVERY_ACTIVATING,"detail":detail(RETRY),
+               "previous":history["previous"],"previous_manifest":history["previous_manifest"],
+               "manifest":pin(RETRY,"8"*64),
+               "auto_remove_recovery":{"schema":1,"restored_record":history,
+                   "restored_wal_sha256":op._auto_remove_checkpoint_digest(history),
+                   "candidate_seal_sha256":"5"*64,"activation":activation}}
+        claimed={**record,"auto_remove_recovery":{**record["auto_remove_recovery"],
+            "activation":{**activation,"launch_claimed":True}}}
+        preimage=op._auto_remove_recovery_preimage(record)
+        for fault in ("claim","replay","wan","before-race","after-race","ready","ready-no-claim",
+                      "ready-wal","ready-history","ready-kernel","ready-fd","minute-route"):
+            with self.subTest(fault=fault),contextlib.ExitStack() as stack:
+                start=claimed if fault in ("replay","ready","ready-wal","ready-history",
+                    "ready-kernel","ready-fd","minute-route") else record
+                self.store._persist_record(start)
+                raw=(self.store.root/"operation.json").read_bytes()
+                calls=[]
+                def observe(operation,digest,**kw):
+                    self.assertEqual((operation,digest,kw),(RETRY,DIG,
+                        {"config_fd":4,"queue_fd":3,"activating":True}))
+                    actual=self.store.read()
+                    calls.append(actual)
+                    if fault=="before-race" and len(calls)==2:
+                        raise ValueError("prewrite drift")
+                    if fault=="after-race" and actual==claimed:
+                        raise ValueError("postwrite drift")
+                    return actual,preimage
+                stack.enter_context(patch.object(ek,"_native_auto_remove_recovery_start_preimage_locked",
+                    side_effect=observe))
+                def claim():
+                    return ek._native_claim_auto_remove_recovery_start_locked(
+                        RETRY,DIG,"em1" if fault=="wan" else "lo0",config_fd=4,queue_fd=3)
+                if fault=="claim":
+                    self.assertEqual(claim(),(claimed,preimage))
+                    self.assertEqual(self.store.read(),claimed)
+                    self.assertEqual(calls,[record,record,claimed])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        claim()
+                    self.assertEqual(calls,[record,record,claimed])
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        ek._native_begin_auto_remove_recovery_start_locked(
+                            RETRY,DIG,config_fd=4,queue_fd=3)
+                    self.assertEqual(calls,[record,record,claimed])
+                    malformed=copy.deepcopy(claimed)
+                    malformed["auto_remove_recovery"]["activation"]["launch_claimed"]=False
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        op._validate_record(malformed)
+                elif fault in ("replay","wan","before-race","after-race"):
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        claim()
+                    self.assertEqual(self.store.read(),claimed if fault in ("replay","after-race") else record)
+                    if fault=="replay":
+                        self.assertEqual(calls,[])
+                else:
+                    def pristine(ident,*,phase):
+                        self.assertEqual((ident,phase),(RETRY,op.AUTO_REMOVE_RECOVERY_ACTIVATING))
+                        return record if fault=="ready-wal" else claimed
+                    stack.enter_context(patch.object(q,"SharedApplyOperation",return_value=self.store))
+                    stack.enter_context(patch.object(q,"require_lifecycle_lock"))
+                    stack.enter_context(patch.object(op,"_native_read_auto_remove_recovery_pristine",side_effect=pristine))
+                    stack.enter_context(patch.object(seal,"verify_seal",return_value={"sha256":{"plan.json":"7"*64}}))
+                    check=stack.enter_context(patch.object(q,"native_install_auto_remove_restore_locked",
+                        return_value={"result":"foreign" if fault=="ready-history" else "resources-qualified","id":NEW}))
+                    stack.enter_context(patch.object(q,"_empty_kernel",return_value="foreign" if fault=="ready-kernel"
+                        else "native-managed-kernel-empty"))
+                    config=stack.enter_context(patch.object(locks,"assert_inherited_config_fd",
+                        side_effect=AssertionError("Config accessed after handoff")))
+                    if fault=="minute-route":
+                        import io
+                        stack.enter_context(patch.object(minute,"require_lifecycle_lock"))
+                        stack.enter_context(patch.object(minute,"_entry_present",return_value=True))
+                        stack.enter_context(patch.object(minute,"_secure_bytes",return_value=b'{"schema":3}'))
+                        stack.enter_context(patch("pwd.getpwnam",return_value=types.SimpleNamespace(pw_gid=1)))
+                        output=io.StringIO()
+                        with contextlib.redirect_stdout(output):
+                            self.assertEqual(minute.native_retired_ready(queue_fd=3),0)
+                        self.assertEqual(output.getvalue(),"auto-detect-retire=ready\n")
+                    elif fault=="ready":
+                        self.assertIsNone(q.native_auto_remove_recovery_retired_ready(queue_fd=3))
+                        self.assertEqual(check.call_count,2)
+                    else:
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            q.native_auto_remove_recovery_retired_ready(queue_fd=5 if fault=="ready-fd" else 3)
+                    if fault in ("ready","minute-route"):
+                        check.assert_called_with(NEW,op._config_observation_witness(
+                            history["detail"],"7"*64,DIG),config_fd=None,queue_fd=3,verify_only=True)
+                    config.assert_not_called()
+                    self.assertEqual((self.store.root/"operation.json").read_bytes(),raw)
+                self.assertIsNone(op.committed_owner(self.store.read()))
+                self.assertEqual(self.config.read_bytes(),b"<config/>")
+                self.assertEqual(self.calls,[])
 
     def test_auto_remove_fresh_recovery_staged_physical_attester(self):
         import hashlib

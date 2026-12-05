@@ -518,8 +518,13 @@ def native_retired_ready(*, queue_fd: int | None = None,
                 retired_scope = None
                 retired_record = None
                 if queue_fd is not None:
-                    from shared_apply_operation import SharedApplyOperation
+                    from shared_apply_operation import SharedApplyOperation, AUTO_REMOVE_RECOVERY_PHASES
                     current = SharedApplyOperation(owner=0).read()
+                    if type(current) is dict and current["phase"] in AUTO_REMOVE_RECOVERY_PHASES:
+                        from neutral_schema3_quiescent_preimage import native_auto_remove_recovery_retired_ready
+                        native_auto_remove_recovery_retired_ready(queue_fd=queue_fd)
+                        print("auto-detect-retire=ready")
+                        return 0
                     if type(current) is dict and "running_auto_origin" in current:
                         from auto_detect_owner import RetiredRunningAutoScope
                         if queue_fd != 3:

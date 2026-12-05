@@ -2157,6 +2157,8 @@ def _native_begin_auto_remove_recovery_start_locked(operation: str, config_diges
     store = SharedApplyOperation(owner=0)
     actual = store.read()
     if type(actual) is dict and actual["phase"] == AUTO_REMOVE_RECOVERY_ACTIVATING:
+        if "launch_claimed" in actual["auto_remove_recovery"]["activation"]:
+            raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_ALREADY_CLAIMED")
         result = _native_auto_remove_recovery_start_preimage_locked(
             operation, config_digest, config_fd=config_fd, queue_fd=queue_fd, activating=True)
         if result[0] != actual or store.read() != actual:
@@ -2188,6 +2190,46 @@ def _native_begin_auto_remove_recovery_start_locked(operation: str, config_diges
             activating=True) != (result, preimage):
         raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ACTIVATING_READBACK_CHANGED")
     return result, preimage
+
+
+def _native_claim_auto_remove_recovery_start_locked(operation: str, config_digest: str, wan: str,
+                                                     *, config_fd: int, queue_fd: int) -> tuple:
+    """Consume the single original physical attempt before releasing FD4.
+
+    Only the original joined shell guard may eventually use this claim.
+    It cannot be replayed, even if an interrupted or failed attempt leaves
+    a pristine physical image. No actuator is invoked here.
+    """
+    from shared_apply_operation import (
+        SharedApplyOperation, AUTO_REMOVE_RECOVERY_ACTIVATING,
+        _validate_record, _auto_remove_recovery_preimage)
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    actual = store.read()
+    if (type(actual) is not dict or actual["phase"] != AUTO_REMOVE_RECOVERY_ACTIVATING or
+            "launch_claimed" in actual["auto_remove_recovery"]["activation"]):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_ALREADY_CLAIMED")
+    def observe():
+        return _native_auto_remove_recovery_start_preimage_locked(
+            operation,config_digest,config_fd=config_fd,queue_fd=queue_fd,activating=True)
+    before, preimage = observe()
+    if (before != actual or type(wan) is not str or wan != preimage.verified_wan_device or
+            "launch_claimed" in before["auto_remove_recovery"]["activation"]):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_SCOPE")
+    marker = before["auto_remove_recovery"]
+    result = {**before,"auto_remove_recovery":{**marker,
+        "activation":{**marker["activation"],"launch_claimed":True}}}
+    _validate_record(result)
+    if (_auto_remove_recovery_preimage(result) != preimage or
+            observe() != (before,preimage) or store.read() != before):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_RACED")
+    require_lifecycle_lock()
+    if store._persist_record(result) != result or store.read() != result:
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_WRITE_UNCERTAIN")
+    if observe() != (result,preimage):
+        raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_ATTEMPT_READBACK_CHANGED")
+    return result,preimage
 
 
 def _native_saved_start_preimage_locked(operation: str, config_digest: str,

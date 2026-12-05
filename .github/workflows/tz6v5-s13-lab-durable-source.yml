@@ -17,6 +17,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_seal.py
       - scripts/test-shared-apply-seal.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_minute.py
       - scripts/test-auto-detect-post-drop.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py

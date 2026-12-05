@@ -966,7 +966,8 @@ def _validate_auto_remove_recovery_prepared(record: dict) -> None:
     if activating:
         activation = marker["activation"]
         if ("manifest" not in record or type(activation) is not dict or
-                set(activation) != {"wan","kernel"} or
+                set(activation) not in ({"wan","kernel"},{"wan","kernel","launch_claimed"}) or
+                ("launch_claimed" in activation and activation["launch_claimed"] is not True) or
                 type(activation["wan"]) is not str or
                 not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,31}", activation["wan"]) or
                 activation["kernel"] not in ("native-kernel-absent","native-managed-kernel-empty")):
