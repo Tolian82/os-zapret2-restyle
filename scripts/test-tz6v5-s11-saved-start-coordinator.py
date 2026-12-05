@@ -2336,6 +2336,12 @@ class Coordinator(unittest.TestCase):
         # immutable sources are verified before and after the renderer.
         from unittest.mock import MagicMock
         import shared_apply_render as render
+        # Real detached directory; never replace the process-wide os.listdir,
+        # because the original WAL must still validate its own directory.
+        detached_work=seal.WORK/successor
+        detached_work.mkdir(parents=True)
+        (detached_work/"candidate.xml").write_bytes(b"<config/>")
+        (detached_work/"plan.json").write_bytes(b"{}")
         for fault in ("detached","sealed","consumed","pinned","producer","tree","config","foreign-seal"):
             with self.subTest(build=fault),contextlib.ExitStack() as stack:
                 self.store._persist_record(failed)
@@ -2360,7 +2366,6 @@ class Coordinator(unittest.TestCase):
                 stack.enter_context(patch.object(wan,"_qualified_config",return_value=None))
                 stack.enter_context(patch.object(wan,"_native_wan",return_value="lo0"))
                 stack.enter_context(patch.object(op,"_saved_start_plan_scope",return_value=None))
-                stack.enter_context(patch.object(op.os,"listdir",return_value=["candidate.xml","plan.json"]))
                 def capture_build(path,*args,**kw):
                     if path.name==seal.SEAL:
                         return raw_seal
