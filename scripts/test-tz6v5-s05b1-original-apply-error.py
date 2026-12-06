@@ -120,6 +120,33 @@ class NativeOriginalJournalSource(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "RACING_ORIGINAL"):
                 reader.read_qualified_failure(qualified(), reader=racing)
 
+    def test_status_cli_exposes_only_current_protected_event_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SharedApplyOperation(Path(tmp) / "shared", owner=os.geteuid())
+            value = detail()
+            for phase in ("prepared", "activating", "requires-review"):
+                store.advance(phase, value)
+            store.record_early_start_failure(value["id"], "no-live-pid")
+            before = (store.root / "operation.json").read_bytes()
+            original = qualified()
+            with patch.object(cli, "collect", return_value=original), \
+                    patch.object(cli, "read_qualified_failure", side_effect=lambda model:
+                                 reader.read_qualified_failure(model, reader=store.read)), \
+                    patch("builtins.print") as printer:
+                rc = cli.main(["status_readonly.py"])
+            row = json.loads(printer.call_args.args[0])
+            self.assertEqual(rc, 2)
+            self.assertRegex(row["log_ref"], r"^original-shared-apply-journal:[0-9a-f]{32}:[0-9a-f]{64}$")
+            self.assertEqual(row["last_error"]["log_ref"], row["log_ref"])
+            self.assertIsNone(row["stderr_excerpt"])
+            self.assertIsNone(row["exit_status"])
+            self.assertIsNone(row["lifecycle_result"]["log_ref"])
+            self.assertEqual(row["lifecycle_result"]["action"], "status")
+            self.assertEqual(row["authorization"], "NONE")
+            self.assertEqual(before, (store.root / "operation.json").read_bytes())
+            self.assertNotIn(value["candidate"], json.dumps(row))
+            self.assertNotIn(value["base"], json.dumps(row))
+
     def test_json_cli_attaches_only_qualified_receipt_and_never_exposes_native_error(self):
         fact = qualified()
         event = {

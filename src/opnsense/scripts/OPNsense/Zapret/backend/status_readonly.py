@@ -35,6 +35,9 @@ def main(argv: list[str]) -> int:
                 report["diagnostic_state"] = "qualified"
                 report["stage"] = receipt["stage"]
                 report["operation_id"] = receipt["operation_id"]
+                # The last-error reference identifies the current protected
+                # event, not this read-only Status command's own lifecycle.
+                report["log_ref"] = receipt["log_ref"]
     except (OSError, ValueError, RuntimeError, TypeError, KeyError,
             AttributeError):
         report = unavailable(at)

@@ -2,6 +2,8 @@
 """Read qualified terminal failures from the original lifecycle owners."""
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -67,6 +69,20 @@ def _read_setup_failure(facts: dict) -> dict | None:
     }
 
 
+def _event_log_ref(event: dict) -> str:
+    """Logical identity of the validated current protected journal event.
+
+    This is NOT a path, an archive locator, or a reference to the shared
+    engine output file. The reference ceases to be current when the
+    original writer retires/replaces the event. Call only after original
+    record validation and unchanged readback; never hash private Config.
+    """
+    canonical = json.dumps(event, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("ascii")
+    return ("original-shared-apply-journal:" + event["operation_id"] + ":" +
+            hashlib.sha256(canonical).hexdigest())
+
+
 def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     """Return exactly one original qualified failure; errors fail to unknown.
 
@@ -108,7 +124,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": "RUNNING", "runtime_after": "STOPPED",
             "verification": "uncertain",
-            "stderr_excerpt": None, "log_ref": None,
+            "stderr_excerpt": None, "log_ref": _event_log_ref(event),
         }
     if phase == "requires-review" and "failure" in stable:
         # The original launcher attested only a failed readiness check;
@@ -132,7 +148,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": None, "runtime_after": "INCOMPLETE",
             "verification": "uncertain",
-            "stderr_excerpt": None, "log_ref": None,
+            "stderr_excerpt": None, "log_ref": _event_log_ref(event),
         }
     if phase not in _CODES:
         return None

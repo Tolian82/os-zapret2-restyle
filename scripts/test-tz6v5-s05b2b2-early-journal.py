@@ -2,6 +2,7 @@
 """S05b2b2: original early-start receipt, no fabricated native wait status."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -58,8 +59,12 @@ class EarlyOriginal(unittest.TestCase):
                 self.assertEqual(event["timestamp"], got["failure"]["observed_at"])
                 self.assertEqual(event["operation_id"], owner["id"])
                 for field in ("generation", "exit_status", "runtime_before",
-                              "stderr_excerpt", "log_ref"):
+                              "stderr_excerpt"):
                     self.assertIsNone(event[field])
+                digest = hashlib.sha256(json.dumps(got["failure"], sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                self.assertEqual(event["log_ref"],
+                                 "original-shared-apply-journal:" + owner["id"] + ":" + digest)
                 public = json.dumps(event)
                 for secret in (owner["base"], owner["candidate"], "general.enabled"):
                     self.assertNotIn(secret, public)
@@ -121,6 +126,10 @@ class EarlyOriginal(unittest.TestCase):
                 self.assertEqual(projected["action"], "voice-apply" if page == "voice" else "apply")
                 self.assertIsNone(projected["exit_status"])
                 self.assertIsNone(projected["stderr_excerpt"])
+                digest = hashlib.sha256(json.dumps(event["failure"], sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                self.assertEqual(projected["log_ref"],
+                                 "original-shared-apply-journal:" + owner["id"] + ":" + digest)
                 self.assertEqual(original, (store.root / "operation.json").read_bytes())
                 for ident, cause in ((owner["id"], "IPFW stderr private"), ("f" * 32, "rule-add-rejected")):
                     with self.assertRaises(SharedOperationError):
