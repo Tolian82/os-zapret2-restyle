@@ -98,6 +98,8 @@ class TestDispatch(unittest.TestCase):
             "g06-voice": "g06-native-shared-voice.yml",
             "g07-lifecycle": "g07-native-lifecycle.yml",
             "protected-pkg": "protected-native-pkg-update.yml",
+            "g05-wan-tun": "g05-native-running-wan-apply.yml",
+            "g06-voice-rollback": "g06-native-fault-rollback.yml",
         }
         for route, name in expected.items():
             with self.subTest(route=route):
@@ -117,7 +119,8 @@ class TestDispatch(unittest.TestCase):
                               [c.args[0] for c in self.api.call_args_list])
 
     def test_native_caller_routes_refuse_wrong_reason_and_inputs(self):
-        for route in ("g03-setup", "g04-config", "g06-voice", "g07-lifecycle", "protected-pkg"):
+        for route in ("g03-setup", "g04-config", "g06-voice", "g07-lifecycle", "protected-pkg",
+                      "g05-wan-tun", "g06-voice-rollback"):
             for extra in ({"reason": "routine"}, {"reason": "ufs-specific"},
                           {"inputs": {"fast_only": True}}, {"workflow": "release.yml"}):
                 with self.subTest(route=route, extra=extra):

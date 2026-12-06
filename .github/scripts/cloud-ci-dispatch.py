@@ -30,6 +30,8 @@ ROUTES = {
     "g06-voice": ("g06-native-shared-voice.yml", "native-caller-qualification"),
     "g07-lifecycle": ("g07-native-lifecycle.yml", "native-caller-qualification"),
     "protected-pkg": ("protected-native-pkg-update.yml", "native-caller-qualification"),
+    "g05-wan-tun": ("g05-native-running-wan-apply.yml", "native-caller-qualification"),
+    "g06-voice-rollback": ("g06-native-fault-rollback.yml", "native-caller-qualification"),
 }
 
 
