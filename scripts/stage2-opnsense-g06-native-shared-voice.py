@@ -283,6 +283,42 @@ def fast():
                      "G06_STABLE_CACHE_UNEXPECTED_REPLAY_REFUSAL")
             else:
                 raise AssertionError("G06_STABLE_CACHE_REPLAY_ACCEPTED")
+    # The actual HTTPS API adapter must keep login cookies, CSRF, POST bytes
+    # and a strict response cap; never accept an HTTP/1.1 fallback or replay.
+    import http.cookiejar
+    jar = http.cookiejar.CookieJar()
+    jar.set_cookie(http.cookiejar.Cookie(0, "session", "fixture", None, False,
+        "127.0.0.1", False, False, "/", True, True, None, True, None, None, {}))
+    client = BrowserProtocolApi(urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar)))
+    response_bytes = json.dumps({"large": ipset_fixture(0x5a5a)}).encode()
+    req = urllib.request.Request(client.ORIGIN + "/api/zapret/voice/validate",
+        data=b"exact-multipart-bytes", method="POST",
+        headers={"X-CSRFToken": "fixture", "Content-Type": "multipart/form-data; boundary=fixture"})
+    def fake_curl(argv, **kwargs):
+        need(argv[0] == client.CURL and "--http2" in argv and "--location" not in argv and
+             kwargs["input"] == b"exact-multipart-bytes", "S14_HTTP2_TEST_REQUEST_CHANGED")
+        header = Path(argv[argv.index("--header") + 1][1:]).read_text().lower()
+        need("cookie: session=fixture" in header and "x-csrftoken: fixture" in header and
+             "content-type: multipart/form-data; boundary=fixture" in header,
+             "S14_HTTP2_TEST_AUTH_OR_MEDIA_LOST")
+        Path(argv[argv.index("--dump-header") + 1]).write_bytes(b"HTTP/2 200\r\ncontent-type: application/json\r\n\r\n")
+        Path(argv[argv.index("--output") + 1]).write_bytes(response_bytes)
+        return SimpleNamespace(returncode=0, stdout=b"200 2")
+    with patch.object(subprocess, "run", side_effect=fake_curl) as executed:
+        with client.open(req, timeout=30) as reply:
+            need(reply.read() == response_bytes, "S14_HTTP2_TEST_RESPONSE_CHANGED")
+        need(executed.call_count == 1, "S14_HTTP2_TEST_REPLAY")
+    with patch.object(subprocess, "run", return_value=SimpleNamespace(
+            returncode=0, stdout=b"200 1.1")) as executed:
+        try:
+            client.open(req, timeout=30)
+        except Refusal as error:
+            need(str(error) == "S14_HTTP2_PROTOCOL_OR_STATUS_REFUSED" and executed.call_count == 1,
+                 "S14_HTTP2_TEST_FALLBACK_REPLAY")
+        else:
+            raise AssertionError("S14_HTTP2_TEST_FALLBACK_ACCEPTED")
+    print("S14_HTTP2_CLIENT_SOURCE=PASS")
     print("S14_G06_STABLE_CACHE_SCOPE=PASS")
     print("S14_MULTIPART_NATIVE_CLIENT_SOURCE=PASS")
     print("G06_NATIVE_SHARED_FAST=PASS")
@@ -559,6 +595,81 @@ def multipart_wire(fields, uploads, boundary):
         chunks.extend([("--" + boundary).encode(), header.encode(), b"", value])
     chunks.extend([("--" + boundary + "--").encode(), b""])
     return b"\r\n".join(chunks)
+
+
+class BrowserProtocolApi:
+    """Disposable HTTPS API client: require HTTP/2 as normal browsers use.
+
+    OPNsense 26.7 core#10543 reports corrupted HTTP/1.1 chunked replies.
+    Keep the real login cookie/CSRF and exact API bytes; no server changes,
+    response repair, protocol fallback, redirect or mutating-request replay.
+    """
+    ORIGIN = "https://127.0.0.1"
+    CURL = "/usr/local/bin/curl"
+    MAX = 2 * PART_BYTES
+
+    def __init__(self, opener):
+        import http.cookiejar
+        jars = [handler.cookiejar for handler in opener.handlers
+                if isinstance(handler, urllib.request.HTTPCookieProcessor)]
+        need(len(jars) == 1 and isinstance(jars[0], http.cookiejar.CookieJar),
+             "S14_HTTP2_LOGIN_COOKIE_JAR_REQUIRED")
+        self.jar = jars[0]
+
+    def open(self, request, *, timeout):
+        import io
+        from email.parser import BytesHeaderParser
+        from tempfile import TemporaryDirectory
+        url = request.full_url
+        method = request.get_method()
+        need(url.startswith(self.ORIGIN + "/api/zapret/") and
+             re.fullmatch(r"/api/zapret/[a-zA-Z0-9_/]+", url[len(self.ORIGIN):]) and
+             method in ("GET", "POST"), "S14_HTTP2_API_SCOPE")
+        self.jar.add_cookie_header(request)
+        headers = dict(request.header_items())
+        need(any(key.lower() == "cookie" for key in headers), "S14_HTTP2_SESSION_REQUIRED")
+        if method == "POST":
+            need(any(key.lower() == "x-csrftoken" for key in headers), "S14_HTTP2_CSRF_REQUIRED")
+            if not any(key.lower() == "content-type" for key in headers):
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+        need(all("\r" not in key + value and "\n" not in key + value
+                 for key, value in headers.items()), "S14_HTTP2_HEADER_INVALID")
+        with TemporaryDirectory(prefix="g06-http2-") as temp:
+            path = Path(temp)
+            (path / "request.headers").write_text("".join(
+                key + ": " + value + "\n" for key, value in headers.items()), encoding="utf-8")
+            argv = [self.CURL, "--disable", "--silent", "--show-error", "--insecure",
+                    "--noproxy", "*", "--proto", "=https", "--http2", "--max-redirs", "0",
+                    "--max-time", str(timeout), "--max-filesize", str(self.MAX),
+                    "--request", method, "--header", "@" + str(path / "request.headers"),
+                    "--dump-header", str(path / "response.headers"), "--output", str(path / "response"),
+                    "--write-out", "%{http_code} %{http_version}"]
+            if method == "POST":
+                argv += ["--data-binary", "@-"]
+            try:
+                result = subprocess.run(argv + [url], input=request.data or b"", capture_output=True,
+                                        timeout=timeout + 5, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                raise Refusal("S14_HTTP2_TRANSPORT_UNCERTAIN") from None
+            need(result.returncode == 0, "S14_HTTP2_TRANSPORT_REFUSED:rc=" + str(result.returncode))
+            need(result.stdout == b"200 2", "S14_HTTP2_PROTOCOL_OR_STATUS_REFUSED")
+            raw_headers = (path / "response.headers").read_bytes()
+            blocks = [block for block in raw_headers.split(b"\r\n\r\n") if block]
+            need(bool(blocks) and blocks[-1].startswith(b"HTTP/2 200"), "S14_HTTP2_HEADER_REFUSED")
+            metadata = BytesHeaderParser().parsebytes(blocks[-1].split(b"\r\n", 1)[1] + b"\r\n\r\n")
+            with (path / "response").open("rb") as stream:
+                raw = stream.read(self.MAX + 1)
+            need(len(raw) <= self.MAX, "S14_HTTP2_RESPONSE_BOUND")
+
+        class Response(io.BytesIO):
+            status = 200
+            def geturl(self):
+                return url
+            def info(self):
+                return metadata
+        response = Response(raw)
+        self.jar.extract_cookies(response, request)
+        return response
 
 
 def multipart_api(web, path, fields, uploads=None):
@@ -1019,6 +1130,10 @@ def execute():
     preserved = boot.config_except_model(initial)
     web = http_mod.GuestHttps()
     http_mod.login(web)
+    web.client = BrowserProtocolApi(web.client)
+    # Read-only negotiated-protocol admission before any multipart mutation.
+    voice_form(web.api("GET", "/api/zapret/voice/load"), False)
+    print("S14_NATIVE_HTTPS_HTTP2=PASS", flush=True)
     transport_voice_draft(web, ipset_fixture(0x5a5a))
 
     # This fixture intentionally keeps user HOSTLISTs empty and later adds
@@ -1040,11 +1155,14 @@ def execute():
          only["pid"] != empty_initial["pid"],
          "G06_VOICE_ONLY_OWNER_NOT_ROTATED")
 
-    stale = voice_form(web.api("GET", "/api/zapret/voice/load"), True)
-    stale = [(k, "f" * 64 if k == "zapret[sync][snapshot]" else v)
-             for k, v in stale]
+    stale, uploads = voice_wire(web.api("GET", "/api/zapret/voice/load"), True, "apply", omit=True)
+    need(not uploads, "S14_TEST_STALE_LIST_REPOSTED")
+    wire = json.loads(dict(stale)["voice_form_manifest"])
+    wire["snapshot"] = "f" * 64
+    stale = [(key, json.dumps(wire, separators=(",", ":")) if key == "voice_form_manifest" else value)
+             for key, value in stale]
     saved = CONFIG.read_bytes()
-    refused = web.api("POST", "/api/zapret/voice/apply", stale)
+    refused = multipart_api(web, "voice/apply", stale)
     need(refused.get("result") == "failed" and
          refused.get("applied") is False and CONFIG.read_bytes() == saved and
          running(binary_sha, foreign_before, 1, 0, "voice") == only,
@@ -1074,7 +1192,10 @@ def execute():
     back = running(binary_sha, foreign_before, 1, 0, "strategies")
     need(back["id"] != combined["id"] and back["rules"] == only["rules"],
          "G06_REMOVING_LAST_ORDINARY_DID_NOT_RESTORE_VOICE_ONLY")
-    voice(web, False)
+    voice(web, False, multipart=True)
+    need(saved_list("discordips").splitlines() == changed_ipset.splitlines(),
+         "S14_NATIVE_OMITTED_VOICE_APPLY_LIST_CHANGED")
+    print("S14_NATIVE_VOICE_OMITTED_LIST_APPLY=PASS", flush=True)
     empty = running(binary_sha, foreign_before, 0, 0, "voice")
     need(empty["id"] != back["id"] and not empty["rules"],
          "G06_LAST_VOICE_OFF_LEFT_IPFW")
