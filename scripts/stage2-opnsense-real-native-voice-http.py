@@ -301,6 +301,13 @@ class GuestHttps:
         # only a disposable HTTP-client wait, not a physical retry/timeout.
         if path in ('/api/zapret/voice/apply', '/api/zapret/settings/apply'):
             timeout = 640
+        # ServiceController waits up to 600 s for Start/Restart (Start
+        # also has a 20 s WAN preflight) and 120 s for Stop. Do not lose
+        # the terminal receipt because the disposable client times out first.
+        elif method == 'POST' and path in ('/api/zapret/service/start', '/api/zapret/service/restart'):
+            timeout = 640
+        elif method == 'POST' and path == '/api/zapret/service/stop':
+            timeout = 140
         elif path in ('/api/zapret/strategy_lab/status', '/api/zapret/strategy_lab/result'):
             timeout = 200
         else:
@@ -310,8 +317,12 @@ class GuestHttps:
                 code, data, final = res.status, res.read(2 * 1024 * 1024), res.geturl()
         except urllib.error.HTTPError as e:
             raise Refusal('GUI_HTTP_REJECTED_' + str(e.code) + ':' + path) from None
-        except (urllib.error.URLError, OSError, TimeoutError):
-            raise Refusal('GUI_HTTP_TRANSPORT_UNAVAILABLE:' + path) from None
+        except (urllib.error.URLError, OSError) as error:
+            # A timeout may be wrapped by urllib. Report only a fixed code;
+            # never expose exception text or replay a possibly executed POST.
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            kind = 'TIMEOUT' if isinstance(cause, TimeoutError) else 'TRANSPORT_UNAVAILABLE'
+            raise Refusal('GUI_HTTP_' + kind + ':' + path) from None
         need(final.startswith(ORIGIN + '/') and len(data) <= 2 * 1024 * 1024,
              'GUI_HTTP_REDIRECT_OR_RESPONSE_UNTRUSTED')
         need(code == 200, 'GUI_HTTP_STATUS_' + str(code))
@@ -325,6 +336,60 @@ class GuestHttps:
             raise Refusal('GUI_HTTP_EXPECTED_JSON:' + path) from None
         need(isinstance(value, dict), 'GUI_HTTP_WRONG_JSON_SHAPE')
         return value
+
+
+def test_lifecycle_http_contract():
+    # Exercise the actual G07 API entrypoint with a deterministic opener.
+    # No guest or real service operation is required for the transport budget.
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, size):
+            return b'{"status":"ok"}'
+
+        def geturl(self):
+            return ORIGIN + '/api/zapret/service/runtime'
+
+    class Opener:
+        def __init__(self, expected, error=None):
+            self.expected = expected
+            self.error = error
+            self.calls = 0
+
+        def open(self, request, *, timeout):
+            self.calls += 1
+            assert request.get_method() == 'POST'
+            assert timeout == self.expected, (request.full_url, timeout, self.expected)
+            if self.error is not None:
+                raise self.error
+            return Response()
+
+    web = GuestHttps()
+    web.csrf_token = 'test-only'
+    for verb, budget in (('restart', 640), ('start', 640), ('stop', 140), ('runtime', 30)):
+        opener = Opener(budget)
+        web.client = opener
+        assert web.api('POST', '/api/zapret/service/' + verb) == {'status': 'ok'}
+        assert opener.calls == 1
+    for error, code in ((TimeoutError('private-test-text'), 'TIMEOUT'),
+                        (urllib.error.URLError(TimeoutError('private-test-text')), 'TIMEOUT'),
+                        (OSError('private-test-text'), 'TRANSPORT_UNAVAILABLE')):
+        opener = Opener(640, error)
+        web.client = opener
+        try:
+            web.api('POST', '/api/zapret/service/restart')
+        except Refusal as refusal:
+            assert str(refusal) == 'GUI_HTTP_' + code + ':/api/zapret/service/restart'
+        else:
+            raise AssertionError('unconfirmed Restart accepted')
+        assert opener.calls == 1
+    print('PASS: lifecycle HTTP budgets, classified refusal and no replay')
 
 
 def login(http):
@@ -437,6 +502,7 @@ def execute():
 def main():
     if sys.argv[1:] == ['--self-test']:
         test_contracts()
+        test_lifecycle_http_contract()
         return 0
     try:
         need(sys.argv[1:] == ['run'], 'RUN_OR_SELF_TEST_REQUIRED')
