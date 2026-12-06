@@ -15,22 +15,28 @@ sh -n "$ROOT/abort.sh" && sh -n "$ROOT/owner.sh" || fail "production shell synta
 . "$ROOT/abort.sh"
 . "$ROOT/owner.sh"
 
-# Production helper must freeze the original stage BEFORE rollback mutates it.
-apply_runtime_abort() { LAUNCHER_FAILURE_STAGE=rollback-overwrote; return 70; }
+# Production helper must freeze the original stage and stderr BEFORE rollback mutates them.
+apply_runtime_abort() { LAUNCHER_FAILURE_STAGE=rollback-overwrote; LAUNCHER_STDERR_CODE=other; return 70; }
 for original in no-live-pid stability-unverified; do
     LAUNCHER_FAILURE_STAGE=$original
+    LAUNCHER_STDERR_CODE=divert4-address-in-use
     APPLY_EARLY_ENGINE_FAILURE=
+    APPLY_EARLY_ENGINE_STDERR_CODE=stale
     if apply_runtime_abort_after_launcher_failure "replacement engine failed"; then
         fail "original rollback unexpectedly succeeded"
     else
         [ "$?" -eq 70 ] || fail "original abort rc lost"
     fi
     [ "$APPLY_EARLY_ENGINE_FAILURE" = "$original" ] || fail "rollback overwrote original cause"
+    [ "$APPLY_EARLY_ENGINE_STDERR_CODE" = divert4-address-in-use ] || fail "rollback overwrote original stderr code"
 done
 LAUNCHER_FAILURE_STAGE=not-a-launcher-failure
+LAUNCHER_STDERR_CODE=divert4-address-in-use
 APPLY_EARLY_ENGINE_FAILURE=
+APPLY_EARLY_ENGINE_STDERR_CODE=stale
 if apply_runtime_abort_after_launcher_failure "other failure"; then fail "unexpected success"; fi
 [ -z "$APPLY_EARLY_ENGINE_FAILURE" ] || fail "unsupported cause accepted"
+[ -z "$APPLY_EARLY_ENGINE_STDERR_CODE" ] || fail "unqualified stderr accepted"
 
 # Exercise the actual FD9 Apply failure branch. The CLI mock is deliberately
 # narrow; the Python journal writer has a separate direct real-file test.
