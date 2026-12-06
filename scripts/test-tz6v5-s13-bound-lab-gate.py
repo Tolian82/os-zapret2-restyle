@@ -27,10 +27,16 @@ def main():
     functions = [n for n in parsed.body if isinstance(n, ast.FunctionDef)
                  and n.name == "native_lifecycle_gate"]
     need(len(functions) == 1, "ORIGINAL_GATE_NOT_UNIQUE")
+    # Include the original Remove phase definitions (and their dependencies)
+    # in the extracted namespace, rather than inventing test-only phase values.
     constants = [n for n in parsed.body if isinstance(n, ast.Assign)
-                 and any(isinstance(t, ast.Name) and t.id == "RUNNING_AUTO_RETIRING"
+                 and any(isinstance(t, ast.Name) and
+                         (t.id == "RUNNING_AUTO_RETIRING" or t.id.startswith("AUTO_REMOVE_"))
                          for t in n.targets)]
-    need(len(constants) == 1, "RETIREMENT_PHASE_NOT_UNIQUE")
+    names = [t.id for n in constants for t in n.targets if isinstance(t, ast.Name)]
+    for name in ("RUNNING_AUTO_RETIRING", "AUTO_REMOVE_RESTORE_PHASES",
+                 "AUTO_REMOVE_RECOVERY_PHASES", "AUTO_REMOVE_COLD_PHASES"):
+        need(names.count(name) == 1, "PHASE_DEFINITION_NOT_UNIQUE:" + name)
     module = ast.Module(body=constants + functions, type_ignores=[])
     ast.fix_missing_locations(module)
     state = {"record": None, "observed": "running", "calls": []}
