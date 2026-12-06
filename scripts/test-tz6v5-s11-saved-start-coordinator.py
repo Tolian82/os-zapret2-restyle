@@ -5419,22 +5419,59 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(successor['previous_manifest'],pin(OLD,OLD_ROOT))
         self.assertNotIn('manifest',successor)
     def test_typed_failure_requires_restored_real_wal(self):
-        for stage, rc, cause in (
-                ('D16', 1, 'no-live-pid'), ('D16', 70, 'no-live-pid'),
-                ('D16', 1, 'stability-unverified'), ('D16', 70, 'stability-unverified'),
-                ('D17', 1, 'rule-add-rejected')):
-            with self.subTest(stage=stage, rc=rc, cause=cause):
+        from component_inventory import classify
+        from status_error_original import read_qualified_failure
+        import hashlib
+        import json
+        for stage, rc, cause, stderr in (
+                ('D16', 1, 'no-live-pid', None), ('D16', 70, 'no-live-pid', None),
+                ('D16', 1, 'stability-unverified', None), ('D16', 70, 'stability-unverified', None),
+                ('D17', 1, 'rule-add-rejected', None),
+                ('D17', 1, 'rule-add-rejected', 'invalid-argument')):
+            with self.subTest(stage=stage, rc=rc, cause=cause, stderr=stderr):
                 self.store._persist_record(copy.deepcopy(self.initial))
                 self.calls.clear()
-                receipt = f'saved-start-physical=failed:{stage}:{rc}:{cause}\n'.encode()
+                suffix = ':stderr=' + stderr if stderr is not None else ''
+                receipt = f'saved-start-physical=failed:{stage}:{rc}:{cause}{suffix}\n'.encode()
                 self.reply = subprocess.CompletedProcess([],70,receipt,b'')
                 with self.assertRaises(ek.SavedStartPhysicalRestored) as result:
                     self.start()
                 self.assertEqual((result.exception.stage, result.exception.activation_exit_status,
                                   result.exception.cause), (stage, rc, cause))
-                self.assertEqual(self.store.read(), {**self.initial, 'phase':'restored'})
+                restored = self.store.read()
+                expected = {**self.initial, 'phase':'restored'}
+                if stage == 'D17':
+                    event = restored['saved_start_failure']
+                    self.assertEqual(event['operation_id'], NEW)
+                    self.assertIsNone(event['exit_status'])
+                    self.assertEqual(event.get('stderr_code'), stderr)
+                    expected['saved_start_failure'] = event
+                    facts = classify({'plugin':'installed', 'engine':'valid',
+                        'config':'initialized', 'manifest':'valid', 'runtime':'STOPPED'})
+                    original = (self.store.root/'operation.json').read_bytes()
+                    diagnostic = read_qualified_failure(facts, reader=self.store.read)
+                    self.assertEqual(diagnostic['operation_id'], NEW)
+                    self.assertEqual(diagnostic['runtime_after'], 'STOPPED')
+                    self.assertEqual(diagnostic['stderr_excerpt'],
+                        'ipfw: getsockopt(IP_FW_XADD): Invalid argument' if stderr else None)
+                    digest = hashlib.sha256(json.dumps(event, sort_keys=True,
+                        separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+                    self.assertEqual(diagnostic['log_ref'], 'original-shared-apply-journal:' + NEW + ':' + digest)
+                    for update in ({'operation_id':OLD}, {'stderr_code':'private.example'},
+                                   {'exit_status':1}, {'action':'runtime-failure'}):
+                        forged = copy.deepcopy(restored)
+                        forged['saved_start_failure'].update(update)
+                        with self.assertRaises(op.SharedOperationError):
+                            op._validate_record(forged)
+                    self.assertEqual((self.store.root/'operation.json').read_bytes(), original)
+                self.assertEqual(restored, expected)
+                self.assertTrue(op.restored_linked_start_owner(restored))
+                self.assertEqual(op.committed_owner(restored), detail(OLD))
                 self.assertEqual(self.calls, ['launch'])
                 self.assertEqual(self.config.read_bytes(), b'<config/>')
+                successor = self.store.advance('prepared', detail(RETRY))
+                self.assertEqual(successor['previous'], detail(OLD))
+                self.assertNotIn('saved_start_failure', successor)
 
     def test_typed_failure_does_not_override_restore_refusal(self):
         self.reply = subprocess.CompletedProcess([],70,
@@ -5452,7 +5489,10 @@ class Coordinator(unittest.TestCase):
                 (0, b'saved-start-physical=failed:D16:1:no-live-pid\n'),
                 (70, b'saved-start-physical=failed:D17:70:rule-add-rejected\n'),
                 (70, b'saved-start-physical=failed:D16:1:rule-add-rejected\n'),
-                (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n')):
+                (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=private-example\n'),
+                (70, b'saved-start-physical=failed:D16:1:no-live-pid:stderr=invalid-argument\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=invalid-argument\nextra\n')):
             with self.subTest(rc=rc, receipt=receipt):
                 self.store._persist_record(copy.deepcopy(self.initial))
                 self.calls.clear()

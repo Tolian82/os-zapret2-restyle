@@ -6204,7 +6204,20 @@ service_dispatch()
                     D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
                         printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
                     D17:1::rule-add-rejected)
-                        printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                        # Only this joined saved Start parser accepts the
+                        # optional diagnostic; other resource/changed routes
+                        # retain their original exact protocol.
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|\
+                                no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    printf 'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=%s\n' \
+                                        "$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                *) printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                            esac
+                        else
+                            printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected
+                        fi ;;
                     *) printf '%s\n' saved-start-physical=failed ;;
                 esac
                 # Preserve the existing joined coordinator's failure rc.

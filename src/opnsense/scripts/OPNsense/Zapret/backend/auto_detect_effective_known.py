@@ -3674,7 +3674,8 @@ def _native_auto_remove_failed_launch_locked(record: dict, preimage, resource: d
 
 
 def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
-                                                config_fd: int, queue_fd: int) -> dict:
+                                                config_fd: int, queue_fd: int,
+                                                saved_start_failure: dict | None = None) -> dict:
     """Terminal RESTORED only after an exact stopped-image readback.
 
     The joined actuator already attempted original physical rollback. Only
@@ -3696,10 +3697,14 @@ def _native_restore_pristine_saved_start_locked(record: dict, preimage, *,
 
     recovery = _running_auto_recovery_attempt(record)
     args = {"_running_auto_origin": record["running_auto_origin"]} if recovery else {}
+    if saved_start_failure is not None:
+        args["_saved_start_failure"] = saved_start_failure
     result = store._advance_bound_ordinary("restored", record, attest, **args)
     expected = {**record, "phase": RUNNING_AUTO_RESTORE_REQUIRED if recovery else "restored"}
     if recovery:
         expected.pop("linked_learning")
+    if saved_start_failure is not None:
+        expected["saved_start_failure"] = saved_start_failure
     if result != expected or store.read() != result:
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_RESTORE_READBACK_CHANGED")
     return result
@@ -3715,6 +3720,28 @@ def native_execute_auto_remove_locked(operation: str, config_digest: str, *,
     """
     return _native_execute_saved_start_locked(operation, config_digest,
         config_fd=config_fd, queue_fd=queue_fd, remove_trial=True)
+
+
+def _saved_start_physical_failure(reply) -> tuple | None:
+    """Only original joined fixed failures; optional D17 stderr is a finite code."""
+    if reply.returncode != 70:
+        return None
+    match = re.fullmatch(
+        rb"saved-start-physical=failed:(D16):(1|70):(no-live-pid|stability-unverified)\n",
+        reply.stdout)
+    if match is not None:
+        stage, rc, cause = match.groups()
+        return stage.decode("ascii"), int(rc), cause.decode("ascii"), None
+    match = re.fullmatch(
+        rb"saved-start-physical=failed:D17:1:rule-add-rejected(?::stderr=([a-z-]{1,32}))?\n",
+        reply.stdout)
+    if match is None:
+        return None
+    code = match[1].decode("ascii") if match[1] is not None else None
+    from shared_apply_operation import _ipfw_stderr_excerpt
+    if code is not None and _ipfw_stderr_excerpt(code) is None:
+        return None
+    return "D17", 1, "rule-add-rejected", code
 
 
 def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
@@ -3764,13 +3791,8 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
                preimage.verified_wan_device, "--inherited-queue")
     reply = _run_bound_restore_joined(command, pass_fds=(9, config_fd, queue_fd),
         budget=120, capture_output=True)
-    failure = None
+    failure = _saved_start_physical_failure(reply)
     if reply.returncode == 70:
-        failure = re.fullmatch(
-            rb"saved-start-physical=failed:(D16):(1|70):(no-live-pid|stability-unverified)\n",
-            reply.stdout) or re.fullmatch(
-            rb"saved-start-physical=failed:(D17):(1):(rule-add-rejected)\n",
-            reply.stdout)
         if failure is not None or reply.stdout == b"saved-start-physical=failed\n":
             if remove_trial:
                 _native_auto_remove_failed_launch_locked(record, preimage, resource,
@@ -3781,16 +3803,19 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
                 raise EffectiveKnownRefused("S13_AUTO_REMOVE_RECOVERY_REQUIRED")
             # The marker itself does not prove restoration. A refusal from
             # the existing restore path must supersede the actuator cause.
+            diagnostic = {}
+            if not recovery and failure is not None and failure[0] == "D17":
+                from shared_apply_operation import _saved_start_d17_event
+                diagnostic["saved_start_failure"] = _saved_start_d17_event(operation, failure[3])
             _native_restore_pristine_saved_start_locked(record, preimage,
-                config_fd=config_fd, queue_fd=queue_fd)
+                config_fd=config_fd, queue_fd=queue_fd, **diagnostic)
             if recovery:
                 # The old bytes are STOPPED but the original obligation
                 # remains. Never return the ordinary terminal restored receipt.
                 raise EffectiveKnownRefused("S13_RECOVERY_RUNNING_STILL_REQUIRED")
             if failure is not None:
-                stage, activation_rc, cause = failure.groups()
-                raise SavedStartPhysicalRestored(
-                    stage.decode("ascii"), int(activation_rc), cause.decode("ascii"))
+                stage, activation_rc, cause, _ = failure
+                raise SavedStartPhysicalRestored(stage, activation_rc, cause)
             raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
     if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")

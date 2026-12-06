@@ -1335,6 +1335,59 @@ def _ipfw_stderr_excerpt(code: object) -> str | None:
     return IPFW_ADD_STDERR_EXCERPTS.get(code)
 
 
+def _restored_linked_start_shape(record: dict | None) -> bool:
+    """Original saved-unchanged linked Auto shape, without recursive validation."""
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        if set(record) - {"saved_start_failure"} != {"schema", "phase", "detail", "previous",
+                           "manifest", "previous_manifest"}:
+            return False
+        failed, prior = record["detail"], record["previous"]
+        return (record["manifest"]["schema"] == 2 and
+                record["previous_manifest"]["schema"] == 2 and
+                failed["page"] == prior["page"] == "strategies" and
+                failed["changed_fields"] == [] and
+                failed["base"] == failed["candidate"] == prior["candidate"] and
+                failed["id"] != prior["id"])
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+
+def _saved_start_d17_event(operation: str, stderr_code: str | None) -> dict:
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            (stderr_code is not None and _ipfw_stderr_excerpt(stderr_code) is None)):
+        raise SharedOperationError("invalid original saved Start diagnostic")
+    event = {"schema": 1, "code": "IPFW_ATTACH_FAILED", "action": "start",
+             "operation_id": operation, "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "exit_status": None, "cause": "rule-add-rejected"}
+    if stderr_code is not None:
+        event["stderr_code"] = stderr_code
+    return event
+
+
+def _validate_saved_start_failure(record: dict) -> None:
+    event = record["saved_start_failure"]
+    fields = {"schema", "code", "action", "operation_id", "observed_at", "exit_status", "cause"}
+    if type(event) is dict and "stderr_code" in event:
+        if _ipfw_stderr_excerpt(event["stderr_code"]) is None:
+            raise SharedOperationError("untrusted saved Start stderr code")
+        fields.add("stderr_code")
+    if (not _restored_linked_start_shape(record) or type(event) is not dict or
+            set(event) != fields or type(event["schema"]) is not int or event["schema"] != 1 or
+            event["code"] != "IPFW_ATTACH_FAILED" or event["action"] != "start" or
+            event["operation_id"] != record["detail"]["id"] or
+            event["cause"] != "rule-add-rejected" or event["exit_status"] is not None or
+            type(event["observed_at"]) is not str or len(event["observed_at"]) != 20):
+        raise SharedOperationError("untrusted original saved Start diagnostic")
+    try:
+        at = datetime.strptime(event["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        if at.strftime("%Y-%m-%dT%H:%M:%SZ") != event["observed_at"]:
+            raise ValueError("noncanonical")
+    except ValueError as exc:
+        raise SharedOperationError("untrusted original saved Start diagnostic time") from exc
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1349,7 +1402,7 @@ def _validate_record(record: object) -> dict:
         {"schema", "phase", "detail", "previous", "found"},
     )
     if (type(record) is not dict or
-            (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
+            (keys - {"failure", "saved_start_failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
                      "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
@@ -1449,6 +1502,8 @@ def _validate_record(record: object) -> dict:
         cleanup_owner = (record["running_auto_retirement"]["previous_record"]
                          if record["phase"] == RUNNING_AUTO_RETIRING else record)
         _validate_stop_cleanup(record["stop_cleanup"], cleanup_owner)
+    if "saved_start_failure" in record:
+        _validate_saved_start_failure(record)
     if "failure" in record:
         failure = record["failure"]
         late_restored = _restored_inert_shape(record)
@@ -2100,7 +2155,8 @@ class SharedApplyOperation:
                                 stopped_remove_config_fd: int | None = None,
                                 linked_learning_preimage=None,
                                 linked_learning_activation: tuple | None = None,
-                                _running_auto_origin: dict | None = None) -> dict:
+                                _running_auto_origin: dict | None = None,
+                                _saved_start_failure: dict | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -2163,6 +2219,12 @@ class SharedApplyOperation:
                                                   ("config-saved", "committed"))):
             raise SharedOperationError("unscoped STOPPED Remove Config lock")
         next_record = {**before, "phase": phase}
+        if _saved_start_failure is not None:
+            if (before["phase"] != "activating" or phase != "restored" or
+                    not _restored_linked_start_shape(next_record)):
+                raise SharedOperationError("saved Start diagnostic transition scope refused")
+            next_record["saved_start_failure"] = _saved_start_failure
+            _validate_saved_start_failure(next_record)
         if linked_learning_preimage is not None:
             from neutral_schema3_quiescent_preimage import QuiescentPreimage
             preimage = linked_learning_preimage
@@ -4449,21 +4511,11 @@ def _observe_restored_inert_layout(record: dict) -> tuple:
 
 def restored_linked_start_owner(record: dict | None) -> bool:
     """Recognize only the saved-unchanged linked Auto retry scope; no permit."""
-    if type(record) is not dict or record.get("phase") != "restored":
+    if not _restored_linked_start_shape(record):
         return False
     try:
-        # Reuse the original durable WAL schema and immutable binding checks.
         _validate_record(record)
-        if set(record) != {"schema", "phase", "detail", "previous",
-                           "manifest", "previous_manifest"}:
-            return False
-        failed, prior = record["detail"], record["previous"]
-        return (record["manifest"]["schema"] == 2 and
-                record["previous_manifest"]["schema"] == 2 and
-                failed["page"] == prior["page"] == "strategies" and
-                failed["changed_fields"] == [] and
-                failed["base"] == failed["candidate"] == prior["candidate"] and
-                failed["id"] != prior["id"])
+        return True
     except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
 

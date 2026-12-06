@@ -110,6 +110,25 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stable = _validate_record(first)
     phase = stable["phase"]
     if stopped:
+        if "saved_start_failure" in stable:
+            # The original atomic RESTORED transition attested STOPPED.
+            # The event belongs to the failed successor, not the old owner.
+            if reader() != first:
+                raise ValueError("S14_RACING_SAVED_START_DIAGNOSTIC")
+            event = stable["saved_start_failure"]
+            return {
+                "source": "original-shared-apply-journal",
+                "action": "start", "stage": "ipfw-attach",
+                "code": event["code"],
+                "message": "Original IPFW rule add was rejected; previous runtime restored",
+                "operation_id": event["operation_id"],
+                "timestamp": event["observed_at"],
+                "generation": None, "exit_status": None,
+                "runtime_before": "STOPPED", "runtime_after": "STOPPED",
+                "verification": "verified",
+                "stderr_excerpt": _ipfw_stderr_excerpt(event.get("stderr_code")),
+                "log_ref": _event_log_ref(event),
+            }
         if (phase != "committed" and not restored_inert_owner(stable)) or "failure" not in stable:
             return None
         if reader() != first:
