@@ -24,7 +24,7 @@ import subprocess
 import sys
 from typing import Callable, Sequence
 
-from ipset_policy import IPSetError, parse_ipset
+from ipset_policy import IPSetError, MAX_MANIFEST_BYTES, parse_ipset
 
 from voice_firewall_transaction import (
     SERVICES, TABLE_PREFIX, VoiceFirewallError,
@@ -610,8 +610,9 @@ def shared_release_manifest(release: Path) -> dict:
     def read(name: str) -> bytes:
         path = release / name
         info = path.lstat()
+        maximum = MAX_MANIFEST_BYTES if name == "ipset-manifest.json" else 1_048_576
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or \
-           info.st_uid != release.stat().st_uid or info.st_size > 1_048_576 or \
+           info.st_uid != release.stat().st_uid or info.st_size > maximum or \
            path.resolve() != path:
             raise IPFWAdapterError("unsafe shared firewall artifact")
         return path.read_bytes()

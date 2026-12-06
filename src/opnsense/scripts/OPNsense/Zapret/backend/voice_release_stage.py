@@ -22,7 +22,7 @@ from voice_profile_compiler import (
 )
 from voice_capture_plan import CapturePlanError, compile_capture_plan
 from voice_traffic_merge import VoiceMergeError, merge_profiles
-from ipset_policy import LISTS, LABELS, IPSetError, parse_ipset
+from ipset_policy import MAX_MANIFEST_BYTES, LISTS, LABELS, IPSetError, parse_ipset
 
 
 class VoiceStageError(ValueError):
@@ -53,7 +53,7 @@ def require_managed_match(state: dict, managed_source: Path) -> dict[str, str]:
         raise VoiceStageError("unsafe managed Voice candidate directory")
     manifest_path = managed_source.parent / "ipset-manifest.json"
     if (manifest_path.is_symlink() or not manifest_path.is_file()
-            or manifest_path.stat().st_size > 65536):
+            or manifest_path.stat().st_size > MAX_MANIFEST_BYTES):
         raise VoiceStageError("prepared six-list IPSET manifest is missing or unsafe")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
