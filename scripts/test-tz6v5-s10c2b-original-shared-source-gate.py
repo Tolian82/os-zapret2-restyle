@@ -778,6 +778,42 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     _release_hash(changed,uid))
                 old = changed
 
+    def test_rl4_multi_inactive_real_release_projection(self):
+        """Real Strategies fields + original generator, no synthetic list names."""
+        import subprocess
+        from shared_apply_seal import _release_hash
+        strategy = "--filter-tcp=443\n<IPSET:telegram>\n--lua-desync=fake"
+        payload = {"hostlist": {"userdomains": "new.example", "youtubedomains": "example.org"}}
+        whitelist = ROOT / "src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/StrategySettingsPayload.php"
+        php = ('require $argv[1]; echo json_encode(\\OPNsense\\Zapret\\Api\\StrategySettingsPayload::overlay([], '
+               'json_decode($argv[2],true,512,JSON_THROW_ON_ERROR)),JSON_THROW_ON_ERROR);')
+        reply = subprocess.run(["php", "-r", php, str(whitelist), json.dumps(payload)],
+                               capture_output=True, text=True, timeout=10)
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(json.loads(reply.stdout), payload)
+        fixtures = []
+        for user, youtube in (("old.example", "example.com"), ("new.example", "example.org")):
+            fixture = self.p2e.OriginalSharedGeneration("runTest")
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            if fixtures:
+                fixture.static = fixtures[0].static
+            fixtures.append(fixture)
+            fixture.build(strategy, mode="list", rule_max="19099", user_domains=user, youtube_domains=youtube)
+        old, new = (fixture.release for fixture in fixtures)
+        names = ("hostlist-user.txt", "hostlist-youtube.txt")
+        args = (old / "dvtws.args").read_bytes()
+        self.assertEqual(args, (new / "dvtws.args").read_bytes())
+        self.assertIn(b"--ipset=/usr/local/etc/zapret2/runtime-v2/managed/ipset-telegram.txt", args)
+        replacements = []
+        for name in names:
+            self.assertNotIn(name.encode(), args)
+            relative = "managed/" + name
+            before, after = ((release / relative).read_bytes() for release in (old, new))
+            self.assertNotEqual(before, after)
+            replacements.append((relative, hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest()))
+        self.assertEqual(_release_hash(old, os.geteuid(), replacements=tuple(replacements)), _release_hash(new, os.geteuid()))
+
     def test_s13_public_list_choice_before_prepared(self):
         from neutral_effective_diff import EffectiveSnapshot
         links = (("hostlist-youtube.txt", "1" * 64), ("ipset-custom.txt", "2" * 64))
@@ -819,6 +855,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
         two_drafts = replace(old, unlinked=draft + (("hostlist-user.txt", "a" * 64),))
         two_changed = replace(two_drafts, unlinked=((draft[0][0], "b" * 64),
                                                    ("hostlist-user.txt", "c" * 64)))
+        self.assertEqual(select(two_changed, before=two_drafts), "SAVE_ONLY")
         for after, kwargs in ((old, {}), (old, {"changed": False}),
                               (single, {"changed": False}), (single, {"projected": None}),
                               (single, {"projected": "foreign"}), (single, {"final": "old"}),
@@ -830,7 +867,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                               (inactive, {"projected": "foreign"}),
                               (inactive, {"enabled": False, "changed": False}),
                               (replace(inactive, external_ref_count=1), {}),
-                              (two_changed, {"before": two_drafts}),
+                              (two_changed, {"before": two_drafts, "projected": "foreign"}),
                               (external, {}),
                               (replace(old, external_ref_count=1), {
                                   "before": replace(old, external_ref_count=1),

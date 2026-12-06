@@ -4057,7 +4057,8 @@ def finish_managed_config_recovery_locked(operation: str, witness_sha256: str, *
     images = {_config_observation_witness(detail, plan_sha, image): image
               for image in (base, candidate)}
     image = images.get(witness_sha256)
-    if image is None or (image == candidate and "restore" in record["managed"]):
+    from shared_apply_operation import _managed_config_ready
+    if image is None or (image == candidate and not _managed_config_ready(record)):
         raise QuiescentPreimageRefused("MANAGED_CONFIG_RECOVERY_IMAGE_REFUSED")
 
     phase = "committed" if image == candidate else "restored"

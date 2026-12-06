@@ -2440,13 +2440,24 @@ def _single_managed_name(decision: EffectiveDecision, proposal: str) -> str | No
     return None
 
 
+def _managed_names(decision: EffectiveDecision, proposal: str) -> tuple[str, ...]:
+    single = _single_managed_name(decision, proposal)
+    if single is not None:
+        return (single,)
+    if (proposal == "SAVE_ONLY" and decision.kind == "SAVE_ONLY" and not decision.changed_active and
+            2 <= len(decision.changed_inactive) <= 5 and
+            decision.changed_inactive == tuple(sorted(set(decision.changed_inactive)))):
+        return decision.changed_inactive
+    return ()
+
+
 def native_write_running_managed_file_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str) -> dict:
-    """Stage and replace one qualified managed list under the original three locks."""
+    """Stage one RELOAD list or an inactive-only batch under the original three locks."""
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _write_bound_managed_file_locked,
-        _restore_bound_managed_file_locked)
+        _write_bound_managed_batch_locked, _restore_bound_managed_file_locked)
     from auto_detect_gui_hostlist import AUTO_LOCK
     from neutral_schema3_previous_physical import COMMON_ACTIVE
     from shared_apply_operation import SharedApplyOperation, MANAGED_WRITING
@@ -2457,7 +2468,7 @@ def native_write_running_managed_file_fd9(
         config_fd=config_fd, config_digest=config_digest)
     store = SharedApplyOperation(owner=0)
     record = store.read()
-    name = _single_managed_name(semantic.decision, semantic.lifecycle_proposal)
+    names = _managed_names(semantic.decision, semantic.lifecycle_proposal)
     if (type(record) is not dict or record.get("phase") != "prepared" or "found" in record or
             record["detail"]["id"] != physical.generation or
             record["detail"]["base"] != physical.config_base_sha256 or
@@ -2467,10 +2478,9 @@ def native_write_running_managed_file_fd9(
             record["previous_manifest"]["root_sha256"] != physical.previous_root_sha256 or
             record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
             physical.epoch_sha256 is not None or physical.executable_identity is None or
-            name is None or source.requested_enabled is not True or
+            not names or source.requested_enabled is not True or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
-            not physical.managed_preimages or len(physical.managed_preimages) != 1 or
-            physical.managed_preimages[0][0] != name):
+            not physical.managed_preimages or tuple(row[0] for row in physical.managed_preimages) != names):
         raise OriginalSourceGateRefused("S10_MANAGED_SINGLE_ACTIVE_SCOPE_REQUIRED")
     prior_release = WORK / physical.previous_generation / "release"
     running_sha256 = _managed_running_digest(physical.running, physical.executable_identity)
@@ -2480,6 +2490,9 @@ def native_write_running_managed_file_fd9(
 
     with exclusive_destination_lock(AUTO_LOCK, 0):
         try:
+            if len(names) > 1:
+                return _write_bound_managed_batch_locked(store, record, physical.managed_preimages,
+                    parent=WORK, active=COMMON_ACTIVE, attest=attest, running_sha256=running_sha256)
             return _write_bound_managed_file_locked(
                 store, record, physical.managed_preimages[0], parent=WORK,
                 active=COMMON_ACTIVE, attest=attest, running_sha256=running_sha256)
@@ -2541,7 +2554,7 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
             (running and not unchanged_restart and (semantic.lifecycle_proposal not in ("RESTART", "STOP") or
                 _running_lifecycle_proposal(source.requested_enabled, semantic.decision) != semantic.lifecycle_proposal)) or
             (not running and (source.requested_enabled is not True or
-                _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is None)) or
+                not _managed_names(semantic.decision, semantic.lifecycle_proposal))) or
             type(raw_pipe) is not bytes or len(raw_pipe) > MAX_PIPE):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PROPOSAL_REQUIRED")
     fields = {"source": _managed_handoff_digest(source),
@@ -3062,6 +3075,7 @@ def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
     from neutral_schema3_previous_physical import COMMON_ACTIVE
     from shared_apply_operation import (
         SharedApplyOperation, MANAGED_WRITING, MANAGED_CONFIG_SAVING, DIGEST, _config_save_witness,
+        _managed_config_ready,
     )
     from shared_apply_seal import WORK, verify_seal
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -3077,8 +3091,7 @@ def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
     record = store.read()
     phase = MANAGED_CONFIG_SAVING if saved else MANAGED_WRITING
     if (record is None or record["phase"] != phase or record["detail"]["id"] != operation or
-            not {"running_sha256", "installed"} <= record["managed"].keys() or
-            "restore" in record["managed"]):
+            not _managed_config_ready(record)):
         raise OriginalSourceGateRefused("S10_MANAGED_CONFIG_OWNER_REQUIRED")
     prior_release = WORK / record["previous"]["id"] / "release"
 
@@ -3681,7 +3694,7 @@ def native_coordinate_original_prepared_fd9(operation: str, raw_pipe: bytes, *,
             raise OriginalSourceGateRefused("S13_RUNNING_PUBLIC_OUTCOME_UNCERTAIN")
         return "running-committed", result, source, semantic
     if (type(semantic.previous_physical) is CompletePriorPreimage and
-            _single_managed_name(semantic.decision, semantic.lifecycle_proposal) is not None and
+            _managed_names(semantic.decision, semantic.lifecycle_proposal) and
             type(source.effective) is EffectiveSnapshot and source.effective.external_ref_count == 0 and
             source.requested_enabled is True and inputs["mode"] in (b"all", b"list") and
             bound["manifest"]["schema"] == 1 and bound.get("previous_manifest", {}).get("schema") == 1 and
@@ -3766,7 +3779,7 @@ def _bound_list_apply_choice(old, candidate, *, config_changed: bool,
                            not decision.changed_active and not decision.changed_inactive)
         if old_hash != new_hash or structural_only:
             return "RESTART"
-    if (_single_managed_name(decision, proposal) is not None and config_changed and
+    if (_managed_names(decision, proposal) and config_changed and
             old_hash != new_hash and projected_hash == new_hash):
         return proposal
     raise BoundListChoiceRefused("S13_LIST_APPLY_SCOPE_REQUIRED")
@@ -3898,16 +3911,15 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         decision = _ordinary_effective_decision(old, candidate)
         projected = None
         rows = ()
-        name = _single_managed_name(decision, _running_lifecycle_proposal(enabled, decision))
-        if name is not None:
+        names = _managed_names(decision, _running_lifecycle_proposal(enabled, decision))
+        if names:
             rows = _managed_change_preimages(old[0], candidate[0], decision,
                 previous_release=old_work / "release", candidate_release=work / "release",
                 active=COMMON_ACTIVE, owner_uid=0)
-            if len(rows) != 1 or rows[0][0] != name:
+            if tuple(row[0] for row in rows) != names:
                 raise OriginalSourceGateRefused("S13_LIST_APPLY_CAS_REQUIRED")
-            name, former, wanted, *_ = rows[0]
             projected = _release_hash(old_work / "release", 0,
-                replacement=("managed/" + name, former, wanted))
+                replacements=tuple(("managed/" + name, former, wanted) for name, former, wanted, *_ in rows))
         choice = _bound_list_apply_choice(old, candidate,
             config_changed=bool(detail["changed_fields"]), old_hash=old_hash,
             new_hash=new_hash, projected_hash=projected)

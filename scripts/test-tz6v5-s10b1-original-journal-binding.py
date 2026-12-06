@@ -743,7 +743,7 @@ class OriginalDurableRootBinding(unittest.TestCase):
 
 
 class OriginalManagedFileCAS(unittest.TestCase):
-    def fixture(self, *, extra_change=False, equal_config=False):
+    def fixture(self, *, extra_change=False, equal_config=False, batch=False):
         import shutil
         from auto_detect_destination_commit import _sha, _target_identity
         from neutral_root_manifest import compile_candidate
@@ -759,6 +759,8 @@ class OriginalManagedFileCAS(unittest.TestCase):
         (case.fx.release / "managed").mkdir()
         old_file = case.fx.release / "managed" / name
         old_file.write_bytes(before)
+        if batch:
+            (old_file.parent / "hostlist-user.txt").write_bytes(b"old-user.example\n")
         case.stage(case.candidate())
         bound = store.bind_prepared_manifest(generation=case.detail["id"],
             effective=case.fx.effective, native=case.fx.native, mode="list",
@@ -768,15 +770,19 @@ class OriginalManagedFileCAS(unittest.TestCase):
                                                    shared_work_parent=parent)
         detail = {**case.detail, "id": "e" * 32, "base": case.detail["candidate"],
                   "candidate": case.detail["candidate"] if equal_config else "9" * 64}
+        if batch:
+            detail["changed_fields"] = ["hostlist.userdomains", "hostlist.youtubedomains"]
         work = parent / detail["id"]
         work.mkdir(mode=0o700)
         shutil.copytree(case.fx.release, work / "release")
         shutil.copyfile(case.fx.work / "candidate.xml", work / "candidate.xml")
         (work / "plan.json").write_text(json.dumps({"result": "prepared",
             "page": detail["page"], "dependencies": detail["base"],
-            "changed_fields": [], "candidate": {"general": {"enabled": "0"}}}))
+            "changed_fields": detail["changed_fields"], "candidate": {"general": {"enabled": "0"}}}))
         new_file = work / "release" / "managed" / name
         new_file.write_bytes(after)
+        if batch:
+            (new_file.parent / "hostlist-user.txt").write_bytes(b"new-user.example\n")
         if extra_change:
             (work / "release" / "unrelated.txt").write_text("different tree\n")
         create_seal(work, owner=store.owner)
@@ -794,7 +800,81 @@ class OriginalManagedFileCAS(unittest.TestCase):
         target = active / "managed" / name
         row = (name, _sha(before), _sha(after), *(_target_identity(path.lstat())
                 for path in (old_file, new_file, target)))
+        if batch:
+            name2 = "hostlist-user.txt"
+            paths = [root / "managed" / name2 for root in (case.fx.release, work / "release", active)]
+            other = (name2, _sha(paths[0].read_bytes()), _sha(paths[1].read_bytes()),
+                     *(_target_identity(path.lstat()) for path in paths))
+            row = (other, row)
         return store, prepared, row, parent, active, target, before, after
+
+    def test_managed_batch_actual_cas_and_config_gate(self):
+        from auto_detect_destination_commit import (
+            _write_bound_managed_batch_locked, _restore_bound_managed_file_locked,
+            _attest_bound_managed_installed_locked)
+        from shared_apply_operation import _managed_batch_rows
+        from shared_apply_seal import _release_hash, verify_seal
+
+        with patch("voice_ipfw_adapter.require_lifecycle_lock"):
+            for mode in ("commit", "second-rename", "second-before-ready", "saved-base", "restore-rename", "restore-before-rename"):
+                with self.subTest(mode=mode):
+                    store, prepared, rows, parent, active, target, _, _ = self.fixture(batch=True)
+                    kw = dict(parent=parent, active=active, attest=lambda: True)
+                    old = verify_seal(parent / prepared["previous"]["id"], owner=store.owner)["sha256"]["release"]
+                    new = verify_seal(parent / prepared["detail"]["id"], owner=store.owner)["sha256"]["release"]
+                    real_replace = os.replace
+                    calls = []
+                    def fault(source, dest, **kwargs):
+                        result = real_replace(source, dest, **kwargs)
+                        if Path(dest) == target:
+                            calls.append(Path(dest).read_bytes())
+                            raise OSError("fault after second rename")
+                        return result
+                    if mode == "second-rename":
+                        with patch("os.replace", side_effect=fault), self.assertRaisesRegex(OSError, "fault after second rename"):
+                            _write_bound_managed_batch_locked(store, prepared, rows, running_sha256="3"*64, **kw)
+                    elif mode == "second-before-ready":
+                        import auto_detect_destination_commit as writer
+                        original = writer._replace
+                        def fail(path, *args, **kwargs):
+                            if path == target:
+                                raise OSError("second before staging")
+                            return original(path, *args, **kwargs)
+                        with patch.object(writer, "_replace", side_effect=fail), self.assertRaisesRegex(OSError, "second before staging"):
+                            _write_bound_managed_batch_locked(store, prepared, rows, running_sha256="3"*64, **kw)
+                    else:
+                        _write_bound_managed_batch_locked(store, prepared, rows, running_sha256="3"*64, **kw)
+                    pending = store.read()
+                    if mode.startswith("second-"):
+                        self.assertIn("installed", _managed_batch_rows(pending)["rows"][0])
+                        with self.assertRaises(SharedOperationError):
+                            store._checkpoint_managed_config(pending, saved=False, attest=lambda: True, shared_work_parent=parent)
+                    else:
+                        _attest_bound_managed_installed_locked(store, pending, parent=parent, active=active)
+                        self.assertEqual(_release_hash(active, store.owner), new)
+                        pending = store._checkpoint_managed_config(pending, saved=False, attest=lambda: True, shared_work_parent=parent)
+                    if mode == "commit":
+                        done = store._checkpoint_managed_config(pending, saved=True, attest=lambda: True, shared_work_parent=parent)
+                        self.assertEqual(done["phase"], "committed")
+                        self.assertEqual(_release_hash(active, store.owner), new)
+                    else:
+                        base = prepared["detail"]["base"] if pending["phase"] == "managed-config-saving" else None
+                        if mode in ("restore-rename", "restore-before-rename"):
+                            def restore_fault(source, dest, **kwargs):
+                                if mode == "restore-before-rename" and Path(dest) == target:
+                                    raise OSError("fault before restore rename")
+                                return fault(source, dest, **kwargs)
+                            with patch("os.replace", side_effect=restore_fault), self.assertRaisesRegex(OSError, "fault (?:after second|before restore) rename"):
+                                _restore_bound_managed_file_locked(store, pending, saved_base=base, **kw)
+                            pending = store.read()
+                            self.assertTrue(_managed_batch_rows(pending)["rollback"])
+                            with self.assertRaises(SharedOperationError):
+                                store._checkpoint_managed_config(pending, saved=True, attest=lambda: True, shared_work_parent=parent)
+                        done = _restore_bound_managed_file_locked(store, pending, saved_base=base, **kw)
+                        self.assertEqual(done["phase"], "restored")
+                        self.assertEqual(_release_hash(active, store.owner), old)
+                    self.assertNotIn("managed", done)
+                    self.assertEqual(store.read(), done)
 
     def test_original_managed_file_cas_and_interrupted_restore(self):
         from auto_detect_destination_commit import (
@@ -1065,7 +1145,7 @@ class OriginalManagedFileCAS(unittest.TestCase):
     def test_native_managed_write_restores_a_synchronous_interruption(self):
         from contextlib import ExitStack
         from auto_detect_destination_commit import exclusive_destination_lock
-        from neutral_effective_diff import EffectiveDecision
+        from neutral_effective_diff import EffectiveDecision, EffectiveSnapshot
         from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
         import neutral_shared_apply_source_gate as gate
 
@@ -1112,7 +1192,8 @@ class OriginalManagedFileCAS(unittest.TestCase):
                 stack.enter_context(patch("os.replace", side_effect=fail_first_live_rename))
                 with self.assertRaisesRegex(OSError, "interrupted after file rename"):
                     gate.native_write_running_managed_file_fd9(detail["id"], b"fixture",
-                        source=None, semantic=semantic, config_fd=4, config_digest=detail["base"])
+                        source=gate.SourceGateReceipt("list", "1"*64, (), requested_enabled=True,
+                            effective=EffectiveSnapshot("1"*64, "2"*64, ((row[0], row[2]),), (), 0)), semantic=semantic, config_fd=4, config_digest=detail["base"])
             self.assertGreaterEqual(config.call_count, 4)
             self.assertEqual(config.call_count, 2 * kernel.call_count)
             self.assertEqual(len(attempts), 2)

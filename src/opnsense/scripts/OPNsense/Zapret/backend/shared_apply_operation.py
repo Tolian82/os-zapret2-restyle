@@ -272,7 +272,38 @@ def _validate_stage_pin(pin: object) -> None:
 _MANAGED_BASE = {"name", "before_sha256", "after_sha256", "before_identity"}
 
 
+def _managed_batch_rows(record: dict) -> dict:
+    """Decode the compact batch in the original journal; no new authority."""
+    from managed_batch_wal import unpack_batch, BatchRefused
+
+    if record["detail"]["base"] == record["detail"]["candidate"] or not record["detail"]["changed_fields"]:
+        raise SharedOperationError("managed batch requires distinct Config")
+
+    def validate(row):
+        _validate_managed_single({**record, "phase": MANAGED_WRITING, "managed": row})
+
+    try:
+        return unpack_batch(record["managed"], record["phase"], validate)
+    except (BatchRefused, KeyError, TypeError, IndexError) as exc:
+        raise SharedOperationError("invalid managed batch intent") from exc
+
+
+def _managed_config_ready(record: dict) -> bool:
+    row = record["managed"]
+    if "rows" in row:
+        batch = _managed_batch_rows(record)
+        return not batch["rollback"] and all("installed" in item for item in batch["rows"])
+    return {"running_sha256", "installed"} <= row.keys() and "restore" not in row
+
+
 def _validate_managed_write(record: dict) -> None:
+    if type(record["managed"]) is dict and "rows" in record["managed"]:
+        _managed_batch_rows(record)
+    else:
+        _validate_managed_single(record)
+
+
+def _validate_managed_single(record: dict) -> None:
     from neutral_effective_diff import _REF_FILE
 
     row = record["managed"]
@@ -1936,6 +1967,8 @@ class SharedApplyOperation:
         """Fsync one managed list intent or inode pin in the original WAL."""
         if self.read() != expected or not callable(attest):
             raise SharedOperationError("managed write owner changed")
+        if "rows" in expected.get("managed", {}):
+            raise SharedOperationError("managed batch requires batch checkpoint")
         next_record = dict(expected)
         recovering_save = _managed_restore_has_base(expected, saved_base)
         if saved_base is not None and not recovering_save:
@@ -1966,14 +1999,49 @@ class SharedApplyOperation:
         return self._persist_managed_checkpoint(expected, next_record, attest,
                                                 shared_work_parent=shared_work_parent)
 
+    def _begin_managed_batch(self, expected: dict, rows: list, running_sha256: str, attest, *,
+                             shared_work_parent: Path) -> dict:
+        from managed_batch_wal import validate_batch, pack_batch, reserve_batch_budget
+
+        if (self.read() != expected or expected["phase"] != "prepared" or
+                "managed" in expected or not all(type(row) is dict and set(row) == _MANAGED_BASE for row in rows)):
+            raise SharedOperationError("managed batch prepared owner required")
+        batch = {"rows": rows, "running_sha256": running_sha256, "rollback": False}
+        writing = {**expected, "phase": MANAGED_WRITING}
+        validate_batch(batch, MANAGED_WRITING, lambda row: _validate_managed_single({**writing, "managed": row}))
+        reserve_batch_budget(expected, batch, MAX_RECORD)
+        return self._persist_managed_checkpoint(expected, {**writing, "managed": pack_batch(batch)},
+                                                attest, shared_work_parent=shared_work_parent)
+
+    def _checkpoint_managed_batch(self, expected: dict, attest, *, shared_work_parent: Path,
+                                  saved_base: str | None = None, index=None, key=None,
+                                  value=None, rollback=False, finish=False) -> dict:
+        from managed_batch_wal import advance_batch, pack_batch, require_rollback_ready
+
+        recovering_save = _managed_restore_has_base(expected, saved_base)
+        if (self.read() != expected or (expected["phase"] != MANAGED_WRITING and not recovering_save) or
+                (saved_base is not None and not recovering_save)):
+            raise SharedOperationError("managed batch owner changed")
+        batch = _managed_batch_rows(expected)
+        validate = lambda row: _validate_managed_single({**expected, "phase": MANAGED_WRITING, "managed": row})
+        if finish:
+            require_rollback_ready(batch, expected["phase"], validate)
+            result = {k: v for k, v in expected.items() if k != "managed"}
+            result["phase"] = "restored"
+        else:
+            batch = advance_batch(batch, phase=expected["phase"], validate_row=validate,
+                                  index=index, key=key, value=value, rollback=rollback)
+            result = {**expected, "managed": pack_batch(batch)}
+        return self._persist_managed_checkpoint(expected, result, attest,
+                                                shared_work_parent=shared_work_parent)
+
     def _checkpoint_managed_config(self, expected: dict, *, saved: bool, attest,
                                    shared_work_parent: Path) -> dict:
         """Begin the uncertain Config window or publish the verified new owner."""
         phase = MANAGED_CONFIG_SAVING if saved else MANAGED_WRITING
         if self.read() != expected or expected["phase"] != phase:
             raise SharedOperationError("managed Config checkpoint owner changed")
-        row = expected["managed"]
-        if not {"running_sha256", "installed"} <= row.keys() or "restore" in row:
+        if not _managed_config_ready(expected):
             raise SharedOperationError("managed Config checkpoint lacks installed owner")
         next_record = {**expected, "phase": "committed" if saved else MANAGED_CONFIG_SAVING}
         if saved:

@@ -2031,6 +2031,68 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
                 "assigned_opt_fixture": False, "disposable_fault_injection": False,
                 "actual_power_reboot": False}
 
+    # RL4: real two-list inactive SAVE_ONLY. Use a disposable explicit
+    # IPSET-only profile; neither authored HOSTLIST is linked to dvtws2.
+    before = running_image()
+    seed = {"strategy": {"trafficargs": MANAGED_SEED_STRATEGY.replace("<HOSTLIST:youtube>", "<IPSET:telegram>")},
+            "hostlist": {"telegramips": "192.0.2.10"}}
+    previous, pid = verify_running_successor(previous, before, public_apply(seed), "RESTART", "list")
+    saved = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+    require(saved is not None and saved.findtext("hostlist/telegramips") == "192.0.2.10",
+            "RL4_BATCH_IPSET_SEED_NOT_SAVED")
+    baseline = saved.findtext("hostlist/telegramips")
+    results.append({"case": "RL4_BATCH_SEED", "generation": previous["detail"]["id"],
+                    "pid": pid, "decision": "RESTART"})
+    prior = previous
+    before = running_image()
+    old_id = prior["detail"]["id"]
+    old_release = WORK / old_id / "release"
+    old_seal = verify_seal(WORK / old_id, owner=0)
+    changes = (("hostlist-user.txt", "userdomains", "example.net"),
+               ("hostlist-youtube.txt", "youtubedomains", "example.edu"))
+    native_args = (ACTIVE / "dvtws.args").read_bytes()
+    require(b"--ipset=" + str(ACTIVE / "managed/ipset-telegram.txt").encode() in native_args and
+            all(str(ACTIVE / "managed" / name).encode() not in native_args for name, _, _ in changes),
+            "RL4_BATCH_INACTIVE_SCOPE_NOT_QUALIFIED")
+    former = {name: (old_release / "managed" / name).read_bytes() for name, _, _ in changes}
+    reply = public_apply({"hostlist": {field: value for _, field, value in changes}})
+    ident = committed_id() if reply.returncode == 0 else ""
+    exact_apply_receipt(reply, "SAVE_ONLY", ident)
+    previous = json.loads(JOURNAL.read_bytes())
+    require(ident != old_id and previous["phase"] == "committed" and
+            previous["previous"] == prior["detail"] and previous["previous_manifest"] == prior["manifest"] and
+            previous["manifest"]["schema"] == 1 and previous["manifest"]["generation"] == ident and
+            previous["manifest"]["candidate_sha256"] == previous["detail"]["candidate"] and
+            previous["detail"]["base"] == prior["detail"]["candidate"] and
+            previous["detail"]["candidate"] != prior["detail"]["candidate"] and
+            set(previous["detail"]["changed_fields"]) == {"hostlist." + field for _, field, _ in changes} and
+            not any(key in previous for key in ("managed", "found", "running_predecessor", "stopped_predecessor")),
+            "RL4_BATCH_WAL_NOT_EXACT")
+    saved = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+    require(saved is not None and saved.findtext("general/enabled") == "1" and
+            saved.findtext("hostlist/mode") == "list" and
+            all(saved.findtext("hostlist/" + field) == value for _, field, value in changes),
+            "RL4_BATCH_CONFIG_NOT_EXACT")
+    projected = []
+    for name, _, value in changes:
+        wanted = (ACTIVE / "managed" / name).read_bytes()
+        require(wanted.decode("ascii").splitlines() == [value] and wanted != former[name] and
+                (WORK / ident / "release/managed" / name).read_bytes() == wanted and
+                (old_release / "managed" / name).read_bytes() == former[name], "RL4_BATCH_BYTES_NOT_EXACT")
+        projected.append(("managed/" + name, hashlib.sha256(former[name]).hexdigest(),
+                          hashlib.sha256(wanted).hexdigest()))
+    after = running_image()
+    require(after["release"] == _release_hash(old_release, 0, replacements=tuple(projected)) ==
+            verify_seal(WORK / ident, owner=0)["sha256"]["release"] and
+            verify_seal(WORK / old_id, owner=0) == old_seal and
+            (ACTIVE / "dvtws.args").read_bytes() == native_args and
+            all(after[key] == before[key] for key in ("pid", "monitor", "pidfile", "monitor_file", "birth", "monitor_birth", "rules")) and
+            after["config"][0] != before["config"][0], "RL4_BATCH_RUNTIME_OR_TREE_CHANGED")
+    pid = after["pid"]
+    results.append({"case": "RL4_MULTI_INACTIVE_SAVE_ONLY", "generation": ident,
+                    "pid": pid, "decision": "SAVE_ONLY"})
+    print("RL4_NATIVE_MULTI_INACTIVE_SAVE_ONLY=PASS", flush=True)
+
     # Real changed RUNNING Restart early exit, before Config save.
     # A distinct filter identifies the candidate child, never the old
     # or rollback child. Original FD9/PHP own all recovery and Config.
@@ -2640,6 +2702,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             "running_no_change":True,"running_explicit_restart":True,
             "running_structural_restart":True,"running_disable":True,
             "running_managed_reload":True,"running_managed_save_only":True,
+            "running_multi_inactive_save_only":True,
             "running_early_exit_restored":True,"running_restored_retry":True,
             "running_old_generation":running_old_id,
             "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,

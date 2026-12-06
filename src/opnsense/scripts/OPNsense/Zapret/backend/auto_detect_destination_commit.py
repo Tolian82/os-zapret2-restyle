@@ -1720,22 +1720,124 @@ def _managed_write_images(store, record: dict, name: str, parent: Path) -> tuple
     return old_bytes, old_stat, new_bytes, new_stat, old_hash, new_hash
 
 
+def _managed_batch_images(store, record, names, parent):
+    """Prove the exact complete multi-file release delta from both seals."""
+    from neutral_effective_diff import _REF_FILE
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import _release_hash, verify_seal
+
+    if (store.read() != record or names != tuple(sorted(set(names))) or
+            not 2 <= len(names) <= 5 or any(not _REF_FILE.fullmatch(n) for n in names)):
+        raise DestinationRefused("managed_batch_scope")
+    uid = store.owner
+    verify_original_operation_pins(record=record, parent=parent, owner_uid=uid)
+    old = parent / record["previous"]["id"]
+    new = parent / record["detail"]["id"]
+    old_hash = verify_seal(old, owner=uid)["sha256"]["release"]
+    new_seal = verify_seal(new, owner=uid)
+    _attest_managed_unchanged_found_locked(new, new_seal, uid)
+    images, changes = [], []
+    for name in names:
+        relative = "managed/" + name
+        before, old_stat = _target(old / "release" / relative, uid)
+        after, new_stat = _target(new / "release" / relative, uid)
+        if before == after or os.path.samestat(old_stat, new_stat):
+            raise DestinationRefused("managed_batch_source_alias")
+        images.append((before, old_stat, after, new_stat))
+        changes.append((relative, _sha(before), _sha(after)))
+    hashes = [old_hash] + [_release_hash(old / "release", uid, replacements=tuple(changes[:i]))
+                           for i in range(1, len(changes) + 1)]
+    if hashes[-1] != new_seal["sha256"]["release"]:
+        raise DestinationRefused("managed_batch_delta_requires_promotion")
+    return images, hashes
+
+
+def _managed_batch_row_images(store, record, index, parent):
+    from shared_apply_operation import _managed_batch_rows
+    batch = _managed_batch_rows(record)
+    names = tuple(row["name"] for row in batch["rows"])
+    images, hashes = _managed_batch_images(store, record, names, parent)
+    for row, (before, _, after, _) in zip(batch["rows"], images):
+        if (row["before_sha256"], row["after_sha256"]) != (_sha(before), _sha(after)):
+            raise DestinationRefused("managed_batch_sealed_image_changed")
+    return (*images[index], hashes[index], hashes[index + 1])
+
+
+def _managed_batch_observe_members(store, record, *, parent, active, except_index=None):
+    """Exact identity of every other member, not only a content digest."""
+    from shared_apply_operation import _managed_batch_rows
+    batch = _managed_batch_rows(record)
+    images, hashes = _managed_batch_images(store, record, tuple(r["name"] for r in batch["rows"]), parent)
+    for i, (row, (before, _, after, _)) in enumerate(zip(batch["rows"], images)):
+        if (_sha(before), _sha(after)) != (row["before_sha256"], row["after_sha256"]):
+            raise DestinationRefused("managed_batch_sealed_image_changed")
+        if i == except_index:
+            continue
+        data, info = _target(active / "managed" / row["name"], store.owner)
+        identity = list(_target_identity(info))
+        if row.get("restored") or "ready" not in row:
+            valid = data == before and (identity == row["before_identity"] or
+                "restore" in row and _matches_stage(row["restore"], data, info) and
+                identity[5:] == row["before_identity"][5:])
+        else:
+            valid = "installed" in row and data == after and identity == row["installed"]
+        if not valid:
+            raise DestinationRefused("managed_batch_member_changed")
+    return hashes
+
+
+def _write_bound_managed_batch_locked(store, record, preimages, *, parent, active, attest,
+                                      running_sha256):
+    """Same original writer, one WAL, all preimages pinned before first CAS."""
+    from shared_apply_seal import _release_hash, _stat
+    names = tuple(row[0] for row in preimages)
+    images, hashes = _managed_batch_images(store, record, names, parent)
+    _stat(active, store.owner, directory=True)
+    rows = []
+    identities = []
+    for preimage, (before, old_stat, after, new_stat) in zip(preimages, images):
+        name, old_sha, new_sha, old_id, new_id, live_id = preimage
+        current, info = _target(active / "managed" / name, store.owner)
+        if ((_sha(before), _sha(after)) != (old_sha, new_sha) or current != before or
+                (old_id, new_id, live_id) != tuple(map(_target_identity, (old_stat, new_stat, info)))):
+            raise DestinationRefused("managed_batch_preimage_changed")
+        identities.extend((old_id[:2], new_id[:2], live_id[:2]))
+        rows.append(dict(name=name, before_sha256=old_sha, after_sha256=new_sha,
+                         before_identity=list(live_id)))
+    if len(identities) != len(set(identities)) or _release_hash(active, store.owner) != hashes[0]:
+        raise DestinationRefused("managed_batch_preimage_alias_or_drift")
+    record = store._begin_managed_batch(record, rows, running_sha256, attest, shared_work_parent=parent)
+    for i, preimage in enumerate(preimages):
+        record = _write_bound_managed_file_locked(store, record, preimage, parent=parent,
+            active=active, attest=attest, batch_index=i)
+    _attest_bound_managed_installed_locked(store, record, parent=parent, active=active)
+    return record
+
+
 def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
                                      parent: Path, active: Path, attest,
-                                     running_sha256: str | None = None) -> dict:
+                                     running_sha256: str | None = None, batch_index=None) -> dict:
     """One original FD9/Config/P2 replacement. Keep the Config save fenced."""
     from shared_apply_seal import _release_hash, _stat
     from managed_inode_barrier import (ManagedBarrierRefused, seed as barrier_seed,
                                        finish as barrier_finish)
 
-    if (record.get("phase") != "prepared" or "found" in record or
+    if (record.get("phase") != ("prepared" if batch_index is None else "managed-writing") or "found" in record or
             record.get("manifest", {}).get("schema") != 1 or
             record.get("previous_manifest", {}).get("schema") != 1 or
             record["detail"]["page"] != "strategies"):
         raise DestinationRefused("original_managed_prepared_required")
     name, old_sha, new_sha, old_identity, new_identity, live_identity = preimage
-    content, old_stat, desired, new_stat, old_hash, new_hash = _managed_write_images(
-        store, record, name, parent)
+    if batch_index is None:
+        images = _managed_write_images(store, record, name, parent)
+    else:
+        from shared_apply_operation import _managed_batch_rows
+        batch = _managed_batch_rows(record)
+        if batch["rollback"] or batch["rows"][batch_index]["name"] != name:
+            raise DestinationRefused("managed_batch_forward_scope")
+        _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+        images = _managed_batch_row_images(store, record, batch_index, parent)
+    content, old_stat, desired, new_stat, old_hash, new_hash = images
     path = active / "managed" / name
     uid = store.owner
     _stat(active, uid, directory=True)
@@ -1750,7 +1852,22 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
            "before_identity": list(live_identity)}
     if running_sha256 is not None:
         row["running_sha256"] = running_sha256
-    record = store._checkpoint_managed_write(record, row, attest, shared_work_parent=parent)
+    if batch_index is None:
+        record = store._checkpoint_managed_write(record, row, attest, shared_work_parent=parent)
+    elif row != batch["rows"][batch_index]:
+        raise DestinationRefused("managed_batch_forward_preimage_changed")
+
+    def current_row():
+        return record["managed"] if batch_index is None else _managed_batch_rows(record)["rows"][batch_index]
+
+    def checkpoint(key, value):
+        nonlocal record
+        if batch_index is None:
+            record = store._checkpoint_managed_write(record, {**current_row(), key: value},
+                                                     attest, shared_work_parent=parent)
+        else:
+            record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                                                       index=batch_index, key=key, value=value)
 
     def stage(phase, item, data, info):
         nonlocal record
@@ -1759,9 +1876,7 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
                                        "managed" / name, uid)
             if new_now != desired or _target_identity(new_info) != new_identity:
                 raise DestinationRefused("original_managed_candidate_changed")
-            record = store._checkpoint_managed_write(record, {
-                **record["managed"], "ready": {**_stage_pin(info, data), "temp": item.name}
-            }, attest, shared_work_parent=parent)
+            checkpoint("ready", {**_stage_pin(info, data), "temp": item.name})
             # Only the original durable ready.temp grants a scratch namespace.
             # A crash between seed and pin persistence leaves unowned residue:
             # cold recovery MUST refuse it, not guess deletion.
@@ -1769,12 +1884,10 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
                 pin = barrier_seed(active.parent, path.parent, item.name, uid)
             except (ManagedBarrierRefused, OSError) as exc:
                 raise DestinationRefused("original_managed_barrier_seed_refused") from exc
-            record = store._checkpoint_managed_write(
-                record, {**record["managed"], "barrier": pin},
-                attest, shared_work_parent=parent)
+            checkpoint("barrier", pin)
         else:
-            ready = record["managed"].get("ready")
-            barrier = record["managed"].get("barrier")
+            ready = current_row().get("ready")
+            barrier = current_row().get("barrier")
             if not isinstance(ready, dict) or not isinstance(barrier, dict):
                 raise DestinationRefused("original_managed_barrier_wal_missing")
             try:
@@ -1790,9 +1903,9 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
                     before_barrier[3:] != after_barrier[3:] or
                     _release_hash(active, uid) != new_hash):
                 raise DestinationRefused("original_managed_after_release_changed")
-            record = store._checkpoint_managed_write(record, {
-                **record["managed"], "installed": list(after_barrier)
-            }, attest, shared_work_parent=parent)
+            if batch_index is not None:
+                _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+            checkpoint("installed", list(after_barrier))
 
     _replace(path, content, desired, uid, stage_fn=stage, expected_identity=live_identity)
     return record
@@ -1803,6 +1916,14 @@ def _attest_bound_managed_installed_locked(store, record: dict, *, parent: Path,
     from shared_apply_seal import _release_hash, _stat
 
     row = record["managed"]
+    if "rows" in row:
+        from shared_apply_operation import _managed_config_ready
+        if not _managed_config_ready(record):
+            raise DestinationRefused("managed_batch_not_installed")
+        hashes = _managed_batch_observe_members(store, record, parent=parent, active=active)
+        if _release_hash(active, store.owner) != hashes[-1]:
+            raise DestinationRefused("managed_batch_installed_image_changed")
+        return
     before, _, after, _, _, after_hash = _managed_write_images(store, record, row["name"], parent)
     _stat(active, store.owner, directory=True)
     current, info = _target(active / "managed" / row["name"], store.owner)
@@ -1830,8 +1951,42 @@ def _attest_bound_managed_installed_locked(store, record: dict, *, parent: Path,
         raise DestinationRefused("original_managed_installed_image_changed")
 
 
+def _restore_bound_managed_batch_locked(store, record, *, parent, active, attest, saved_base):
+    from shared_apply_operation import _managed_batch_rows
+    from shared_apply_seal import _release_hash
+
+    batch = _managed_batch_rows(record)
+    if not batch["rollback"]:
+        record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                                                  saved_base=saved_base, rollback=True)
+    for i in reversed(range(len(batch["rows"]))):
+        row = _managed_batch_rows(record)["rows"][i]
+        if row.get("restored"):
+            continue
+        if "ready" not in row:
+            # Never started: no rename or scratch ownership. Validate this
+            # exact original inode; partial earlier member is handled next.
+            before, _, _, _, _, _ = _managed_batch_row_images(store, record, i, parent)
+            raw, info = _target(active / "managed" / row["name"], store.owner)
+            if raw != before or list(_target_identity(info)) != row["before_identity"]:
+                raise DestinationRefused("managed_batch_untouched_changed")
+            record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                saved_base=saved_base, index=i, key="restored", value=True)
+        else:
+            record = _restore_bound_managed_file_locked(store, record, parent=parent,
+                active=active, attest=attest, saved_base=saved_base, batch_index=i)
+
+    def restored():
+        hashes = _managed_batch_observe_members(store, record, parent=parent, active=active)
+        return attest() is True and _release_hash(active, store.owner) == hashes[0]
+
+    return store._checkpoint_managed_batch(record, restored, shared_work_parent=parent,
+                                           saved_base=saved_base, finish=True)
+
+
 def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
-                                       active: Path, attest, saved_base: str | None = None) -> dict:
+                                       active: Path, attest, saved_base: str | None = None,
+                                       batch_index=None) -> dict:
     """Restore one interrupted CAS with the previous Config established."""
     from shared_apply_operation import MANAGED_WRITING, _managed_restore_has_base
     from shared_apply_seal import _release_hash, _stat
@@ -1841,8 +1996,19 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
     if not allowed or store.read() != record or attest() is not True:
         raise DestinationRefused("original_managed_restore_owner_required")
     row = record["managed"]
-    name = row["name"]
-    before, _, after, _, old_hash, new_hash = _managed_write_images(store, record, name, parent)
+    if "rows" in row and batch_index is None:
+        return _restore_bound_managed_batch_locked(store, record, parent=parent, active=active,
+                                                   attest=attest, saved_base=saved_base)
+    if batch_index is None:
+        name = row["name"]
+        images = _managed_write_images(store, record, name, parent)
+    else:
+        from shared_apply_operation import _managed_batch_rows
+        row = _managed_batch_rows(record)["rows"][batch_index]
+        name = row["name"]
+        _managed_batch_observe_members(store, record, parent=parent, active=active, except_index=batch_index)
+        images = _managed_batch_row_images(store, record, batch_index, parent)
+    before, _, after, _, old_hash, new_hash = images
     if (row["before_sha256"], row["after_sha256"]) != (_sha(before), _sha(after)):
         raise DestinationRefused("original_managed_restore_sources_changed")
     path = active / "managed" / name
@@ -1911,8 +2077,12 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
             nonlocal record, row
             if phase == "ready":
                 row = {**row, "restore": {**_stage_pin(info, data), "temp": item.name}}
-                record = store._checkpoint_managed_write(record, row, attest,
-                    shared_work_parent=parent, saved_base=saved_base)
+                if batch_index is None:
+                    record = store._checkpoint_managed_write(record, row, attest,
+                        shared_work_parent=parent, saved_base=saved_base)
+                else:
+                    record = store._checkpoint_managed_batch(record, attest, shared_work_parent=parent,
+                        saved_base=saved_base, index=batch_index, key="restore", value=row["restore"])
 
         _replace(path, after, before, uid, stage_fn=stage, expected_identity=tuple(identity))
 
@@ -1922,6 +2092,9 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
     def restored():
         return attest() is True and observe()[0] == "before" and _release_hash(active, uid) == old_hash
 
+    if batch_index is not None:
+        return store._checkpoint_managed_batch(record, restored, shared_work_parent=parent,
+            saved_base=saved_base, index=batch_index, key="restored", value=True)
     return store._checkpoint_managed_write(record, None, restored, shared_work_parent=parent,
                                             saved_base=saved_base)
 
