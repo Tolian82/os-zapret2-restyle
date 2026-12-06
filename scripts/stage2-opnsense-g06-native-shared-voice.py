@@ -645,11 +645,22 @@ def transport_voice_draft(web, value):
          "S14_NATIVE_VOICE_LARGE_VALIDATE_REFUSED_OR_MUTATED")
     fields, uploads = voice_wire(doc, False, "saveDraft", replacement=value)
     result = multipart_api(web, "voice/saveDraft", fields, uploads)
-    need(result.get("result") == "saved" and result.get("applied") is False and
-         saved_list("discordips").splitlines() == value.splitlines() and
-         saved_list("telegramips").splitlines() == ["192.0.2.42"] and
-         ET.fromstring(CONFIG.read_bytes()).findtext("./OPNsense/Zapret/voice/telegram/args") == VOICE_ARGS and
-         not PID.exists() and not JOURNAL.exists(), "S14_NATIVE_VOICE_LARGE_DRAFT_REFUSED")
+    # Report only fixed predicates, never raw Config or submitted lists.
+    checks = {
+        "saved": result.get("result") == "saved",
+        "not_applied": result.get("applied") is False,
+        "discord_exact": saved_list("discordips").splitlines() == value.splitlines(),
+        "telegram_exact": saved_list("telegramips").splitlines() == ["192.0.2.42"],
+        "args_exact": ET.fromstring(CONFIG.read_bytes()).findtext(
+            "./OPNsense/Zapret/voice/telegram/args") == VOICE_ARGS,
+        "owner_absent": not PID.exists() and not JOURNAL.exists(),
+    }
+    if not all(checks.values()):
+        print("S14_NATIVE_VOICE_DRAFT_DIAGNOSTIC=" + json.dumps({
+            **checks, "requires_review": result.get("requires_review") is True,
+            "config_changed": CONFIG.read_bytes() != before,
+        }, sort_keys=True), flush=True)
+        raise Refusal("S14_NATIVE_VOICE_LARGE_DRAFT_REFUSED")
     print("S14_NATIVE_VOICE_LARGE_VALIDATE_DRAFT=PASS", flush=True)
 
 

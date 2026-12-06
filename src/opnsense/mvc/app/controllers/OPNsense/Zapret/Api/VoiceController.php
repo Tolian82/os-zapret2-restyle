@@ -294,7 +294,24 @@ class VoiceController extends ApiControllerBase
             }
 
             if ($plan['changed_fields'] !== []) {
-                $model->setNodes($plan['candidate']);
+                // getNodes() contains native option dictionaries for the
+                // unchanged WAN and target mode. Like the original shared
+                // Apply and Strategies preflight, write only the approved
+                // scalar leaves, never feed the whole read tree to setNodes().
+                $target = SettingsApply::mergeForCommit($current, $plan, 'voice');
+                foreach ($plan['changed_fields'] as $reference) {
+                    $value = $target;
+                    foreach (explode('.', $reference) as $part) {
+                        if (!is_array($value) || !array_key_exists($part, $value)) {
+                            throw new \InvalidArgumentException('Incomplete Voice draft field');
+                        }
+                        $value = $value[$part];
+                    }
+                    if (!is_string($value) ||
+                        $model->setNodeByReference($reference, $value) !== true) {
+                        throw new \InvalidArgumentException('Voice draft field validation refused');
+                    }
+                }
                 $messages = $model->performValidation(false);
                 if (count($messages) > 0) {
                     $validations = [];
