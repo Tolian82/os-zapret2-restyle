@@ -54,9 +54,35 @@ class IPFWAdapterError(VoiceFirewallError):
     pass
 
 
+# Exact, fixed FreeBSD rule-add errno lines only. Never copy unknown native
+# text, paths, rule tokens, addresses or multiline output to the receipt.
+IPFW_ADD_STDERR_EXCERPTS = {
+    "invalid-argument": "ipfw: getsockopt(IP_FW_XADD): Invalid argument",
+    "operation-not-permitted": "ipfw: getsockopt(IP_FW_XADD): Operation not permitted",
+    "permission-denied": "ipfw: getsockopt(IP_FW_XADD): Permission denied",
+    "no-buffer-space": "ipfw: getsockopt(IP_FW_XADD): No buffer space available",
+    "out-of-memory": "ipfw: getsockopt(IP_FW_XADD): Cannot allocate memory",
+    "file-exists": "ipfw: getsockopt(IP_FW_XADD): File exists",
+    "no-such-process": "ipfw: getsockopt(IP_FW_XADD): No such process",
+}
+
+
+def _ipfw_add_stderr_code(stderr: str) -> str | None:
+    if type(stderr) is not str:
+        return None
+    for code, excerpt in IPFW_ADD_STDERR_EXCERPTS.items():
+        if stderr == excerpt or stderr == excerpt + "\n":
+            return code
+    return None
+
+
 class IPFWRuleAddRejected(IPFWAdapterError):
     """An admitted native IPFW rule-add command returned nonzero."""
-    pass
+
+    def __init__(self, message: str, *, stderr_code: str | None = None):
+        super().__init__(message)
+        self.stderr_code = (stderr_code if type(stderr_code) is str and
+                            stderr_code in IPFW_ADD_STDERR_EXCERPTS else None)
 
 
 def require_lifecycle_lock() -> None:
@@ -216,9 +242,11 @@ class FreeBSDIPFWAdapter:
                 ):
                     return None
             # Distinguish only a real rejected native rule-add command.
-            # Never forward child stderr, argv, addresses or an inferred engine rc.
+            # Only an exact allowlisted line from this command's stderr can
+            # produce a finite diagnostic code; never forward native output.
             if modifying and len(args) >= 3 and args[:2] == ("-qf", "add"):
-                raise IPFWRuleAddRejected("IPFW rule add command refused")
+                raise IPFWRuleAddRejected("IPFW rule add command refused",
+                    stderr_code=_ipfw_add_stderr_code(result.stderr))
             raise IPFWAdapterError("IPFW command failed: operation not completed")
         return result.stdout
 
@@ -835,7 +863,11 @@ def main(argv: list[str]) -> int:
         if (type(error) is VoiceFirewallError and
                 str(error) == "Voice IPFW activation failed; previous owned state restored" and
                 isinstance(error.__cause__, IPFWRuleAddRejected)):
-            print("ipfw-attach-failure=rule-add-rejected")
+            marker = "ipfw-attach-failure=rule-add-rejected"
+            code = error.__cause__.stderr_code
+            if type(code) is str and code in IPFW_ADD_STDERR_EXCERPTS:
+                marker += ":stderr=" + code
+            print(marker)
             print("ERROR: IPFW_ATTACH_FAILED", file=sys.stderr)
             return 1
         print(f"ERROR: {error}", file=sys.stderr)
