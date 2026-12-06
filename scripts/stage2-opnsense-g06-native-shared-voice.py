@@ -11,10 +11,13 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 
 from stage2_source_revision import revision_from_makefile, version_from_file
@@ -214,6 +217,30 @@ def fast():
            "S10_SEMANTIC_PREPARED_REFUSED","S13_LIST_PRECHECK_SOURCE_DRIFT",
            "php-model-validation","receipt-mismatch"],
          "G06_REFUSAL_DIAGNOSTIC_VOCABULARY")
+    # Exercise the actual builder, including split files and omitted fields.
+    from email.parser import BytesParser
+    from email.policy import default
+    boundary = "zapret-test-boundary-5b3e4c"
+    blob = domain_fixture(25000).encode()
+    body = multipart_wire([("zapret[strategy][trafficargs]", ORDINARY)],
+                          {"userdomains": blob}, boundary)
+    message = BytesParser(policy=default).parsebytes(
+        ("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n\r\n").encode() + body)
+    parts = {p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+             for p in message.iter_parts()}
+    need(json.loads(parts["list_upload_manifest"]) == [{"field": "userdomains", "parts": 3}] and
+         b"".join(parts[f"list_userdomains_{index}"] for index in range(3)) == blob,
+         "S14_TEST_MULTIPART_ROUNDTRIP")
+    doc = {"snapshot": "a" * 64, "zapret": {
+        "voice": {name: {"enabled": "0", "args": ""} for name in SERVICES},
+        "hostlist": {name + "ips": ("192.0.2.42\n" if name == "telegram" else "")
+                     for name in SERVICES}}}
+    fields, uploads = voice_wire(doc, True, "apply", omit=True, replacement=ipset_fixture(0x5a5a))
+    manifest = json.loads(dict(fields)["voice_form_manifest"])
+    need(manifest["unchanged_lists"] == ["telegramips", "xips", "sipips", "customips"] and
+         set(uploads) == {"discordips"} and all("[hostlist]" not in key for key, _ in fields),
+         "S14_TEST_VOICE_UNCHANGED_WIRE")
+    print("S14_MULTIPART_NATIVE_CLIENT_SOURCE=PASS")
     print("G06_NATIVE_SHARED_FAST=PASS")
 
 
@@ -293,7 +320,7 @@ def running(engine_sha, foreign_before, voice, ordinary, page):
     return {"pid": int(value), "id": owner(page), "rules": rules}
 
 
-def strategies(web, text, first=False, *, target_mode=None):
+def strategies(web, text, first=False, *, target_mode=None, transport=False):
     need(target_mode is None or (first and target_mode == "all"),
          "G06_FIXTURE_TARGET_MODE_SCOPE")
     node = web.api("GET", "/api/zapret/settings/get").get("zapret")
@@ -308,7 +335,8 @@ def strategies(web, text, first=False, *, target_mode=None):
                      ("zapret[general][waninterface]", "lo0")])
         if target_mode is not None:
             form.append(("zapret[hostlist][mode]", target_mode))
-    reply = web.api("POST", "/api/zapret/settings/apply", form)
+    reply = (transport_strategies_apply(web, form) if transport else
+             web.api("POST", "/api/zapret/settings/apply", form))
     if not (reply.get("result") == "saved" and reply.get("status") == "ok" and
             reply.get("applied") is True):
         reason = reply.get("reason")
@@ -454,11 +482,194 @@ def voice_failure_report(before, cursors):
             "refusal_log_reads": reads, "refusal_codes": list(dict.fromkeys(codes))[-32:]}
 
 
-def voice(web, enabled):
+# Test-only HTTP client. Match the real browser wire, not a second Config
+# writer or an out-of-band upload. All data is documentation-only fixture data.
+PART_BYTES = 1048576
+
+
+def multipart_wire(fields, uploads, boundary):
+    fields = list(fields)
+    files = []
+    manifest = []
+    for field, raw in uploads.items():
+        need(re.fullmatch(r"[a-z]+", field) and isinstance(raw, bytes) and
+             4096 <= len(raw) <= 4 * PART_BYTES, "S14_TEST_UPLOAD_SCOPE")
+        count = (len(raw) + PART_BYTES - 1) // PART_BYTES
+        manifest.append(field if count == 1 else {"field": field, "parts": count})
+        for index in range(count):
+            name = "list_" + field + ("" if count == 1 else "_" + str(index))
+            files.append((name, raw[index * PART_BYTES:(index + 1) * PART_BYTES]))
+    if manifest:
+        fields.append(("list_upload_manifest", json.dumps(manifest, separators=(",", ":"))))
+    names = [name for name, _ in fields + files]
+    need(len(names) == len(set(names)) and all(re.fullmatch(r"[a-zA-Z0-9_\[\]]+", n) for n in names),
+         "S14_TEST_MULTIPART_DUPLICATE_OR_NAME")
+    chunks = []
+    for name, value in fields + files:
+        header = f'Content-Disposition: form-data; name="{name}"'
+        if isinstance(value, bytes):
+            header += f'; filename="{name}.txt"\r\nContent-Type: text/plain'
+        else:
+            value = value.encode("utf-8")
+        need(boundary.encode() not in value, "S14_TEST_BOUNDARY_COLLISION")
+        chunks.extend([("--" + boundary).encode(), header.encode(), b"", value])
+    chunks.extend([("--" + boundary + "--").encode(), b""])
+    return b"\r\n".join(chunks)
+
+
+def multipart_api(web, path, fields, uploads=None):
+    timeouts = {"settings/preview": 180, "settings/apply": 640,
+                "voice/validate": 45, "voice/saveDraft": 45,
+                "voice/previewDraft": 60, "voice/apply": 640}
+    need(path in timeouts and isinstance(web.csrf_token, str) and web.csrf_token,
+         "S14_TEST_AUTHENTICATED_MULTIPART_REQUIRED")
+    # Use the same fixed local guest origin and authenticated cookie opener.
+    origin = "https://127.0.0.1"
+    boundary = "zapret-" + secrets.token_hex(16)
+    req = urllib.request.Request(origin + "/api/zapret/" + path,
+        data=multipart_wire(fields, uploads or {}, boundary), method="POST",
+        headers={"Content-Type": "multipart/form-data; boundary=" + boundary,
+                 "X-CSRFToken": web.csrf_token, "Accept": "application/json",
+                 "Referer": origin + "/ui/zapret/voice"})
+    try:
+        with web.client.open(req, timeout=timeouts[path]) as response:
+            need(response.status == 200 and response.geturl().startswith(origin + "/"),
+                 "S14_TEST_MULTIPART_HTTP_SCOPE")
+            raw = response.read(2 * PART_BYTES + 1)
+    except (urllib.error.URLError, OSError):
+        raise Refusal("S14_TEST_MULTIPART_TRANSPORT_UNCERTAIN:" + path) from None
+    need(len(raw) <= 2 * PART_BYTES, "S14_TEST_MULTIPART_RESPONSE_BOUND")
+    try:
+        reply = json.loads(raw)
+    except ValueError:
+        raise Refusal("S14_TEST_MULTIPART_JSON_REQUIRED:" + path) from None
+    need(isinstance(reply, dict), "S14_TEST_MULTIPART_OBJECT_REQUIRED")
+    return reply
+
+
+def ipset_fixture(seed):
+    text = "".join(f"2001:db8:{seed:x}:{index:x}:1234:5678:9abc:def0\n"
+                   for index in range(0x1000, 0x1000 + 3000))
+    need(65536 < len(text.encode()) < 262144, "S14_TEST_IPSET_SIZE")
+    return text
+
+
+def domain_fixture(count):
+    return "\n".join(f"d{index:05d}.{'a' * 45}.{'b' * 30}.example.com"
+                     for index in range(count))
+
+
+def voice_wire(document, enabled, action, *, omit=False, replacement=None):
+    fields = dict(voice_form(document, enabled))
+    snapshot = fields.pop("zapret[sync][snapshot]")
+    wire = {"schema_version": 1, "kind": "tz6v5-voice-form-manifest",
+            "action": action, "snapshot": snapshot}
+    uploads = {}
+    if replacement is not None:
+        fields.pop("zapret[hostlist][discordips]")
+        uploads["discordips"] = replacement.encode()
+    if omit:
+        names = [name + "ips" for name in SERVICES if name + "ips" not in uploads]
+        for name in names:
+            key = "zapret[hostlist][" + name + "]"
+            original = document["zapret"]["hostlist"][name]
+            # voice_form authors TARGET for the original lifecycle fixture.
+            # A sparse request may omit it only after the actual saved draft
+            # proves the same canonical host; every other value must match.
+            need(isinstance(original, str) and
+                 (fields[key] == original or
+                  (name == "telegramips" and fields[key] == TARGET and
+                   original.splitlines() == ["192.0.2.42"])),
+                 "S14_TEST_OMISSION_NOT_UNCHANGED")
+            fields.pop(key)
+        wire["unchanged_lists"] = names
+    fields["voice_form_manifest"] = json.dumps(wire, separators=(",", ":"))
+    return list(fields.items()), uploads
+
+
+def saved_list(field):
+    return ET.fromstring(CONFIG.read_bytes()).findtext("./OPNsense/Zapret/hostlist/" + field) or ""
+
+
+def transport_voice_draft(web, value):
+    doc = web.api("GET", "/api/zapret/voice/load")
+    before = CONFIG.read_bytes()
+    fields, uploads = voice_wire(doc, False, "validate", replacement=value)
+    result = multipart_api(web, "voice/validate", fields, uploads)
+    need(result.get("result") == "validated" and result.get("applied") is False and
+         CONFIG.read_bytes() == before and not PID.exists() and not JOURNAL.exists(),
+         "S14_NATIVE_VOICE_LARGE_VALIDATE_REFUSED_OR_MUTATED")
+    fields, uploads = voice_wire(doc, False, "saveDraft", replacement=value)
+    result = multipart_api(web, "voice/saveDraft", fields, uploads)
+    need(result.get("result") == "saved" and result.get("applied") is False and
+         saved_list("discordips").splitlines() == value.splitlines() and
+         saved_list("telegramips").splitlines() == ["192.0.2.42"] and
+         ET.fromstring(CONFIG.read_bytes()).findtext("./OPNsense/Zapret/voice/telegram/args") == VOICE_ARGS and
+         not PID.exists() and not JOURNAL.exists(), "S14_NATIVE_VOICE_LARGE_DRAFT_REFUSED")
+    print("S14_NATIVE_VOICE_LARGE_VALIDATE_DRAFT=PASS", flush=True)
+
+
+def transport_voice_preview(web):
+    doc = web.api("GET", "/api/zapret/voice/load")
+    before = (CONFIG.read_bytes(), JOURNAL.read_bytes(), PID.read_bytes())
+    fields, uploads = voice_wire(doc, True, "previewDraft", omit=True)
+    need(not uploads, "S14_TEST_UNCHANGED_LIST_REPOSTED")
+    result = multipart_api(web, "voice/previewDraft", fields, uploads)
+    need(result.get("result") == "previewed" and result.get("selected_profiles") == 1 and
+         result.get("saved") is False and result.get("applied") is False and
+         (CONFIG.read_bytes(), JOURNAL.read_bytes(), PID.read_bytes()) == before,
+         "S14_NATIVE_VOICE_OMITTED_LIST_PREVIEW_REFUSED_OR_MUTATED")
+    print("S14_NATIVE_VOICE_OMITTED_LIST_PREVIEW=PASS", flush=True)
+
+
+def strategy_wire(web, form):
+    snapshot = web.api("POST", "/api/zapret/settings/hostlistEditorsRead")
+    need(snapshot.get("result") == "ok" and snapshot.get("auto_owned_complete") is True,
+         "S14_NATIVE_STRATEGIES_FIVE_SOURCE_SNAPSHOT_REQUIRED")
+    sources = {}
+    for name, row in snapshot["editors"].items():
+        keys = ["owner", "status", "revision"]
+        if row["owner"] == "config":
+            keys.append("length_bytes")
+        sources[name] = {key: row[key] for key in keys}
+        sources[name]["changed"] = name == "user_manual"
+    manifest = {"schema_version": 1, "kind": "tz6v3-strategies-list-manifest",
+                "config_revision": snapshot["config_revision"], "sources": sources}
+    return form + [("strategies_lists_manifest", json.dumps(manifest, separators=(",", ":")))]
+
+
+def transport_strategies_apply(web, form):
+    before = (CONFIG.read_bytes(), JOURNAL.read_bytes(), PID.read_bytes())
+    form = strategy_wire(web, form)
+    # A true >2 MiB same-request Preview exercises multipart reassembly
+    # without committing a huge Config or repeating a native activation.
+    preview_value = domain_fixture(25000).encode()
+    need(2 * PART_BYTES < len(preview_value) < 4 * PART_BYTES, "S14_TEST_HOSTLIST_SIZE")
+    preview = multipart_api(web, "settings/preview", form, {"userdomains": preview_value})
+    need(preview.get("result") == "preview" and preview.get("status") == "native_checked" and
+         preview.get("native_validation", {}).get("mapped_validation") == "native_mapped_valid" and
+         preview.get("native_validation", {}).get("engine_native_dry_run") == "passed" and
+         preview.get("saved") is False and preview.get("applied") is False and
+         (CONFIG.read_bytes(), JOURNAL.read_bytes(), PID.read_bytes()) == before,
+         "S14_NATIVE_STRATEGIES_MULTIPART_PREVIEW_REFUSED_OR_MUTATED")
+    value = domain_fixture(1700)
+    need(len(value.encode()) > 65536, "S14_TEST_HOSTLIST_APPLY_SIZE")
+    reply = multipart_api(web, "settings/apply", form, {"userdomains": value.encode()})
+    if reply.get("result") == "saved" and reply.get("applied") is True:
+        need(saved_list("userdomains").splitlines() == value.splitlines(),
+             "S14_NATIVE_STRATEGIES_LARGE_APPLY_BYTES_CHANGED")
+        print("S14_NATIVE_STRATEGIES_MULTIPART_PREVIEW_APPLY=PASS", flush=True)
+    return reply
+
+
+def voice(web, enabled, *, multipart=False, replacement=None):
     loaded = web.api("GET", "/api/zapret/voice/load")
     before, cursors = voice_failure_image(), voice_log_cursor()
-    result = web.api("POST", "/api/zapret/voice/apply",
-                     voice_form(loaded, enabled))
+    if multipart:
+        fields, uploads = voice_wire(loaded, enabled, "apply", omit=True, replacement=replacement)
+        result = multipart_api(web, "voice/apply", fields, uploads)
+    else:
+        result = web.api("POST", "/api/zapret/voice/apply", voice_form(loaded, enabled))
     if not (result.get("result") == "saved" and result.get("applied") is True):
         reason = result.get("reason")
         print("G06_VOICE_APPLY_REFUSAL=" + json.dumps({
@@ -753,6 +964,7 @@ def execute():
     preserved = boot.config_except_model(initial)
     web = http_mod.GuestHttps()
     http_mod.login(web)
+    transport_voice_draft(web, ipset_fixture(0x5a5a))
 
     # This fixture intentionally keeps user HOSTLISTs empty and later adds
     # a profile without explicit targets. Select All through the real form:
@@ -762,7 +974,12 @@ def execute():
     foreign_before = first_foreign_rules(before)
     empty_initial = running(binary_sha, foreign_before, 0, 0, "strategies")
     lab_empty = lab_running_no_action(web, binary_sha, foreign_before, empty_initial)
-    voice(web, True)
+    transport_voice_preview(web)
+    changed_ipset = ipset_fixture(0x6b6b)
+    voice(web, True, multipart=True, replacement=changed_ipset)
+    need(saved_list("discordips").splitlines() == changed_ipset.splitlines(),
+         "S14_NATIVE_VOICE_LARGE_APPLY_BYTES_CHANGED")
+    print("S14_NATIVE_VOICE_LARGE_APPLY=PASS", flush=True)
     only = running(binary_sha, foreign_before, 1, 0, "voice")
     need(only["id"] != empty_initial["id"] and
          only["pid"] != empty_initial["pid"],
@@ -778,7 +995,7 @@ def execute():
          running(binary_sha, foreign_before, 1, 0, "voice") == only,
          "G06_STALE_VOICE_CHANGED_COMMON_OWNER")
 
-    strategies(web, ORDINARY)
+    strategies(web, ORDINARY, transport=True)
     combined = running(binary_sha, foreign_before, 1, 1, "strategies")
     need(combined["id"] != only["id"] and combined["pid"] != only["pid"],
          "G06_COMBINED_OWNER_NOT_ROTATED")
@@ -818,7 +1035,10 @@ def execute():
     restarted = running(binary_sha, foreign_before, 0, 0, "voice")
     need(restarted["id"] == empty["id"] and restarted["pid"] != empty["pid"],
          "G06_NATIVE_EMPTY_RESTART_LOST_SAVED_OWNER")
-    voice(web, True)
+    voice(web, True, multipart=True)
+    need(saved_list("discordips").splitlines() == changed_ipset.splitlines(),
+         "S14_NATIVE_VOICE_OMITTED_APPLY_BYTES_CHANGED")
+    print("S14_NATIVE_VOICE_OMITTED_APPLY=PASS", flush=True)
     final = running(binary_sha, foreign_before, 1, 0, "voice")
     need(final["id"] != restarted["id"] and final["rules"] == only["rules"],
          "G06_NATIVE_VOICE_REENABLE_NOT_SCOPED")
@@ -841,6 +1061,7 @@ def execute():
             "common_original_fd9_https_owner": True,
             "stop_start_empty_reenable_voice": True,
             "stale_snapshot_refused_before_mutation": True,
+            "s14_native_large_multipart_and_unchanged_voice": True,
             "foreign_ipfw_and_config_preserved": True,
             "post_activation_failure_rollback_tested": False,
             "real_voice_media_tested": False, "owner_live_tested": False}
