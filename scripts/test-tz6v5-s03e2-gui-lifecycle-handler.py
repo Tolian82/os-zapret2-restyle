@@ -38,7 +38,7 @@ def assert_source() -> tuple[str, str]:
     for exact in ("Zapret2 Start refused: engine is not installed.",
                   "Zapret2 Start refused: configuration template generation failed.",
                   "Zapret2 Start refused: original lifecycle lock is busy.",
-                  "engine process exited before readiness. Configuration preserved; service stopped.",
+                  "no live engine PID was verified during readiness checks. Configuration preserved; service stopped.",
                   "engine stability was not verified. Configuration preserved; service stopped.",
                   "IPFW rejected the rule. Configuration preserved; service stopped.",
                   "Zapret2 Stop refused: original lifecycle lock is busy."):
@@ -165,8 +165,8 @@ const genuine = [
    'Запуск Zapret2 отклонён: другая операция удерживает блокировку службы.'],
   ['stopped','en','Zapret2 Start refused: original lifecycle lock is busy.',
    'Zapret2 Start refused: original lifecycle lock is busy.'],
-  ['stopped','ru','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.', 'Запуск Zapret2 не удался: процесс движка завершился до готовности. Конфигурация сохранена; служба остановлена.'],
-  ['stopped','en','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.', 'Zapret2 Start failed: engine process exited before readiness.'],
+  ['stopped','ru','Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.', 'Запуск Zapret2 не удался: при проверке готовности не подтверждён PID работающего процесса движка. Конфигурация сохранена; служба остановлена.'],
+  ['stopped','en','Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.', 'Zapret2 Start failed: no live engine PID was verified during readiness checks.'],
   ['stopped','ru','Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.', 'Запуск Zapret2 не удался: стабильность движка не подтверждена. Конфигурация сохранена; служба остановлена.'],
   ['stopped','en','Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.', 'Zapret2 Start failed: engine stability was not verified.'],
   ['stopped','ru','Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.', 'Запуск Zapret2 не удался: IPFW отклонил правило. Конфигурация сохранена; служба остановлена.'],
@@ -179,13 +179,17 @@ const genuine = [
 for (const [state,locale,message,expected] of genuine) {
   clickOne(state,locale,message,expected,true);
 }
+// A historical fixed message must not revive the unsupported process-exit claim.
+clickOne('stopped','ru','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.','Запуск Zapret2 не удался: при проверке готовности не подтверждён PID работающего процесса движка. Конфигурация сохранена; служба остановлена.',true);
+clickOne('stopped','en','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.','Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',true);
+clickOne('stopped','ru','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped. SECRET','Запуск Zapret2 не подтверждён.',true);
 clickOne('started','ru','Zapret2 Start refused: engine is not installed.',
          'Остановка Zapret2 не подтверждена.',true);
 clickOne('stopped','en','Zapret2 Start refused: engine is not installed. SECRET',
          'Zapret2 Start was not confirmed.',true);
 clickOne('stopped','ru','saved-start-restored-failure:D16:private.example',
          'Запуск Zapret2 не подтверждён.',true);
-clickOne('stopped','ru','Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped. SECRET',
+clickOne('stopped','ru','Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped. SECRET',
          'Запуск Zapret2 не подтверждён.',true);
 check(!shown.at(-1)[1].includes('private.example'),
       'S11C_PRIVATE_RESULT_LEAKED_BEFORE_PUBLIC_MIGRATION');

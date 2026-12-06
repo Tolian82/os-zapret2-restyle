@@ -156,7 +156,7 @@ class ServiceController extends ApiMutableServiceControllerBase
         if (!$isStop && $physicalCause !== null) {
             $texts = [
                 'engine-start-no-live-pid' =>
-                    'engine process exited before readiness. Configuration preserved; service stopped.',
+                    'no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
                 'engine-start-stability-unverified' =>
                     'engine stability was not verified. Configuration preserved; service stopped.',
                 'ipfw-attach-failed' =>

@@ -880,8 +880,8 @@
                     'Движок Zapret2 не установлен. Сначала установите его версию.',
                 'Zapret2 could not generate its configuration. Check the service log.':
                     'Не удалось сформировать конфигурацию Zapret2. Проверьте журнал службы.',
-                'Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.':
-                    'Запуск Zapret2 не удался: процесс движка завершился до готовности. Конфигурация сохранена; служба остановлена.',
+                'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.':
+                    'Запуск Zapret2 не удался: при проверке готовности не подтверждён PID работающего процесса движка. Конфигурация сохранена; служба остановлена.',
                 'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.':
                     'Запуск Zapret2 не удался: стабильность движка не подтверждена. Конфигурация сохранена; служба остановлена.',
                 'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.':
@@ -1680,7 +1680,9 @@
                         'Zapret2 engine is not installed. Install an engine version first.',
                     'Zapret2 Start refused: configuration template generation failed.':
                         'Zapret2 could not generate its configuration. Check the service log.',
-                    'Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.': 'Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.',
+                    'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.': 'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
+                    // Historical fixed receipt; never repeat the unsupported exit claim.
+                    'Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.': 'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
                     'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.': 'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.',
                     'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.': 'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.',
                     'Укажите WAN интерфейс': 'Select a WAN interface',
