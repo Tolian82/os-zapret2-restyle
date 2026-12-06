@@ -1,6 +1,6 @@
 ## Current priority — TZ6v5 functional blocks
 
-S10 internal GO recorded; current [S11 #1364](https://github.com/Tolian82/os-zapret2-restyle/issues/1364) — one physical Start. Follow the [functional-block plan](architecture/ZAPRET2_TZ6V5_STEP_BY_STEP_PLAN.md) and [risk-based testing rules](TESTING_RULES.md). S11→S12→S13→S14 on the same candidate, one final G2 PR/merge; then S15–S20 in approved order. Preserve all approved V5 requirements and mandatory native/release gates.
+S13 integrated functional block GO ([#1365](https://github.com/Tolian82/os-zapret2-restyle/issues/1365)); current [S14 #1371](https://github.com/Tolian82/os-zapret2-restyle/issues/1371) — Apply/Restart/Boot/rollback end-to-end. Follow the [functional-block plan](architecture/ZAPRET2_TZ6V5_STEP_BY_STEP_PLAN.md), [current state](PROJECT_STATE.md), [handoff](START_HERE.md), and [risk-based testing rules](TESTING_RULES.md). Finish all existing S14 requirements on the same candidate, one final G2 PR/merge; then S15–S20 in approved order. Preserve all approved V5 requirements and mandatory native/release gates.
 
 ---
 

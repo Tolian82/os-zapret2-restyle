@@ -271,6 +271,7 @@ GH-059. **Deleting or renaming documentation is a repository-wide reference migr
 | `GH-060` | `CHAT-015`, `CHAT-016`, `CHAT-027`, `DEV-040`, `DOC-037`, `DOC-047` |
 | `GH-061` | `CHAT-015`, `CHAT-016`, `CHAT-027`, `DEV-040`, `DOC-037`, `DOC-047` |
 | `GH-064` | `GH-069` |
+| `GH-068` | `DEV-061` |
 | `GH-070` | `GH-072` |
 <!-- RULE-XREF-IN-END -->
 

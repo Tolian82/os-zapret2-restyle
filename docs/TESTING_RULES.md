@@ -106,6 +106,7 @@ Before making any new or repeated test blocking, record the concrete defect or d
 <!-- RULE-XREF-OUT-BEGIN -->
 | Source rule | Target rules |
 |---|---|
+| `DEV-061` | `GH-068` |
 | `DEV-062` | `DEV-007` |
 | `DEV-072` | `DEV-069` |
 | `GH-069` | `DEV-007`, `GH-026`, `GH-064` |
