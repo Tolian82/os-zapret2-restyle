@@ -723,6 +723,51 @@
             };
         }
 
+        function strategiesMultipart(intent) {
+            const manifest = strategiesListManifest();
+            let form = strategiesFormData();
+            if (manifest && form.zapret && form.zapret.hostlist) {
+                // The saved native Model has been SHA-verified on read.
+                // Unchanged multi-megabyte manual lists are NOT posted again.
+                manualHostlistFields.forEach(function(spec) {
+                    if (!manifest.sources[spec.key].changed) {
+                        delete form.zapret.hostlist[spec.field];
+                    }
+                });
+            }
+            const multipart = new FormData();
+            const listUploads = [];
+            if (form.zapret && form.zapret.hostlist) {
+                ['youtubedomains', 'userdomains', 'excludedomains', 'telegramips', 'excludeipset'].forEach(function(field) {
+                    const value = form.zapret.hostlist[field];
+                    if (typeof value !== 'string') return;
+                    const blob = new Blob([value], {type: 'text/plain'});
+                    if (blob.size < 4096) return;
+                    const partSize = 1048576;
+                    const parts = Math.ceil(blob.size / partSize);
+                    for (let index = 0; index < parts; ++index) {
+                        const part = 'list_' + field + (parts === 1 ? '' : '_' + index);
+                        multipart.append(part, blob.slice(index * partSize, (index + 1) * partSize), part + '.txt');
+                    }
+                    listUploads.push(parts === 1 ? field : {field: field, parts: parts});
+                    delete form.zapret.hostlist[field];
+                });
+            }
+            if (listUploads.length) multipart.append('list_upload_manifest', JSON.stringify(listUploads));
+            new URLSearchParams($.param(form)).forEach(function(value, key) {
+                multipart.append(key, value);
+            });
+            if (manifest) {
+                multipart.append('strategies_lists_manifest', JSON.stringify(manifest));
+            }
+            if (intent) {
+                multipart.append('found_intent_expected', '1');
+                multipart.append('found_intent', new Blob([JSON.stringify(intent)],
+                    {type: 'application/json'}), 'found-intent.json');
+            }
+            return multipart;
+        }
+
         // Localize ONLY known validation outputs from the Python-backed
         // domain/IPSET bridges and the native model. Never expose arbitrary
         // backend text or submitted user values in a translated field error.
@@ -1929,7 +1974,9 @@
             $.ajax({
                 type: 'POST',
                 url: '/api/zapret/settings/preview',
-                data: strategiesFormData(),
+                data: strategiesMultipart(null),
+                processData: false,
+                contentType: false,
                 dataType: 'json',
                 timeout: 170000
             }).done(function(data) {
@@ -2013,30 +2060,7 @@
                     : 'The source lists could not be verified. Copy your edits before reloading.');
                 return;
             }
-            const manifest = strategiesListManifest();
-            let form = strategiesFormData();
-            if (manifest && form.zapret && form.zapret.hostlist) {
-                // The saved native Model has been SHA-verified on read.
-                // Unchanged multi-megabyte manual lists are NOT posted again.
-                manualHostlistFields.forEach(function(spec) {
-                    if (!manifest.sources[spec.key].changed) {
-                        delete form.zapret.hostlist[spec.field];
-                    }
-                });
-            }
-            const multipart = new FormData();
-            new URLSearchParams($.param(form)).forEach(function(value, key) {
-                multipart.append(key, value);
-            });
-            if (manifest) {
-                multipart.append('strategies_lists_manifest', JSON.stringify(manifest));
-            }
-            if (intent) {
-                multipart.append('found_intent_expected', '1');
-                multipart.append('found_intent', new Blob([JSON.stringify(intent)],
-                    {type: 'application/json'}), 'found-intent.json');
-            }
-            form = multipart;
+            const form = strategiesMultipart(intent);
             strategiesApplyPending = true;
             reconcileStrategiesApplyControls();
 

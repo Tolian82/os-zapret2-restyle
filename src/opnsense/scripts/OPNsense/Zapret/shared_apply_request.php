@@ -14,6 +14,7 @@ namespace OPNsense\Zapret\Native;
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SettingsApply.php';
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/WanRequirement.php';
 require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php';
+require_once __DIR__ . '/../../../mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyListUpload.php';
 require_once __DIR__ . '/shared_apply_lock.php';
 require_once __DIR__ . '/shared_apply_found_intent.php';
 require_once __DIR__ . '/shared_apply_found_stage.php';
@@ -21,6 +22,7 @@ require_once __DIR__ . '/shared_apply_found_stage.php';
 use OPNsense\Zapret\Api\SettingsApply;
 use OPNsense\Zapret\Api\WanRequirement;
 use OPNsense\Zapret\Api\SharedApplyEnvelope;
+use OPNsense\Zapret\Api\SharedApplyListUpload;
 use OPNsense\Zapret\Api\VoiceSettingsSnapshot;
 
 final class SharedApplyRequest
@@ -29,7 +31,7 @@ final class SharedApplyRequest
     private const MAX_REQUEST = 65536;
     private const MAX_XML = 16777216;
 
-    public static function decode(string $encoded): array
+    public static function decode(string $encoded, bool $preview = false): array
     {
         if ($encoded === '' || strlen($encoded) > self::MAX_REQUEST ||
             !preg_match('/^[A-Za-z0-9_-]+$/D', $encoded)) {
@@ -47,18 +49,11 @@ final class SharedApplyRequest
             throw new \InvalidArgumentException('Invalid shared Apply request content');
         }
         if ($data['page'] === 'voice') {
-            if (array_keys($data['sync']) !== ['snapshot']) {
+            if ($preview || array_keys($data['sync']) !== ['snapshot']) {
                 throw new \InvalidArgumentException('Voice snapshot required');
             }
         } else {
-            $keys = array_keys($data['sync']);
-            if (!in_array($keys, [
-                ['telegramips_baseline'],
-                ['telegramips_baseline', 'found_upload'],
-            ], true) ||
-                !is_string($data['sync']['telegramips_baseline'] ?? null)) {
-                throw new \InvalidArgumentException('Strategies baseline required');
-            }
+            SharedApplyEnvelope::validateStrategiesSync($data['sync'], $preview, true);
             if (array_key_exists('found_upload', $data['sync'])) {
                 if (!is_array($data['sync']['found_upload'])) {
                     throw new \InvalidArgumentException('Invalid found upload');
@@ -79,17 +74,18 @@ final class SharedApplyRequest
             throw new \InvalidArgumentException('Select a WAN interface');
         }
         $phase = 'candidate-plan';
-        if ($request['page'] === 'strategies') {
-            $request['fields'] = SharedApplyEnvelope::expandStrategies(
-                $request['fields'], $current
-            );
-        }
+        // Both pages use the same registered-list SHA splice format. The
+        // Voice validator still receives all five exact text lists, and the
+        // original full-model snapshot is checked before candidate creation.
+        $request['fields'] = SharedApplyListUpload::expand(
+            $request['fields'], $current, $request['page']
+        );
         $plan = $request['page'] === 'voice'
             ? SettingsApply::prepareVoice(
                 $current, $request['fields'], $request['sync']['snapshot']
             )
             : SettingsApply::prepareStrategies(
-                $current, $request['fields'], $request['sync']['telegramips_baseline']
+                $current, $request['fields'], SharedApplyEnvelope::strategiesBaseline($request['sync'], $current)
             );
         if (($plan['result'] ?? null) !== 'prepared') {
             $phase = 'candidate-validation';

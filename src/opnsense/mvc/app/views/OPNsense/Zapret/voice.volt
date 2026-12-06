@@ -286,10 +286,57 @@ $(document).ready(function () {
         type: 'hidden', id: 'zapret.sync.snapshot'
     });
     $('#frm_VoiceSettings').append(voiceSnapshot);
+    var voiceListBaseline = null;
     $('#voiceValidate').text(text.validate).prop('disabled', true);
     $('#voicePreviewDraft').text(text.previewDraft).prop('disabled', true);
     $('#voiceSaveDraft').text(text.saveDraft).prop('disabled', true);
     $('#voiceApply').text(text.apply).prop('disabled', true);
+    // One HTTP transport for the four Voice form actions. The existing
+    // complete form validator and Config snapshot remain authoritative.
+    function voiceMultipart(action) {
+        var form = getFormData('frm_VoiceSettings');
+        if (form.zapret) delete form.zapret.sync;
+        var multipart = new FormData();
+        const listUploads = [], unchangedLists = [], sentLists = {};
+        if (form.zapret && form.zapret.hostlist) {
+            ['telegramips', 'discordips', 'xips', 'sipips', 'customips'].forEach(function(field) {
+                const value = form.zapret.hostlist[field];
+                if (typeof value !== 'string') return;
+                sentLists[field] = value;
+                if (voiceListBaseline && voiceListBaseline.snapshot === voiceSnapshot.val() &&
+                    voiceListBaseline.lists[field] === value) {
+                    unchangedLists.push(field);
+                    delete form.zapret.hostlist[field];
+                    return;
+                }
+                const blob = new Blob([value], {type: 'text/plain'});
+                if (blob.size < 4096) return;
+                const partSize = 1048576;
+                const parts = Math.ceil(blob.size / partSize);
+                for (let index = 0; index < parts; ++index) {
+                    const part = 'list_' + field + (parts === 1 ? '' : '_' + index);
+                    multipart.append(part, blob.slice(index * partSize, (index + 1) * partSize), part + '.txt');
+                }
+                listUploads.push(parts === 1 ? field : {field: field, parts: parts});
+                delete form.zapret.hostlist[field];
+            });
+        }
+        if (listUploads.length) multipart.append('list_upload_manifest', JSON.stringify(listUploads));
+        new URLSearchParams($.param(form)).forEach(function(value, key) {
+            multipart.append(key, value);
+        });
+        const manifest = {
+            schema_version: 1,
+            kind: 'tz6v5-voice-form-manifest',
+            action: action,
+            snapshot: voiceSnapshot.val() || ''
+        };
+        if (unchangedLists.length) manifest.unchanged_lists = unchangedLists;
+        multipart.append('voice_form_manifest', JSON.stringify(manifest));
+        // Local-only submitted values; never append them as another part.
+        multipart.sentLists = sentLists;
+        return multipart;
+    }
     $('#voiceValidate').on('click', function () {
         var button = $(this);
         if (button.prop('disabled')) return;
@@ -298,7 +345,9 @@ $(document).ready(function () {
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/validate',
-            data: getFormData('frm_VoiceSettings'),
+            data: voiceMultipart('validate'),
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 30000
         }).done(function (reply) {
@@ -325,7 +374,9 @@ $(document).ready(function () {
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/previewDraft',
-            data: getFormData('frm_VoiceSettings'),
+            data: voiceMultipart('previewDraft'),
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 45000
         }).done(function (reply) {
@@ -356,10 +407,13 @@ $(document).ready(function () {
         voiceMutationPending = true;
         reconcileVoiceServiceStatus();
         $('#voiceValidationStatus').text(text.loading);
+        const submitted = voiceMultipart('saveDraft');
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/saveDraft',
-            data: getFormData('frm_VoiceSettings'),
+            data: submitted,
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 30000
         }).done(function (reply) {
@@ -369,6 +423,7 @@ $(document).ready(function () {
                 // Keep the same browser tab editable after a successful write.
                 // On a conflict, do not advance the token or erase user edits.
                 voiceSnapshot.val(reply.snapshot);
+                voiceListBaseline = {snapshot: reply.snapshot, lists: submitted.sentLists};
                 $('#voiceValidationStatus').text(text.draftSaved);
             } else if (reply && reply.result === 'failed' &&
                 reply.requires_review !== true && reply.validations &&
@@ -403,10 +458,13 @@ $(document).ready(function () {
         voiceInspectionState = null;
         reconcileVoiceServiceStatus();
         $('#voiceValidationStatus').text(text.loading);
+        const submitted = voiceMultipart('apply');
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/apply',
-            data: getFormData('frm_VoiceSettings'),
+            data: submitted,
+            processData: false,
+            contentType: false,
             dataType: 'json',
             // configdpRun permits 600s; a shorter browser deadline must
             // never invite a second Apply while the original still runs.
@@ -422,6 +480,7 @@ $(document).ready(function () {
             if (reply && reply.result === 'saved' && reply.applied === true &&
                 typeof reply.snapshot === 'string' && /^[a-f0-9]{64}$/.test(reply.snapshot)) {
                 voiceSnapshot.val(reply.snapshot);
+                voiceListBaseline = {snapshot: reply.snapshot, lists: submitted.sentLists};
                 $('#voiceValidationStatus').text(reply.apply_decision === 'NO_CHANGE'
                     ? text.noChange : reply.apply_decision === 'SAVE_ONLY' ? text.saveOnly : text.applied);
             } else if (reply && reply.requires_review === true) {
@@ -463,6 +522,9 @@ $(document).ready(function () {
         if (record && typeof record.snapshot === 'string' &&
             /^[a-f0-9]{64}$/.test(record.snapshot)) {
             voiceSnapshot.val(record.snapshot);
+            const loadedForm = getFormData('frm_VoiceSettings');
+            voiceListBaseline = {snapshot: record.snapshot,
+                lists: Object.assign({}, (loadedForm.zapret || {}).hostlist || {})};
             $('#voiceValidate').prop('disabled', false);
             $('#voicePreviewDraft').prop('disabled', false);
             reconcileVoiceMutationControls();

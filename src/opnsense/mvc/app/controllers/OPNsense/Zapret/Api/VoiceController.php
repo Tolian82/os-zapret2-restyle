@@ -16,6 +16,7 @@ require_once __DIR__ . '/VoiceSettingsPayload.php';
 require_once __DIR__ . '/SettingsApply.php';
 require_once __DIR__ . '/WanRequirement.php';
 require_once __DIR__ . '/SharedApplyEnvelope.php';
+require_once __DIR__ . '/SharedApplyListUpload.php';
 require_once __DIR__ . '/VoiceCandidateXml.php';
 require_once __DIR__ . '/VoiceDraftSelection.php';
 
@@ -45,6 +46,21 @@ class VoiceController extends ApiControllerBase
         }
     }
 
+    private function voiceHttpForm(string $action, ?array &$uploads = null): ?array
+    {
+        try {
+            [$fields, $uploads] = SharedApplyListUpload::fromHttp(
+                $this->request->getPost('zapret'), $_FILES,
+                $_POST['list_upload_manifest'] ?? null, 'voice'
+            );
+            return VoiceSettingsPayload::fromHttp(
+                $fields, $this->request->getPost('voice_form_manifest'), $action
+            );
+        } catch (\Throwable $error) {
+            return null;
+        }
+    }
+
     public function validateAction(): array
     {
         if (!$this->request->isPost()) {
@@ -52,7 +68,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('validate');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -64,6 +80,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $current = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $current);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException('Voice configuration baseline is missing. Reload the Voice page.');
@@ -142,7 +159,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('previewDraft');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -153,6 +170,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $saved = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $saved);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException(
@@ -231,7 +249,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('saveDraft');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -249,6 +267,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $current = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $current);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException(
@@ -342,7 +361,7 @@ class VoiceController extends ApiControllerBase
         if (!$this->request->isPost()) {
             return $failed('POST request required');
         }
-        $post = $this->request->getPost('zapret');
+        $post = $this->voiceHttpForm('apply', $listUploads);
         if (!is_array($post)) {
             return $failed('Missing Voice form');
         }
@@ -360,17 +379,17 @@ class VoiceController extends ApiControllerBase
             if (!is_array($guard) || ($guard['busy'] ?? true) !== false) {
                 return $failed('Zapret lifecycle is busy; retry after diagnostics finish');
             }
-            $sync = $post['sync'] ?? null;
-            if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
-                return $failed('Voice configuration baseline is missing; reload this page');
-            }
-            $fields = $post;
-            unset($fields['sync']);
             $preflightStage = 'model';
             $config = Config::getInstance();
             $config->lock();
             try {
                 $current = (new \OPNsense\Zapret\Zapret())->getNodes();
+                $fields = VoiceSettingsPayload::restoreHttpLists($post, $current);
+                $sync = $fields['sync'] ?? null;
+                if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
+                    return $failed('Voice configuration baseline is missing; reload this page');
+                }
+                unset($fields['sync']);
                 // No Voice validator may mask the primary WAN requirement.
                 if (WanRequirement::missingBeforeActivation($current, $fields)) {
                     return $failed(gettext('Select a WAN interface'));
@@ -386,7 +405,9 @@ class VoiceController extends ApiControllerBase
                     (string)$config, $current, $plan, 'voice'
                 );
                 $preflightStage = 'envelope';
-                $encoded = SharedApplyEnvelope::encode('voice', $fields, $sync);
+                $encoded = SharedApplyEnvelope::encode('voice',
+                    SharedApplyListUpload::compact(SharedApplyEnvelope::compactStrategies($fields, $current),
+                        $fields, $listUploads, $current, 'voice'), $sync);
             } finally {
                 $config->unlock();
             }

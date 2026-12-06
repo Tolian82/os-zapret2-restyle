@@ -31,6 +31,17 @@ foreach (['voice','strategies'] as $page) {
     must($decoded === ['page'=>$page,'fields'=>$fields,'sync'=>$sync],
          'Native root did not decode precisely the GUI page fields');
 }
+// Preview-only snapshot cannot be replayed as a state-changing Apply.
+$previewSync = ['telegramips_baseline'=>'', 'preview_snapshot'=>str_repeat('c',64)];
+$previewToken = Envelope::encode('strategies', [], $previewSync, true);
+must(RootRequest::decode($previewToken, true)['sync'] === $previewSync,
+    'Preview-only snapshot lost at native boundary');
+invalid(fn()=>RootRequest::decode($previewToken));
+invalid(fn()=>Envelope::encode('strategies', [], $previewSync));
+invalid(fn()=>Envelope::encode('strategies', [], ['telegramips_baseline'=>''], true));
+invalid(fn()=>Envelope::encode('voice', [], ['snapshot'=>str_repeat('c',64)], true));
+invalid(fn()=>Envelope::encode('strategies', [], ['telegramips_baseline'=>'',
+    'preview_snapshot'=>'bad'], true));
 $applyId = str_repeat('a',32);
 must(Envelope::decisionFromReceipt("apply-decision=NO_CHANGE\napplied-id=".$applyId) === 'NO_CHANGE',
      'Exact typed NO_CHANGE receipt refused');
@@ -58,6 +69,118 @@ invalid(fn()=>Envelope::encode('voice',[],['telegramips_baseline'=>'old']));
 invalid(fn()=>Envelope::encode('strategies',[],['snapshot'=>'bad']));
 invalid(fn()=>Envelope::encode('voice',['hostlist'=>['customips'=>str_repeat('x',100000)]],
                              ['snapshot'=>str_repeat('a',64)]));
+// Real Voice form with a valid saved IPv6 IPSET larger than the configd
+// envelope. Keep the complete form for the original Python validator, use
+// the existing exact SHA splice in both directions, and repeat the original
+// whole-model snapshot gate. Nothing is written and no XML is fabricated.
+$voiceSaved = ['general'=>['enabled'=>'1','waninterface'=>'WAN'],
+    'strategy'=>[], 'voice'=>[], 'hostlist'=>[]];
+$voiceForm = ['voice'=>[], 'hostlist'=>[]];
+foreach (['telegram','discord','x','sip','custom'] as $service) {
+    $voiceSaved['voice'][$service] = $voiceForm['voice'][$service] = ['enabled'=>'0','args'=>''];
+    $voiceSaved['hostlist'][$service.'ips'] = $voiceForm['hostlist'][$service.'ips'] = '';
+}
+$voiceLarge = implode("\n", array_map(static fn(int $i): string =>
+    sprintf('2001:db8:%x:1:1234:5678:9abc:def0', $i), range(1,3000)));
+must(strlen($voiceLarge) > 65536, 'Voice large IPSET fixture too small');
+$voiceSaved['hostlist']['telegramips'] = $voiceLarge;
+$voiceForm['hostlist']['telegramips'] = $voiceLarge;
+$voiceForm['voice']['custom']['args'] = '--filter-udp=3478';
+$voiceSync = ['snapshot'=>\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($voiceSaved)];
+$voicePlan = SettingsApply::prepareVoice($voiceSaved,$voiceForm,$voiceSync['snapshot']);
+must($voicePlan['result']==='prepared' && $voicePlan['changed_fields']===['voice.custom.args'],
+    'Original Voice Python validator rejected large unchanged IPSET');
+invalid(fn()=>Envelope::encode('voice',$voiceForm,$voiceSync));
+foreach ([$voiceLarge, $voiceLarge . "\n2001:db8:ffff:1:1234:5678:9abc:def0"] as $target) {
+    $voiceForm['hostlist']['telegramips'] = $target;
+    $compacted = Envelope::compactStrategies($voiceForm,$voiceSaved);
+    must(isset($compacted['hostlist']['telegramips']['__zapret_list_delta']), 'Voice IPSET delta missing');
+    $wire = Envelope::encode('voice',$compacted,$voiceSync);
+    $root = RootRequest::decode($wire);
+    $expanded = Envelope::expandStrategies($root['fields'],$voiceSaved);
+    must($expanded===$voiceForm && strlen($wire)<8192, 'Voice list bytes lost across native envelope');
+    must(SettingsApply::prepareVoice($voiceSaved,$expanded,$root['sync']['snapshot'])===
+        SettingsApply::prepareVoice($voiceSaved,$voiceForm,$voiceSync['snapshot']), 'Voice root revalidation changed');
+    $stale = $voiceSaved;
+    $stale['hostlist']['telegramips'] .= "\n2001:db8:ffff:2:1234:5678:9abc:def0";
+    invalid(fn()=>Envelope::expandStrategies($root['fields'],$stale));
+}
+printf("PASS: Voice large IPSET %d bytes; exact original validator and bounded SHA delta\n", strlen($voiceLarge));
+// A completely unrelated, valid list replacement cannot fit as a splice.
+// Verify the real normalizers and wire codec, using an injected upload
+// reader only for the portable test (native reader is exercised separately).
+$upload = \OPNsense\Zapret\Api\SharedApplyListUpload::class;
+$metaFor = static fn(string $text, string $suffix='AaBbCc'): array => [
+    'path'=>'/var/lib/php/tmp/php'.$suffix, 'size'=>strlen($text),
+    'sha256'=>hash('sha256',$text), 'owner_uid'=>0,
+];
+$voiceForm['hostlist']['telegramips'] = str_replace('2001:db8:', '2001:db9:', $voiceLarge);
+// Make the first and last differing prefixes far apart, so a splice cannot help.
+$replacement = $voiceForm['hostlist']['telegramips'];
+$compacted = Envelope::compactStrategies($voiceForm, $voiceSaved);
+invalid(fn()=>Envelope::encode('voice',$compacted,$voiceSync));
+$wireFields = $upload::compact($compacted,$voiceForm,['telegramips'=>$metaFor($replacement)],$voiceSaved,'voice');
+$wire = Envelope::encode('voice',$wireFields,$voiceSync);
+$root = RootRequest::decode($wire);
+$reader = static fn(array $meta): string => $replacement;
+$expanded = $upload::expand($root['fields'],$voiceSaved,'voice',false,$reader);
+must(strlen($wire)<8192 && $expanded===$voiceForm, 'Full replacement lost Voice list bytes');
+must(SettingsApply::prepareVoice($voiceSaved,$expanded,$voiceSync['snapshot'])===
+    SettingsApply::prepareVoice($voiceSaved,$voiceForm,$voiceSync['snapshot']), 'Voice replacement validator diverged');
+invalid(fn()=>$upload::expand($root['fields'],$stale,'voice',false,$reader));
+invalid(fn()=>$upload::expand($root['fields'],$voiceSaved,'voice',false,static fn($m)=>$replacement.'x'));
+$foreign = $root['fields'];
+$foreign['hostlist']['youtubedomains'] = $foreign['hostlist']['telegramips'];
+invalid(fn()=>$upload::expand($foreign,$voiceSaved,'voice',false,$reader));
+// Strategy manual Apply sorts/deduplicates using the ORIGINAL Python policy.
+// Preview does not sort; both must reconstruct the exact PHP-validated image.
+$raw = implode("\n",array_reverse(array_map(static fn(int $i):string=>
+    sprintf('node%05d.new.example.org',$i), range(1,6000))));
+$manualSaved = $voiceSaved;
+$manualSaved['hostlist']['userdomains'] = 'old.example.net';
+foreach ([false,true] as $preview) {
+    $normalized = \OPNsense\Zapret\Api\DomainSetPolicyBridge::inspect($raw,'userdomains',sortManual:!$preview)['normalized'];
+    $target = ['hostlist'=>['userdomains'=>$normalized]];
+    $sync = Envelope::compactStrategiesSync(['telegramips_baseline'=>$voiceLarge] +
+        ($preview ? ['preview_snapshot'=>\OPNsense\Zapret\Api\VoiceSettingsSnapshot::digest($manualSaved)] : []));
+    invalid(fn()=>Envelope::encode('strategies',Envelope::compactStrategies($target,$manualSaved),$sync,$preview));
+    $wireFields = $upload::compact(Envelope::compactStrategies($target,$manualSaved),$target,
+        ['userdomains'=>$metaFor($raw)],$manualSaved,'strategies');
+    $wire = Envelope::encode('strategies',$wireFields,$sync,$preview);
+    $root = RootRequest::decode($wire,$preview);
+    must(strlen($wire)<8192 && $upload::expand($root['fields'],$manualSaved,'strategies',$preview,
+        static fn($m)=>$raw)===$target, 'Full manual list replacement lost original normalized image');
+    $bad=$root['fields'];
+    $bad['hostlist']['userdomains']['__zapret_list_upload']['after']=str_repeat('0',64);
+    invalid(fn()=>$upload::expand($bad,$manualSaved,'strategies',$preview,static fn($m)=>$raw));
+}
+printf("PASS: arbitrary full replacement Voice %d bytes / Strategies %d bytes, exact upload reference and normalized image\n",strlen($replacement),strlen($raw));
+// A valid existing large shared Telegram baseline must not by itself fill
+// argv for an unrelated Strategies edit. Preserve the old CRLF/trailing-LF
+// comparison, carry only the normalized digest, and reject stale root data.
+$rawSync = ['telegramips_baseline'=>str_replace("\n", "\r\n", $voiceLarge) . "\r\n"];
+$edit = ['strategy'=>['trafficargs'=>'--filter-tcp=443']];
+$expectedPlan = SettingsApply::prepareStrategies($voiceSaved, $edit, $rawSync['telegramips_baseline']);
+invalid(fn()=>Envelope::encode('strategies', $edit, $rawSync));
+foreach ([false, true] as $preview) {
+    $sync = $rawSync;
+    if ($preview) $sync['preview_snapshot'] = $voiceSync['snapshot'];
+    $compactedSync = Envelope::compactStrategiesSync($sync);
+    $token = Envelope::encode('strategies',$edit,$compactedSync,$preview);
+    must(strlen($token)<1024, 'Large shared baseline still crosses configd argv');
+    $native = RootRequest::decode($token,$preview);
+    $baseline = Envelope::strategiesBaseline($native['sync'],$voiceSaved);
+    must(SettingsApply::prepareStrategies($voiceSaved,$native['fields'],$baseline)===$expectedPlan,
+        'Strategies SHA baseline changed existing text semantics');
+    invalid(fn()=>Envelope::strategiesBaseline($native['sync'],$stale));
+    $both = $compactedSync + $rawSync;
+    invalid(fn()=>Envelope::encode('strategies',$edit,$both,$preview));
+    if ($preview) invalid(fn()=>RootRequest::decode($token));
+}
+$smallSync = ['telegramips_baseline'=>'192.0.2.1'];
+must(Envelope::compactStrategiesSync($smallSync)===$smallSync,'Small legacy baseline changed');
+echo "PASS: large shared Strategies Telegram baseline; compact SHA guard and stale refusal\n";
+
 // A single new Exclude IPSet entry must never implicitly normalize a huge
 // unchanged domain list (e.g. the user's saved file ends with a newline).
 // Previously, eager normalization expanded the changed map past 64 KiB.
