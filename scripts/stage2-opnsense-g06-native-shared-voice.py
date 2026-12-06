@@ -32,7 +32,7 @@ VOICE_ARGS = ("--filter-udp=3478\n--filter-l7=stun\n--payload=stun\n"
               "--lua-desync=fake:blob=0x00000000000000000000000000000000:repeats=2")
 TARGET = "192.0.2.42/32"
 SERVICES = ("telegram", "discord", "x", "sip", "custom")
-OWNED = re.compile(r"^190(?:0[0-9]|10)\s")
+OWNED = re.compile(r"^190[0-9]{2}\s")
 LAB = re.compile(r"^191(?:[0-2][0-9]|3[01])\s")
 
 

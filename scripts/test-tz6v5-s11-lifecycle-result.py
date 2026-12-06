@@ -44,6 +44,7 @@ class ReadonlyLifecycleResult(unittest.TestCase):
 
     def reload(self, fact: dict, json_mode=True):
         with patch.object(reload_cli, "collect", return_value=fact), \
+                patch.object(reload_cli, "observe_native_stopped", return_value=None), \
                 patch("builtins.print") as captured:
             rc = reload_cli.main(["reload_check_readonly.py"] +
                                  (["--json"] if json_mode else []))
@@ -138,7 +139,7 @@ class ReadonlyLifecycleResult(unittest.TestCase):
 
     def test_reload_readonly_has_no_delivery_or_success_receipt(self):
         for state, rc, code in (("STOPPED", 1, "NOT_RUNNING"),
-                                ("RUNNING", 2, "RELOAD_NOT_SUPPORTED"),
+                                ("RUNNING", 2, "RELOAD_CHECK_UNAVAILABLE"),
                                 ("UNKNOWN", 2, "RELOAD_CHECK_UNAVAILABLE"),
                                 ("INCOMPLETE", 2, "RELOAD_CHECK_UNAVAILABLE"),
                                 ("FOREIGN_OR_UNVERIFIED", 2,
@@ -199,6 +200,15 @@ class ReadonlyLifecycleResult(unittest.TestCase):
         ):
             with self.assertRaises(result.LifecycleResultRefused):
                 result.project_reload_check(edited)
+        # Only an exact pre-signal refusal may carry a qualified S11 stage.
+        for code, stage, generation in (
+                ("RELOAD_REFUSED", "private /conf/config.xml", None),
+                ("RELOAD_REFUSED", ["config"], None),
+                ("RELOAD_REQUESTED", "config", "a" * 32),
+                ("RELOAD_UNCERTAIN", "engine", None)):
+            with self.assertRaises(result.LifecycleResultRefused):
+                result.project_reload_request(code, generation=generation,
+                                              refusal_stage=stage)
         for action in ("start", "stop", "restart"):
             with self.assertRaises(result.LifecycleResultRefused):
                 result._readonly_result(action, "RUNNING", "terminal", 0,
@@ -211,7 +221,6 @@ class ReadonlyLifecycleResult(unittest.TestCase):
             env = {**os.environ, "BACKEND_DIR": str(Path(tmp) / "missing"),
                    "LIFECYCLE_LOCK_FILE": str(lock)}
             for args, rc, error in (
-                (["reload"], 69, "RELOAD_NOT_SUPPORTED"),
                 (["reload", "--force"], 64, "INVALID_ARGUMENT"),
                 (["reload", "--json", "--check"], 64, "INVALID_ARGUMENT"),
                 (["reload", "--check", "--json", "extra"], 64, "INVALID_ARGUMENT"),

@@ -11,8 +11,8 @@ zapret_cli_usage()
             printf '       --force: verified original bound Auto owner only\n'
             ;;
         reload)
-            printf 'Usage: zapret_service.sh reload --check [--json]\n'
-            printf '       reload without --check is not yet supported\n'
+            printf 'Usage: zapret_service.sh reload [--check [--json]|--help]\n'
+            printf '       reload: request reread of the verified running generation\n'
             ;;
         status)
             printf 'Usage: zapret_service.sh status [--json]\n'
@@ -45,7 +45,7 @@ case "${1:-}" in
                 ;;
             reload)
                 case "$#:${2:-}:${3:-}" in
-                    1::) echo 'ERROR: RELOAD_NOT_SUPPORTED' >&2; exit 69 ;;
+                    1::) _reload_format=request ;;
                     2:--check:) _reload_format=plain ;;
                     3:--check:--json) _reload_format=json ;;
                     *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
@@ -6677,6 +6677,24 @@ service_api_terminal_receipt()
 
 service_with_lifecycle_lock()
 {
+    # Only the existing dispatcher's known pre-signal branches can emit
+    # these refusals. Keep the 12-field result even if Python is unavailable.
+    # No owner, native exit cause or generation is inferred from a refusal.
+    service_reload_guard_receipt()
+    {
+        [ "$#" -eq 1 ] || return 64
+        case "$1" in
+            FD9_BUSY|RELOAD_LOCK_UNVERIFIED) _reload_guard_rc=75; _reload_guard_stage=lock ;;
+            RELOAD_LOCK_UNAVAILABLE) _reload_guard_rc=1; _reload_guard_stage=lock ;;
+            RELOAD_LAB_UNVERIFIED|RELOAD_PKG_PENDING|RELOAD_RESOURCES_PENDING|RELOAD_RUNTIME_UNAVAILABLE)
+                _reload_guard_rc=69; _reload_guard_stage=preflight ;;
+            *) return 64 ;;
+        esac
+        printf '{"schema":1,"action":"reload","operation_id":null,"code":"%s","stage":"%s","exit_status":%s,"runtime_before":"UNKNOWN","runtime_after":"UNKNOWN","active_generation":null,"verification":"refused","stderr_excerpt":null,"log_ref":null}\n' \
+            "$1" "$_reload_guard_stage" "$_reload_guard_rc"
+        return "$_reload_guard_rc"
+    }
+
     # Local completion is defined WITHIN the original extracted FD9 function,
     # so cold/status and shell-source witnesses remain self-contained.
     # It is used only from already-existing Common/Recovery Start returns.
@@ -6747,6 +6765,10 @@ EOF_FIRST
     fi
 
     [ -x "${LOCKF_BIN}" ] || {
+        if [ "${1:-}" = reload ]; then
+            service_reload_guard_receipt RELOAD_LOCK_UNAVAILABLE
+            return $?
+        fi
         echo "ERROR: required lock utility is missing: ${LOCKF_BIN}" >&2
         return 1
     }
@@ -6804,6 +6826,14 @@ EOF_FIRST
             :
         else
             _service_fd9_refusal_rc=$?
+            if [ "${1:-}" = reload ]; then
+                if [ "${_service_fd9_refusal_rc}" -eq 75 ]; then
+                    service_reload_guard_receipt FD9_BUSY
+                else
+                    service_reload_guard_receipt RELOAD_LOCK_UNVERIFIED
+                fi
+                return $?
+            fi
             # S05c2a: only an actual native lockf timeout (rc75) may
             # produce a bounded refusal for the private configd bridge.
             # This is NOT a terminal receipt, success or durable journal.
@@ -6854,6 +6884,10 @@ EOF_FIRST
                     ;;
                 *)
                     "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" pending >/dev/null || {
+                        if [ "${1:-}" = reload ]; then
+                            service_reload_guard_receipt RELOAD_LAB_UNVERIFIED
+                            return $?
+                        fi
                         echo 'ERROR: STRATEGY_LAB_DURABLE_PENDING_OR_UNVERIFIED' >&2
                         return 69
                     }
@@ -6890,9 +6924,25 @@ EOF_FIRST
         if [ -e "${PKG_UPDATE_RECORD}" ] || [ -L "${PKG_UPDATE_RECORD}" ]; then
             case "${1:-}" in
                 status|stop|pkg-update-finish|pkg-update-postinstall|pkg-update-continue-prepare) ;;
+                reload) service_reload_guard_receipt RELOAD_PKG_PENDING; return $? ;;
                 *) echo "ERROR: protected package update requires review" >&2
                    return 69 ;;
             esac
+        fi
+        # Explicit Reload stays within the SAME original FD9 after the
+        # existing Lab and protected pkg guards. Never enter Start recovery.
+        if [ "${1:-}" = reload ]; then
+            [ "$#" -eq 1 ] || return 64
+            extra_resources_block_pending_start_service || {
+                service_reload_guard_receipt RELOAD_RESOURCES_PENDING
+                return $?
+            }
+            "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 || {
+                service_reload_guard_receipt RELOAD_RUNTIME_UNAVAILABLE
+                return $?
+            }
+            PYTHONDONTWRITEBYTECODE=1 "${PYTHON_RUNTIME}" "${BACKEND_DIR}/reload_request.py"
+            return $?
         fi
         # WAN-first before any native Start or Restart mutation. A strict
         # action-bound private refusal comes only from original WAN source.
@@ -7259,9 +7309,12 @@ case "${1:-}" in
         exit $?
         ;;
     reload)
-        # S05f1: observational only. S08/S09 semantic diff and sealed refs
-        # are not available yet: never infer RELOAD_SAFE or perform a restart.
-        # Public grammar was resolved before backend imports.
+        # Public grammar was resolved before backend imports. Bare Reload
+        # takes the existing FD9; --check remains the separate read-only path.
+        if [ "$_reload_format" = request ]; then
+            service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
+            exit $?
+        fi
         [ -r "${BACKEND_DIR}/reload_check_readonly.py" ] || {
             echo 'ERROR: RELOAD_CHECK_UNAVAILABLE' >&2
             exit 69

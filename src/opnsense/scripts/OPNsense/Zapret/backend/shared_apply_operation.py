@@ -4306,6 +4306,12 @@ def _bound_inert_failure_scope(record: dict | None) -> bool:
 
 
 def _attest_restored_inert_layout(record: dict) -> tuple:
+    """Original locked attestation, no new authority."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    return _observe_restored_inert_layout(record)
+
+def _observe_restored_inert_layout(record: dict) -> tuple:
     """Read the exact aborted generation artifacts, never discard evidence."""
     from neutral_root_stage import _verify_original_pinned_root
     from neutral_schema3_quiescent_preimage import (
@@ -4313,9 +4319,7 @@ def _attest_restored_inert_layout(record: dict) -> tuple:
     from auto_detect_minute import inspect_inert_release
     from shared_apply_seal import WORK, verify_seal
     from voice_live_inspect import COMMON_ACTIVE
-    from voice_ipfw_adapter import require_lifecycle_lock
 
-    require_lifecycle_lock()
     if not restored_inert_owner(record):
         raise SharedOperationError("restored inert owner required")
     old, new = record["previous"], record["detail"]
@@ -4777,6 +4781,19 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
                                  _inert_stop_only: bool = False,
                                  _running_auto_retirement: dict | None = None,
                                  _early_remove: bool = False) -> str:
+    """Original public S11 Start preflight, retaining its exact return contract."""
+    before = _native_bound_start_preimage(operation, page, force=force,
+        _retirement_only=_retirement_only, _inert_stop_only=_inert_stop_only,
+        _running_auto_retirement=_running_auto_retirement, _early_remove=_early_remove)
+    if _running_auto_retirement is not None:
+        return "running-auto-retirement-warm"
+    return "retirement-only" if _retirement_only else before[0][0]
+
+def _native_bound_start_preimage(operation: str, page: str, *, force: bool = False,
+                                 _retirement_only: bool = False,
+                                 _inert_stop_only: bool = False,
+                                 _running_auto_retirement: dict | None = None,
+                                 _early_remove: bool = False) -> tuple:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -5034,9 +5051,7 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         if observe() != before:
             stage = "owner"
             raise SharedOperationError("Start preimage changed")
-        if _running_auto_retirement is not None:
-            return "running-auto-retirement-warm"
-        return "retirement-only" if _retirement_only else before[0][0]
+        return before
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
         if stage == "epoch":

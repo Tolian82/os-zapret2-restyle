@@ -5,7 +5,6 @@ on:
     branches: [draft/tz6v5-s10-integration-repair]
     paths:
       - scripts/build-curl-impersonate.sh
-      - scripts/native-opnsense-package.py
       - scripts/native-ci-suites.json
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
@@ -24,7 +23,6 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
       - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
-      - .github/workflows/tz6v5-s13-c3-real-owner.yml
   workflow_dispatch:
     inputs:
       native_reason:

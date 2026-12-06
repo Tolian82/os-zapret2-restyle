@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend"
 sys.path.insert(0, str(BACKEND))
 from component_inventory import classify
+from lifecycle_result import FIELDS
 import reload_check_readonly as cli
 
 
@@ -26,7 +27,8 @@ class OriginalReloadCheck(unittest.TestCase):
         return classify(d)
 
     def output(self, fact, *, json_mode=True):
-        with patch.object(cli, "collect", return_value=fact):
+        with patch.object(cli, "collect", return_value=fact), \
+                patch.object(cli, "observe_native_stopped", return_value=None):
             with patch("builtins.print") as emit:
                 rc = cli.main(["reload_check_readonly.py"] +
                               (["--json"] if json_mode else []))
@@ -46,6 +48,77 @@ class OriginalReloadCheck(unittest.TestCase):
                 self.assertEqual(row["authorization"], "NONE")
                 self.assertFalse(row["physical_transition_allowed"])
                 self.assertFalse(row["semantic_diff_verified"])
+
+    def test_stopped_preflight_refuses_unfinished_protected_operation(self):
+        # A genuine protected package record may coexist with a physically
+        # stopped process. No FD9 or mutation is needed to refuse admission.
+        import reload_check_admission as admission
+        import component_inventory_opnsense as inventory
+        import shared_apply_operation as operation
+        import voice_ipfw_adapter as ipfw
+        import contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending = root / 'operation.json'
+            pending.write_bytes(b'protected original obligation')
+            before = (pending.read_bytes(), pending.stat().st_ino,
+                      pending.stat().st_mtime_ns, pending.stat().st_ctime_ns)
+            facts = self.facts('STOPPED', manifest='missing')
+            with contextlib.ExitStack() as stack:
+                for name, value in (('STATE', root), ('PKG', pending),
+                                    ('SETUP', root / 'setup'), ('LAB', root / 'lab'),
+                                    ('SETUP_PID', root / 'setup.pid')):
+                    stack.enter_context(patch.object(admission, name, value))
+                stack.enter_context(patch.object(cli, 'collect', return_value=facts))
+                stack.enter_context(patch.object(inventory, 'probe_owner', return_value=('missing', 'STOPPED')))
+                stack.enter_context(patch.object(operation.SharedApplyOperation, 'read', return_value=None))
+                stack.enter_context(patch.object(sys, 'platform', 'freebsd15'))
+                stack.enter_context(patch.object(os, 'geteuid', return_value=0))
+                fd9 = stack.enter_context(patch.object(ipfw, 'require_lifecycle_lock', side_effect=AssertionError('FD9')))
+                with patch('builtins.print') as emit:
+                    rc = cli.main(['reload_check_readonly.py', '--json'])
+                row = json.loads(emit.call_args.args[0])
+                self.assertEqual((rc, row['decision']), (2, 'REFUSE'))
+                self.assertFalse(row['physical_transition_allowed'])
+                self.assertEqual(before, (pending.read_bytes(), pending.stat().st_ino,
+                    pending.stat().st_mtime_ns, pending.stat().st_ctime_ns))
+                pending.unlink()
+                # Setup's original rollback/first-install state may remain
+                # after its launcher PID disappears. No active engine is
+                # required for those protected obligations to block Reload.
+                for name in ('runtime-rollback', 'first-install.intent'):
+                    marker = root / name
+                    marker.write_bytes(b'protected Setup obligation')
+                    with self.subTest(marker=name), patch('builtins.print') as emit:
+                        rc = cli.main(['reload_check_readonly.py', '--json'])
+                        self.assertEqual((rc, json.loads(emit.call_args.args[0])['decision']),
+                                         (2, 'REFUSE'))
+                        self.assertEqual(marker.read_bytes(), b'protected Setup obligation')
+                    marker.unlink()
+                with patch('builtins.print') as emit:
+                    rc = cli.main(['reload_check_readonly.py', '--json'])
+                self.assertEqual((rc, json.loads(emit.call_args.args[0])['decision']),
+                                 (1, 'NOT_RUNNING'))
+                fd9.assert_not_called()
+
+    def test_running_observation_race_does_not_infer_stopped(self):
+        # A concurrent operation can remove the running process after the
+        # initial inventory. The failed RUNNING witness must not bypass the
+        # independent STOPPED admission or imply a clean terminal owner.
+        import reload_check_runtime as runtime
+        first = self.facts('RUNNING')
+        later = self.facts('STOPPED', manifest='missing')
+        with patch.object(cli, 'collect', side_effect=[first, later]), \
+                patch.object(runtime, 'observe_native_running_pair',
+                             side_effect=ValueError('RACING_OWNER')), \
+                patch.object(cli, 'observe_native_stopped',
+                             side_effect=ValueError('PENDING_OPERATION')), \
+                patch('builtins.print') as emit:
+            rc = cli.main(['reload_check_readonly.py', '--json'])
+        row = json.loads(emit.call_args.args[0])
+        self.assertEqual((rc, row['decision']), (2, 'REFUSE'))
+        self.assertFalse(row['physical_transition_allowed'])
+        self.assertFalse(row['semantic_diff_verified'])
 
     def test_running_and_unverified_never_infer_safe_or_restart(self):
         for runtime, changes in (("RUNNING", {}), ("RUNNING", {"config": "invalid"}),
@@ -92,7 +165,7 @@ class OriginalReloadCheck(unittest.TestCase):
                    "PYTHONDONTWRITEBYTECODE": "1",
                    "LIFECYCLE_LOCK_FILE": str(lock)}
             for argv, expected in (
-                (["reload"], 69), (["reload", "--json"], 64),
+                (["reload", "--json"], 64),
                 (["reload", "--force"], 64),
                 (["reload", "--check", "--force"], 64),
                 (["reload", "--check", "--json", "--force"], 64),
@@ -107,6 +180,90 @@ class OriginalReloadCheck(unittest.TestCase):
                     self.assertEqual(p.stdout, "")
                     self.assertFalse(lock.exists())
 
+    def test_direct_reload_reaches_original_fd9_dispatch_not_check(self):
+        shell = ROOT / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
+        # Portable source harness: the actual complete FD9 function is used.
+        # Only the OS lockf and backend boundaries are replaced, no real signal.
+        source = shell.read_text()
+        start = source.index("service_with_lifecycle_lock()\n{")
+        end = source.index("\n}\n", start) + 3
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "test-FD9"
+            pkg = Path(tmp) / "operation.json"
+            lab = Path(tmp) / "state" / "strategy-lab"
+            # Redirect only the original Lab existence guard to the disposable
+            # root. The pending command and refusal branch remain actual code.
+            function = source[start:end]
+            old = ("if [ -e /var/db/zapret2-restyle/strategy-lab ] ||\n"
+                   "           [ -L /var/db/zapret2-restyle/strategy-lab ] ||\n"
+                   "           [ -L /var/db/zapret2-restyle ]; then")
+            self.assertEqual(function.count(old), 1)
+            function = function.replace(old, 'if [ -e "$TEST_LAB" ] || [ -L "$TEST_LAB" ]; then')
+            harness = function + r'''
+# The production -x gate requires a file. Use a fixed temporary executable.
+LOCKF_BIN="$TEST_LOCKF"
+LIFECYCLE_LOCK_FILE="$TEST_LOCK"
+PKG_UPDATE_RECORD="$TEST_PKG"
+BACKEND_DIR=/test-backend
+PYTHON_RUNTIME=python_stub
+python_stub() {
+    case "$*" in
+        --check) return "${PYTHON_RC:-0}" ;;
+        "/test-backend/strategy_lab_durable.py pending") return "${LAB_RC:-0}" ;;
+        "/test-backend/reload_request.py")
+            [ -e "$TEST_LOCK" ] || return 99
+            printf '%s\n' 'direct-request'
+            return 0 ;;
+        *) return 99 ;;
+    esac
+}
+extra_resources_block_pending_start_service() { return "${EXTRA_RC:-0}"; }
+service_dispatch() { echo unexpected-dispatch; return 99; }
+service_with_lifecycle_lock 1 reload
+'''
+            stub = Path(tmp) / "lockf"
+            stub.write_text("#!/bin/sh\n[ \"$1:$2:$3:$4\" = \"-s:-t:1:9\" ] || exit 64\nexit \"${LOCK_RC:-0}\"\n")
+            stub.chmod(0o700)
+            env = {**os.environ, "TEST_LOCK": str(lock), "TEST_PKG": str(pkg),
+                   "TEST_LOCKF": str(stub), "TEST_LAB": str(lab)}
+            for lock_rc, extra_rc, pending, python_rc, lab_rc, rc, code, stage in (
+                (0, 0, False, 0, 0, 0, None, None),
+                (75, 0, False, 0, 0, 75, "FD9_BUSY", "lock"),
+                (74, 0, False, 0, 0, 75, "RELOAD_LOCK_UNVERIFIED", "lock"),
+                (None, 0, False, 0, 0, 1, "RELOAD_LOCK_UNAVAILABLE", "lock"),
+                (0, 69, False, 0, 0, 69, "RELOAD_RESOURCES_PENDING", "preflight"),
+                (0, 0, True, 0, 0, 69, "RELOAD_PKG_PENDING", "preflight"),
+                (0, 0, False, 70, 0, 69, "RELOAD_RUNTIME_UNAVAILABLE", "preflight"),
+                (0, 0, False, 0, 69, 69, "RELOAD_LAB_UNVERIFIED", "preflight"),
+            ):
+                stub.chmod(0o600 if lock_rc is None else 0o700)
+                if lab_rc:
+                    lab.mkdir(parents=True)
+                if pending:
+                    pkg.write_text("fixture")
+                p = subprocess.run(["/bin/sh"], input=harness, text=True,
+                                   capture_output=True, timeout=8,
+                                   env={**env, "LOCK_RC": str(lock_rc or 0), "EXTRA_RC": str(extra_rc),
+                                        "PYTHON_RC": str(python_rc), "LAB_RC": str(lab_rc)})
+                self.assertEqual(p.returncode, rc, p.stderr)
+                if code is None:
+                    self.assertEqual(p.stdout, "direct-request\n")
+                else:
+                    row = json.loads(p.stdout)
+                    self.assertEqual(set(row), FIELDS)
+                    self.assertEqual(row, {
+                        "schema": 1, "action": "reload", "operation_id": None,
+                        "code": code, "stage": stage, "exit_status": rc,
+                        "runtime_before": "UNKNOWN", "runtime_after": "UNKNOWN",
+                        "active_generation": None, "verification": "refused",
+                        "stderr_excerpt": None, "log_ref": None,
+                    })
+                if pending:
+                    self.assertEqual(pkg.read_text(), "fixture")
+                    pkg.unlink()
+                if lab_rc:
+                    lab.rmdir()
+
     def test_original_python_entrypoint_never_writes_import_bytecode(self):
         entry = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/python_runtime.sh").read_text()
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", entry)
@@ -118,8 +275,7 @@ class OriginalReloadCheck(unittest.TestCase):
         src = Path(cli.__file__).read_text()
         for forbidden in ("subprocess", "os.kill(", "flock(", "lockf ",
                           "O_CREAT", "os.open(", "os.rename(", "SIGHUP",
-                          ".write_bytes(", ".write_text(", "Config::save",
-                          "RELOAD_SAFE", "RESTART_REQUIRED"):
+                          ".write_bytes(", ".write_text(", "Config::save"):
             self.assertNotIn(forbidden, src)
 
 

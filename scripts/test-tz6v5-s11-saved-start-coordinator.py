@@ -5560,6 +5560,147 @@ class Coordinator(unittest.TestCase):
                 op.native_bound_start_preflight(OLD,'strategies',_inert_stop_only=True)
             self.assertEqual(self.config.read_bytes(),b'<config/>')
 
+    def test_reload_check_integrates_original_modules_without_fd9(self):
+        """Use actual S04/S05/S08d, Config reader, WAL and public CLI."""
+        import io
+        import json
+        import pwd
+        import auto_detect_minute as minute
+        import component_inventory_opnsense as inventory
+        import config_projection_opnsense as projection
+        import reload_check_admission as admission
+        import reload_check_readonly as cli
+        import reload_check_runtime as runtime
+        import reload_check_wan as wan_check
+        from neutral_effective_diff import EffectiveSnapshot
+        record = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                  "manifest": {**pin(OLD, OLD_ROOT), "schema": 1}}
+        self.store._persist_record(record)
+        raw = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+               b"<waninterface>lo0</waninterface></general><strategy>"
+               b"<trafficargs>--foo=abc</trafficargs></strategy><hostlist>"
+               b"<mode>all</mode></hostlist></Zapret></OPNsense></opnsense>")
+        self.config.write_bytes(raw)
+        work = seal.WORK / OLD
+        release = work / "release"
+        release.mkdir(parents=True)
+        (work / "candidate.xml").write_bytes(raw)
+        (release / "voice-plan.json").write_bytes(b'{"capture":{"logical_wan":"lo0","wan":"lo0"}}')
+        actual_uid = self.config.stat().st_uid
+        original_read = source._read
+        state = {"state": "ready", "source": "native-common", "config_digest": DIG}
+        effective = EffectiveSnapshot(DIG, DIG, (("hostlist-user.txt", DIG),), (), 0)
+        token = physical.PriorRunningToken(123, "birth", 456, "monitor-birth", DIG)
+        def image():
+            return tuple((p, p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns,
+                          p.stat().st_ctime_ns) for p in (self.config, work / "candidate.xml",
+                          release / "voice-plan.json", self.store.root / op.RECORD))
+        with contextlib.ExitStack() as stack:
+            for module, name, value in (
+                (projection, "CONFIG", self.config),
+                (pwd, "getpwnam", lambda name: types.SimpleNamespace(pw_uid=80)),
+                (seal, "verify_seal", lambda *a, **kw: {}),
+                (source, "_read", lambda path, uid, maximum, **kw: original_read(path, actual_uid, maximum, **kw)),
+                (source, "_read_pinned_effective", lambda **kw: (effective, True)),
+                (live, "examine_shared", lambda *a: state),
+                (physical, "_running_native", lambda *a, **kw: token),
+                (physical, "_running_executable_identity", lambda *a, **kw: ("binary",)),
+                (minute, "inspect_inert_release", lambda *a, **kw: "inactive"),
+                (q, "_observe_idle_producer", lambda *a: self.idle),
+                (q, "_require_candidate_wan_address", lambda device: None),
+                (wan_check, "_interfaces", lambda: frozenset(("lo0",))),
+                (admission, "observe_clear_obligations", lambda: None),
+                (runtime, "_observe_bound_engine", lambda: {"engine_version": "v1.0.7", "engine_sha256": DIG}),
+                (cli, "collect", lambda: inventory.collect(plugin=lambda: "installed",
+                    engine=lambda: "valid", config=lambda: inventory.probe_config(path=self.config, owner=actual_uid))),
+            ):
+                stack.enter_context(patch.object(module, name, value))
+            fd9 = stack.enter_context(patch.object(ipfw, "require_lifecycle_lock", side_effect=AssertionError("FD9 acquired")))
+            def invoke():
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = cli.main(["reload_check_readonly.py", "--json"])
+                return rc, json.loads(out.getvalue())
+            before = image()
+            rc, row = invoke()
+            self.assertEqual((rc, row["decision"], row["lifecycle_result"]["active_generation"]),
+                             (0, "RELOAD_SAFE", OLD))
+            self.assertFalse(row["physical_transition_allowed"])
+            self.assertEqual(image(), before)
+            self.config.write_bytes(raw.replace(b"--foo=abc", b"--foo=xyz"))
+            before = image()
+            rc, row = invoke()
+            self.assertEqual((rc, row["decision"]), (2, "REFUSE"))
+            self.assertEqual(image(), before)
+            fd9.assert_not_called()
+
+    def test_explicit_reload_uses_original_running_preimage_and_real_wal(self):
+        """Only native boundaries are doubled; exercise the complete new producer."""
+        import signal
+        import auto_detect_minute as minute
+        import reload_check_admission as admission
+        import reload_request as reload
+        from neutral_effective_diff import EffectiveSnapshot
+        from lifecycle_result import FIELDS
+        record = {"schema": 1, "phase": "committed", "detail": detail(OLD),
+                  "manifest": {**pin(OLD, OLD_ROOT), "schema": 1}}
+        self.store._persist_record(record)
+        state = {"state": "ready", "source": "native-common", "config_digest": DIG}
+        effective = EffectiveSnapshot(DIG, DIG, (("hostlist-user.txt", DIG),), (), 0)
+        token = physical.PriorRunningToken(123, "birth", 456, "monitor-birth", DIG)
+        wal = self.store.root / op.RECORD
+        before = (wal.read_bytes(), self.config.read_bytes(), wal.stat().st_ino,
+                  wal.stat().st_mtime_ns, wal.stat().st_ctime_ns)
+        with contextlib.ExitStack() as stack:
+            for module, name, value in (
+                (seal, "verify_seal", lambda *a, **kw: {}),
+                (wan, "_native_call", lambda *a: b'{"result":"committed","snapshot":"' + DIG.encode() + b'","enabled":"1"}\n'),
+                (source, "_s10_native_bound_engine_readback", lambda: {"engine_version": "v1.0.7", "engine_sha256": DIG}),
+                (source, "_read_pinned_effective", lambda **kw: (effective, True)),
+                (source, "_read", lambda *a: b'{"capture":{"wan":"lo0"}}'),
+                (wan, "_native_wan", lambda: "lo0"),
+                (live, "examine_shared", lambda *a: state),
+                (physical, "_running_native", lambda *a, **kw: token),
+                (physical, "_running_executable_identity", lambda *a, **kw: ("binary",)),
+                (minute, "inspect_inert_release", lambda *a, **kw: "inactive"),
+                (q, "_observe_idle_producer", lambda *a: self.idle),
+                (admission, "observe_clear_obligations", lambda: None),
+            ):
+                stack.enter_context(patch.object(module, name, value))
+            kill = stack.enter_context(patch.object(reload.os, "kill"))
+            result = reload.request()
+            self.assertEqual(set(result), FIELDS)
+            self.assertEqual((result["code"], result["verification"], result["active_generation"]),
+                             ("RELOAD_REQUESTED", "requested", OLD))
+            kill.assert_called_once_with(123, signal.SIGHUP)
+            kill.reset_mock()
+            # A stopped owner does not become a Start or a signal target.
+            state["state"] = "stopped"
+            self.assertEqual(reload.request()["code"], "NOT_RUNNING")
+            kill.assert_not_called()
+            # A real native Config gate refusal prevents any signal.
+            state["state"] = "ready"
+            with patch.object(wan, "_native_call", side_effect=ValueError("Config drift")):
+                refused = reload.request()
+                self.assertEqual((refused["code"], refused["stage"]),
+                                 ("RELOAD_REFUSED", "config"))
+                self.assertIsNone(refused["stderr_excerpt"])
+            with patch.object(source, "_s10_native_bound_engine_readback",
+                              side_effect=ValueError("private engine details")):
+                refused = reload.request()
+                self.assertEqual((refused["code"], refused["stage"]),
+                                 ("RELOAD_REFUSED", "engine"))
+                self.assertIsNone(refused["stderr_excerpt"])
+            kill.assert_not_called()
+            # A changed owner following the syscall cannot claim success.
+            def lose_owner(*args):
+                state["state"] = "interrupted"
+            kill.side_effect = lose_owner
+            self.assertEqual(reload.request()["code"], "RELOAD_UNCERTAIN")
+            kill.assert_called_once_with(123, signal.SIGHUP)
+        self.assertEqual(before, (wal.read_bytes(), self.config.read_bytes(),
+                                  wal.stat().st_ino, wal.stat().st_mtime_ns,
+                                  wal.stat().st_ctime_ns))
+
     def test_foreign_candidate_pin_rejected(self):
         restored={**self.initial,'phase':'restored'}
         restored['manifest']={**restored['manifest'],'generation':OLD}

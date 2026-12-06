@@ -99,6 +99,7 @@ jobs:
           sh -n src/opnsense/scripts/OPNsense/Zapret/setup.sh
           sh -n scripts/test-g03-first-install.sh
           python3.13 -m py_compile scripts/stage2-opnsense-g03-first-install.py
+          python3.13 scripts/stage2-opnsense-g03-first-install.py --rollback-fault-self-test
           python3.13 -m py_compile scripts/stage2-opnsense-g03-native-prepared.py
           python3.13 scripts/stage2-opnsense-g03-native-prepared.py fault-worker-self-test
           php -l scripts/stage2-opnsense-g03-native-prepared.php
@@ -204,7 +205,7 @@ jobs:
             install -m 0700 scripts/stage2-opnsense-g03-native-prepared.py /root/g03-native-prepared.py
             install -m 0600 scripts/stage2-opnsense-g03-native-prepared.php /root/g03-native-prepared.php
             install -m 0600 scripts/stage2-opnsense-g03-native-upload.php /root/g03-native-upload.php
-            GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_G03_DISPOSABLE_NATIVE=1 ZAPRET2_G03_PRISTINE_COLD=1 ZAPRET2_G03_PRISTINE_FIRST_COMMIT="${{ (github.event_name == 'workflow_dispatch' && inputs.s10_first_commit) && '1' || '0' }}" ZAPRET2_G03_MANAGED_UNCERTAIN="${{ github.event_name == 'workflow_dispatch' && inputs.s10_managed_uncertain && '1' || '0' }}" ZAPRET2_G03_MANAGED_PRE_SAVE="${{ github.event_name == 'workflow_dispatch' && inputs.s10_managed_pre_save && '1' || '0' }}" ZAPRET2_G03_BOUND_FOUND="${{ (github.event_name == 'workflow_dispatch' && inputs.s10_bound_found) && '1' || '0' }}" ZAPRET2_G03_FIRST_DISABLED=0 /usr/local/bin/python3 scripts/stage2-opnsense-g03-first-install.py
+            GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_G03_DISPOSABLE_NATIVE=1 ZAPRET2_G03_SETUP_ROLLBACK="${{ (github.event_name != 'workflow_dispatch' || !inputs.s10_first_commit) && '1' || '0' }}" ZAPRET2_G03_PRISTINE_COLD=1 ZAPRET2_G03_PRISTINE_FIRST_COMMIT="${{ (github.event_name == 'workflow_dispatch' && inputs.s10_first_commit) && '1' || '0' }}" ZAPRET2_G03_MANAGED_UNCERTAIN="${{ github.event_name == 'workflow_dispatch' && inputs.s10_managed_uncertain && '1' || '0' }}" ZAPRET2_G03_MANAGED_PRE_SAVE="${{ github.event_name == 'workflow_dispatch' && inputs.s10_managed_pre_save && '1' || '0' }}" ZAPRET2_G03_BOUND_FOUND="${{ (github.event_name == 'workflow_dispatch' && inputs.s10_bound_found) && '1' || '0' }}" ZAPRET2_G03_FIRST_DISABLED=0 /usr/local/bin/python3 scripts/stage2-opnsense-g03-first-install.py
             # The explicit two-bound-commit journey ends on this same disposable guest.
             if [ "${{ (github.event_name == 'workflow_dispatch' && inputs.s10_first_commit) && '1' || '0' }}" = 1 ]; then
               exit 0

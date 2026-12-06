@@ -3,11 +3,14 @@
 
 Reuses G04 first-install/reinstall of the same native pkg and actual dvtws2
 v1.0.7. Only original authenticated HTTPS and stock original-FD9 service
-actions mutate runtime; no test-specific Config, IPFW or daemon owner.
+actions mutate service runtime. Test-only nonterminating IPFW boundary
+witnesses are installed and removed in this explicitly disposable guest;
+no test-specific Config or daemon owner.
 """
 from __future__ import annotations
 
 import fcntl
+from contextlib import contextmanager
 import stat
 import hashlib
 import json
@@ -21,6 +24,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
+BOUNDARY_NUMBERS = (18999, 19100, 19131, 19132, 19139, 19140, 19200, 19201, 65534)
 
 
 class Refusal(RuntimeError):
@@ -73,7 +77,163 @@ def runtime_classifier(data):
     return data["service"]
 
 
+def boundary_rows(rows):
+    """Test-only numeric witness; no production ownership or rule parser."""
+    result = {}
+    for row in rows:
+        fields = row.split(None, 1)
+        need(len(fields) == 2 and fields[0].isascii() and fields[0].isdecimal()
+             and 0 <= int(fields[0]) <= 65535, "G07_BOUNDARY_INVALID_LISTING")
+        result.setdefault(int(fields[0]), []).append(row)
+    return result
+
+
+def require_default_policy(g06):
+    value = g06.run("/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept")
+    need(value.returncode == 0 and value.stdout.strip() == "1" and
+         not value.stderr.strip(), "G07_NATIVE_DEFAULT_POLICY_UNVERIFIED")
+
+
+def require_disposable_boundary_scope():
+    need(os.environ.get("GITHUB_ACTIONS") == "true" and
+         os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+         os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+         os.geteuid() == 0 and os.uname().sysname == "FreeBSD" and
+         Path("/usr/local/opnsense").is_dir(), "G07_BOUNDARY_DISPOSABLE_ONLY")
+
+
+@contextmanager
+def boundary_witnesses(g06, numbers, *, require_absent=False):
+    """Install nonterminating count-only sentinels, never replace an existing rule.
+
+    This is test preparation, not a production path. All kernel observations
+    use the actual ipfw list. Delete only the exact newly created singleton
+    row; if it differs or is duplicated, refuse cleanup rather than guessing.
+    """
+    require_disposable_boundary_scope()
+    require_default_policy(g06)
+    need(numbers in (BOUNDARY_NUMBERS, (19099,)), "G07_BOUNDARY_SCOPE_INVALID")
+    def listing():
+        return boundary_rows(g06.output("/sbin/ipfw", "-q", "list", timeout=15).splitlines())
+    baseline = listing()
+    if require_absent:
+        need(all(number not in baseline for number in numbers),
+             "G07_BOUNDARY_ALREADY_OCCUPIED")
+    created = {}
+    try:
+        for number in numbers:
+            if number in baseline:
+                continue
+            need(number not in listing(), "G07_BOUNDARY_CHANGED_BEFORE_ADD")
+            g06.output("/sbin/ipfw", "-q", "add", str(number),
+                       "count", "ip", "from", "any", "to", "any", timeout=15)
+            row = f"{number:05d} count ip from any to any"
+            created[number] = row
+            need(listing().get(number) == [row], "G07_BOUNDARY_ADD_UNVERIFIED")
+        expected = {**baseline, **{n: [row] for n, row in created.items()}}
+        need(listing() == expected, "G07_BOUNDARY_INSTALL_CHANGED_OTHER_RULES")
+        yield expected
+    finally:
+        # Do not silently restore or overwrite unexplained kernel changes.
+        # Preserve the primary lifecycle failure if cleanup also fails.
+        primary_failed = sys.exc_info()[0] is not None
+        try:
+            for number, row in reversed(tuple(created.items())):
+                need(listing().get(number) == [row], "G07_BOUNDARY_CLEANUP_UNVERIFIED")
+                g06.output("/sbin/ipfw", "-q", "delete", str(number), timeout=15)
+                need(number not in listing(), "G07_BOUNDARY_CLEANUP_FAILED")
+            need(listing() == baseline, "G07_BOUNDARY_FINAL_LISTING_CHANGED")
+            require_default_policy(g06)
+        except Exception:
+            if not primary_failed:
+                raise
+            print("G07_BOUNDARY_SECONDARY_CLEANUP_UNCERTAIN", file=sys.stderr, flush=True)
+
+
+def verify_upper_ordinary_refusal(g06):
+    """A residual 19099 rule is not a qualified STOPPED service."""
+    saved, journal = g06.CONFIG.read_bytes(), g06.JOURNAL.read_bytes()
+    need(not g06.PID.exists() and not g06.PID.is_symlink(), "G07_BOUNDARY_STOPPED_REQUIRED")
+    with boundary_witnesses(g06, (19099,), require_absent=True) as expected:
+        check = g06.run(str(g06.SERVICE), "reload", "--check", "--json", timeout=180)
+        request = g06.run(str(g06.SERVICE), "reload", timeout=180)
+        check_row, request_row = json.loads(check.stdout), json.loads(request.stdout)
+        need(check.returncode == 2 and check_row.get("decision") == "REFUSE" and
+             check_row.get("runtime_state") == "FOREIGN_OR_UNVERIFIED" and
+             request.returncode == 69 and request_row.get("code") == "RELOAD_REFUSED" and
+             request_row.get("verification") == "refused", "G07_UPPER_ORDINARY_FALSE_ADMISSION")
+        need(boundary_rows(g06.output("/sbin/ipfw", "-q", "list", timeout=15).splitlines()) == expected and
+             g06.CONFIG.read_bytes() == saved and g06.JOURNAL.read_bytes() == journal and
+             not g06.PID.exists() and not g06.PID.is_symlink(),
+             "G07_UPPER_ORDINARY_REFUSAL_MUTATED_STATE")
+    print("G07_UPPER_ORDINARY_19099_REFUSAL=PASS", flush=True)
+
+
 def self_test():
+    g06 = load("stage2-opnsense-g06-native-shared-voice.py")
+    rows = [f"{n:05d} count ip from any to any" for n in
+            sorted((*BOUNDARY_NUMBERS, 19000, 19099, 65535))]
+    need([row for row in rows if g06.OWNED.match(row)] ==
+         ["19000 count ip from any to any", "19099 count ip from any to any"],
+         "G07_OBSOLETE_ORDINARY_RANGE")
+    need([row for row in rows if g06.LAB.match(row)] ==
+         ["19100 count ip from any to any", "19131 count ip from any to any"],
+         "G07_LAB_BOUNDARY_RANGE_CHANGED")
+    need(set(boundary_rows(rows)) == {*BOUNDARY_NUMBERS, 19000, 19099, 65535},
+         "G07_BOUNDARY_FIXTURE_NUMBERS_CHANGED")
+    try:
+        boundary_rows(["unknown count ip from any to any"])
+    except Refusal:
+        pass
+    else:
+        raise AssertionError("G07_INVALID_BOUNDARY_ROW_ACCEPTED")
+    # Exercise the actual fixture helper without any native host mutations.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    class TestKernel:
+        def __init__(self):
+            self.rows = {65534: ["65534 deny ip from any to any"],
+                         65535: ["65535 allow ip from any to any"]}
+            self.deleted = []
+        def run(self, *args):
+            need(args == ("/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"),
+                 "G07_FAST_UNEXPECTED_SYSCTL")
+            return SimpleNamespace(returncode=0, stdout="1\n", stderr="")
+        def output(self, *args, timeout):
+            need(args[:2] == ("/sbin/ipfw", "-q"), "G07_FAST_UNEXPECTED_IPFW")
+            if args[2:] == ("list",):
+                return "\n".join(row for n in sorted(self.rows) for row in self.rows[n]) + "\n"
+            number = int(args[3])
+            if args[2] == "add":
+                need(number not in self.rows and args[4:] == ("count", "ip", "from", "any", "to", "any"),
+                     "G07_FAST_SENTINEL_REPLACED_EXISTING_RULE")
+                self.rows[number] = [f"{number:05d} count ip from any to any"]
+            else:
+                need(args[2] == "delete" and number in self.rows, "G07_FAST_INVALID_CLEANUP")
+                self.deleted.append(number)
+                del self.rows[number]
+            return ""
+    fake = TestKernel()
+    with patch(__name__ + ".require_disposable_boundary_scope"):
+        with boundary_witnesses(fake, BOUNDARY_NUMBERS) as expected:
+            need(fake.rows == expected and set(BOUNDARY_NUMBERS) <= set(fake.rows),
+                 "G07_FAST_BOUNDARY_WITNESSES_MISSING")
+        need(set(fake.rows) == {65534, 65535} and
+             set(fake.deleted) == set(BOUNDARY_NUMBERS) - {65534},
+             "G07_FAST_EXISTING_SYSTEM_RULE_DELETED")
+        with boundary_witnesses(fake, (19099,), require_absent=True):
+            need(19099 in fake.rows, "G07_FAST_UPPER_RULE_NOT_CREATED")
+        need(19099 not in fake.rows and fake.deleted[-1] == 19099,
+             "G07_FAST_UPPER_RULE_NOT_CLEANED")
+        try:
+            with boundary_witnesses(fake, (19099,), require_absent=True):
+                fake.rows[19099] = ["19099 deny ip from any to any"]
+        except Refusal:
+            pass
+        else:
+            raise AssertionError("G07_FAST_ALTERED_RULE_CLEANUP_ACCEPTED")
+        need(fake.rows[19099] == ["19099 deny ip from any to any"] and
+             fake.deleted.count(19099) == 1, "G07_FAST_ALTERED_RULE_DELETED")
     seed = {"status": "ok", "installed": False, "busy": False,
             "setup": "unknown", "service": "error", "version": ""}
     for args, expected in ((seed, "not-installed"),
@@ -112,6 +272,29 @@ def self_test():
     ):
         need(not verified_lifecycle_response(name, candidate),
              "G07_FAST_FALSE_TERMINAL_PROOF_ACCEPTED")
+    import subprocess
+    for generation in (None, "a" * 32):
+        for check in (False, True):
+            stopped = generation is None
+            state = "STOPPED" if stopped else "RUNNING"
+            rc = 1 if stopped else 0
+            code = "NOT_RUNNING" if stopped else "RELOAD_SAFE" if check else "RELOAD_REQUESTED"
+            row = {"schema": 1, "action": "reload", "operation_id": None,
+                   "code": code, "stage": "preflight" if check or stopped else "signal",
+                   "exit_status": rc, "runtime_before": state, "runtime_after": state,
+                   "active_generation": generation,
+                   "verification": "refused" if stopped else "verified" if check else "requested",
+                   "stderr_excerpt": None, "log_ref": None}
+            def response(receipt):
+                value = {"decision": code, "authorization": "NONE",
+                         "physical_transition_allowed": False,
+                         "semantic_diff_verified": not stopped,
+                         "lifecycle_result": receipt} if check else receipt
+                return subprocess.CompletedProcess([], rc, json.dumps(value) + "\n", "")
+            need(reload_result(response(row), generation, check=check),
+                 "G07_FAST_RELOAD_RECEIPT_REJECTED")
+            need(not reload_result(response({**row, "verification": "uncertain"}), generation, check=check),
+                 "G07_FAST_FALSE_RELOAD_RECEIPT_ACCEPTED")
     print("G07_NATIVE_LIFECYCLE_FAST=PASS")
 
 
@@ -223,6 +406,76 @@ def verify_stock_configd(web, g06, engine_sha, foreign, current):
     return final
 
 
+def reload_result(response, generation, *, check):
+    """Strict installed receipt contract; never equate a request with reread."""
+    stopped = generation is None
+    if response.returncode != (1 if stopped else 0) or response.stderr.strip():
+        return False
+    try:
+        row = json.loads(response.stdout)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(row, dict) or response.stdout.count("\n") != 1:
+        return False
+    if check:
+        if (row.get("decision") != ("NOT_RUNNING" if stopped else "RELOAD_SAFE") or
+                row.get("authorization") != "NONE" or
+                row.get("physical_transition_allowed") is not False or
+                row.get("semantic_diff_verified") is not (not stopped)):
+            return False
+        row = row.get("lifecycle_result")
+    if not isinstance(row, dict) or set(row) != {
+            "schema", "action", "operation_id", "code", "stage", "exit_status",
+            "runtime_before", "runtime_after", "active_generation", "verification",
+            "stderr_excerpt", "log_ref"}:
+        return False
+    state = "STOPPED" if stopped else "RUNNING"
+    expected_code = "NOT_RUNNING" if stopped else "RELOAD_SAFE" if check else "RELOAD_REQUESTED"
+    return (row["schema"] == 1 and row["action"] == "reload" and
+            row["code"] == expected_code and row["exit_status"] == response.returncode and
+            row["stage"] == ("preflight" if check or stopped else "signal") and
+            row["verification"] == ("refused" if stopped else "verified" if check else "requested") and
+            row["runtime_before"] == state and row["runtime_after"] == state and
+            row["active_generation"] == generation and row["operation_id"] is None and
+            row["stderr_excerpt"] is None and row["log_ref"] is None)
+
+
+def verify_explicit_reload(g06, current):
+    """Reuse actual G07 owner; no upstream traffic/reload experiment."""
+    s04 = load("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, g06.SERVICE.parent / "backend")
+    generation = current["id"] if current is not None else None
+    if current is not None:
+        record = json.loads(g06.JOURNAL.read_bytes())
+        need(record.get("phase") == "committed" and
+             record.get("detail", {}).get("id") == generation and
+             record.get("manifest", {}).get("schema") == 1,
+             "G07_RELOAD_BOUND_OWNER_REQUIRED")
+    lock = "/var/run/zapret2-lifecycle.lock"
+    def image():
+        snapshot = s04.snapshot()
+        if current is not None:
+            monitor = Path("/var/run/zapret2-supervisor-monitor.pid").read_text().strip()
+            need(monitor.isdecimal(), "G07_RELOAD_MONITOR_INVALID")
+            snapshot["birth"] = tuple(g06.output("/bin/ps", "-p", ident,
+                "-o", "lstart=", "-o", "command=") for ident in (str(current["pid"]), monitor))
+        return snapshot
+    before = image()
+    result = g06.run(str(g06.SERVICE), "reload", "--check", "--json", timeout=180)
+    need(reload_result(result, generation, check=True), "G07_RELOAD_CHECK_RESULT_INVALID")
+    need(image() == before, "G07_RELOAD_CHECK_MUTATED_STATE")
+    result = g06.run(str(g06.SERVICE), "reload", timeout=180)
+    need(reload_result(result, generation, check=False), "G07_RELOAD_REQUEST_RESULT_INVALID")
+    after = image()
+    # The original FD9 mutator may update its lock metadata; it is not a
+    # Config, generation or runtime mutation. Its inode must remain the same.
+    old_lock, new_lock = before["tree"].pop(lock, None), after["tree"].pop(lock, None)
+    need(isinstance(old_lock, list) and isinstance(new_lock, list) and
+         old_lock[:8] == new_lock[:8], "G07_RELOAD_FD9_IDENTITY_CHANGED")
+    need(after == before, "G07_RELOAD_REQUEST_MUTATED_OWNER")
+    print("G07_EXPLICIT_RELOAD_" + ("STOPPED" if current is None else "RUNNING") + "=PASS", flush=True)
+
+
 def execute():
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
          os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
@@ -280,12 +533,27 @@ def execute():
                         page="strategies")
     status(web, "started")
 
+    with boundary_witnesses(g06, BOUNDARY_NUMBERS):
+        _, boundary_foreign = g06.rule_sets()
+        result = execute_lifecycle(web, g06, core, boot, foreign_config, engine_sha,
+                                   head, first, boundary_foreign)
+        verify_upper_ordinary_refusal(g06)
+        result["ordinary_upper_boundary_19099_refusal"] = True
+    need(g06.rule_sets() == ([], foreign), "G07_BOUNDARY_FOREIGN_BASELINE_NOT_RESTORED")
+    result["ordinary_lifecycle_foreign_boundary_witnesses_preserved"] = True
+    result["native_default_accept_confirmed"] = True
+    return result
+
+
+def execute_lifecycle(web, g06, core, boot, foreign_config, engine_sha, head, first, foreign):
     # The actual lower service button (stock API), not direct kernel edits.
     action(web, "stop")
     status(web, "stopped")
     rules, unchanged = g06.rule_sets()
     need(not rules and unchanged == foreign and not g06.PID.exists(),
          "G07_GUI_STOP_LEFT_NATIVE_PID_OR_IPFW")
+
+    verify_explicit_reload(g06, None)
 
     # S05c2b: WAN is saved, owner is STOPPED, engine is installed. Hold
     # precisely the ORIGINAL FD9, then send an unmocked authenticated HTTP
@@ -346,6 +614,8 @@ def execute():
          "G07_LOWER_APPLY_DID_NOT_COMMIT_ORDINARY")
     status(web, "started")
 
+    verify_explicit_reload(g06, combined)
+
     # Invalid strategy must fail with explicit native validation and no
     # change to saved Config, PID or IPFW; no auto-retry of ambiguous Apply.
     saved = g06.CONFIG.read_bytes()
@@ -387,6 +657,7 @@ def execute():
         "invalid_profile_apply_refused_unchanged": True,
         "saved_wan_and_foreign_config_ipfw_preserved": True,
         "original_fd9_shared_owner": True,
+        "explicit_reload_check_and_request_running_stopped": True,
         "physical_owner_browser_tested": False,
         "real_network_dpi_or_voice_media_tested": False,
         "power_loss_recovery_tested": False,

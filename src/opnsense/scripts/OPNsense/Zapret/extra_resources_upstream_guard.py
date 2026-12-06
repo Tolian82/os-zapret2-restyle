@@ -762,7 +762,11 @@ def native_bound_engine_for_s10_readback() -> dict:
     provenance producer, journal or authority. An old one-line marker stays
     useful for display but must not qualify S08d/S10 effective compilation.
     """
-    receipt = native_installed_engine_identity()
+    return _qualified_bound_engine_receipt(native_installed_engine_identity())
+
+
+def _qualified_bound_engine_receipt(receipt: dict) -> dict:
+    """Original pure S10 validation; no FD9 acquisition or authority."""
     if (type(receipt) is not dict or
             set(receipt) != {"release", "commit", "engine_sha256",
                              "record_schema", "status",

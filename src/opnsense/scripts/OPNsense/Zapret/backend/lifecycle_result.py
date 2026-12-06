@@ -8,6 +8,8 @@ Never synthesize PID, generation, error text, operation id or engine activity.
 """
 from __future__ import annotations
 
+import re
+
 from component_inventory import classify, ComponentModelError
 
 SCHEMA = 1
@@ -30,6 +32,7 @@ STATUS_CODES = frozenset((
 ))
 RELOAD_CODES = frozenset((
     "NOT_RUNNING", "RELOAD_NOT_SUPPORTED", "RELOAD_CHECK_UNAVAILABLE",
+    "RELOAD_SAFE",
 ))
 
 
@@ -63,12 +66,14 @@ def _readonly_result(action: str, code: str, stage: str, exit_status: int,
         if exit_status != expected_rc or verification != expected_verification:
             raise LifecycleResultRefused("STATUS_RESULT_INCONSISTENT")
     else:
-        # No real Reload request or engine reread is implemented yet.
-        if (verification != "refused" or
+        # Positive preflight is only an observation, never a delivered request.
+        if code == "RELOAD_SAFE":
+            if (state, exit_status, verification) != ("RUNNING", 0, "verified"):
+                raise LifecycleResultRefused("RELOAD_RESULT_NOT_A_PHYSICAL_RECEIPT")
+        elif (verification != "refused" or
                 (state == "STOPPED") != (code == "NOT_RUNNING") or
                 exit_status != (1 if code == "NOT_RUNNING" else 2) or
-                (state == "RUNNING" and code != "RELOAD_NOT_SUPPORTED") or
-                (state not in ("RUNNING", "STOPPED") and code != "RELOAD_CHECK_UNAVAILABLE")):
+                (state != "RUNNING" and code == "RELOAD_NOT_SUPPORTED")):
             raise LifecycleResultRefused("RELOAD_RESULT_NOT_A_PHYSICAL_RECEIPT")
     result = {
         "schema": SCHEMA, "action": action, "operation_id": None,
@@ -118,13 +123,26 @@ def project_reload_check(report: dict) -> dict:
             report.get("action") != "reload-check" or
             report.get("authorization") != "NONE" or
             report.get("physical_transition_allowed") is not False or
-            report.get("semantic_diff_verified") is not False or
             type(report.get("decision")) is not str or
-            report.get("decision") not in ("NOT_RUNNING", "REFUSE") or
+            report.get("decision") not in ("NOT_RUNNING", "REFUSE", "RELOAD_SAFE") or
             type(report.get("code")) is not str):
         raise LifecycleResultRefused("RELOAD_CHECK_UNQUALIFIED")
     code, state = report.get("code"), report.get("runtime_state")
-    if (code == "NOT_RUNNING") != (report["decision"] == "NOT_RUNNING"):
+    if report["decision"] == "RELOAD_SAFE":
+        generation = report.get("active_generation")
+        if (code != "RELOAD_SAFE" or state != "RUNNING" or
+                report.get("reason") != "committed-reread-eligible" or
+                report.get("semantic_diff_verified") is not True or
+                report.get("runtime_verification") != "verified" or
+                report.get("verification") != "verified" or
+                type(generation) is not str or not re.fullmatch(r"[0-9a-f]{32}", generation)):
+            raise LifecycleResultRefused("RELOAD_CHECK_UNQUALIFIED")
+        result = _readonly_result("reload", code, "preflight", 0, state, "verified")
+        result["active_generation"] = generation
+        return result
+    if (report.get("semantic_diff_verified") is not False or
+            report.get("active_generation") is not None or code == "RELOAD_SAFE" or
+            (code == "NOT_RUNNING") != (report["decision"] == "NOT_RUNNING")):
         raise LifecycleResultRefused("RELOAD_DECISION_CODE_MISMATCH")
     expected_source_verification = (
         "verified" if state == "STOPPED" else "refused")
@@ -135,3 +153,43 @@ def project_reload_check(report: dict) -> dict:
     return _readonly_result("reload", code, "preflight",
                             1 if code == "NOT_RUNNING" else 2,
                             state, "refused")
+
+
+RELOAD_REFUSAL_STAGES = frozenset((
+    'preflight', 'owner', 'config', 'engine', 'release', 'wan',
+    'firewall', 'runtime', 'epoch',
+))
+
+
+def project_reload_request(code: str, *, generation: str | None = None,
+                           refusal_stage: str | None = None) -> dict:
+    """Internal projection of the explicit original-FD9 signal producer.
+
+    This is not a signal permit and must not be used by read-only preflight.
+    No new operation ID is invented: the existing generation is not a new WAL.
+    """
+    cases = {
+        'NOT_RUNNING': ('preflight', 1, 'STOPPED', 'STOPPED', 'refused'),
+        'RELOAD_REFUSED': ('preflight', 69, 'UNKNOWN', 'UNKNOWN', 'refused'),
+        'RELOAD_REQUESTED': ('signal', 0, 'RUNNING', 'RUNNING', 'requested'),
+        'RELOAD_FAILED': ('signal', 70, 'RUNNING', 'RUNNING', 'refused'),
+        'RELOAD_UNCERTAIN': ('signal', 70, 'RUNNING', 'UNKNOWN', 'uncertain'),
+    }
+    if type(code) is not str or code not in cases:
+        raise LifecycleResultRefused('RELOAD_REQUEST_RESULT_UNQUALIFIED')
+    if code in ('RELOAD_REQUESTED', 'RELOAD_FAILED'):
+        if type(generation) is not str or not re.fullmatch(r'[0-9a-f]{32}', generation):
+            raise LifecycleResultRefused('RELOAD_REQUEST_GENERATION_UNQUALIFIED')
+    elif generation is not None:
+        raise LifecycleResultRefused('RELOAD_REQUEST_GENERATION_UNVERIFIED')
+    stage, rc, before, after, verification = cases[code]
+    if refusal_stage is not None:
+        if (code != 'RELOAD_REFUSED' or type(refusal_stage) is not str or
+                refusal_stage not in RELOAD_REFUSAL_STAGES):
+            raise LifecycleResultRefused('RELOAD_REQUEST_STAGE_UNQUALIFIED')
+        stage = refusal_stage
+    return {'schema': SCHEMA, 'action': 'reload', 'operation_id': None,
+            'code': code, 'stage': stage, 'exit_status': rc,
+            'runtime_before': before, 'runtime_after': after,
+            'active_generation': generation, 'verification': verification,
+            'stderr_excerpt': None, 'log_ref': None}
