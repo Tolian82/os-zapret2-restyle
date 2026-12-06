@@ -240,6 +240,50 @@ def fast():
     need(manifest["unchanged_lists"] == ["telegramips", "xips", "sipips", "customips"] and
          set(uploads) == {"discordips"} and all("[hostlist]" not in key for key, _ in fields),
          "S14_TEST_VOICE_UNCHANGED_WIRE")
+    # Exercise the already-qualified cache seeder in a disposable local
+    # directory; no installed paths or production release selection touched.
+    from tempfile import TemporaryDirectory
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    cache = module("stage5-native-protected-update.py")
+    upstream = SimpleNamespace(RELEASE="v1.0.7")
+    env = {"GITHUB_ACTIONS": "true", **{key: "1" for key in (
+        "ZAPRET2_G06_SHARED_NATIVE", "ZAPRET2_G04_DISPOSABLE_NATIVE",
+        "ZAPRET2_G04_RUNTIME_NATIVE", "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL",
+        "ZAPRET2_NATIVE_BUILD_CI")}}
+    class LocalCachePath(type(Path())):
+        def lstat(self):
+            info = super().lstat()
+            # Simulate root ownership only in this temporary source test,
+            # including on the non-root Ubuntu runner. Mode remains real.
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=0)
+
+    with TemporaryDirectory() as temp:
+        base = LocalCachePath(temp) / "state"
+        with patch.object(cache, "Path", return_value=base), \
+             patch.object(cache.os, "geteuid", return_value=0), \
+             patch.object(cache.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD")), \
+             patch.dict(cache.os.environ, env, clear=True):
+            for key in env:
+                with patch.dict(cache.os.environ, {key: "0"}):
+                    try:
+                        cache.seed_qualified_stable_tag_for_disposable_guest(upstream, g06_shared=True)
+                    except RuntimeError as error:
+                        need(str(error) == "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED" and
+                             not base.exists(), "G06_STABLE_CACHE_REFUSAL_CHANGED_STATE")
+                    else:
+                        raise AssertionError("G06_STABLE_CACHE_UNSCOPED_ADMISSION")
+            cache.seed_qualified_stable_tag_for_disposable_guest(upstream, g06_shared=True)
+            need((base / "releases.cache").read_bytes() == b"v1.0.7\n",
+                 "G06_STABLE_CACHE_EXACT_TAG_REQUIRED")
+            try:
+                cache.seed_qualified_stable_tag_for_disposable_guest(upstream, g06_shared=True)
+            except RuntimeError as error:
+                need(str(error) == "NATIVE_STABLE_RELEASE_CACHE_PREEXISTS",
+                     "G06_STABLE_CACHE_UNEXPECTED_REPLAY_REFUSAL")
+            else:
+                raise AssertionError("G06_STABLE_CACHE_REPLAY_ACCEPTED")
+    print("S14_G06_STABLE_CACHE_SCOPE=PASS")
     print("S14_MULTIPART_NATIVE_CLIENT_SOURCE=PASS")
     print("G06_NATIVE_SHARED_FAST=PASS")
 

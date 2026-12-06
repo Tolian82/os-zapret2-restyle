@@ -57,16 +57,21 @@ def original_fixture(filename, module_name):
 
 
 def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
-                                                     prestart_lab=False):
+                                                     prestart_lab=False, g06_shared=False):
     """Reuse the already native-verified _85 public stable-release cache tactic.
 
     This is test-only setup metadata, never a runtime fallback. The installed
     setup worker still clones, verifies the exact upstream Git tag and compiles.
     """
-    need(type(schema3_canary) is bool and type(prestart_lab) is bool and
-         not (schema3_canary and prestart_lab),
+    need(all(type(flag) is bool for flag in (schema3_canary, prestart_lab, g06_shared)) and
+         sum((schema3_canary, prestart_lab, g06_shared)) <= 1,
          "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID")
-    if prestart_lab:
+    if g06_shared:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G06_SHARED_NATIVE", "ZAPRET2_G04_DISPOSABLE_NATIVE",
+            "ZAPRET2_G04_RUNTIME_NATIVE", "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL",
+            "ZAPRET2_NATIVE_BUILD_CI"))
+    elif prestart_lab:
         scoped = (os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
                   os.environ.get("ZAPRET2_G05_DISPOSABLE_NATIVE") == "1" and
                   os.environ.get("ZAPRET2_G03_DISPOSABLE_NATIVE") == "1" and

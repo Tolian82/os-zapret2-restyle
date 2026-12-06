@@ -159,6 +159,18 @@ def setup_pristine_dependent():
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
     before = CONFIG.read_bytes()
+    if os.environ.get("ZAPRET2_G06_SHARED_NATIVE") == "1":
+        # The same public pinned stable-tag cache used by the Schema3 canary.
+        # Seed only the disposable G06 prerequisite; original G03 still
+        # obtains the upstream source, verifies the tag and builds the engine.
+        def fixture(filename):
+            spec = importlib.util.spec_from_file_location(
+                "g04_g06_" + filename.replace("-", "_"), ROOT / "scripts" / filename)
+            item = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(item)
+            return item
+        fixture("stage5-native-protected-update.py").seed_qualified_stable_tag_for_disposable_guest(
+            fixture("stage2-opnsense-g03-first-install.py"), g06_shared=True)
     runtime.setup_upstream()
     require(CONFIG.read_bytes() == before,
             "G04_DEPENDENT_UPSTREAM_CHANGED_CONFIG")
