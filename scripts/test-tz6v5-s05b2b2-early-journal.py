@@ -147,6 +147,54 @@ class EarlyOriginal(unittest.TestCase):
                     self.assertIsNone(read_qualified_failure(
                         facts(runtime, manifest), reader=lambda: self.fail("unsafe reader")))
 
+    def test_ipfw_stderr_bound_to_original_event(self):
+        for page in ("strategies", "voice"):
+            with self.subTest(page=page), tempfile.TemporaryDirectory() as tmp:
+                store = SharedApplyOperation(Path(tmp) / "journal", owner=os.geteuid())
+                owner = detail()
+                owner["page"] = page
+                for phase in ("prepared", "activating", "requires-review"):
+                    store.advance(phase, owner)
+                path = store.root / "operation.json"
+                before = path.read_bytes()
+                for bad in ("private.example", "invalid-argument\nsecret", "", 1):
+                    with self.assertRaises(SharedOperationError):
+                        store.record_ipfw_attach_failure(owner["id"], "rule-add-rejected",
+                                                         stderr_code=bad)
+                    self.assertEqual(before, path.read_bytes())
+                code = "invalid-argument"
+                record = store.record_ipfw_attach_failure(owner["id"], "rule-add-rejected",
+                                                          stderr_code=code)
+                self.assertEqual(record["failure"]["stderr_code"], code)
+                self.assertEqual(record, store.read())
+                saved = path.read_bytes()
+                event = read_qualified_failure(facts(), reader=store.read)
+                self.assertEqual(event["stderr_excerpt"],
+                                 "ipfw: getsockopt(IP_FW_XADD): Invalid argument")
+                self.assertEqual(event["operation_id"], owner["id"])
+                self.assertIsNone(event["exit_status"])
+                digest = hashlib.sha256(json.dumps(record["failure"], sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                self.assertEqual(event["log_ref"],
+                                 "original-shared-apply-journal:" + owner["id"] + ":" + digest)
+                self.assertEqual(store.record_ipfw_attach_failure(owner["id"], "rule-add-rejected",
+                                                                  stderr_code=code), record)
+                for other in (None, "permission-denied"):
+                    with self.assertRaises(SharedOperationError):
+                        store.record_ipfw_attach_failure(owner["id"], "rule-add-rejected",
+                                                         stderr_code=other)
+                for bad in (None, "private.example", 1):
+                    forged = store.read()
+                    forged["failure"]["stderr_code"] = bad
+                    with self.assertRaises(SharedOperationError):
+                        read_qualified_failure(facts(), reader=lambda: forged)
+                forged = store.read()
+                forged["failure"].update(code="ENGINE_START_UNVERIFIED",
+                                          action="engine-start", cause="no-live-pid")
+                with self.assertRaises(SharedOperationError):
+                    read_qualified_failure(facts(), reader=lambda: forged)
+                self.assertEqual(saved, path.read_bytes())
+
     def test_ipfw_receipt_refuses_unverified_phase(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, owner = self.setup_owner(Path(tmp) / "journal", "activating")

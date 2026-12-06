@@ -1327,6 +1327,14 @@ def _auto_remove_cold_after_terminal_projection(origin: dict, completed: list,
     return _auto_remove_cold_prepared_projection(terminal,selected)
 
 
+def _ipfw_stderr_excerpt(code: object) -> str | None:
+    """Map only the original adapter's finite stderr code to a safe line."""
+    if type(code) is not str:
+        return None
+    from voice_ipfw_adapter import IPFW_ADD_STDERR_EXCERPTS
+    return IPFW_ADD_STDERR_EXCERPTS.get(code)
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1448,8 +1456,14 @@ def _validate_record(record: object) -> dict:
         early = record["phase"] == "requires-review"
         base_fields = {"schema", "code", "action", "operation_id",
                        "observed_at", "exit_status"}
+        expected_fields = base_fields if late else base_fields | {"cause"}
+        if (early and type(failure) is dict and
+                failure.get("code") == "IPFW_ATTACH_FAILED" and "stderr_code" in failure):
+            if _ipfw_stderr_excerpt(failure["stderr_code"]) is None:
+                raise SharedOperationError("untrusted original IPFW stderr code")
+            expected_fields = expected_fields | {"stderr_code"}
         if (type(failure) is not dict or
-                set(failure) != (base_fields if late else base_fields | {"cause"}) or
+                set(failure) != expected_fields or
                 type(failure["schema"]) is not int or failure["schema"] != 1 or
                 not ((late and failure["code"] == "ENGINE_EXIT_AFTER_READY" and
                       failure["action"] == "runtime-failure") or
@@ -3041,10 +3055,12 @@ class SharedApplyOperation:
             raise SharedOperationError("original early-start journal raced")
         return self._persist_record({**before, "failure": event})
 
-    def record_ipfw_attach_failure(self, operation_id: str, cause: str) -> dict:
+    def record_ipfw_attach_failure(self, operation_id: str, cause: str, *,
+                                   stderr_code: str | None = None) -> dict:
         """Original held FD9 only, after native IPFW and previous runtime restoration."""
         if (type(operation_id) is not str or not OP_ID.fullmatch(operation_id) or
-                type(cause) is not str or cause not in IPFW_ATTACH_CAUSES):
+                type(cause) is not str or cause not in IPFW_ATTACH_CAUSES or
+                (stderr_code is not None and _ipfw_stderr_excerpt(stderr_code) is None)):
             raise SharedOperationError("invalid original IPFW attach receipt")
         before = self.read()
         if (before is None or before["phase"] != "requires-review" or
@@ -3052,13 +3068,16 @@ class SharedApplyOperation:
             raise SharedOperationError("original IPFW attach owner changed")
         if "failure" in before:
             if (before["failure"]["code"] == "IPFW_ATTACH_FAILED" and
-                    before["failure"]["cause"] == cause):
+                    before["failure"]["cause"] == cause and
+                    before["failure"].get("stderr_code") == stderr_code):
                 return before
             raise SharedOperationError("original IPFW attach event conflict")
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         event = {"schema": 1, "code": "IPFW_ATTACH_FAILED",
                  "action": "ipfw-attach", "operation_id": operation_id,
                  "observed_at": at, "exit_status": None, "cause": cause}
+        if stderr_code is not None:
+            event["stderr_code"] = stderr_code
         if self.read() != before:
             raise SharedOperationError("original IPFW attach journal raced")
         return self._persist_record({**before, "failure": event})
@@ -9600,8 +9619,9 @@ def main(argv: list[str]) -> int:
     finish_review = len(argv) == 3 and argv[1] == "finish-reviewed-legacy" and bool(OP_ID.fullmatch(argv[2]))
     early_start = (len(argv) == 4 and argv[1] == "record-early-start" and
                    bool(OP_ID.fullmatch(argv[2])) and argv[3] in EARLY_START_CAUSES)
-    ipfw_attach = (len(argv) == 4 and argv[1] == "record-ipfw-attach" and
-                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in IPFW_ATTACH_CAUSES)
+    ipfw_attach = (len(argv) in (4, 5) and argv[1] == "record-ipfw-attach" and
+                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in IPFW_ATTACH_CAUSES and
+                   (len(argv) == 4 or _ipfw_stderr_excerpt(argv[4]) is not None))
     runtime_record = (len(argv) == 3 and argv[1] == "runtime-exit-record" and
                       bool(OP_ID.fullmatch(argv[2])))
     runtime_clear = (len(argv) == 3 and argv[1] == "runtime-exit-clear" and
@@ -9666,7 +9686,8 @@ def main(argv: list[str]) -> int:
             SharedApplyOperation(owner=0).record_early_start_failure(argv[2], argv[3])
             print("original-engine-start=unverified")
         elif ipfw_attach:
-            SharedApplyOperation(owner=0).record_ipfw_attach_failure(argv[2], argv[3])
+            SharedApplyOperation(owner=0).record_ipfw_attach_failure(argv[2], argv[3],
+                stderr_code=argv[4] if len(argv) == 5 else None)
             print("original-ipfw-attach=refused")
         elif found_pending:
             record = SharedApplyOperation().read()

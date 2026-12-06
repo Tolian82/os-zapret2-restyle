@@ -100,7 +100,8 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stopped = facts["runtime"] == "STOPPED" and facts["manifest"] == "valid"
     if not (pending or stopped):
         return _read_setup_failure(facts)
-    from shared_apply_operation import SharedApplyOperation, _validate_record, restored_inert_owner
+    from shared_apply_operation import (SharedApplyOperation, _validate_record,
+                                        restored_inert_owner, _ipfw_stderr_excerpt)
     if reader is None:
         reader = lambda: SharedApplyOperation(owner=0).read()
     first = reader()
@@ -148,7 +149,9 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": None, "runtime_after": "INCOMPLETE",
             "verification": "uncertain",
-            "stderr_excerpt": None, "log_ref": _event_log_ref(event),
+            "stderr_excerpt": (_ipfw_stderr_excerpt(event.get("stderr_code"))
+                               if ipfw_refusal else None),
+            "log_ref": _event_log_ref(event),
         }
     if phase not in _CODES:
         return None
