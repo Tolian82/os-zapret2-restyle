@@ -92,6 +92,7 @@ def real_native():
     print("S14_NATIVE_D16_PHASE=ORIGINAL_OWNER_BASELINE", flush=True)
     before_config = g04.CONFIG.read_bytes()
     before_foreign = g04.foreign_rules()
+    before_process = s04.snapshot_process()
     s04.need(not PID.exists() and not JOURNAL.exists(),
              "S05B2B2_PREEXISTING_ORIGINAL_OWNER")
 
@@ -207,7 +208,29 @@ def real_native():
     s04.need(not any(s in status.stdout for s in ("--filter-", "token=",
              "/conf/config.xml", "127.0.0.1")),
              "S05B2B2_PRIVATE_DATA_LEAK")
+    # A dependent proof in this same disposable VM: exercise the existing
+    # public reconfigure dispatcher, never a private direct WAL mutation.
+    # rc69 is the deliberate restored-without-new-Start result.
+    print("S14_NATIVE_D16_PHASE=ORIGINAL_COLD_RECOVERY", flush=True)
+    recovered = s04.run([str(SERVICE), "reconfigure"], timeout=180)
+    expected_restored = {**result, "phase": "restored"}
+    expected_restored.pop("failure")
+    restored = json.loads(JOURNAL.read_bytes())
+    s04.need(recovered.returncode == 69 and restored == expected_restored
+             and g04.CONFIG.read_bytes() == before_config
+             and s04.snapshot_process() == before_process and not PID.exists(),
+             "S14_NATIVE_D16_ORIGINAL_RECOVERY_MISMATCH")
+    if before_foreign is not None:
+        s04.need(g04.foreign_rules() == before_foreign, "S14_NATIVE_D16_RECOVERY_FOREIGN_DRIFT")
+    kernel = s04.run(["/sbin/ipfw", "-q", "list"], timeout=15)
+    s04.need((kernel.returncode == 0 and not any(re.match(r"^190[0-9]{2}\s", line)
+                 for line in kernel.stdout.splitlines())) or
+             (kernel.returncode != 0 and before_foreign is None and
+              s04.run(["/sbin/kldstat", "-q", "-m", "ipfw"], timeout=15).returncode != 0),
+             "S14_NATIVE_D16_RECOVERY_OWNED_IPFW_REMAINS")
+    print("S14_NATIVE_D16_ORIGINAL_COLD_RECOVERY=PASS", flush=True)
     return {"status": "PASS", "real_native_early_fault": True,
+            "original_cold_recovery": True,
             "original_fd9_journal": True, "read_only_status": True,
             "same_request_http_wal_match": True,
             "exit_status_unknown": True,

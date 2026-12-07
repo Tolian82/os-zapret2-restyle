@@ -156,3 +156,33 @@ for FAILED in writer projection; do
     esac
 done
 echo "PASS: original FD9 IPFW cause emitted only after qualified ordinary journal and projection"
+
+# The installed configd script_output transport must never expose an
+# applied-id from a failed process. Keep the actual CLI refusal status.
+sed -n '/^service_shared_apply_transport()$/,/^}$/p' "$SERVICE" > "$ROOT/transport.sh"
+[ -s "$ROOT/transport.sh" ] || fail "Apply transport absent"
+. "$ROOT/transport.sh"
+LIFECYCLE_LOCK_TIMEOUT=5
+service_with_lifecycle_lock() {
+    [ "$1" = 5 ] || return 64
+    shift
+    [ "$1" = "$TRANSPORT_ACTION" ] || return 64
+    printf '%s\n' "$TRANSPORT_OUTPUT"
+    return "$TRANSPORT_RC"
+}
+for TRANSPORT_ACTION in shared-apply-run shared-apply-wan; do
+    for TRANSPORT_RC in 0 69 70 75; do
+        for TRANSPORT_OUTPUT in "$FRAME" "applied-id=$ID" "ipfw-attach-failure=rule-add-rejected" "$(printf '%s\napplied-id=%s' "$FRAME" "$ID")" "$(printf 'zapret-api-apply-diagnostic-v1=%1100s' x)" ""; do
+            actual_rc=0
+            actual=$(service_shared_apply_transport "$TRANSPORT_ACTION" test 2>/dev/null) || actual_rc=$?
+            [ "$actual_rc" -eq "$TRANSPORT_RC" ] || fail "Apply transport rc changed"
+            expected=
+            case "$TRANSPORT_RC:$TRANSPORT_OUTPUT" in
+                0:*) expected=$TRANSPORT_OUTPUT ;;
+                "70:$FRAME"|70:ipfw-attach-failure=rule-add-rejected) expected=$TRANSPORT_OUTPUT ;;
+            esac
+            [ "$actual" = "$expected" ] || fail "Apply transport leaked failed stdout"
+        done
+    done
+done
+echo "PASS: both Apply configd transports preserve only bounded refusal stdout and original rc"

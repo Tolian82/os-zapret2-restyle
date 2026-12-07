@@ -278,4 +278,10 @@ must(str_contains($action,"[shared_apply]\n") &&
      str_contains($action,'zapret_service.sh shared-apply-run') &&
      str_contains($action,'parameters:%s %s'),
      'Shared configd action contract missing');
+foreach (['shared_apply', 'shared_apply_wan'] as $name) {
+    must(preg_match('/^\['.$name.'\]\n([^\[]*)/m', $action, $section) === 1 &&
+         preg_match('/^type:script_output$/m', $section[1]) === 1 &&
+         preg_match('/^errors:no$/m', $section[1]) === 1,
+         'Native Apply configd refuses to carry qualified nonzero stdout');
+}
 echo "PASS: both unchanged GUI Apply endpoints use same bounded native FD9 envelope\n";

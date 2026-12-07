@@ -7410,6 +7410,36 @@ EOF_FIRST
     )
 }
 
+# Existing CLI rc remains unchanged. This is only the configd stdout
+# boundary, not a lifecycle owner, journal reader or recovery dispatcher.
+service_shared_apply_transport()
+{
+    _apply_transport_rc=0
+    _apply_transport_output=$(service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@") ||
+        _apply_transport_rc=$?
+    case "$_apply_transport_rc" in
+        0)
+            [ -z "$_apply_transport_output" ] || printf '%s\n' "$_apply_transport_output"
+            return $? ;;
+        70)
+            # PHP still validates the entire exact schema and page.
+            # Refuse mixed, multiline, oversized or non-diagnostic output.
+            case "$_apply_transport_output" in
+                *'
+'*) ;;
+                zapret-api-apply-diagnostic-v1=*)
+                    if [ "${#_apply_transport_output}" -le 1024 ]; then
+                        printf '%s\n' "$_apply_transport_output"
+                    fi ;;
+                ipfw-attach-failure=rule-add-rejected)
+                    printf '%s\n' "$_apply_transport_output" ;;
+            esac ;;
+        75) echo "ERROR: another zapret lifecycle operation is already running" >&2 ;;
+    esac
+    return "$_apply_transport_rc"
+}
+
+
 case "${1:-}" in
     pkg-update-continue)
         # Explicit root recovery; a verified package staging tree is allowed.
@@ -7481,6 +7511,13 @@ case "${1:-}" in
         fi
         exit "${_service_status}"
         ;;
+    shared-apply-run|shared-apply-wan)
+        # configd script_output uses errors:no for these two actions so
+        # qualified rc70 failure stdout can reach the same-request API.
+        # Never pass success-looking partial stdout from a failed command.
+        service_shared_apply_transport "$@"
+        exit $?
+        ;;
     runtime-failure)
         # A callback from the previous supervisor can arrive while stop or
         # reconfigure already owns the runtime. Do not queue stale cleanup
@@ -7493,7 +7530,7 @@ case "${1:-}" in
         }
         exit "${_service_status}"
         ;;
-    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-run|shared-apply-wan|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
+    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
         service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
         _service_status=$?
         if [ "${_service_status}" -eq 75 ]; then
