@@ -19,6 +19,7 @@
 
 - [browser-http-2026-10-22](stages/browser-http-2026-10-22/README.md)
 - [documentation-2026-11-13](stages/documentation-2026-11-13/README.md)
+- [documentation-2026-12-06](stages/documentation-2026-12-06/README.md) — exact prior Level-1 handoff and state, one-time owner-approved reconciliation
 - [dual-stack-2026-10-31](stages/dual-stack-2026-10-31/README.md)
 - [extra-resources-2026-10-27](stages/extra-resources-2026-10-27/README.md)
 - [lifecycle-2026-11-11](stages/lifecycle-2026-11-11/README.md)
