@@ -68,6 +68,8 @@ jobs:
               run_check python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
               ;;
             python-runtime)
+              run_check python3 scripts/test-tz6v5-s08b-native-resource-voice-parity.py
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
               run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
               run_check python3 scripts/test-nce-list-lifecycle-source.py
               run_check python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test

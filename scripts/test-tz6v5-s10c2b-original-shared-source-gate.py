@@ -759,6 +759,12 @@ class OriginalFd9SourceGate(unittest.TestCase):
             fixtures.append(fixture)
             fixture.build(fields["strategy"]["trafficargs"], mode="list",rule_max="19099",
                           youtube_domains=values["youtubedomains"],user_domains=values["userdomains"])
+            from neutral_resource_compiler import compile_known_hostlists
+            known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
+                values["youtubedomains"].encode("utf-8"), values["userdomains"].encode("utf-8"), None)
+            self.assertEqual((manual_empty, effective_empty, owned_supplied), ((), (), False))
+            self.assertEqual(known, {name: (fixture.release / "managed" / ("hostlist-"+name+".txt")).read_bytes()
+                                     for name in ("youtube", "user")})
             return fixture.release
         old = build(values)
         uid = os.geteuid()

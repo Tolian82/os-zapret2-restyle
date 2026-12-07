@@ -22,6 +22,7 @@ from config_projection_opnsense import registered_ids
 from neutral_config_model import project
 from neutral_target_compiler import parse_original_policy, compile_target_profiles
 from neutral_resource_compiler import (parse_original_storage, compile_resources,
+                                       compile_known_hostlists,
                                        compare_original_managed_bytes, ResourceCompileError)
 import domain_policy
 from domain_policy import normalize
@@ -119,6 +120,10 @@ storage_catalog_build "$2"
             "youtube": "example.org\n", "user": ""})
         self.assertEqual(youtube.content_sha256,
                          hashlib.sha256(original["youtube"].encode()).hexdigest())
+        images, manual_empty, effective_empty, supplied = compile_known_hostlists(
+            raw["hostlist.youtube"], raw["hostlist.user"], owned)
+        self.assertEqual(images, {name: content.encode("utf-8") for name, content in original.items()})
+        self.assertEqual((manual_empty, effective_empty, supplied), (("youtube", "user"), ("user",), True))
         self.assertEqual(got.authorization, "NONE")
         self.assertFalse(got.physical_transition_allowed)
         with self.assertRaises(FrozenInstanceError):
