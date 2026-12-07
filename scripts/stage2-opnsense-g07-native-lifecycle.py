@@ -431,6 +431,21 @@ def verify_batch_restore(g06, web, head, first, foreign):
 
 
 def self_test():
+    from subprocess import CompletedProcess
+    def minute_receipt(rc, stdout, stderr=""):
+        return ack_minute_diagnostic(CompletedProcess([], rc, stdout, stderr))
+    need(minute_receipt(0, "auto-detect-minute=processed\n")["processed"],
+         "S14_ACK_MINUTE_RECEIPT_REJECTED")
+    for rc, stdout in ((0, "Execute error\n"), (0, "auto-detect-minute=idle\n"),
+                       (69, "auto-detect-minute=processed\n"),
+                       (0, "auto-detect-minute=processed\nauto-detect-minute=idle\n")):
+        need(not minute_receipt(rc, stdout)["processed"], "S14_ACK_MINUTE_FALSE_SUCCESS")
+    rejected = minute_receipt(69, "private model data", "private content\n"
+        "auto-detect-minute-refused=OriginalLockRefused\n"
+        "S13_C3_NATIVE_ORIGINAL_CHILD_GUARD=v2:v2:123:learning_original_generation_changed_in_child\n")
+    need(rejected["refusal_class"] == "OriginalLockRefused" and
+         rejected["original_child_guard"] == "v2:v2:123:learning_original_generation_changed_in_child" and
+         "private" not in json.dumps(rejected), "S14_ACK_MINUTE_DIAGNOSTIC_SCOPE")
     good = "123 python kill(55,SIGHUP) = 0 (0x0)\n123 python kill(55,0) = 0 (0x0)\n"
     need(exact_reload_signal(good, 55), "S14_ACK_RELOAD_SIGNAL_TRACE_REJECTED")
     for wrong in (good.replace("55,SIGHUP", "56,SIGHUP"), good + good, good + "123 python kill(-1,SIGHUP) = 0 (0x0)\n",
@@ -771,6 +786,25 @@ def exact_reload_signal(trace, pid):
             re.fullmatch(r"0(?:\s+\(0x0\))?", signals[0][2]) is not None)
 
 
+def ack_minute_diagnostic(result):
+    """Only fixed receipts from the original service; never log raw output."""
+    lines = result.stdout.splitlines()
+    known = [label for label in ("processed", "idle", "inactive")
+             if "auto-detect-minute=" + label in lines]
+    refusal = [m.group(1) for line in result.stderr.splitlines()
+               if (m := re.fullmatch(r"auto-detect-minute-refused=([A-Za-z]{3,64})", line))]
+    guard = [m.group(1) for line in result.stderr.splitlines()
+             if (m := re.fullmatch(r"S13_C3_NATIVE_ORIGINAL_CHILD_GUARD="
+                 r"((?:v2|cursor|original|queue|receipt|destination|runtime|value|os|type|key|unknown):"
+                 r"(?:v2|cursor|bridge|queue|receipt|destination|owner|history|fd|unknown):"
+                 r"[0-9]{1,5}:[a-z_]{3,85})", line))]
+    return {"rc": result.returncode, "receipt": known[0] if len(known) == 1 else "unknown",
+            "processed": result.returncode == 0 and lines == ["auto-detect-minute=processed"],
+            "refusal_class": refusal[-1] if refusal else None,
+            "original_child_guard": guard[-1] if guard else None,
+            "stderr_present": bool(result.stderr.strip())}
+
+
 def verify_auto_acked_reload(g06, web, head, before):
     """One original P1/ACK input, public check/request, no packet experiment."""
     import subprocess
@@ -821,12 +855,15 @@ def verify_auto_acked_reload(g06, web, head, before):
          "S14_ACK_RELOAD_SEED_NOT_PRISTINE")
     c3.append_once(native, (c3.HOST + "\n").encode("ascii"))
     c3.append_once(debug, c3.event(row["native_number"], c3.HOST, native))
-    minute = g06.run("/usr/local/sbin/configctl", "zapret", "auto_detect_minute", timeout=85)
-    print("S14_ACK_RELOAD_MINUTE=" + json.dumps({"rc": minute.returncode,
-        "processed": "auto-detect-minute=processed" in minute.stdout,
-        "idle": "auto-detect-minute=idle" in minute.stdout}, sort_keys=True), flush=True)
-    need(minute.returncode == 0 and "auto-detect-minute=processed" in minute.stdout,
-         "S14_ACK_RELOAD_MINUTE_REFUSED")
+    # Same original launcher named by actions_zapret.conf. Invoke it once,
+    # not configctl followed by a retry: the transport can hide the actual
+    # child status. Existing C3 mode 2 gives bounded refusal evidence only.
+    minute = subprocess.run([str(g06.SERVICE), "auto-detect-minute"],
+                            env=c3.snapshot_only_service_environment(schema3),
+                            capture_output=True, text=True, timeout=85, check=False)
+    diagnostic = ack_minute_diagnostic(minute)
+    print("S14_ACK_RELOAD_MINUTE=" + json.dumps(diagnostic, sort_keys=True), flush=True)
+    need(diagnostic["processed"], "S14_ACK_RELOAD_MINUTE_REFUSED")
     ack = c3.ack_files(generation)
     new_tree = _release_hash(active, 0)
     need(ack and domain in managed.read_bytes().splitlines() and domain in found.read_bytes().splitlines()
