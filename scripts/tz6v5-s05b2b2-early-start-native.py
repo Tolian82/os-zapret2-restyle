@@ -101,25 +101,34 @@ def real_native():
         deadline = time.monotonic() + 150
         while not stop.is_set() and time.monotonic() < deadline:
             try:
+                # Match the qualified S11 disposable witness: a partial
+                # pidfile and a not-yet-exec'd child are transient states.
+                if not PID.is_file() or PID.is_symlink():
+                    stop.wait(.025)
+                    continue
                 pid = PID.read_text("ascii").strip()
-            except (FileNotFoundError, PermissionError):
-                time.sleep(.01)
-                continue
-            if not re.fullmatch(r"[1-9][0-9]{1,9}", pid):
-                witness["error"] = "UNQUALIFIED_CHILD_PID"
-                return
-            p = s04.run(["/bin/ps", "-p", pid, "-o", "command="], timeout=8)
-            cmd = p.stdout.strip()
-            if p.returncode or not (cmd == ENGINE or cmd.startswith(ENGINE + " ")):
-                time.sleep(.01)
-                continue
-            try:
+                if not re.fullmatch(r"[1-9][0-9]{1,9}", pid):
+                    stop.wait(.025)
+                    continue
+                p = s04.run(["/bin/ps", "-ww", "-p", pid, "-o", "command="], timeout=8)
+                lines = p.stdout.strip().splitlines()
+                if (p.returncode or len(lines) != 1 or
+                        not (lines[0] == ENGINE or lines[0].startswith(ENGINE + " ")) or
+                        PID.read_text("ascii").strip() != pid or stop.is_set()):
+                    stop.wait(.025)
+                    continue
                 os.kill(int(pid), signal.SIGTERM)
+                witness["killed"] = True
+                return
+            except FileNotFoundError:
+                stop.wait(.025)
+                continue
             except ProcessLookupError:
                 witness["error"] = "CHILD_ALREADY_GONE"
                 return
-            witness["killed"] = True
-            return
+            except Exception:
+                witness["error"] = "WITNESS_UNAVAILABLE"
+                return
         witness["error"] = "NO_REAL_NATIVE_START_WINDOW"
 
     print("S14_NATIVE_D16_PHASE=PHYSICAL_FAULT_AND_APPLY", flush=True)
@@ -132,7 +141,21 @@ def real_native():
         stop.set()
         worker.join(timeout=12)
     print("S14_NATIVE_D16_PHASE=PHYSICAL_FAULT_WITNESS", flush=True)
-    s04.need(witness["killed"] is True and witness["error"] is None,
+    # Finite evidence only. Never print HTTP payload, Config, PID, argv or
+    # exception strings, and never turn a failed witness into acceptance.
+    error = witness["error"]
+    print("S14_NATIVE_D16_WITNESS=" + json.dumps({
+        "killed": witness["killed"] is True,
+        "error": error if error in (None, "CHILD_ALREADY_GONE",
+                                     "WITNESS_UNAVAILABLE", "NO_REAL_NATIVE_START_WINDOW") else "UNKNOWN",
+        "joined": not worker.is_alive(),
+        "response_saved": response.get("result") == "saved",
+        "requires_review": response.get("requires_review") is True,
+        "physical_failure": response.get("reason") == "physical-activation-failed",
+        "config_unchanged": g04.CONFIG.read_bytes() == before_config,
+        "journal_present": JOURNAL.is_file(),
+    }, sort_keys=True), flush=True)
+    s04.need(not worker.is_alive() and witness["killed"] is True and witness["error"] is None,
              "S05B2B2_EARLY_FAULT_NOT_VERIFIED_" + str(witness["error"]))
     s04.need(response.get("result") != "saved",
              "S05B2B2_NATIVE_EARLY_ENGINE_TREATED_AS_SUCCESS")
