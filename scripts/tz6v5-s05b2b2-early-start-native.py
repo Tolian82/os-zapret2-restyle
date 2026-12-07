@@ -3,6 +3,7 @@
 from __future__ import annotations
 import ast
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,33 @@ def load(name, filename):
     return obj
 
 
+def public_failure_matches(response, result):
+    """Independent same-request HTTP oracle, not the production projector."""
+    try:
+        event = result["failure"]
+        operation = result["detail"]["id"]
+        code = {"no-live-pid": "ENGINE_START_NO_LIVE_PID",
+                "stability-unverified": "ENGINE_START_STABILITY_UNVERIFIED"}[event["cause"]]
+        if (result["phase"] != "requires-review" or event["operation_id"] != operation or
+                event["code"] != "ENGINE_START_UNVERIFIED" or event["exit_status"] is not None or
+                event.get("stderr_code") is not None):
+            return False
+        digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":"),
+                                           ensure_ascii=True).encode("ascii")).hexdigest()
+        expected = {"result": "failed", "applied": False, "requires_review": True,
+                    "reason": "physical-activation-failed", "lifecycle_result": {
+                        "schema": 1, "action": "apply", "operation_id": operation,
+                        "code": code, "stage": "D16", "exit_status": 70,
+                        "runtime_before": "UNKNOWN", "runtime_after": "UNKNOWN",
+                        "active_generation": None, "verification": "uncertain",
+                        "stderr_excerpt": None,
+                        "log_ref": "original-shared-apply-journal:" + operation + ":" + digest}}
+        return json.dumps(response, sort_keys=True, separators=(",", ":")) == json.dumps(
+            expected, sort_keys=True, separators=(",", ":"))
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def real_native():
     s05a = load("s05b2b2_s05a", "tz6v5-s05a-status-json-native.py")
     s04 = s05a.s04
@@ -36,6 +64,9 @@ def real_native():
              "S05B2B2_NOT_DISPOSABLE")
     clean = s04.load("s05b2b2_clean", "stage2-opnsense-real-native-clean-install.py")
     s04.install(clean)
+    g03 = s04.load("s05b2b2_g03", "stage2-opnsense-g03-first-install.py")
+    protected = s04.load("s05b2b2_stable", "stage5-native-protected-update.py")
+    protected.seed_qualified_stable_tag_for_disposable_guest(g03, early_start=True)
     s04.upstream()
     g04 = s04.load("s05b2b2_g04", "stage2-opnsense-g04-native-runtime.py")
     model = g04.model()
@@ -121,6 +152,8 @@ def real_native():
              and result["failure"]["exit_status"] is None
              and result["failure"]["operation_id"] == result["detail"]["id"],
              "S05B2B2_ORIGINAL_JOURNAL_RECEIPT_MISSING")
+    s04.need(public_failure_matches(response, result), "S14_NATIVE_HTTP_D16_RECEIPT_MISMATCH")
+    print("S14_NATIVE_HTTP_D16_WAL_MATCH=PASS", flush=True)
     before = s04.snapshot()
     status = s04.run([str(SERVICE), "status", "--json"], timeout=70)
     after = s04.snapshot()
@@ -140,6 +173,7 @@ def real_native():
              "S05B2B2_PRIVATE_DATA_LEAK")
     return {"status": "PASS", "real_native_early_fault": True,
             "original_fd9_journal": True, "read_only_status": True,
+            "same_request_http_wal_match": True,
             "exit_status_unknown": True,
             "foreign_rule_check": "verified" if before_foreign is not None else "not-applicable",
             "operator_device_touched": False}
@@ -152,6 +186,28 @@ def main(argv):
         assert "s04.guest_gate(\"hot\")" in src
         assert "ZAPRET2_S05B2B2_DISPOSABLE_NATIVE" in src
         assert "os.kill(int(pid), signal.SIGTERM)" in src
+        operation = "a" * 32
+        for cause, code in (("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
+                            ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")):
+            event = {"operation_id": operation, "code": "ENGINE_START_UNVERIFIED",
+                     "cause": cause, "exit_status": None}
+            result = {"detail": {"id": operation}, "phase": "requires-review", "failure": event}
+            digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            row = {"schema": 1, "action": "apply", "operation_id": operation, "code": code,
+                   "stage": "D16", "exit_status": 70, "runtime_before": "UNKNOWN",
+                   "runtime_after": "UNKNOWN", "active_generation": None, "verification": "uncertain",
+                   "stderr_excerpt": None, "log_ref": "original-shared-apply-journal:" + operation + ":" + digest}
+            reply = {"result": "failed", "applied": False, "requires_review": True,
+                     "reason": "physical-activation-failed", "lifecycle_result": row}
+            assert public_failure_matches(reply, result)
+            for key, value in (("schema", True), ("action", "voice-apply"), ("operation_id", "b"*32),
+                               ("code", "IPFW_ATTACH_FAILED"), ("exit_status", 0), ("runtime_after", "STOPPED"),
+                               ("verification", "verified"), ("stderr_excerpt", "private"), ("log_ref", "other")):
+                assert not public_failure_matches({**reply, "lifecycle_result": {**row, key: value}}, result)
+            assert not public_failure_matches({**reply, "applied": True}, result)
+            assert not public_failure_matches(reply, {**result, "phase": "restored"})
+            assert not public_failure_matches(reply, {**result, "failure": {**event, "operation_id": "b"*32}})
+        print("S14_NATIVE_HTTP_D16_ORACLE_SOURCE=PASS")
         print("S05B2B2_SOURCE_GATE=PASS")
         return 0
     if argv != ["hot"]:

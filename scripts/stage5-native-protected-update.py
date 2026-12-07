@@ -57,16 +57,21 @@ def original_fixture(filename, module_name):
 
 
 def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
-                                                     prestart_lab=False, g06_shared=False):
+                                                     prestart_lab=False, g06_shared=False, early_start=False):
     """Reuse the already native-verified _85 public stable-release cache tactic.
 
     This is test-only setup metadata, never a runtime fallback. The installed
     setup worker still clones, verifies the exact upstream Git tag and compiles.
     """
-    need(all(type(flag) is bool for flag in (schema3_canary, prestart_lab, g06_shared)) and
-         sum((schema3_canary, prestart_lab, g06_shared)) <= 1,
+    need(all(type(flag) is bool for flag in (schema3_canary, prestart_lab, g06_shared, early_start)) and
+         sum((schema3_canary, prestart_lab, g06_shared, early_start)) <= 1,
          "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID")
-    if g06_shared:
+    if early_start:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_S05B2B2_DISPOSABLE_NATIVE", "ZAPRET2_S05A_DISPOSABLE_NATIVE",
+            "ZAPRET2_S04C_DISPOSABLE_NATIVE", "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+            "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "ZAPRET2_NATIVE_BUILD_CI"))
+    elif g06_shared:
         scoped = all(os.environ.get(key) == "1" for key in (
             "ZAPRET2_G06_SHARED_NATIVE", "ZAPRET2_G04_DISPOSABLE_NATIVE",
             "ZAPRET2_G04_RUNTIME_NATIVE", "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL",

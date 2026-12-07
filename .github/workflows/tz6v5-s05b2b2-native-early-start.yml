@@ -11,6 +11,8 @@ on:
       - scripts/test-tz6v5-s05b2b2-original-producer.sh
       - scripts/test-tz6v5-s05b2b2-early-journal.py
       - scripts/tz6v5-s05b2b2-early-start-native.py
+  push:
+    branches: ['ci/native/s14-early/**']
   workflow_dispatch:
 
 permissions:
@@ -22,6 +24,7 @@ concurrency:
 
 jobs:
   original_early:
+    if: github.event_name != 'push' || (github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced)
     name: S05b2b2 genuine early dvtws2 fault and original FD9 journal
     runs-on: ubuntu-latest
     timeout-minutes: 85
@@ -34,7 +37,13 @@ jobs:
           python-version: "3.13"
       - name: Fast source and original writer contract before native VM
         run: |
-          python3.13 -m py_compile scripts/tz6v5-s05b2b2-early-start-native.py
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF" = "refs/heads/ci/native/s14-early/$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+          python3.13 -m pip install idna
+          python3.13 -m py_compile scripts/tz6v5-s05b2b2-early-start-native.py scripts/stage5-native-protected-update.py
           python3.13 scripts/tz6v5-s05b2b2-early-start-native.py --self-test
           python3.13 scripts/test-tz6v5-s05b2b2-early-journal.py
           sh scripts/test-tz6v5-s05b2b2-original-producer.sh
