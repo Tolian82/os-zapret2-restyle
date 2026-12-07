@@ -1200,6 +1200,31 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
 
+        # Same-request detail is admitted only by the exact changed STOPPED
+        # join, never an old trace, another phase or the Remove caller.
+        for marker, rc, code in (("SX21", 70, "divert4-operation-not-permitted"),
+                                 ("SX22", 1, None), ("SX23", 1, "invalid-argument")):
+            prefix = f"S13_STOPPED_TRACE={marker}\n".encode("ascii")
+            raw = prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:{rc}:{code or '-'}\n".encode("ascii")
+            base = "S13_STOPPED_ACTIVATING_" + marker
+            expected = base + "_RC" + str(rc) + ("_" + code.upper().replace("-", "_") if code else "")
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), base)
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"},
+                qualified_diagnostic=True), expected)
+            self.assertEqual(gate._stopped_refusal_code(gate.OriginalSourceGateRefused(expected)), expected)
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activated"},
+                qualified_diagnostic=True), "S13_STOPPED_ACTIVATED_" + marker)
+            for bad in (raw + b"S13_STOPPED_DIAGNOSTIC=private\n", raw.rstrip(b"\n"),
+                        prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:2:private.example\n".encode("ascii"),
+                        prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:1:{'invalid-argument' if marker != 'SX23' else 'hostlists-load'}\n".encode("ascii")):
+                self.assertEqual(gate._stopped_php_refusal_code(bad, {"phase":"activating"},
+                    qualified_diagnostic=True), base)
+        for bad in ("S13_STOPPED_ACTIVATING_SX21_RC1_PRIVATE",
+                    "S13_STOPPED_ACTIVATING_SX23_RC70_INVALID_ARGUMENT",
+                    "S13_STOPPED_ACTIVATING_SX21_RC1_INVALID_ARGUMENT"):
+            self.assertEqual(gate._stopped_refusal_code(gate.OriginalSourceGateRefused(bad)),
+                "S13_STOPPED_APPLY_REFUSED")
+
     def test_s13_remove_unbound_prepared_resume_no_activation(self):
         from contextlib import ExitStack
         from unittest.mock import Mock, MagicMock

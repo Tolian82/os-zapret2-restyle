@@ -419,7 +419,7 @@ final class SharedApplyConfigWorker
         return $trace;
     }
 
-    private static function firstEnabledTrace($trace): string
+    private static function firstEnabledTrace($trace, bool $stoppedDiagnostic = false): string
     {
         if (!is_resource($trace) || !@rewind($trace)) {
             return '';
@@ -435,6 +435,9 @@ final class SharedApplyConfigWorker
             if (preg_match('/\AS10_FIRST_TRACE=D(?:0[3-9]|[12][0-9]|30)\z/D', $line) ||
                 preg_match('/\AS10_MANAGED_TRACE=M(?:0[1-9]|1[0-4]):[1-9][0-9]{0,4}\z/D', $line) ||
                 preg_match('/\AS13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})\z/D', $line) ||
+                ($stoppedDiagnostic && substr_count($raw, 'S13_STOPPED_DIAGNOSTIC=') === 1 &&
+                 (preg_match('/\AS13_STOPPED_DIAGNOSTIC=SX2[12]:(?:1|70):(?:-|hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|divert4-permission-denied|divert4-operation-not-permitted)\z/D', $line) ||
+                preg_match('/\AS13_STOPPED_DIAGNOSTIC=SX23:1:(?:-|invalid-argument|operation-not-permitted|permission-denied|no-buffer-space|out-of-memory|file-exists|no-such-process)\z/D', $line))) ||
                 preg_match('/\AS13_RUNNING_TRACE=(?:PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})\z/D', $line)) {
                 $safe .= $line . "\n";
             }
@@ -699,7 +702,9 @@ final class SharedApplyConfigWorker
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
-                            @fwrite(STDERR, self::firstEnabledTrace($trace));
+                            @fwrite(STDERR, self::firstEnabledTrace($trace,
+                                $mode === 'write-stopped-bound-handoff-locked' &&
+                                !$failed && $code === 69 && $output === ''));
                             @fclose($trace);
                             $trace = false;
                         }

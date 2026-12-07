@@ -3413,7 +3413,18 @@ def _stopped_refusal_code(error: BaseException) -> str:
     if isinstance(error, (OriginalSourceGateRefused, QuiescentPreimageRefused,
                           SavedWanPreimageRefused, OriginalPredecessorRefused, RootStageRefused)):
         code = str(error)
-        if re.fullmatch(r"(?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
+        if code.startswith("S13_STOPPED_ACTIVATING_SX") and "_RC" in code:
+            # The extended form must pass the same finite stage/rc/code
+            # validator. A malformed extension cannot fall back to grammar.
+            match = re.fullmatch(r"S13_STOPPED_ACTIVATING_(SX2[1-3])_RC(1|70)(?:_([A-Z0-9_]{1,40}))?", code)
+            if match is not None and len(code) <= 64:
+                from shared_apply_operation import _stopped_physical_diagnostic
+                marker, rc, suffix = match.groups()
+                stderr = suffix.lower().replace("_", "-") if suffix is not None else "-"
+                raw = f"S13_STOPPED_TRACE={marker}\nS13_STOPPED_DIAGNOSTIC={marker}:{rc}:{stderr}\n".encode("ascii")
+                if _stopped_physical_diagnostic(raw, marker) is not None:
+                    return code
+        elif re.fullmatch(r"(?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
             return code
     # Fixed file IDs and line numbers locate an internal failure without
     # relaying an exception string, local data, paths or stack contents.
@@ -3433,7 +3444,7 @@ def _stopped_refusal_code(error: BaseException) -> str:
     return ("S13_STOPPED_REFUSED_%s_L%d" % last if last else "S13_STOPPED_APPLY_REFUSED")
 
 
-def _stopped_php_refusal_code(raw: bytes, record) -> str:
+def _stopped_php_refusal_code(raw: bytes, record, *, qualified_diagnostic: bool = False) -> str:
     """Only the deepest bounded checkpoint from the joined original writer."""
     phase = record.get("phase") if type(record) is dict else None
     label = phase.upper().replace("-", "_") if phase in (
@@ -3443,7 +3454,17 @@ def _stopped_php_refusal_code(raw: bytes, record) -> str:
         explicit = [line for line in lines if re.fullmatch(
             rb"S13_STOPPED_TRACE=SX(?:0[0-5]|1[4-9]|2[0-3])", line)]
         if len(explicit) == 1:
-            return "S13_STOPPED_" + label + "_" + explicit[0].split(b"=", 1)[1].decode("ascii")
+            marker = explicit[0].split(b"=", 1)[1].decode("ascii")
+            reason = "S13_STOPPED_" + label + "_" + marker
+            if qualified_diagnostic and phase == "activating":
+                from shared_apply_operation import _stopped_physical_diagnostic
+                diagnostic = _stopped_physical_diagnostic(raw, marker)
+                if diagnostic is not None:
+                    rc, code = diagnostic
+                    reason += "_RC" + str(rc)
+                    if code is not None:
+                        reason += "_" + code.upper().replace("-", "_")
+            return reason
         if len(explicit) > 1:
             return "S13_STOPPED_" + label + "_SX00"
         for line in reversed(lines):
@@ -3561,7 +3582,10 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
             _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
             store.read() != expected):
-        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, store.read()))
+        current = store.read()
+        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, current,
+            qualified_diagnostic=(reply.returncode == 70 and reply.stdout == b"" and
+                                  source.requested_enabled and current == activating)))
     return expected
 
 

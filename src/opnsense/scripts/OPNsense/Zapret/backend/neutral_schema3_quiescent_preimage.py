@@ -2914,6 +2914,14 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
         marker = (b"S13_STOPPED_TRACE=SX05" if reply.returncode == 0 else
                   explicit[0] if len(explicit) == 1 else b"S13_STOPPED_TRACE=SX00")
         print(marker.decode("ascii"), file=sys.stderr)
+        if (reply.returncode == 70 and enabled == "1" and
+                "remove_trial_sha256" not in record["stopped_predecessor"]):
+            from shared_apply_operation import _stopped_physical_diagnostic
+            stage_marker = marker.decode("ascii").split("=", 1)[1]
+            diagnostic = _stopped_physical_diagnostic(reply.stderr, stage_marker)
+            if diagnostic is not None:
+                rc, code = diagnostic
+                print(f"S13_STOPPED_DIAGNOSTIC={stage_marker}:{rc}:{code or '-'}", file=sys.stderr)
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OUTCOME_UNCERTAIN")
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
         config_fd=config_fd, config_digest=config_digest, **queue_options)

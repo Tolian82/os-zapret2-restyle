@@ -72,6 +72,26 @@ for raw, wanted in (
                             capture_output=True, check=False, timeout=10)
     assert (result.returncode, result.stdout, result.stderr) == (70, b"receipt\n", expected)
 
+# The stopped physical sidecar is opt-in for the joined changed STOPPED
+# write failure only. Unknown, contradictory or incomplete bytes stay private.
+stop_prefix = b"S13_STOPPED_TRACE=SX21\n"
+stop_sidecar = b"S13_STOPPED_DIAGNOSTIC=SX21:70:divert4-operation-not-permitted\n"
+stop_probe = php_probe.replace("self::firstEnabledTrace($trace)", "self::firstEnabledTrace($trace, true)")
+for raw, wanted in (
+        (stop_prefix + stop_sidecar, stop_prefix + stop_sidecar),
+        (stop_prefix + stop_sidecar + b"S13_STOPPED_DIAGNOSTIC=private\n", stop_prefix),
+        (stop_prefix + stop_sidecar.rstrip(b"\n"), stop_prefix),
+        (stop_prefix + b"S13_STOPPED_DIAGNOSTIC=SX21:70:invalid-argument\n", stop_prefix),
+        (b"S13_STOPPED_TRACE=SX23\nS13_STOPPED_DIAGNOSTIC=SX23:70:invalid-argument\n", b"S13_STOPPED_TRACE=SX23\n"),
+        (b"S13_STOPPED_TRACE=SX23\nS13_STOPPED_DIAGNOSTIC=SX23:1:invalid-argument\n", b"S13_STOPPED_TRACE=SX23\nS13_STOPPED_DIAGNOSTIC=SX23:1:invalid-argument\n"),
+):
+    result = subprocess.run(["php", "-r", stop_probe, base64.b64encode(raw).decode()],
+                            capture_output=True, check=False, timeout=10)
+    assert (result.returncode, result.stdout, result.stderr) == (70, b"receipt\n", wanted)
+result = subprocess.run(["php", "-r", php_probe, base64.b64encode(stop_prefix + stop_sidecar).decode()],
+                        capture_output=True, check=False, timeout=10)
+assert (result.returncode, result.stdout, result.stderr) == (70, b"receipt\n", stop_prefix)
+
 # First Config recovery transports only complete existing location markers.
 for raw, expected in (
     (b"S10_MANAGED_TRACE=M11:1300\nS10_MANAGED_TRACE=P01:1090\n", b"S10_MANAGED_TRACE=M11:1300\nS10_MANAGED_TRACE=P01:1090\n"),

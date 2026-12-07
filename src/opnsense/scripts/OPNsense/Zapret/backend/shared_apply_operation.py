@@ -1347,6 +1347,32 @@ def _failure_stderr_excerpt(failure_code: object, stderr_code: object) -> str | 
     return None
 
 
+def _stopped_physical_diagnostic(raw: bytes, marker: str) -> tuple | None:
+    """Private same-request actuator trace, not a WAL event or recovery proof."""
+    if (type(raw) is not bytes or len(raw) > 8192 or
+            marker not in ("SX21", "SX22", "SX23") or
+            raw.count(b"S13_STOPPED_DIAGNOSTIC=") != 1):
+        return None
+    lines = raw.split(b"\n")[:-1]
+    # No detail from a truncated/ambiguous trace. The old stage remains usable.
+    explicit = [line for line in lines if re.fullmatch(
+        rb"S13_STOPPED_TRACE=SX(?:0[0-5]|1[4-9]|2[0-3])", line)]
+    if explicit != [b"S13_STOPPED_TRACE=" + marker.encode("ascii")]:
+        return None
+    match = next((re.fullmatch(
+        rb"S13_STOPPED_DIAGNOSTIC=(SX2[1-3]):(1|70):(-|[a-z0-9-]{1,40})", line)
+        for line in lines[:64] if line.startswith(b"S13_STOPPED_DIAGNOSTIC=")), None)
+    if match is None or match[1].decode("ascii") != marker:
+        return None
+    rc = int(match[2])
+    code = None if match[3] == b"-" else match[3].decode("ascii")
+    event_code = "IPFW_ATTACH_FAILED" if marker == "SX23" else "ENGINE_START_UNVERIFIED"
+    if ((marker == "SX23" and rc != 1) or
+            (code is not None and _failure_stderr_excerpt(event_code, code) is None)):
+        return None
+    return rc, code
+
+
 def _restored_linked_start_shape(record: dict | None) -> bool:
     """Original saved-unchanged linked Auto shape, without recursive validation."""
     if type(record) is not dict or record.get("phase") != "restored":

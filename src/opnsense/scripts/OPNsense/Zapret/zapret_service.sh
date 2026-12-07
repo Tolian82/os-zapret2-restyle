@@ -6413,13 +6413,15 @@ service_dispatch()
             if [ "$_stopped_activation_rc" -ne 0 ]; then
                     # These are finite observations from the original
                     # actuator, not engine exit codes or recovery authority.
+                    _stopped_diag_marker=
+                    _stopped_diag_code=-
                     case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
                         D16:1:no-live-pid:|D16:70:no-live-pid:)
-                            printf '%s\n' S13_STOPPED_TRACE=SX21 >&2 ;;
+                            _stopped_diag_marker=SX21 ;;
                         D16:1:stability-unverified:|D16:70:stability-unverified:)
-                            printf '%s\n' S13_STOPPED_TRACE=SX22 >&2 ;;
+                            _stopped_diag_marker=SX22 ;;
                         D17:1::rule-add-rejected)
-                            printf '%s\n' S13_STOPPED_TRACE=SX23 >&2 ;;
+                            _stopped_diag_marker=SX23 ;;
                         *)
                             case "$APPLY_ACTIVATION_STEP" in
                                 D14|D15|D16|D17|D18|D19|D20)
@@ -6427,6 +6429,27 @@ service_dispatch()
                                 *) printf '%s\n' S13_STOPPED_TRACE=SX00 >&2 ;;
                             esac ;;
                     esac
+                    if [ -n "$_stopped_diag_marker" ]; then
+                        printf 'S13_STOPPED_TRACE=%s\n' "$_stopped_diag_marker" >&2
+                        case "$_stopped_diag_marker" in
+                            SX21|SX22)
+                                case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                    hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                    divert4-permission-denied|divert4-operation-not-permitted)
+                                        _stopped_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                esac ;;
+                            SX23)
+                                case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                    invalid-argument|operation-not-permitted|permission-denied|\
+                                    no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                        _stopped_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                esac ;;
+                        esac
+                        if [ "$4" = 1 ]; then
+                            printf 'S13_STOPPED_DIAGNOSTIC=%s:%s:%s\n' \
+                                "$_stopped_diag_marker" "$_stopped_activation_rc" "$_stopped_diag_code" >&2
+                        fi
+                    fi
                     return 70
             fi
             printf '%s\n' S13_STOPPED_TRACE=SH03 >&2
