@@ -780,9 +780,43 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 return {'+TARGETS': TARGETS}
             def set_config(self, value): self._config = value
             def generate(self, *args): raise AssertionError('writer forbidden')
-        def render(path, raw, uid):
-            return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
-                    config_factory=NativeConfigFacade, helpers_factory=Helpers)
+        upstream = os.environ.get("S14_OPNSENSE_CORE")
+        if upstream is not None:
+            # In focused CI require exact stock OPNsense modules, not a
+            # facade. Pin bytes before importing, keep outputs in scratch.
+            module_root = Path(upstream).resolve()
+            pins = {
+                "__init__.py": "1e0e40618806d2711352fb16e0ac7ce975dda51a",
+                "config.py": "7832cf94fae23ad1fb411f9a1e59b49909b0b52c",
+                "template.py": "54adc420bb418a3779d2fc0afff678d15c223f67",
+                "addons/__init__.py": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                "addons/template_helpers.py": "8edfab39774350c8c552bed1d7f1bd3fcb895a1e",
+            }
+            for name, digest in pins.items():
+                raw = (module_root / 'modules' / name).read_bytes()
+                self.assertEqual(hashlib.sha1(("blob " + str(len(raw)) + "\0").encode() + raw).hexdigest(), digest)
+            self.assertNotIn('modules', sys.modules)
+            sys.path.insert(0, str(module_root))
+            self.addCleanup(sys.path.remove, str(module_root))
+            from modules import config, template
+            from modules.addons import template_helpers
+            for mod, name in ((config, 'config.py'), (template, 'template.py'),
+                              (template_helpers, 'addons/template_helpers.py')):
+                self.assertEqual(Path(mod.__file__).resolve(), module_root / 'modules' / name)
+            from shared_apply_render import canonical_rendered_images
+            def native_template(**kwargs):
+                return template.Template(template_dir=str(ROOT / 'src/opnsense/service/templates') + '/', **kwargs)
+            def render(path, raw, uid):
+                observed = observe_rendered_images(path, raw, uid, template_factory=native_template,
+                        config_factory=config.Config, helpers_factory=template_helpers.Helpers)
+                original = canonical_rendered_images(raw, template_factory=native_template,
+                                                     config_factory=config.Config)
+                self.assertEqual(observed, original)
+                return observed
+        else:
+            def render(path, raw, uid):
+                return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
+                        config_factory=NativeConfigFacade, helpers_factory=Helpers)
         def build(values):
             fixture = self.p2e.OriginalSharedGeneration("runTest")
             fixture.setUp()
@@ -889,6 +923,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
             finally:
                 new_xml.write_bytes(before)
+        if upstream is not None:
+            print("S14_STOCK_OPNSENSE_TEMPLATE_PARITY=PASS", flush=True)
 
     def test_rl4_multi_inactive_real_release_projection(self):
         """Real Strategies fields + original generator, no synthetic list names."""

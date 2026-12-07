@@ -40,6 +40,17 @@ jobs:
           git diff --check HEAD^ HEAD
           python3 -m pip install idna jinja2
           command -v php sh node jq
+      - name: Fetch pinned stock OPNsense template modules
+        if: matrix.lane == 'python-runtime'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/s14-opnsense-core"
+          mkdir -p "$root/modules/addons"
+          base=https://raw.githubusercontent.com/opnsense/core/c3cfa8bbf341bfd613e782b45ce565c3d1f0b15b/src/opnsense/service/modules
+          for file in __init__.py config.py template.py addons/__init__.py addons/template_helpers.py; do
+            curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 "$base/$file" -o "$root/modules/$file"
+          done
       - name: Selected changed-path regressions
         shell: bash
         env:
@@ -70,7 +81,7 @@ jobs:
             python-runtime)
               run_check python3 scripts/test-auto-detect-owned-sources.py
               run_check python3 scripts/test-tz6v5-s08b-native-resource-voice-parity.py
-              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
+              run_check env S14_OPNSENSE_CORE="$RUNNER_TEMP/s14-opnsense-core" python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
               run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
                 OriginalFd9SourceGate.test_s14_active_ipset_requires_original_restart_before_wal \
                 OriginalFd9SourceGate.test_s10_ordinary_reload_fences_unproven_multi_list_changes \
