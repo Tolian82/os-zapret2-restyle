@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - scripts/stage2-opnsense-g07-native-lifecycle.py
+  push:
+    branches: ['ci/native/s14-default-policy/**']
   workflow_dispatch:
 
 permissions:
@@ -16,6 +18,7 @@ concurrency:
 
 jobs:
   fast-g07:
+    if: github.event_name != 'push' || (github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced)
     name: Focused G07 lifecycle status source contract
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -29,6 +32,10 @@ jobs:
       - name: G07 strict five-status source gate
         run: |
           set -eu
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF" = "refs/heads/ci/native/s14-default-policy/$GITHUB_SHA"
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
           python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py
           python3.13 -m py_compile scripts/stage2-opnsense-g07-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-g07-native-lifecycle.py --self-test
@@ -66,4 +73,9 @@ jobs:
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
-            /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run
+            case "${{ github.event_name == 'push' }}" in
+              true)
+                export ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE=1
+                /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-negative-policy ;;
+              *) /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run ;;
+            esac

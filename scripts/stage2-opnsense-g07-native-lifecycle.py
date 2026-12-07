@@ -169,7 +169,128 @@ def verify_upper_ordinary_refusal(g06):
     print("G07_UPPER_ORDINARY_19099_REFUSAL=PASS", flush=True)
 
 
+# Test-only module-load fixture. Never switch hooks on a live appliance.
+NEGATIVE_POLICY_TUNABLES = ("net.inet.ip.fw.default_to_accept",
+                            "net.inet.ip.fw.enable",
+                            "net.inet6.ip6.fw.enable", "net.link.ether.ipfw")
+NEGATIVE_DEFAULT = "65535 deny ip from any to any"
+ORPHAN_COUNTER = "65535 count ip from any to any not // orphaned dynamic states counter"
+
+
+def negative_policy_baseline(values, rows):
+    """Strict actual-kernel witness, independent of production parser."""
+    return (values == ("0", "0", "0", "0") and
+            rows.count(NEGATIVE_DEFAULT) == 1 and
+            rows.count(ORPHAN_COUNTER) <= 1 and
+            all(row in (NEGATIVE_DEFAULT, ORPHAN_COUNTER) for row in rows))
+
+
+def verify_negative_policy(g06, web, head):
+    """S14.7: actual loaded default-deny, before any first-on Apply.
+
+    This is a throwaway guest ONLY. Kernel hooks remain disabled so a
+    default-deny rule cannot disconnect the runner. No live firewall unload,
+    sysctl fallback, system allow rule or test of packet filtering.
+    """
+    need(os.environ.get("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE") == "1" and
+         os.environ.get("GITHUB_ACTIONS") == "true" and
+         os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+         os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+         os.geteuid() == 0 and sys.platform.startswith("freebsd") and
+         os.uname().machine == "amd64" and
+         re.fullmatch(r"[a-f0-9]{40}", head) is not None,
+         "S14_NEGATIVE_POLICY_DISPOSABLE_REQUIRED")
+    s04 = load("tz6v5-s04c-opnsense-native-inventory.py")
+    need(g06.prestart_rule_sets() is None and not s04.snapshot_process() and
+         not g06.PID.exists() and not g06.PID.is_symlink() and
+         not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
+         "S14_NEGATIVE_POLICY_NOT_PRISTINE_COLD")
+    saved = g06.CONFIG.read_bytes()
+    model = ET.fromstring(saved).find("./OPNsense/Zapret")
+    need(model is not None and model.findtext("general/enabled") == "0" and
+         model.findtext("general/waninterface") == "lo0", "S14_NEGATIVE_POLICY_CONFIG_UNQUALIFIED")
+    node = web.api("GET", "/api/zapret/settings/get").get("zapret")
+    need(isinstance(node, dict) and isinstance(node.get("hostlist", {}).get("telegramips"), str),
+         "S14_NEGATIVE_POLICY_FORM_UNQUALIFIED")
+    form = [
+        ("zapret[sync][telegramips_baseline]", node["hostlist"]["telegramips"]),
+        ("zapret[strategy][trafficargs]", g06.ORDINARY),
+        ("zapret[general][enabled]", "1"), ("zapret[general][waninterface]", "lo0"),
+        ("zapret[hostlist][mode]", "all")]
+    preview = web.api("POST", "/api/zapret/settings/preview", form)
+    need(preview.get("result") == "preview" and preview.get("status") == "native_checked" and
+         preview.get("native_validation", {}).get("mapped_validation") == "native_mapped_valid" and
+         preview.get("native_validation", {}).get("engine_native_dry_run") == "passed" and
+         preview.get("saved") is False and preview.get("applied") is False and
+         g06.CONFIG.read_bytes() == saved and g06.prestart_rule_sets() is None and
+         not s04.snapshot_process() and not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
+         "S14_NEGATIVE_POLICY_FORM_NATIVE_PREVIEW_UNQUALIFIED")
+    print("S14_NATIVE_NEGATIVE_POLICY_FORM_PREVIEW=PASS", flush=True)
+    # FreeBSD ipfw_attach_hooks fetches these three tunables before linking
+    # any hooks. Verify the actual sysctl values after load; never fake them.
+    for key in NEGATIVE_POLICY_TUNABLES:
+        need(g06.run("/bin/kenv", key + "=0").returncode == 0,
+             "S14_NEGATIVE_POLICY_KENV_SET_REFUSED")
+        value = g06.run("/bin/kenv", "-qv", key)
+        need(value.returncode == 0 and value.stdout.strip() in
+             (key + '=0', key + '="0"'), "S14_NEGATIVE_POLICY_KENV_UNVERIFIED")
+    for module in ("ipfw", "ipdivert"):
+        need(g06.run("/sbin/kldload", module).returncode == 0,
+             "S14_NEGATIVE_POLICY_MODULE_LOAD_REFUSED")
+
+    def kernel():
+        values = tuple(g06.output("/sbin/sysctl", "-n", key).strip()
+                       for key in NEGATIVE_POLICY_TUNABLES)
+        rows = g06.output("/sbin/ipfw", "-q", "list", timeout=15).splitlines()
+        need(negative_policy_baseline(values, rows), "S14_NEGATIVE_POLICY_KERNEL_UNQUALIFIED")
+        return (values, rows, s04.snapshot_kernel(),
+                g06.output("/sbin/sysctl", "-n", "net.inet.ip.fw.one_pass"))
+
+    before = kernel()
+    # Invoke the exact installed guard, not a local mock or a substitute
+    # syscall. This proves the causal refusal independently of HTTP status.
+    backend = g06.SERVICE.parent / "backend"
+    for name in ("common.sh", "firewall.sh"):
+        installed = backend / name
+        original = ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend" / name
+        need(installed.is_file() and not installed.is_symlink() and
+             installed.read_bytes() == original.read_bytes(), "S14_NEGATIVE_POLICY_SOURCE_MISMATCH")
+    guard = g06.run("/bin/sh", "-c", '. "$1/common.sh"; . "$1/firewall.sh"; firewall_prepare',
+                    "s14-policy", str(backend))
+    need(guard.returncode == 1 and not guard.stdout.strip() and
+         guard.stderr.strip() == "ERROR: IPFW default_to_accept is not 1; refusing to create system rule 65534" and
+         kernel() == before and g06.CONFIG.read_bytes() == saved and not s04.snapshot_process(),
+         "S14_NEGATIVE_POLICY_ORIGINAL_GUARD_FAILED")
+    print("S14_NATIVE_NEGATIVE_POLICY_ORIGINAL_GUARD=PASS", flush=True)
+    # One valid first-on Strategies request via the original installed API.
+    # Do not retry an uncertain operation or count a network error as PASS.
+    reply = web.api("POST", "/api/zapret/settings/apply", form)
+    need(reply.get("result") == "failed" and reply.get("applied") is False and
+         g06.CONFIG.read_bytes() == saved and kernel() == before and
+         not s04.snapshot_process() and not g06.PID.exists() and not g06.PID.is_symlink(),
+         "S14_NEGATIVE_POLICY_FIRST_APPLY_NOT_FAIL_CLOSED")
+    # A failed operation may retain the original WAL for review; do not
+    # repair, purge or assert a terminal rollback based on an HTTP error.
+    return {"status": "PASS_S14_NATIVE_NEGATIVE_DEFAULT_POLICY", "source_sha": head,
+            "actual_default_to_accept": 0, "test_hooks_disabled": True,
+            "installed_guard_refused": True, "valid_native_preview": True,
+            "first_https_apply_refused": True,
+            "config_unchanged": True, "kernel_unchanged": True,
+            "no_engine": True, "rule_65534_absent": True,
+            "rollback_qualified": False, "operator_device_touched": False}
+
+
 def self_test():
+    for values, rows, expected in (
+        (("0", "0", "0", "0"), [NEGATIVE_DEFAULT], True),
+        (("0", "0", "0", "0"), [ORPHAN_COUNTER, NEGATIVE_DEFAULT], True),
+        (("1", "0", "0", "0"), [NEGATIVE_DEFAULT], False),
+        (("0", "1", "0", "0"), [NEGATIVE_DEFAULT], False),
+        (("0", "0", "0", "0"), ["65535 allow ip from any to any"], False),
+        (("0", "0", "0", "0"), [NEGATIVE_DEFAULT, "65534 allow ip from any to any"], False),
+        (("0", "0", "0", "0"), [NEGATIVE_DEFAULT, NEGATIVE_DEFAULT], False),
+    ):
+        need(negative_policy_baseline(values, rows) is expected, "S14_NEGATIVE_POLICY_ORACLE")
     g06 = load("stage2-opnsense-g06-native-shared-voice.py")
     rows = [f"{n:05d} count ip from any to any" for n in
             sorted((*BOUNDARY_NUMBERS, 19000, 19099, 65535))]
@@ -476,7 +597,10 @@ def verify_explicit_reload(g06, current):
     print("G07_EXPLICIT_RELOAD_" + ("STOPPED" if current is None else "RUNNING") + "=PASS", flush=True)
 
 
-def execute():
+def execute(*, negative_policy=False):
+    if negative_policy:
+        need(os.environ.get("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE") == "1",
+             "S14_NEGATIVE_POLICY_DISPOSABLE_REQUIRED")
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
          os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
          os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
@@ -522,6 +646,9 @@ def execute():
     need(g06.prestart_rule_sets() == before and not g06.PID.exists() and
          not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
          "G07_WAN_ONLY_SAVE_STARTED_SERVICE")
+
+    if negative_policy:
+        return verify_negative_policy(g06, web, head)
 
     # First real lower GUI Apply with valid saved WAN and enabled=1.
     # The later ordinary profile is deliberately unscoped by HOSTLIST.
@@ -669,8 +796,8 @@ def main():
         self_test()
         return 0
     try:
-        need(sys.argv[1:] == ["run"], "G07_RUN_OR_SELF_TEST_REQUIRED")
-        record = execute()
+        need(sys.argv[1:] in (["run"], ["run-negative-policy"]), "G07_RUN_OR_SELF_TEST_REQUIRED")
+        record = execute(negative_policy=sys.argv[1:] == ["run-negative-policy"])
     except (Refusal, OSError, ValueError, KeyError, TypeError,
             urllib.error.URLError, ET.ParseError) as error:
         print("G07_NATIVE_LIFECYCLE=REFUSED:" + str(error), file=sys.stderr)
