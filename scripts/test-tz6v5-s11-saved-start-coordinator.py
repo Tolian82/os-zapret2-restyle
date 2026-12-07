@@ -5426,6 +5426,8 @@ class Coordinator(unittest.TestCase):
         for stage, rc, cause, stderr in (
                 ('D16', 1, 'no-live-pid', None), ('D16', 70, 'no-live-pid', None),
                 ('D16', 1, 'stability-unverified', None), ('D16', 70, 'stability-unverified', None),
+                ('D16', 1, 'no-live-pid', 'divert4-address-in-use'),
+                ('D16', 70, 'stability-unverified', 'out-of-memory'),
                 ('D17', 1, 'rule-add-rejected', None),
                 ('D17', 1, 'rule-add-rejected', 'invalid-argument')):
             with self.subTest(stage=stage, rc=rc, cause=cause, stderr=stderr):
@@ -5440,30 +5442,36 @@ class Coordinator(unittest.TestCase):
                                   result.exception.cause), (stage, rc, cause))
                 restored = self.store.read()
                 expected = {**self.initial, 'phase':'restored'}
-                if stage == 'D17':
-                    event = restored['saved_start_failure']
-                    self.assertEqual(event['operation_id'], NEW)
-                    self.assertIsNone(event['exit_status'])
-                    self.assertEqual(event.get('stderr_code'), stderr)
-                    expected['saved_start_failure'] = event
-                    facts = classify({'plugin':'installed', 'engine':'valid',
-                        'config':'initialized', 'manifest':'valid', 'runtime':'STOPPED'})
-                    original = (self.store.root/'operation.json').read_bytes()
-                    diagnostic = read_qualified_failure(facts, reader=self.store.read)
-                    self.assertEqual(diagnostic['operation_id'], NEW)
-                    self.assertEqual(diagnostic['runtime_after'], 'STOPPED')
-                    self.assertEqual(diagnostic['stderr_excerpt'],
-                        'ipfw: getsockopt(IP_FW_XADD): Invalid argument' if stderr else None)
-                    digest = hashlib.sha256(json.dumps(event, sort_keys=True,
-                        separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
-                    self.assertEqual(diagnostic['log_ref'], 'original-shared-apply-journal:' + NEW + ':' + digest)
-                    for update in ({'operation_id':OLD}, {'stderr_code':'private.example'},
-                                   {'exit_status':1}, {'action':'runtime-failure'}):
-                        forged = copy.deepcopy(restored)
-                        forged['saved_start_failure'].update(update)
-                        with self.assertRaises(op.SharedOperationError):
-                            op._validate_record(forged)
-                    self.assertEqual((self.store.root/'operation.json').read_bytes(), original)
+                event = restored['saved_start_failure']
+                self.assertEqual(event['operation_id'], NEW)
+                self.assertIsNone(event['exit_status'])
+                self.assertEqual(event.get('stderr_code'), stderr)
+                expected['saved_start_failure'] = event
+                facts = classify({'plugin':'installed', 'engine':'valid',
+                    'config':'initialized', 'manifest':'valid', 'runtime':'STOPPED'})
+                original = (self.store.root/'operation.json').read_bytes()
+                diagnostic = read_qualified_failure(facts, reader=self.store.read)
+                self.assertEqual(diagnostic['operation_id'], NEW)
+                self.assertEqual(diagnostic['runtime_after'], 'STOPPED')
+                expected_excerpt = {
+                    None: None, 'invalid-argument': 'ipfw: getsockopt(IP_FW_XADD): Invalid argument',
+                    'divert4-address-in-use': 'bind (DIVERT4): Address already in use',
+                    'out-of-memory': 'out of memory',
+                }[stderr]
+                self.assertEqual(diagnostic['stderr_excerpt'], expected_excerpt)
+                self.assertEqual(diagnostic['code'],
+                    'IPFW_ATTACH_FAILED' if stage == 'D17' else 'ENGINE_START_UNVERIFIED')
+                self.assertEqual(diagnostic['stage'], 'ipfw-attach' if stage == 'D17' else 'engine-start')
+                digest = hashlib.sha256(json.dumps(event, sort_keys=True,
+                    separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+                self.assertEqual(diagnostic['log_ref'], 'original-shared-apply-journal:' + NEW + ':' + digest)
+                for update in ({'operation_id':OLD}, {'stderr_code':'private.example'},
+                               {'exit_status':1}, {'action':'runtime-failure'}):
+                    forged = copy.deepcopy(restored)
+                    forged['saved_start_failure'].update(update)
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(forged)
+                self.assertEqual((self.store.root/'operation.json').read_bytes(), original)
                 self.assertEqual(restored, expected)
                 self.assertTrue(op.restored_linked_start_owner(restored))
                 self.assertEqual(op.committed_owner(restored), detail(OLD))
@@ -5492,6 +5500,7 @@ class Coordinator(unittest.TestCase):
                 (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n'),
                 (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=private-example\n'),
                 (70, b'saved-start-physical=failed:D16:1:no-live-pid:stderr=invalid-argument\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=divert4-address-in-use\n'),
                 (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=invalid-argument\nextra\n')):
             with self.subTest(rc=rc, receipt=receipt):
                 self.store._persist_record(copy.deepcopy(self.initial))

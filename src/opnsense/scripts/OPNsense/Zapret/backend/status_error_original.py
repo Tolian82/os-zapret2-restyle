@@ -101,7 +101,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     if not (pending or stopped):
         return _read_setup_failure(facts)
     from shared_apply_operation import (SharedApplyOperation, _validate_record,
-                                        restored_inert_owner, _ipfw_stderr_excerpt)
+                                        restored_inert_owner, _failure_stderr_excerpt)
     if reader is None:
         reader = lambda: SharedApplyOperation(owner=0).read()
     first = reader()
@@ -116,17 +116,22 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             if reader() != first:
                 raise ValueError("S14_RACING_SAVED_START_DIAGNOSTIC")
             event = stable["saved_start_failure"]
+            ipfw_refusal = event["code"] == "IPFW_ATTACH_FAILED"
             return {
                 "source": "original-shared-apply-journal",
-                "action": "start", "stage": "ipfw-attach",
+                "action": "start", "stage": "ipfw-attach" if ipfw_refusal else "engine-start",
                 "code": event["code"],
-                "message": "Original IPFW rule add was rejected; previous runtime restored",
+                "message": ("Original IPFW rule add was rejected; previous runtime restored"
+                            if ipfw_refusal else
+                            "Original engine did not produce a verified live PID; previous runtime restored"
+                            if event["cause"] == "no-live-pid" else
+                            "Original engine lost verified readiness during startup; previous runtime restored"),
                 "operation_id": event["operation_id"],
                 "timestamp": event["observed_at"],
                 "generation": None, "exit_status": None,
                 "runtime_before": "STOPPED", "runtime_after": "STOPPED",
                 "verification": "verified",
-                "stderr_excerpt": _ipfw_stderr_excerpt(event.get("stderr_code")),
+                "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
                 "log_ref": _event_log_ref(event),
             }
         if (phase != "committed" and not restored_inert_owner(stable)) or "failure" not in stable:
@@ -168,8 +173,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": None, "runtime_after": "INCOMPLETE",
             "verification": "uncertain",
-            "stderr_excerpt": (_ipfw_stderr_excerpt(event.get("stderr_code"))
-                               if ipfw_refusal else None),
+            "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
             "log_ref": _event_log_ref(event),
         }
     if phase not in _CODES:

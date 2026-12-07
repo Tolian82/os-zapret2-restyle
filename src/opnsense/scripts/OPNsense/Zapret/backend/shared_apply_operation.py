@@ -1335,6 +1335,18 @@ def _ipfw_stderr_excerpt(code: object) -> str | None:
     return IPFW_ADD_STDERR_EXCERPTS.get(code)
 
 
+def _failure_stderr_excerpt(failure_code: object, stderr_code: object) -> str | None:
+    """Resolve only a finite code from the matching original producer."""
+    if type(stderr_code) is not str:
+        return None
+    if failure_code == "IPFW_ATTACH_FAILED":
+        return _ipfw_stderr_excerpt(stderr_code)
+    if failure_code == "ENGINE_START_UNVERIFIED":
+        from engine_start_diagnostics import ENGINE_STDERR_EXCERPTS
+        return ENGINE_STDERR_EXCERPTS.get(stderr_code)
+    return None
+
+
 def _restored_linked_start_shape(record: dict | None) -> bool:
     """Original saved-unchanged linked Auto shape, without recursive validation."""
     if type(record) is not dict or record.get("phase") != "restored":
@@ -1354,13 +1366,20 @@ def _restored_linked_start_shape(record: dict | None) -> bool:
         return False
 
 
-def _saved_start_d17_event(operation: str, stderr_code: str | None) -> dict:
+def _saved_start_failure_event(operation: str, stage: str, cause: str,
+                               stderr_code: str | None) -> dict:
+    if stage == "D16" and type(cause) is str and cause in EARLY_START_CAUSES:
+        code = "ENGINE_START_UNVERIFIED"
+    elif stage == "D17" and cause == "rule-add-rejected":
+        code = "IPFW_ATTACH_FAILED"
+    else:
+        raise SharedOperationError("invalid original saved Start cause")
     if (type(operation) is not str or not OP_ID.fullmatch(operation) or
-            (stderr_code is not None and _ipfw_stderr_excerpt(stderr_code) is None)):
+            (stderr_code is not None and _failure_stderr_excerpt(code, stderr_code) is None)):
         raise SharedOperationError("invalid original saved Start diagnostic")
-    event = {"schema": 1, "code": "IPFW_ATTACH_FAILED", "action": "start",
+    event = {"schema": 1, "code": code, "action": "start",
              "operation_id": operation, "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "exit_status": None, "cause": "rule-add-rejected"}
+             "exit_status": None, "cause": cause}
     if stderr_code is not None:
         event["stderr_code"] = stderr_code
     return event
@@ -1370,14 +1389,16 @@ def _validate_saved_start_failure(record: dict) -> None:
     event = record["saved_start_failure"]
     fields = {"schema", "code", "action", "operation_id", "observed_at", "exit_status", "cause"}
     if type(event) is dict and "stderr_code" in event:
-        if _ipfw_stderr_excerpt(event["stderr_code"]) is None:
+        if _failure_stderr_excerpt(event.get("code"), event["stderr_code"]) is None:
             raise SharedOperationError("untrusted saved Start stderr code")
         fields.add("stderr_code")
     if (not _restored_linked_start_shape(record) or type(event) is not dict or
             set(event) != fields or type(event["schema"]) is not int or event["schema"] != 1 or
-            event["code"] != "IPFW_ATTACH_FAILED" or event["action"] != "start" or
-            event["operation_id"] != record["detail"]["id"] or
-            event["cause"] != "rule-add-rejected" or event["exit_status"] is not None or
+            event["action"] != "start" or
+            not ((event["code"] == "IPFW_ATTACH_FAILED" and event["cause"] == "rule-add-rejected") or
+                 (event["code"] == "ENGINE_START_UNVERIFIED" and type(event["cause"]) is str and
+                  event["cause"] in EARLY_START_CAUSES)) or
+            event["operation_id"] != record["detail"]["id"] or event["exit_status"] is not None or
             type(event["observed_at"]) is not str or len(event["observed_at"]) != 20):
         raise SharedOperationError("untrusted original saved Start diagnostic")
     try:
@@ -1513,9 +1534,10 @@ def _validate_record(record: object) -> dict:
                        "observed_at", "exit_status"}
         expected_fields = base_fields if late else base_fields | {"cause"}
         if (early and type(failure) is dict and
-                failure.get("code") == "IPFW_ATTACH_FAILED" and "stderr_code" in failure):
-            if _ipfw_stderr_excerpt(failure["stderr_code"]) is None:
-                raise SharedOperationError("untrusted original IPFW stderr code")
+                failure.get("code") in ("IPFW_ATTACH_FAILED", "ENGINE_START_UNVERIFIED") and
+                "stderr_code" in failure):
+            if _failure_stderr_excerpt(failure["code"], failure["stderr_code"]) is None:
+                raise SharedOperationError("untrusted original startup stderr code")
             expected_fields = expected_fields | {"stderr_code"}
         if (type(failure) is not dict or
                 set(failure) != expected_fields or
@@ -3091,14 +3113,17 @@ class SharedApplyOperation:
             raise SharedOperationError("original bound Remove restored readback refused")
         return result
 
-    def record_early_start_failure(self, operation_id: str, cause: str) -> dict:
+    def record_early_start_failure(self, operation_id: str, cause: str, *,
+                                    stderr_code: str | None = None) -> dict:
         """Original FD9 Apply only: the real launcher could not prove readiness.
 
-        No child wait status is obtained from daemon(8); this never asserts
-        that the process exited, nor exposes stderr/arguments or private logs.
+        No child wait status is obtained from daemon(8); only a finite,
+        source-qualified stderr code can accompany this readiness failure.
         """
         if (type(operation_id) is not str or not OP_ID.fullmatch(operation_id) or
-                type(cause) is not str or cause not in EARLY_START_CAUSES):
+                type(cause) is not str or cause not in EARLY_START_CAUSES or
+                (stderr_code is not None and
+                 _failure_stderr_excerpt("ENGINE_START_UNVERIFIED", stderr_code) is None)):
             raise SharedOperationError("invalid original early-start receipt")
         before = self.read()
         if (before is None or before["phase"] != "requires-review" or
@@ -3106,13 +3131,16 @@ class SharedApplyOperation:
             raise SharedOperationError("original early-start owner changed")
         if "failure" in before:
             if (before["failure"]["code"] == "ENGINE_START_UNVERIFIED" and
-                    before["failure"]["cause"] == cause):
+                    before["failure"]["cause"] == cause and
+                    before["failure"].get("stderr_code") == stderr_code):
                 return before
             raise SharedOperationError("original early-start event conflict")
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         event = {"schema": 1, "code": "ENGINE_START_UNVERIFIED",
                  "action": "engine-start", "operation_id": operation_id,
                  "observed_at": at, "exit_status": None, "cause": cause}
+        if stderr_code is not None:
+            event["stderr_code"] = stderr_code
         if self.read() != before:
             raise SharedOperationError("original early-start journal raced")
         return self._persist_record({**before, "failure": event})
@@ -9669,8 +9697,10 @@ def main(argv: list[str]) -> int:
     finish_review_native = (len(argv) == 3 and argv[1] == "finish-reviewed-native" and
                             bool(OP_ID.fullmatch(argv[2])))
     finish_review = len(argv) == 3 and argv[1] == "finish-reviewed-legacy" and bool(OP_ID.fullmatch(argv[2]))
-    early_start = (len(argv) == 4 and argv[1] == "record-early-start" and
-                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in EARLY_START_CAUSES)
+    early_start = (len(argv) in (4, 5) and argv[1] == "record-early-start" and
+                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in EARLY_START_CAUSES and
+                   (len(argv) == 4 or
+                    _failure_stderr_excerpt("ENGINE_START_UNVERIFIED", argv[4]) is not None))
     ipfw_attach = (len(argv) in (4, 5) and argv[1] == "record-ipfw-attach" and
                    bool(OP_ID.fullmatch(argv[2])) and argv[3] in IPFW_ATTACH_CAUSES and
                    (len(argv) == 4 or _ipfw_stderr_excerpt(argv[4]) is not None))
@@ -9735,7 +9765,8 @@ def main(argv: list[str]) -> int:
         elif early_start:
             # Original held FD9 and exact requires-review operation; no
             # independent error database or event writer is created.
-            SharedApplyOperation(owner=0).record_early_start_failure(argv[2], argv[3])
+            SharedApplyOperation(owner=0).record_early_start_failure(argv[2], argv[3],
+                stderr_code=argv[4] if len(argv) == 5 else None)
             print("original-engine-start=unverified")
         elif ipfw_attach:
             SharedApplyOperation(owner=0).record_ipfw_attach_failure(argv[2], argv[3],

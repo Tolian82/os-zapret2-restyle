@@ -3723,23 +3723,26 @@ def native_execute_auto_remove_locked(operation: str, config_digest: str, *,
 
 
 def _saved_start_physical_failure(reply) -> tuple | None:
-    """Only original joined fixed failures; optional D17 stderr is a finite code."""
+    """Only original joined fixed failures and stage-specific finite codes."""
     if reply.returncode != 70:
         return None
+    from shared_apply_operation import _failure_stderr_excerpt
     match = re.fullmatch(
-        rb"saved-start-physical=failed:(D16):(1|70):(no-live-pid|stability-unverified)\n",
+        rb"saved-start-physical=failed:(D16):(1|70):(no-live-pid|stability-unverified)(?::stderr=([a-z0-9-]{1,40}))?\n",
         reply.stdout)
     if match is not None:
-        stage, rc, cause = match.groups()
-        return stage.decode("ascii"), int(rc), cause.decode("ascii"), None
+        stage, rc, cause, raw_code = match.groups()
+        code = raw_code.decode("ascii") if raw_code is not None else None
+        if code is not None and _failure_stderr_excerpt("ENGINE_START_UNVERIFIED", code) is None:
+            return None
+        return stage.decode("ascii"), int(rc), cause.decode("ascii"), code
     match = re.fullmatch(
         rb"saved-start-physical=failed:D17:1:rule-add-rejected(?::stderr=([a-z-]{1,32}))?\n",
         reply.stdout)
     if match is None:
         return None
     code = match[1].decode("ascii") if match[1] is not None else None
-    from shared_apply_operation import _ipfw_stderr_excerpt
-    if code is not None and _ipfw_stderr_excerpt(code) is None:
+    if code is not None and _failure_stderr_excerpt("IPFW_ATTACH_FAILED", code) is None:
         return None
     return "D17", 1, "rule-add-rejected", code
 
@@ -3804,9 +3807,10 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
             # The marker itself does not prove restoration. A refusal from
             # the existing restore path must supersede the actuator cause.
             diagnostic = {}
-            if not recovery and failure is not None and failure[0] == "D17":
-                from shared_apply_operation import _saved_start_d17_event
-                diagnostic["saved_start_failure"] = _saved_start_d17_event(operation, failure[3])
+            if not recovery and failure is not None:
+                from shared_apply_operation import _saved_start_failure_event
+                diagnostic["saved_start_failure"] = _saved_start_failure_event(
+                    operation, failure[0], failure[2], failure[3])
             _native_restore_pristine_saved_start_locked(record, preimage,
                 config_fd=config_fd, queue_fd=queue_fd, **diagnostic)
             if recovery:

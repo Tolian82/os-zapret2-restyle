@@ -81,6 +81,51 @@ class EarlyOriginal(unittest.TestCase):
                     facts("STOPPED", "valid"), reader=store.read))
                 self.assertEqual((store.root / "operation.json").read_bytes(), written)
 
+    def test_engine_stderr_bound_to_original_event(self):
+        for page, cause in (("strategies", "no-live-pid"), ("voice", "stability-unverified")):
+            with self.subTest(page=page), tempfile.TemporaryDirectory() as tmp:
+                store = SharedApplyOperation(Path(tmp) / "journal", owner=os.geteuid())
+                owner = detail()
+                owner["page"] = page
+                for phase in ("prepared", "activating", "requires-review"):
+                    store.advance(phase, owner)
+                path = store.root / "operation.json"
+                before = path.read_bytes()
+                for bad in ("invalid-argument", "out-of-memory\nsecret", "", 1):
+                    with self.assertRaises(SharedOperationError):
+                        store.record_early_start_failure(owner["id"], cause, stderr_code=bad)
+                    self.assertEqual(before, path.read_bytes())
+                code = "divert4-address-in-use"
+                record = store.record_early_start_failure(owner["id"], cause, stderr_code=code)
+                self.assertEqual(record, store.read())
+                saved = path.read_bytes()
+                event = read_qualified_failure(facts(), reader=store.read)
+                self.assertEqual(event["stderr_excerpt"], "bind (DIVERT4): Address already in use")
+                self.assertEqual(event["stage"], "engine-start")
+                self.assertEqual(event["operation_id"], owner["id"])
+                self.assertIsNone(event["exit_status"])
+                self.assertEqual(event["runtime_after"], "INCOMPLETE")
+                digest = hashlib.sha256(json.dumps(record["failure"], sort_keys=True,
+                    separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                self.assertEqual(event["log_ref"],
+                    "original-shared-apply-journal:" + owner["id"] + ":" + digest)
+                self.assertEqual(store.record_early_start_failure(owner["id"], cause,
+                                                                 stderr_code=code), record)
+                for other in (None, "out-of-memory"):
+                    with self.assertRaises(SharedOperationError):
+                        store.record_early_start_failure(owner["id"], cause, stderr_code=other)
+                for bad in (None, "invalid-argument", 1):
+                    forged = store.read()
+                    forged["failure"]["stderr_code"] = bad
+                    with self.assertRaises(SharedOperationError):
+                        read_qualified_failure(facts(), reader=lambda: forged)
+                forged = store.read()
+                forged["failure"].update(code="IPFW_ATTACH_FAILED", action="ipfw-attach",
+                                          cause="rule-add-rejected")
+                with self.assertRaises(SharedOperationError):
+                    read_qualified_failure(facts(), reader=lambda: forged)
+                self.assertEqual(saved, path.read_bytes())
+
     def test_stale_owner_wrong_phase_cause_and_conflict_are_no_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, owner = self.setup_owner(Path(tmp) / "journal", "activating")

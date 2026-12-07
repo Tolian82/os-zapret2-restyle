@@ -47,12 +47,13 @@ ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export BACKEND_DIR LOG ID
 cat > "$PYTHON_RUNTIME" <<'MOCK'
 #!/bin/sh
-[ "$#" -eq 4 ] &&
+{ [ "$#" -eq 4 ] || [ "$#" -eq 5 ]; } &&
 [ "$1" = "$BACKEND_DIR/shared_apply_operation.py" ] &&
 [ "$2" = record-early-start ] &&
 [ "$3" = "$ID" ] || exit 69
 case "$4" in no-live-pid|stability-unverified) ;; *) exit 69 ;; esac
-printf "producer:%s\n" "$4" >> "$LOG"
+[ "${5:-}" = "" ] || [ "$5" = out-of-memory ] || exit 69
+printf "producer:%s%s\n" "$4" "${5:+:$5}" >> "$LOG"
 MOCK
 chmod 700 "$PYTHON_RUNTIME"
 _shared_apply_id=$ID
@@ -67,7 +68,7 @@ _shared_apply_root="$ROOT/candidate"
 mkdir -p "$_shared_apply_root/release"
 _shared_apply_mode=1
 shared_apply_record_current_service() { printf "journal:%s\n" "$1" >> "$LOG"; }
-apply_runtime_activate() { APPLY_EARLY_ENGINE_FAILURE=$STAGE; APPLY_IPFW_ATTACH_FAILURE=; return 1; }
+apply_runtime_activate() { APPLY_EARLY_ENGINE_FAILURE=$STAGE; APPLY_EARLY_ENGINE_STDERR_CODE=${STDERR_CODE:-}; APPLY_IPFW_ATTACH_FAILURE=; return 1; }
 for STAGE in no-live-pid stability-unverified "" ; do
     : > "$LOG"
     _shared_found_scope=ordinary
@@ -84,6 +85,11 @@ for STAGE in no-live-pid stability-unverified "" ; do
     esac
 done
 STAGE=stability-unverified
+STDERR_CODE=out-of-memory
+_shared_found_scope=ordinary
+: > "$LOG"
+if shared_apply_activate_and_commit_service >/dev/null 2>&1; then fail "unexpected success"; fi
+grep -Fxq 'producer:stability-unverified:out-of-memory' "$LOG" || fail "stderr code not forwarded"
 _shared_found_scope=found
 : > "$LOG"
 if shared_apply_activate_and_commit_service >/dev/null 2>&1; then fail "found accepted"; fi

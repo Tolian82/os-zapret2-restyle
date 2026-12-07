@@ -2764,7 +2764,8 @@ shared_apply_activate_and_commit_service()
                 no-live-pid|stability-unverified)
                     "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
                         record-early-start "$_shared_apply_id" \
-                        "$APPLY_EARLY_ENGINE_FAILURE" >/dev/null || return 70
+                        "$APPLY_EARLY_ENGINE_FAILURE" \
+                        ${APPLY_EARLY_ENGINE_STDERR_CODE:+"$APPLY_EARLY_ENGINE_STDERR_CODE"} >/dev/null || return 70
                     ;;
             esac
             # Emit the private marker only after the SAME original FD9
@@ -6202,7 +6203,17 @@ service_dispatch()
                 # its rc before another command; it is NOT dvtws2's exit code.
                 case "${APPLY_ACTIVATION_STEP:-}:${_s11_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
                     D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
-                        printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                divert4-permission-denied|divert4-operation-not-permitted)
+                                    printf 'saved-start-physical=failed:D16:%s:%s:stderr=%s\n' \
+                                        "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                *) printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                            esac
+                        else
+                            printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE"
+                        fi ;;
                     D17:1::rule-add-rejected)
                         # Only this joined saved Start parser accepts the
                         # optional diagnostic; other resource/changed routes
