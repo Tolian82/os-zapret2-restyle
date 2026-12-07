@@ -749,6 +749,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                               "discordips":"192.0.2.0/24"}})
         self.assertEqual(rejected.returncode,42)
         values = dict(fields["hostlist"])
+        values["excludedomains"] = "blocked.example"
         fixtures = []
         import xml.etree.ElementTree as ET
         from jinja2 import Environment, FileSystemLoader
@@ -825,7 +826,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 fixture.static = fixtures[0].static
             fixtures.append(fixture)
             fixture.build(fields["strategy"]["trafficargs"], mode="list",rule_max="19099",
-                          youtube_domains=values["youtubedomains"],user_domains=values["userdomains"])
+                          youtube_domains=values["youtubedomains"],user_domains=values["userdomains"],
+                          exclude_domains=values["excludedomains"])
             from neutral_resource_compiler import compile_known_hostlists
             known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
                 values["youtubedomains"].encode("utf-8"), values["userdomains"].encode("utf-8"), None)
@@ -849,12 +851,14 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 item = ET.SubElement(model.find('voice'), name)
                 ET.SubElement(item, 'enabled').text = '0'
                 ET.SubElement(item, 'args').text = ''
-            for name in ('xips', 'sipips', 'customips', 'excludedomains', 'excludeipset'):
+            for name in ('xips', 'sipips', 'customips', 'excludeipset'):
                 ET.SubElement(model.find('hostlist'), name).text = ''
+            ET.SubElement(model.find('hostlist'), 'excludedomains').text = values['excludedomains']
             tree.write(xml, encoding='utf-8')
             self.original_plan(fixture)
             create_seal(fixture.work, owner=os.geteuid())
-            inputs = original_input(fields['strategy']['trafficargs'], mode='list', exclude='', exclude_ipset='')
+            inputs = original_input(fields['strategy']['trafficargs'], mode='list',
+                                    exclude=values['excludedomains'], exclude_ipset='')
             inputs.update(youtube=values['youtubedomains'].encode(), user=values['userdomains'].encode())
             proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND, inputs=inputs,
                     owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version='v1.0.7')
@@ -923,6 +927,41 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
             finally:
                 new_xml.write_bytes(before)
+        # Changing a nonempty global exclusion changes only its existing
+        # managed resource, not profile selection or native arguments.
+        values['excludedomains'] = 'another-blocked.example'
+        changed, changed_effective = build(values)
+        self.assertIn('hostlist-exclude.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        name = 'managed/hostlist-exclude.txt'
+        former, wanted = ((p / name).read_bytes() for p in (old, changed))
+        self.assertNotEqual(former, wanted)
+        self.assertEqual(_release_hash(old, uid, replacement=(name,
+            hashlib.sha256(former).hexdigest(), hashlib.sha256(wanted).hexdigest())),
+            _release_hash(changed, uid))
+        check_candidate(old, old_effective, changed, changed_effective, (0, 'RELOAD_SAFE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'not a domain!'):
+            try:
+                new_xml.write_bytes(before.replace(values['excludedomains'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        def tampered_render(path, raw, owner):
+            images = render(path, raw, owner)
+            if path == new_xml:
+                images['hostlist-exclude.txt'] += b'foreign.example\n'
+            return images
+        model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+        with self.assertRaisesRegex(ValueError, 'RELOAD_KNOWN_EXCLUDE_TEMPLATE_UNVERIFIED'):
+            _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                BACKEND, sealed_uid=uid, render=tampered_render, owned_reader=lambda: None)
+        print('S14_EXCLUDE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
         if upstream is not None:
             print("S14_STOCK_OPNSENSE_TEMPLATE_PARITY=PASS", flush=True)
 

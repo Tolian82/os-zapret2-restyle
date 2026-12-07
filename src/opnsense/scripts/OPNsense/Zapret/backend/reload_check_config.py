@@ -63,7 +63,7 @@ def _observe_model_pair(saved: Path, sealed: Path, saved_uid: int,
 
 
 def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict, dict]:
-    """Extract the two exact original quoted-heredoc inputs, not shell code.
+    """Extract exact original HOSTLIST quoted-heredoc inputs, not shell code.
 
     All other rendered bytes must remain identical. Match the native shell
     command substitution / printf trailing-LF behavior without executing it.
@@ -74,7 +74,7 @@ def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict,
     other = dict(images)
     conf = other['zapret.conf']
     prepared = {}
-    for name in ('youtube', 'user'):
+    for name in ('youtube', 'user', 'exclude'):
         upper = name.upper() + '_DOMAINS'
         marker = '__ZAPRET_' + upper + '__'
         start = (upper + "=$(cat <<'" + marker + "'\n").encode('ascii')
@@ -91,23 +91,29 @@ def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict,
         prepared[name] = value.rstrip(b'\n') + b'\n'
         conf = prefix + start + end + suffix
     other['zapret.conf'] = conf
+    # The original fixed companion target renders the same Exclude input
+    # verbatim plus LF when nonempty. Attest it before masking its bytes.
+    raw_exclude = model['hostlist'].get('excludedomains', '').encode('utf-8')
+    if other['hostlist-exclude.txt'] != (raw_exclude + b'\n' if raw_exclude else b''):
+        raise ValueError("RELOAD_KNOWN_EXCLUDE_TEMPLATE_UNVERIFIED")
+    other['hostlist-exclude.txt'] = b''
     return prepared, other
 
 
 def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
                              model: SavedModelEvidence, effective, sources: Path,
                              *, sealed_uid: int = 0, render=None, owned_reader=None):
-    """Limited ordinary All/List, Voice OFF, known HOSTLIST-only diff.
+    """Limited ordinary All/List, Voice OFF, known/global HOSTLIST-only diff.
 
     The already attested old native snapshot is reused only after proving
-    that its original known bytes equal the existing compiler output and all
+    that its original HOSTLIST bytes equal the existing compiler output and all
     other native template inputs remain unchanged. No generation is built
     or authorized here. Structural changes and unknown sources fail closed.
     """
     from dataclasses import replace
     from config_projection_opnsense import MAX_CONFIG
     from neutral_shared_apply_source_gate import _read
-    from neutral_resource_compiler import compile_known_hostlists, parse_original_storage
+    from neutral_resource_compiler import compile_known_hostlists, parse_original_storage, _canonical_domain
     from auto_detect_owned_sources import observe_owned_readonly, KNOWN_HOSTLISTS
     from shared_apply_render import observe_rendered_images
     from neutral_effective_diff import EffectiveSnapshot
@@ -123,10 +129,10 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     if (old['general'].get('enabled') != '1' or old['hostlist'].get('mode') not in ('all', 'list') or
             any(v.get('enabled') not in (None, '0') for v in old['voice'].values())):
         raise ValueError("RELOAD_KNOWN_SCOPE_UNVERIFIED")
-    # Full scalar comparison except the two registered known sources.
+    # Full scalar comparison except known HOSTLIST and global Exclude.
     def without_known(tree):
         return {**tree, 'hostlist': {k: v for k, v in tree['hostlist'].items()
-                if k not in ('youtubedomains', 'userdomains')}}
+                if k not in ('youtubedomains', 'userdomains', 'excludedomains')}}
     if without_known(old) != without_known(new):
         raise ValueError("RELOAD_KNOWN_STRUCTURE_UNVERIFIED")
     render = observe_rendered_images if render is None else render
@@ -140,21 +146,27 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
         old_input['youtube'], old_input['user'], owned)
     new_images, new_manual_empty, new_empty, _ = compile_known_hostlists(
         new_input['youtube'], new_input['user'], owned)
+    old_images['exclude'], _ = _canonical_domain(old_input['exclude'], 'exclude')
+    new_images['exclude'], _ = _canonical_domain(new_input['exclude'], 'exclude')
+    # Global Exclude uses the original fixed root resource, not P1 or
+    # the editor storage catalog. Its presence controls emitted references.
     # Changes in presence require the original structural builder; never
     # claim unchanged selectors when a formerly empty resource becomes live.
     if (old_manual_empty != new_manual_empty or old_empty != new_empty or
+            bool(old_images['exclude']) != bool(new_images['exclude']) or
             read_owned() != owned):
         raise ValueError("RELOAD_KNOWN_RESOURCE_PRESENCE_OR_OWNER_CHANGED")
     storage = parse_original_storage(_read(sources / 'storage.sh', sealed_uid, 128 * 1024))
     locators = {row.storage_key: row.locator for row in storage.entries if row.provider == 'managed'}
     names = {name: locators['hostlist.' + name] for name in KNOWN_HOSTLISTS}
-    if len(set(names.values())) != len(KNOWN_HOSTLISTS):
+    names['exclude'] = 'hostlist-exclude.txt'
+    if len(set(names.values())) != len(names):
         raise ValueError("RELOAD_KNOWN_STORAGE_UNVERIFIED")
     prior = dict(effective.linked + effective.unlinked)
     if any(prior.get(names[name]) != hashlib.sha256(old_images[name]).hexdigest()
-           for name in KNOWN_HOSTLISTS):
+           for name in names):
         raise ValueError("RELOAD_KNOWN_OLD_BYTES_UNVERIFIED")
-    updated = {names[name]: hashlib.sha256(new_images[name]).hexdigest() for name in KNOWN_HOSTLISTS}
+    updated = {names[name]: hashlib.sha256(new_images[name]).hexdigest() for name in names}
     if (_read(saved, saved_uid, MAX_CONFIG) != new_raw or
             _read(sealed, sealed_uid, MAX_CONFIG) != old_raw):
         raise ValueError("RELOAD_KNOWN_CONFIG_CHANGED")
