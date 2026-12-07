@@ -1129,6 +1129,148 @@ def focused_static_ipv6_wan(head: str, logical: str, device: str, apply, kernel)
             "foreign_ipfw_preserved": True, "actual_power_reboot": False}
 
 
+def known_reload_receipt(reply, generation: str, decision: str, reason: str) -> bool:
+    """Independent expected public receipt, never accept an action permit."""
+    rc = 0 if decision == "RELOAD_SAFE" else 2
+    qualified = decision != "REFUSE"
+    code = decision if qualified else "RELOAD_CHECK_UNAVAILABLE"
+    if reply.returncode != rc or reply.stderr.strip() or reply.stdout.count("\n") != 1:
+        return False
+    try:
+        row = json.loads(reply.stdout)
+    except (ValueError, TypeError):
+        return False
+    return (type(row) is dict and row.get("schema") == 1 and
+            row.get("action") == "reload-check" and row.get("decision") == decision and
+            row.get("code") == code and row.get("reason") == reason and
+            row.get("runtime_state") == "RUNNING" and row.get("runtime_verification") == "verified" and
+            row.get("verification") == ("verified" if qualified else "refused") and
+            row.get("semantic_diff_verified") is qualified and row.get("authorization") == "NONE" and
+            row.get("physical_transition_allowed") is False and
+            row.get("active_generation") == (generation if qualified else None) and
+            row.get("lifecycle_result") == {"schema": 1, "action": "reload", "operation_id": None,
+                "code": code, "stage": "preflight", "exit_status": rc,
+                "runtime_before": "RUNNING", "runtime_after": "RUNNING",
+                "active_generation": generation if qualified else None,
+                "verification": "verified" if qualified else "refused",
+                "stderr_excerpt": None, "log_ref": None})
+
+
+def focused_known_reload(head: str, apply, kernel) -> dict:
+    """Dedicated clean ZFS guest only; stock model save, no fault overlay.
+
+    Intentionally create and restore only the two finite fixture fields using
+    the existing native Config lock/save under original FD9. No production
+    writer is added and no foreign setting or interface is edited. On any
+    failed attestation preserve evidence; do not retry, purge or repair.
+    """
+    require(reusable_auto_context("s14-known-reload-check") == head,
+            "S14_KNOWN_RELOAD_CONTEXT_REFUSED")
+    foreign = reusable_config_projection()
+    fields = managed_list_seed()
+    fields["general"] = {"waninterface": "lo0", "enabled": "1"}
+    fields["hostlist"]["mode"] = "list"
+    apply("KNOWN_RELOAD_FIRST_ON", fields, True, "list", stop_after=False)
+    generation = committed_id()
+    active, inactive = MANAGED_LIST_CASES
+    args = (ACTIVE / "dvtws.args").read_text()
+    require("--hostlist=" + str(ACTIVE / "managed" / active[0]) in args and
+            str(ACTIVE / "managed" / inactive[0]) not in args and all(
+                (ACTIVE / "managed" / case[0]).read_text().splitlines() == [case[2]]
+                for case in MANAGED_LIST_CASES), "S14_KNOWN_RELOAD_FIXTURE_UNQUALIFIED")
+    s04 = module("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, SERVICE.parent / "backend", PRODUCERS)
+    pid = check_process(True)
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    require(monitor.is_file() and not monitor.is_symlink(), "S14_KNOWN_RELOAD_MONITOR_MISSING")
+    ident = monitor.read_text().strip()
+    require(ident.isascii() and ident.isdecimal() and int(ident) > 1 and int(ident) != pid,
+            "S14_KNOWN_RELOAD_MONITOR_INVALID")
+    def image():
+        births = []
+        for value in (str(pid), ident):
+            reply = command("/bin/ps", "-ww", "-p", value, "-o", "lstart=", "-o", "command=", timeout=10)
+            require(reply.returncode == 0 and reply.stdout.strip(), "S14_KNOWN_RELOAD_BIRTH_UNREADABLE")
+            births.append(reply.stdout)
+        return s04.snapshot(), tuple(births), committed_id()
+    def without_config(snapshot):
+        return ({k: v for k, v in snapshot[0].items() if k != "config"}, *snapshot[1:])
+    original = image()
+    model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+    require(model is not None, "S14_KNOWN_RELOAD_MODEL_MISSING")
+    names = (active[1], inactive[1])
+    base, changed = (active[2], inactive[2]), (active[3], inactive[3])
+    def model_image(values):
+        root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(root is not None and all(root.findtext("hostlist/" + k) == v
+                    for k, v in zip(names, values)), "S14_KNOWN_RELOAD_SAVE_READBACK")
+        for k in names:
+            root.find("hostlist/" + k).text = ""
+        return ET.tostring(root, encoding="utf-8")
+    structural = model_image(base)
+    # Exact finite fixture transition, stock native Config::save. Existing
+    # lifecycle lock acquired without creating a file; release before check.
+    php = r"""require_once('script/load_phalcon.php');
+$c = \OPNsense\Core\Config::getInstance();
+$c->lock();
+try {
+  $m = new \OPNsense\Zapret\Zapret();
+  $n = $m->getNodes();
+  if ($argc !== 5 || ($n['hostlist']['youtubedomains'] ?? null) !== $argv[1] ||
+      ($n['hostlist']['userdomains'] ?? null) !== $argv[2] ||
+      ($n['general']['enabled'] ?? null) !== '1' ||
+      ($n['general']['waninterface'] ?? null) !== 'lo0' ||
+      ($n['hostlist']['mode'] ?? null) !== 'list' ||
+      ($n['general']['autorestart'] ?? 'off') !== 'off' ||
+      !$m->setNodeByReference('hostlist.youtubedomains', $argv[3]) ||
+      !$m->setNodeByReference('hostlist.userdomains', $argv[4]) ||
+      count($m->performValidation(false)) !== 0 || !$m->serializeToConfig(false, true)) {
+    throw new \RuntimeException('S14 test-owned Config save refused');
+  }
+  $c->save(['description'=>'S14 dedicated known HOSTLIST test']);
+} finally { $c->unlock(); }"""
+    def save(before, after):
+        require(model_image(before) == structural and
+                reusable_config_projection() == foreign and
+                without_config(image()) == without_config(original), "S14_KNOWN_RELOAD_PRE_SAVE_DRIFT")
+        reply = command("/bin/sh", "-c",
+            'set -eu; exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9; exec "$@"',
+            "s14-test-save", "/usr/local/bin/php", "-r", php, "--", *before, *after, timeout=60)
+        require(reply.returncode == 0, "S14_KNOWN_RELOAD_STOCK_SAVE_REFUSED:rc=" + str(reply.returncode))
+        require(model_image(after) == structural and reusable_config_projection() == foreign and
+                without_config(image()) == without_config(original), "S14_KNOWN_RELOAD_SAVE_DRIFT")
+    def check(decision, reason, label):
+        before = image()
+        reply = command(str(SERVICE), "reload", "--check", "--json", timeout=180)
+        require(image() == before, "S14_KNOWN_RELOAD_CHECK_MUTATED:" + label)
+        require(known_reload_receipt(reply, generation, decision, reason),
+                "S14_KNOWN_RELOAD_WRONG_DECISION:" + label + ":rc=" + str(reply.returncode))
+        print("S14_NATIVE_KNOWN_RELOAD_" + label + "=PASS", flush=True)
+    check("RELOAD_SAFE", "committed-reread-eligible", "BASELINE")
+    single, both, unused = (changed[0], base[1]), changed, (base[0], changed[1])
+    save(base, single)
+    check("RELOAD_SAFE", "candidate-reload-eligible", "SINGLE")
+    save(single, both)
+    check("RESTART_REQUIRED", "candidate-restart-required", "MULTI")
+    save(both, unused)
+    check("REFUSE", "committed-reread-unverified", "INACTIVE")
+    save(unused, base)
+    check("RELOAD_SAFE", "committed-reread-eligible", "RESTORED")
+    saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    service_action("stop")
+    check_process(False)
+    kernel(False)
+    require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal and
+            reusable_config_projection() == foreign and committed_id() == generation,
+            "S14_KNOWN_RELOAD_FINAL_STOP_DRIFT")
+    print("S14_NATIVE_KNOWN_RELOAD_STOPPED=PASS", flush=True)
+    return {"status": "PASS_S14_KNOWN_HOSTLIST_RELOAD_CHECK", "source_sha": head,
+            "generation": generation, "single_reload_safe": True, "multi_restart_required": True,
+            "inactive_refused": True, "original_model_restored": True, "readonly_check": True,
+            "foreign_config_preserved": True, "foreign_ipfw_preserved": True, "terminal_stopped": True,
+            "actual_power_reboot": False, "disposable_fault_injection": False}
+
+
 def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
                              public_http: bool = False) -> dict:
     """One real saved-Config Remove; only an unused, exclusive test Lua file.
@@ -1470,7 +1612,7 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
 
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
                         reusable: bool = False, remove_trial: bool = False,
-                        remove_recovery: bool = False, wan_only: bool = False) -> dict:
+                        remove_recovery: bool = False, wan_only: bool = False, known_only: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -1485,6 +1627,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             "S14_WAN_RELOAD_MODE_CONFLICT")
     require((not reusable or not first_on) and (not remove_trial or reusable) and
             (not remove_recovery or not any((reusable, first_on, remove_trial))), "NCE_LIST_MODE_CONFLICT")
+    require(not known_only or (reusable and not any((first_on, remove_trial, remove_recovery, wan_only))),
+            "S14_KNOWN_RELOAD_MODE_CONFLICT")
     if reusable:
         foreign_config = reusable_config_projection()
         node = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
@@ -1613,6 +1757,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    if known_only:
+        return focused_known_reload(head, apply, kernel)
     if wan_only:
         return focused_static_ipv6_wan(head, temporary_wan, temporary_device, apply, kernel)
     if remove_recovery:
@@ -2905,7 +3051,8 @@ def reusable_auto_context(suite="s13-auto-lifecycle"):
     remain separate gates. Never use this as a manual root test entrypoint.
     """
     require(suite in ("s13-auto-lifecycle", "s13-list-lifecycle", "s13-auto-no-change",
-                      "s13-auto-running-diagnostic", "s13-auto-running-change", "s13-list-remove"),
+                      "s13-auto-running-diagnostic", "s13-auto-running-change", "s13-list-remove",
+                      "s14-known-reload-check"),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = native_root()
     root = Path("/root/zapret2-ci-tools/universal-v1")
@@ -4467,7 +4614,13 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
             running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
             remove_recovery: bool = False, remove_http: bool = False,
-            wan_only: bool = False) -> dict:
+            wan_only: bool = False, known_only: bool = False) -> dict:
+    require(not known_only or not any((crash, start_preflight, start_physical, stopped_p2c,
+            stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
+            retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
+            running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
+            running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot,
+            reusable_remove, remove_recovery, remove_http, wan_only)), "S14_KNOWN_RELOAD_MODE_CONFLICT")
     require(not wan_only or not any((crash, start_preflight, start_physical, stopped_p2c,
             stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
             retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
@@ -4516,7 +4669,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
              not any((crash, start_preflight, start_physical,
                       stopped_p2c, stopped_list, first_on, retired_disable, retired_enable, retired_auto_change))),
             "NCE_REUSABLE_MODE_CONFLICT")
-    head = (reusable_auto_context("s13-list-remove") if reusable_remove else
+    head = (reusable_auto_context("s14-known-reload-check") if known_only else
+            reusable_auto_context("s13-list-remove") if reusable_remove else
             reusable_auto_context("s13-auto-running-diagnostic") if running_auto_diagnostic else
             reusable_auto_context("s13-auto-running-change") if running_auto_reusable else
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
@@ -4581,6 +4735,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         return stopped_list_matrix(head, saved, remove_recovery=True)
     if reusable_remove:
         return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
+    if known_only:
+        return stopped_list_matrix(head, saved, reusable=True, known_only=True)
     if reusable_list:
         return stopped_list_matrix(head, saved, reusable=True)
     if wan_only:
@@ -6634,7 +6790,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-known-reload-check"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6652,6 +6808,7 @@ def main() -> int:
                           reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
                          auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],
                          reusable_list=sys.argv[1:] == ["--native-reusable-list"],
+                         known_only=sys.argv[1:] == ["--native-known-reload-check"],
                          reusable_remove=sys.argv[1:] == ["--native-reusable-remove"],
                          remove_recovery=sys.argv[1:] == ["--native-remove-recovery"],
                          remove_http=sys.argv[1:] == ["--native-remove-http"],

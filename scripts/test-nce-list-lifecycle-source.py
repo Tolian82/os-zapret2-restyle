@@ -323,5 +323,129 @@ class StaticWanCheck(unittest.TestCase):
                     self.assertEqual(len(calls), 1 if case in ("missing-address", "tentative") else 2)
 
 
+class KnownReloadCheck(unittest.TestCase):
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("s14_known_route", SOURCE)
+        self.native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.native)
+        self.generation = "a" * 32
+
+    def reply(self, decision, reason):
+        qualified = decision != "REFUSE"
+        code = decision if qualified else "RELOAD_CHECK_UNAVAILABLE"
+        rc = 0 if decision == "RELOAD_SAFE" else 2
+        receipt = {"schema": 1, "action": "reload-check", "decision": decision, "code": code,
+                   "reason": reason, "runtime_state": "RUNNING", "runtime_verification": "verified",
+                   "verification": "verified" if qualified else "refused", "semantic_diff_verified": qualified,
+                   "authorization": "NONE", "physical_transition_allowed": False,
+                   "active_generation": self.generation if qualified else None,
+                   "lifecycle_result": {"schema": 1, "action": "reload", "operation_id": None,
+                       "code": code, "stage": "preflight", "exit_status": rc, "runtime_before": "RUNNING",
+                       "runtime_after": "RUNNING", "active_generation": self.generation if qualified else None,
+                       "verification": "verified" if qualified else "refused", "stderr_excerpt": None, "log_ref": None}}
+        return SimpleNamespace(returncode=rc, stdout=json.dumps(receipt)+"\n", stderr="")
+
+    def test_receipt_rejects_authority_and_ambiguous_evidence(self):
+        for decision, reason in (("RELOAD_SAFE", "candidate-reload-eligible"),
+                                 ("RESTART_REQUIRED", "candidate-restart-required"),
+                                 ("REFUSE", "committed-reread-unverified")):
+            reply = self.reply(decision, reason)
+            self.assertTrue(self.native.known_reload_receipt(reply, self.generation, decision, reason))
+            for change in ({"authorization": "FD9"}, {"physical_transition_allowed": True},
+                           {"runtime_verification": "uncertain"}, {"active_generation": "b"*32},
+                           {"reason": "other"}, {"semantic_diff_verified": None},
+                           {"lifecycle_result": {"code": decision}}):
+                bad = SimpleNamespace(returncode=reply.returncode, stderr="",
+                                      stdout=json.dumps({**json.loads(reply.stdout), **change})+"\n")
+                self.assertFalse(self.native.known_reload_receipt(bad, self.generation, decision, reason))
+
+    def test_dedicated_route_restores_only_known_fields_and_never_retries(self):
+        from unittest.mock import patch
+        native = self.native
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, wal, active = root/"config.xml", root/"operation.json", root/"active"
+            (active/"managed").mkdir(parents=True)
+            for name, _, before, _, _ in native.MANAGED_LIST_CASES:
+                (active/"managed"/name).write_text(before+"\n")
+            (active/"dvtws.args").write_text("--hostlist="+str(active/"managed/hostlist-youtube.txt"))
+            wal.write_text("committed")
+            monitor = root/"monitor.pid"
+            monitor.write_text("43")
+            for fault in (None, "wrong-receipt", "check-mutates", "save-mutates"):
+                with self.subTest(fault=fault):
+                    trace = []
+                    def put(y,u):
+                        config.write_text(f"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                            f"</general><hostlist><youtubedomains>{y}</youtubedomains><userdomains>{u}</userdomains>"
+                            "</hostlist></Zapret></OPNsense></opnsense>")
+                    put("example.com", "example.net")
+                    original_path = Path
+                    def path(value):
+                        return monitor if value == "/var/run/zapret2-supervisor-monitor.pid" else original_path(value)
+                    def values():
+                        node=ET.fromstring(config.read_bytes()).find("./OPNsense/Zapret/hostlist")
+                        return node.findtext("youtubedomains"), node.findtext("userdomains")
+                    def apply(label, fields, enabled, mode, **kwargs):
+                        trace.append("apply")
+                        self.assertEqual((label, enabled, mode, kwargs),
+                                         ("KNOWN_RELOAD_FIRST_ON", True, "list", {"stop_after":False}))
+                    def command(*argv, timeout):
+                        if argv[0] == "/bin/ps":
+                            return SimpleNamespace(returncode=0,stdout="birth",stderr="")
+                        if argv[0] == "/bin/sh":
+                            self.assertIn("exec 9<",argv[2]); self.assertIn("Config::getInstance()",argv[6])
+                            self.assertEqual(tuple(argv[-4:-2]), values())
+                            trace.append("save"); put(*argv[-2:])
+                            if fault == "save-mutates": wal.write_text("changed")
+                            return SimpleNamespace(returncode=0,stdout="",stderr="")
+                        self.assertEqual(argv,(str(native.SERVICE),"reload","--check","--json"))
+                        trace.append("check")
+                        decision,reason={
+                            ("example.com","example.net"):("RELOAD_SAFE","committed-reread-eligible"),
+                            ("example.org","example.net"):("RELOAD_SAFE","candidate-reload-eligible"),
+                            ("example.org","example.com"):("RESTART_REQUIRED","candidate-restart-required"),
+                            ("example.com","example.com"):("REFUSE","committed-reread-unverified"),
+                        }[values()]
+                        reply=self.reply(decision,reason)
+                        if len(trace)>2 and fault=="wrong-receipt": reply.returncode=64
+                        if len(trace)>2 and fault=="check-mutates": wal.write_text("changed")
+                        return reply
+                    wal.write_text("committed")
+                    snapshot=SimpleNamespace(ROOTS=(),snapshot=lambda:{"config":config.read_bytes(),"wal":wal.read_bytes()})
+                    with patch.object(native,"Path",side_effect=path), patch.object(native,"CONFIG",config), \
+                         patch.object(native,"JOURNAL",wal), patch.object(native,"ACTIVE",active), \
+                         patch.object(native,"reusable_auto_context",return_value="b"*40) as context, \
+                         patch.object(native,"reusable_config_projection",return_value=b"foreign"), \
+                         patch.object(native,"committed_id",return_value=self.generation), \
+                         patch.object(native,"module",return_value=snapshot), patch.object(native,"command",side_effect=command), \
+                         patch.object(native,"check_process",side_effect=lambda enabled:42 if enabled else None), \
+                         patch.object(native,"service_action",side_effect=lambda verb:trace.append(verb)), \
+                         contextlib.redirect_stdout(io.StringIO()):
+                        if fault is None:
+                            result=native.focused_known_reload("b"*40,apply,lambda enabled:trace.append(("kernel",enabled)))
+                            self.assertTrue(result["terminal_stopped"])
+                            self.assertEqual(values(),("example.com","example.net"))
+                            self.assertEqual(trace,["apply","check","save","check","save","check","save","check","save","check","stop",("kernel",False)])
+                        else:
+                            expected={"wrong-receipt":"WRONG_DECISION","check-mutates":"CHECK_MUTATED","save-mutates":"SAVE_DRIFT"}[fault]
+                            with self.assertRaisesRegex(native.Refused,expected):
+                                native.focused_known_reload("b"*40,apply,lambda enabled:trace.append(("kernel",enabled)))
+                            self.assertEqual(trace,["apply","check","save"]+([] if fault=="save-mutates" else ["check"]))
+                        context.assert_called_once_with("s14-known-reload-check")
+        with self.assertRaisesRegex(native.Refused,"MODE_CONFLICT"):
+            native.execute(known_only=True,reusable_list=True)
+
+    def test_registry_is_bounded_zfs_only(self):
+        registry=json.loads(SOURCE.with_name("native-ci-suites.json").read_text())
+        e=registry["suites"]["s14-known-reload-check"]
+        self.assertEqual((e["runners"],e["filesystems"],e["initial"],e["final"],e["cleanup"]),
+                         (["tnas"],["zfs"],"CLEAN","STOPPED","purge"))
+        self.assertEqual(e["args"],["--native-known-reload-check"])
+        self.assertFalse(e["requires_disposable"] or e["requires_reboot"])
+        self.assertEqual(len(e["evidence"]["markers"]),6)
+
+
 if __name__ == "__main__":
     unittest.main()
