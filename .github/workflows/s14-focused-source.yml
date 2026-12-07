@@ -1,0 +1,96 @@
+name: S14 focused parallel Source qualification
+
+on:
+  push:
+    branches: ['ci/source/s14/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s14-source-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced
+    name: S14 Source (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        lane: [python-wal, python-runtime, php, shell, gui-node]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exact candidate and prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/source/s14/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --check HEAD^ HEAD
+          python3 -m pip install idna
+          command -v php sh node jq
+      - name: Selected changed-path regressions
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          case "$LANE" in
+            python-wal)
+              python3 scripts/test-tz6v5-s05b1-original-apply-error.py
+              python3 scripts/test-tz6v5-s05b2a-original-late-exit.py
+              python3 scripts/test-tz6v5-s05b2b2-early-journal.py
+              python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
+              python3 scripts/test-shared-apply-operation.py
+              python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
+              python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+                OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
+                OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
+                OriginalFd9SourceGate.test_s13_remove_cli_reports_only_bounded_refusal
+              python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
+              ;;
+            python-runtime)
+              python3 scripts/test-tz6v5-s05f1-reload-check.py
+              python3 scripts/test-tz6v5-s11-lifecycle-result.py
+              python3 scripts/test-tz6v5-s05e2-runtime-ipfw-producer.py
+              python3 scripts/test-voice-ipfw-adapter.py
+              python3 scripts/test-voice-generator-interop.py
+              python3 scripts/test-shared-apply-found-upload.py
+              python3 scripts/test-s10-first-enabled-trace.py
+              ;;
+            php)
+              php scripts/test-shared-apply-envelope.php
+              php scripts/test-shared-apply-config.php
+              php scripts/test-strategies-list-manifest.php
+              php scripts/test-voice-api-concurrency.php
+              php scripts/test-voice-settings-payload.php
+              php scripts/test-tz6v5-s11-typed-physical-failure.php
+              ;;
+            shell)
+              for f in zapret_service.sh backend/apply_runtime.sh backend/launcher.sh backend/firewall.sh; do
+                sh -n "src/opnsense/scripts/OPNsense/Zapret/$f"
+              done
+              sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
+              sh scripts/test-tz6v5-s05b2b2-original-producer.sh
+              sh scripts/test-s13-stopped-apply-receipt.sh
+              python3 scripts/test-tz6v5-s11-typed-physical-failure.py
+              ;;
+            gui-node)
+              python3 scripts/test-strategies-i18n.py
+              python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+              python3 scripts/test-voice-gui-contract.py
+              ;;
+            *) exit 69 ;;
+          esac
