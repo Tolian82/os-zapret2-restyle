@@ -10214,8 +10214,10 @@ def main(argv: list[str]) -> int:
             admitted = (("restored", "committed") if record["phase"] == "activated" else
                 ("committed",)) if learning else {"activating": ("restored",),
                 "activated": ("restored", "committed"), "config-saved": ("committed",)}[record["phase"]]
-            if (result["phase"] not in admitted or result != {**record, "phase": result["phase"]} or
-                    store.read() != result):
+            expected = {**record, "phase": result["phase"]}
+            if result["phase"] == "restored" and _first_inert_pending_failure_scope(record):
+                expected.pop("failure", None)
+            if (result["phase"] not in admitted or result != expected or store.read() != result):
                 raise SharedOperationError("first Config recovery readback mismatch")
             print("first-" + record["phase"] + "-" + result["phase"] + "=" + argv[2])
         elif managed_recovery:

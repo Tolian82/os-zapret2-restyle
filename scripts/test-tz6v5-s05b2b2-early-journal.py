@@ -243,6 +243,38 @@ class EarlyOriginal(unittest.TestCase):
             self.assertEqual(result, {**before, "phase": "restored"})
             self.assertEqual(writer.call_count, 2)
 
+    def test_first_inert_recovery_cli_exact_readback(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+        from shared_apply_operation import main
+        owner = detail()
+        pin = {"schema": 1, "generation": owner["id"], "root_sha256": "d"*64,
+               "seal_sha256": "e"*64, "candidate_sha256": owner["candidate"]}
+        before = {"schema": 1, "phase": "activating", "detail": owner, "manifest": pin}
+        pending = {**before, "failure": {"schema": 1, "code": "ENGINE_START_UNVERIFIED",
+            "action": "engine-start", "operation_id": owner["id"],
+            "observed_at": "2026-12-07T08:00:00Z", "exit_status": None, "cause": "no-live-pid"}}
+        restored = {**before, "phase": "restored"}
+        for start, result, readback, rc in (
+            (pending, restored, restored, 0),
+            (before, restored, restored, 0),
+            (pending, {**restored, "failure": pending["failure"]}, restored, 69),
+            (pending, {**restored, "phase": "committed"}, restored, 69),
+            (pending, restored, {**restored, "manifest": {**pin, "root_sha256": "f"*64}}, 69),
+            (pending, {**restored, "detail": detail("f"*32)}, restored, 69)):
+            with self.subTest(rc=rc, result=result), \
+                    patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                    patch.object(SharedApplyOperation, "read", side_effect=[start, readback]), \
+                    patch("neutral_schema3_quiescent_preimage.native_finish_bound_cold_restore",
+                          return_value=result) as recover:
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    actual = main(["shared_apply_operation.py", "recover-first-activating", owner["id"]])
+                self.assertEqual(actual, rc)
+                recover.assert_called_once_with(start)
+                self.assertEqual(out.getvalue(), "first-activating-restored=" + owner["id"] + "\n" if rc == 0 else "")
+
     def test_stale_owner_wrong_phase_cause_and_conflict_are_no_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, owner = self.setup_owner(Path(tmp) / "journal", "activating")
