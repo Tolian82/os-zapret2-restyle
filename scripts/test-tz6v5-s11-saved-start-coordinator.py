@@ -332,6 +332,23 @@ class Coordinator(unittest.TestCase):
             create(new,next_files)
             proof = origin.verify_learning_retired_successor
             self.assertEqual(proof(old,new,DIG,DIG,retired),expected)
+            observe = origin.observe_retired_managed_postimages
+            self.assertEqual(observe(old, active, retired, owner=uid), expected)
+            (active/"ipfw.txt").write_bytes(b"foreign\n")
+            with self.assertRaises(origin.AttributionError):
+                observe(old, active, retired, owner=uid)
+            (active/"ipfw.txt").write_bytes(files["ipfw.txt"])
+            project = origin._retired_managed_projection
+            replacements = project(old/"release", expected, retired, owner=uid)
+            self.assertEqual(tuple((name, after) for name, _, after in replacements), expected)
+            self.assertEqual(seal._release_hash(old/"release",uid,replacements=replacements),retired)
+            wrong_candidate = ((expected[0][0], hashlib.sha256(b"different.example\n").hexdigest()),
+                               expected[1])
+            for pins in (wrong_candidate, expected[::-1], expected[:1],
+                         (expected[0],expected[0]), (("ipfw.txt",expected[0][1]),expected[1]),
+                         ((expected[0][0],"bad"),expected[1])):
+                with self.assertRaises(origin.AttributionError):
+                    project(old/"release",pins,retired,owner=uid)
             self.assertEqual(seal.verify_seal(old,owner=uid),original)
             for changes, retired_hash in (
                     ({"managed/hostlist-youtube.txt":managed["managed/hostlist-youtube.txt"]},retired),
@@ -655,6 +672,10 @@ class Coordinator(unittest.TestCase):
         empty = hashlib.sha256(b"").hexdigest()
         idle = ((1,2,0,empty),(1,3,0,empty))
         config = self.config.read_bytes()
+        managed_bytes = {"hostlist-youtube.txt":b"youtube.example\n",
+                         "hostlist-user.txt":b"user.example\n"}
+        pins = tuple(("managed/"+name,hashlib.sha256(data).hexdigest())
+                     for name,data in managed_bytes.items())
         from unittest.mock import MagicMock
         queue = MagicMock(root=q.PRODUCER_ROOT, uid=0)
         receipts = types.SimpleNamespace(root=q.EPOCH_ROOT)
@@ -666,6 +687,7 @@ class Coordinator(unittest.TestCase):
              patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
              patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,b"seal","config")), \
              patch.object(op, "_native_bound_terminal_acked_tree", return_value=TREE) as tree, \
+             patch.object(origin, "observe_retired_managed_postimages", return_value=pins) as observe_pins, \
              patch.object(post, "_original_epoch_queue", return_value=(queue,receipts)), \
              patch.object(q, "_retired_ready_digest", return_value=READY), \
              patch.object(q, "_verify_retired_history"), \
@@ -690,9 +712,26 @@ class Coordinator(unittest.TestCase):
                 run(NEW)
             self.assertEqual(self.store.read(),checkpoint)
             tree.side_effect = None
+            observe_pins.side_effect = [pins, ((pins[0][0], "c"*64), pins[1])]
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.assertEqual(self.store.read(),checkpoint)
+            observe_pins.side_effect = None
             result = run(NEW)
             self.assertEqual(result["phase"], "prepared")
             marker = result["running_auto_origin"]
+            self.assertEqual(marker["schema"], 2)
+            self.assertEqual(marker["retired_postimages"], [list(row) for row in pins])
+            legacy = copy.deepcopy(result)
+            legacy["running_auto_origin"]["schema"] = 1
+            del legacy["running_auto_origin"]["retired_postimages"]
+            op._validate_record(legacy)
+            for invalid in ([], [list(row) for row in pins[::-1]],
+                            [list(pins[0]), list(pins[0])],
+                            [[pins[0][0], "bad"], list(pins[1])]):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record({**result, "running_auto_origin":
+                        {**marker, "retired_postimages": invalid}})
             self.assertEqual(marker["retirement"], pending["running_auto_retirement"])
             self.assertEqual(marker["cleanup"], cleanup)
             self.assertEqual(marker["wal_sha256"], scope.wal_sha256)
@@ -701,6 +740,44 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(marker["idle_producer"], [list(row) for row in idle])
             self.assertEqual(self.store.read(), result)
             self.assertIsNone(op.committed_owner(result))
+            # Real native sealed rebuild and saved-recovery gates must pass
+            # the independently ACK-qualified retired pair, not derive it
+            # from the proposed successor. Native I/O seams alone are doubled.
+            from unittest.mock import Mock
+            import shared_apply_render as render
+            work = seal.WORK / RETRY
+            plan = b"{}"
+            changed_config = {"result":"prepared", "snapshot":candidate["candidate"], "enabled":"1",
+                "changes":1, "base":DIG, "candidate":candidate["candidate"],
+                "fields":["general.autorestart"]}
+            saved_config = {"result":"prepared", "snapshot":DIG, "enabled":"1",
+                "changes":0, "base":DIG, "candidate":DIG, "fields":[]}
+            for gate, record, receipt in (
+                (op.native_bound_running_auto_rebuild_gate, result, changed_config),
+                (op.native_bound_running_auto_recovery_candidate_gate,
+                    {**result,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED}, saved_config)):
+                self.store._persist_record(record)
+                history = (proof,TREE,READY,idle,pins,receipt)
+                with contextlib.ExitStack() as native:
+                    for module,name,kwargs in (
+                        (op,"native_bound_running_auto_recovery_gate",{"return_value":history}),
+                        (origin,"_capture_file",{"side_effect":lambda path,*a: plan if path.name == "plan.json" else config}),
+                        (render,"regular",{}),
+                        (op,"_changed_auto_plan_scope",{}), (op,"_saved_start_plan_scope",{}),
+                        (wan,"_native_preflight",{"return_value":receipt}),
+                        (seal,"verify_seal",{"return_value":{"id":RETRY}})):
+                        native.enter_context(patch.object(module,name,**kwargs))
+                    project = native.enter_context(patch.object(origin,"verify_learning_retired_successor",return_value=pins))
+                    gate(NEW, RETRY, sealed=True)
+                    self.assertGreaterEqual(project.call_count, 2)
+                    for call in project.call_args_list:
+                        self.assertEqual(call.args,(seal.WORK / OLD,work,DIG,receipt["candidate"],TREE))
+                        self.assertEqual(call.kwargs,{"retired_postimages":pins})
+                    project.return_value = ((pins[0][0],"0"*64),pins[1])
+                    with self.assertRaises(op.SharedOperationError):
+                        gate(NEW, RETRY, sealed=True)
+                    self.assertEqual(self.store.read(), record)
+            self.store._persist_record(result)
             # Both unbound and bound preactivation refusals must retain
             # original RUNNING intent; no generic restored owner is visible.
             from unittest.mock import Mock
@@ -762,12 +839,24 @@ class Coordinator(unittest.TestCase):
                         "failed_manifest": failed.get("manifest"),
                         "failed_wal_sha256": owner.PendingAutoLearningScope._digest(failed),
                         "candidate_seal_sha256": hashlib.sha256(raw).hexdigest()})
+                    with patch.object(origin, "verify_learning_retired_successor", return_value=pins) as project:
+                        self.assertEqual(origin.verify_learning_recovery_successor(successor, self.t), pins)
+                        project.assert_called_once_with(self.t / OLD, self.t / RETRY,
+                            successor["detail"]["base"], successor["detail"]["candidate"],
+                            saved_origin["retired_tree_sha256"], retired_postimages=pins)
+                        project.return_value = ((pins[0][0], "0"*64), pins[1])
+                        with self.assertRaises(origin.AttributionError):
+                            origin.verify_learning_recovery_successor(successor, self.t)
                     self.assertIsNone(op.committed_owner(successor))
                     self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
                     with self.assertRaises(op.SharedOperationError):
                         transfer(NEW, RETRY)
                     with self.assertRaises(op.SharedOperationError):
                         self.store.recover_prepared(RETRY, lambda: True)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["running_auto_origin"]["retired_postimages"][0][1] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
                     corrupted = copy.deepcopy(successor)
                     corrupted["running_auto_origin"]["recovery"]["failed_detail"]["candidate"] = "0"*64
                     with self.assertRaises(op.SharedOperationError):
@@ -812,6 +901,39 @@ class Coordinator(unittest.TestCase):
                     {**rebuilt,"detail":{**rebuilt["detail"],"id":NEW}}):
                     with self.assertRaises(op.SharedOperationError):
                         op._validate_record(bad)
+                # The actual recovery gate must re-attest the transferred
+                # candidate against the independently read original live pair.
+                import auto_detect_learning_retirement as retirement
+                with contextlib.ExitStack() as actual_recovery:
+                    retired_scope = Mock()
+                    retired_scope.read_record.return_value = rebuilt
+                    retired_scope.require_empty_ipfw.return_value = proof
+                    for module,name,kwargs in (
+                        (owner.RetiredRunningAutoScope,"from_record",{"return_value":retired_scope}),
+                        (origin,"_capture_file",{"side_effect":lambda path,*a: managed_bytes.get(path.name,raw)}),
+                        (wan,"_native_preflight",{"return_value":changed_config}),
+                        (q,"_reject_cold_recovery_residue",{}), (q,"_present",{"return_value":False}),
+                        (seal,"_release_hash",{"return_value":TREE}),
+                        (retirement,"retired_learning_stopped",{"return_value":True})):
+                        actual_recovery.enter_context(patch.object(module,name,**kwargs))
+                    project = actual_recovery.enter_context(patch.object(origin,"verify_learning_retired_successor",return_value=pins))
+                    self.assertEqual(op.native_bound_running_auto_recovery_gate(RETRY),
+                                     (proof,TREE,READY,idle,pins,changed_config))
+                    self.assertGreaterEqual(project.call_count,2)
+                    for call in project.call_args_list:
+                        self.assertEqual(call.args,(seal.WORK / OLD,seal.WORK / RETRY,DIG,candidate["candidate"],TREE))
+                        self.assertEqual(call.kwargs,{"retired_postimages":pins})
+                    project.return_value = ((pins[0][0],"0"*64),pins[1])
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_recovery_gate(RETRY)
+                    self.assertEqual(self.store.read(),rebuilt)
+                    project.reset_mock()
+                    with patch.object(origin,"_capture_file",side_effect=lambda path,*a:
+                            b"changed" if path.name == "hostlist-youtube.txt" else managed_bytes.get(path.name,raw)):
+                        with self.assertRaises(op.SharedOperationError):
+                            op.native_bound_running_auto_recovery_gate(RETRY)
+                    project.assert_not_called()
+                    self.assertEqual(self.store.read(),rebuilt)
                 rebuilt_bound = {**rebuilt,"manifest":{**pin(RETRY,NEW_ROOT),
                     "candidate_sha256":candidate["candidate"],"seal_sha256":hashlib.sha256(raw).hexdigest()}}
                 op._validate_record(rebuilt_bound)

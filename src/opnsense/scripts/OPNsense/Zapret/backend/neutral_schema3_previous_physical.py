@@ -101,6 +101,37 @@ def _full_prior_tree(previous_work: Path, active: Path,
     return active_digest
 
 
+def _prepared_prior_tree(record: dict, previous_work: Path, active: Path,
+                         owner_uid: int, learning_preview=None) -> tuple[str, str]:
+    """Keep the old immutable seal distinct from an ACK-projected live tree.
+
+    Only the original native pre-Config caller supplies the projector. A
+    read-only projection is not a locked CAS/Restart witness; the existing
+    final locked equality check deliberately continues to refuse this delta.
+    """
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
+
+    try:
+        digest = _full_prior_tree(previous_work, active, owner_uid)
+        return digest, digest
+    except PreviousPhysicalRefused as exc:
+        if (str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED" or
+                not callable(learning_preview) or not _prepared_preview_scope(record) or
+                previous_work.name != record["previous"]["id"]):
+            raise
+    seal = verify_seal(previous_work, owner=owner_uid)
+    observed = _release_hash(active, owner_uid)
+    try:
+        projected = learning_preview(record)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_NOT_ATTESTED") from exc
+    if (type(projected) is not str or projected != observed or
+            verify_seal(previous_work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != observed):
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_CHANGED")
+    return seal["sha256"]["release"], observed
+
+
 def _recovery_prior_tree(record: dict, previous_work: Path, active: Path,
                          owner_uid: int) -> str:
     """Read the exact ACK-qualified retired full tree, never arbitrary drift."""
@@ -240,7 +271,8 @@ def _attest_previous_physical(*, generation: str,
                              parent: Path, journal_root: Path, owner_uid: int,
                              active: Path, child_pidfile: Path,
                              monitor_pidfile: Path,
-                             runner=subprocess.run, argv_reader=None
+                             runner=subprocess.run, argv_reader=None,
+                             learning_preview=None
                              ) -> CompletePriorPreimage:
     """Read-only original FD9 preimage; never a physical phase grant."""
     try:
@@ -272,7 +304,7 @@ def _attest_previous_physical(*, generation: str,
             # A stopped old owner requires the existing immutable native
             # epoch/P2c retirement attestation. A missing owner is NOT cold.
             raise PreviousPhysicalRefused("PREVIOUS_RUNNING_OWNER_REQUIRED")
-        original_hash = _full_prior_tree(prior_work, active, owner_uid)
+        original_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         first = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
@@ -280,19 +312,19 @@ def _attest_previous_physical(*, generation: str,
         if store.read() != before:
             raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_JOURNAL_RACED")
         saved_again = _attest_saved_wan(**args)
-        again_hash = _full_prior_tree(prior_work, active, owner_uid)
+        again_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         second = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
             runner=runner, argv_reader=argv_reader)
-        if (saved != saved_again or original_hash != again_hash or
+        if (saved != saved_again or original_tree != again_tree or
                 first != second or store.read() != before):
             raise PreviousPhysicalRefused("PREVIOUS_NATIVE_PREIMAGE_CHANGED")
         return CompletePriorPreimage(
             generation=generation, root_sha256=saved.root_sha256,
             previous_generation=previous["id"],
-            old_release_sha256=original_hash,
-            active_release_sha256=again_hash,
+            old_release_sha256=original_tree[0],
+            active_release_sha256=again_tree[1],
             saved_config_base_sha256=saved.config_base_sha256,
             resolved_wan_device=saved.verified_wan_device,
             prior_pid=first.pid, prior_birth=first.started,
@@ -315,11 +347,12 @@ def attest_previous_physical_under_fd9(*, generation: str,
         require_lifecycle_lock()
     except (OSError, RuntimeError, ValueError):
         raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_FD9_REQUIRED") from None
+    from auto_detect_original_lock_handoff import preview_native_prepared_learning_tree
     return _attest_previous_physical(
         generation=generation, native=native, effective=effective,
         enabled=enabled, parent=WORK, journal_root=DEFAULT_ROOT, owner_uid=0,
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
-        monitor_pidfile=MONITOR_PID)
+        monitor_pidfile=MONITOR_PID, learning_preview=preview_native_prepared_learning_tree)
 
 
 def _running_executable_identity(pid: int, expected_sha256: str, *,

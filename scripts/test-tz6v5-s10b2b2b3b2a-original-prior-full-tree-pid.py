@@ -157,6 +157,48 @@ class FullPreviousOwnerReadOnly(unittest.TestCase):
         with self.assertRaisesRegex(SharedOperationError, "preactivation gate"):
             self.f.f.f.original.advance("activating", self.f.f.f.detail)
 
+    def test_prepared_ack_tree_keeps_seal_and_live_identity_distinct(self):
+        import copy
+        from shared_apply_seal import _release_hash
+        f = self.f.f.f
+        record = copy.deepcopy(self.pinned)
+        record["manifest"]["schema"] = 2
+        record["previous_manifest"] = {"schema": 2}
+        record["detail"]["changed_fields"] = ["hostlist.youtubedomains"]
+        record["detail"]["page"] = record["previous"]["page"] = "strategies"
+        old = verify_seal(self.old_work, owner=os.geteuid())["sha256"]["release"]
+        target = self.active / "managed" / "hostlist-youtube.txt"
+        self.assertTrue(target.is_file())
+        target.write_bytes(target.read_bytes() + b"learned.example\n")
+        live = _release_hash(self.active, os.geteuid())
+        self.assertNotEqual(old, live)
+        def attest(preview):
+            a, b = self.patches()
+            with a, b, patch.object(gate, "SharedApplyOperation", return_value=Mock(read=Mock(return_value=record))):
+                return gate._attest_previous_physical(generation=f.generation, native=f.native,
+                    effective=f.effective, enabled=True, parent=f.parent, journal_root=f.journal_root,
+                    owner_uid=os.geteuid(), active=self.active, child_pidfile=self.pidfile,
+                    monitor_pidfile=self.monitorfile, learning_preview=preview)
+        preview = Mock(return_value=live)
+        receipt = attest(preview)
+        self.assertEqual(preview.call_count, 2)
+        preview.assert_called_with(record)
+        self.assertEqual((receipt.old_release_sha256, receipt.active_release_sha256), (old, live))
+        self.assertEqual(receipt.authorization, "NONE")
+        self.assertFalse(receipt.physical_transition_allowed)
+        self.assertFalse(receipt.promotion_allowed)
+        for callback in (None, Mock(return_value="0"*64), Mock(side_effect=(live,"0"*64))):
+            with self.assertRaises(gate.PreviousPhysicalRefused):
+                attest(callback)
+        for fields in ([], ["general.waninterface"], ["hostlist.youtubedomains", "general.waninterface"]):
+            record["detail"]["changed_fields"] = fields
+            preview.reset_mock()
+            with self.assertRaises(gate.PreviousPhysicalRefused):
+                attest(preview)
+            preview.assert_not_called()
+        self.assertEqual(verify_seal(self.old_work, owner=os.geteuid())["sha256"]["release"], old)
+        self.assertEqual(_release_hash(self.active, os.geteuid()), live)
+
     def test_all_active_bytes_including_noncritical_extra_enforced(self):
         target = self.active / "tcp-ports.txt"
         self.assertTrue(target.exists())

@@ -2115,6 +2115,228 @@ def _managed_change_preimages(old: EffectiveSnapshot, candidate: EffectiveSnapsh
     return tuple(rows)
 
 
+@dataclass(frozen=True)
+class LearningSingleEditPreimage:
+    """Detached original live-file observation; NOT a managed-write intent."""
+
+    physical_generation: str
+    physical_candidate_sha256: str
+    physical_seal_sha256: str
+    logical_generation: str
+    logical_candidate_sha256: str
+    logical_seal_sha256: str
+    before_tree_sha256: str
+    after_tree_sha256: str
+    acked_postimages: tuple
+    owned_source_sha256: tuple
+    name: str
+    before_sha256: str
+    after_sha256: str
+    live_identity: tuple
+    candidate_identity: tuple
+    authorization: str = "NONE"
+    physical_transition_allowed: bool = False
+
+
+def _learning_owned_source_pins(owned_known: dict) -> tuple:
+    from auto_detect_owned_sources import KNOWN_HOSTLISTS
+    if (type(owned_known) is not dict or set(owned_known) != set(KNOWN_HOSTLISTS) or
+            any(type(data) is not bytes for data in owned_known.values())):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OWNED_SCOPE")
+    return tuple((name, hashlib.sha256(owned_known[name]).hexdigest())
+                 for name in sorted(KNOWN_HOSTLISTS))
+
+
+def _reconstruct_learning_single_edit_images(*, previous: Path, successor: Path,
+                                               receipt: LearningSingleEditPreimage,
+                                               owned_known: dict, owner_uid: int) -> tuple:
+    """Recover original CAS bytes without relying on the mutable live target.
+
+    This is only byte parity. The original transaction must independently
+    authorize the receipt and hold the original locks, and P1 must still
+    match the exact pinned sources. Any changed source refuses, including
+    changes producing identical compiled bytes. No file or journal write.
+    """
+    from auto_detect_origin_map import (_learning_known_edit_images,
+                                       verify_learning_retired_successor)
+    from auto_detect_destination_commit import _target, _target_identity
+    from shared_apply_seal import _release_hash, _hash_file, MAX_BYTES
+
+    if (type(receipt) is not LearningSingleEditPreimage or
+            receipt.authorization != "NONE" or receipt.physical_transition_allowed is not False or
+            type(owner_uid) is not int or owner_uid != os.geteuid() or
+            not previous.is_absolute() or not successor.is_absolute() or
+            previous.parent != successor.parent or previous == successor or
+            previous.name != receipt.physical_generation or successor.name != receipt.logical_generation or
+            receipt.name not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+            _learning_owned_source_pins(owned_known) != receipt.owned_source_sha256):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SCOPE")
+    owned = dict(owned_known)
+    relative = "managed/" + receipt.name
+
+    def seal_pins():
+        return (_hash_file(previous / "bundle-seal.json", owner_uid, 1024),
+                _hash_file(successor / "bundle-seal.json", owner_uid, 1024))
+
+    pins = (receipt.physical_seal_sha256, receipt.logical_seal_sha256)
+    if seal_pins() != pins:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SEAL")
+    before_seal = verify_seal(previous, owner=owner_uid)
+    after_seal = verify_seal(successor, owner=owner_uid)
+    prior_xml = _read(previous / "candidate.xml", owner_uid, 16777216)
+    new_xml = _read(successor / "candidate.xml", owner_uid, 16777216)
+    plan_raw = _read(successor / "plan.json", owner_uid, 65536)
+    if (hashlib.sha256(prior_xml).hexdigest() != before_seal["sha256"]["candidate.xml"] or
+            hashlib.sha256(new_xml).hexdigest() != after_seal["sha256"]["candidate.xml"] or
+            hashlib.sha256(plan_raw).hexdigest() != after_seal["sha256"]["plan.json"]):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SOURCE")
+    old_pair, new_pair = _learning_known_edit_images(prior_xml, new_xml,
+        json.loads(plan_raw), receipt.physical_candidate_sha256, owned)
+    old, new = dict(old_pair), dict(new_pair)
+    before, after = old[relative], new[relative]
+    if (tuple(path for path in old if old[path] != new[path]) != (relative,) or
+            tuple((path, hashlib.sha256(data).hexdigest()) for path,data in old_pair) != receipt.acked_postimages or
+            hashlib.sha256(before).hexdigest() != receipt.before_sha256 or
+            hashlib.sha256(after).hexdigest() != receipt.after_sha256):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_BYTES")
+    if verify_learning_retired_successor(previous, successor,
+            receipt.physical_candidate_sha256, receipt.logical_candidate_sha256,
+            receipt.before_tree_sha256, retired_postimages=receipt.acked_postimages,
+            owned_known=owned) != receipt.acked_postimages:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_PARITY")
+    changes = tuple((path, _hash_file(previous / "release" / path, owner_uid, MAX_BYTES),
+                     hashlib.sha256(data).hexdigest()) for path,data in new_pair)
+    desired, desired_info = _target(successor / "release" / relative, owner_uid)
+    if (_release_hash(previous / "release", owner_uid, replacements=changes) != receipt.after_tree_sha256 or
+            desired != after or _target_identity(desired_info) != receipt.candidate_identity or
+            verify_seal(previous, owner=owner_uid) != before_seal or
+            verify_seal(successor, owner=owner_uid) != after_seal or seal_pins() != pins or
+            owned != owned_known):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_CHANGED")
+    return before, after
+
+
+def _observe_learning_single_edit(*, previous: Path, successor: Path,
+                                  active: Path, previous_digest: str,
+                                  candidate_digest: str, ack_tree_sha256: str,
+                                  owned_known: dict, old: EffectiveSnapshot,
+                                  candidate: EffectiveSnapshot,
+                                  owner_uid: int) -> LearningSingleEditPreimage:
+    """Prepare the exact read-side evidence for a same-epoch known-list CAS.
+
+    The native caller must independently obtain the ACK-tree digest, owned
+    sources and effective snapshots under original FD9/P2a/FD4/target locks.
+    Reuse the existing compiler/full-tree parity and original CAS readers.
+    No WAL change, no file replacement, no Config save and no new owner.
+    In particular the fresh candidate's epoch is NOT the live epoch.
+    """
+    from auto_detect_origin_map import observe_retired_managed_postimages
+    from auto_detect_destination_commit import _target, _target_identity
+    from neutral_effective_diff import _MANAGED, _REF_OPTIONS
+    from global_exclusions import segments
+    from shared_apply_seal import _release_hash, _hash_file, MAX_BYTES
+
+    if (type(owner_uid) is not int or owner_uid != os.geteuid() or
+            type(owned_known) is not dict or previous.parent != successor.parent or
+            not _ID.fullmatch(previous.name) or not _ID.fullmatch(successor.name) or
+            previous == successor or not all(p.is_absolute() for p in (previous, successor, active))):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_SCOPE")
+    # The pure classifier validates detached snapshot shapes before their
+    # locators are used. The sealed bytes and actual argv are rechecked below.
+    _ordinary_effective_decision((old, True), (candidate, True))
+    owned = dict(owned_known)
+    owned_pins = _learning_owned_source_pins(owned)
+    roots = (previous / "release", successor / "release", active)
+    def root_identities():
+        stats = tuple(_stat(root, owner_uid, directory=True) for root in roots)
+        return tuple((info.st_dev, info.st_ino) for info in stats)
+
+    root_ids = root_identities()
+    if len(set(root_ids)) != 3:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_ROOT_ALIAS")
+
+    def seal_snapshot(work):
+        seal = verify_seal(work, owner=owner_uid)
+        pin = _hash_file(work / "bundle-seal.json", owner_uid, 1024)
+        return seal, pin
+
+    def check_effective(work, effective):
+        release = work / "release"
+        args = _read(release / "dvtws.original.args", owner_uid, 262144)
+        if hashlib.sha256(args).hexdigest() != effective.argv_sha256:
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_ARGV_CHANGED")
+        linked = set()
+        for row in segments(args.decode("utf-8")):
+            for token in row:
+                flag, sep, value = token.partition("=")
+                if flag in _REF_OPTIONS:
+                    if not sep or not value.startswith(_MANAGED):
+                        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_EXTERNAL_REF")
+                    linked.add(value[len(_MANAGED):])
+        managed = release / "managed"
+        _stat(managed, owner_uid, directory=True)
+        digests = dict(effective.linked + effective.unlinked)
+        if (linked != set(dict(effective.linked)) or
+                set(os.listdir(managed)) != set(digests) or
+                any(_hash_file(managed / name, owner_uid, MAX_BYTES) != digest
+                    for name, digest in digests.items())):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_EFFECTIVE_CHANGED")
+
+    def observe():
+        before_seal, before_pin = seal_snapshot(previous)
+        after_seal, after_pin = seal_snapshot(successor)
+        check_effective(previous, old)
+        check_effective(successor, candidate)
+        pins = observe_retired_managed_postimages(previous, active, ack_tree_sha256,
+                                                   owner=owner_uid)
+        known = {Path(path).name: digest for path, digest in pins}
+        effective_live = replace(old,
+            linked=tuple((name, known.get(name, digest)) for name, digest in old.linked),
+            unlinked=tuple((name, known.get(name, digest)) for name, digest in old.unlinked))
+        decision = _ordinary_effective_decision((effective_live, True), (candidate, True))
+        if (decision.kind != "RELOAD_SAFE_CANDIDATE" or decision.changed_inactive or
+                len(decision.changed_active) != 1 or decision.changed_active[0] not in known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_NOT_ONE_ACTIVE_KNOWN")
+        name = decision.changed_active[0]
+        relative = "managed/" + name
+        before, live_stat = _target(active / relative, owner_uid)
+        after, candidate_stat = _target(successor / "release" / relative, owner_uid)
+        old_stat = _stat(previous / "release" / relative, owner_uid)
+        old_sha = hashlib.sha256(before).hexdigest()
+        new_sha = hashlib.sha256(after).hexdigest()
+        live_id, candidate_id = _target_identity(live_stat), _target_identity(candidate_stat)
+        if (old_sha != known[name] or new_sha != dict(candidate.linked)[name] or
+                old_sha == new_sha or
+                len({live_id[:2], candidate_id[:2], (old_stat.st_dev, old_stat.st_ino)}) != 3):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_CAS_CHANGED")
+        # The projected live tree keeps every physical epoch byte; do NOT
+        # use the fresh candidate seal as the expected post-write tree.
+        after_tree = _release_hash(active, owner_uid, replacement=(relative, old_sha, new_sha))
+        if (_release_hash(active, owner_uid) != ack_tree_sha256 or
+                root_identities() != root_ids or
+                seal_snapshot(previous) != (before_seal, before_pin) or
+                seal_snapshot(successor) != (after_seal, after_pin) or
+                _target_identity(_target(active / relative, owner_uid)[1]) != live_id or
+                _target_identity(_target(successor / "release" / relative, owner_uid)[1]) != candidate_id or
+                owned != owned_known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OBSERVATION_CHANGED")
+        receipt = LearningSingleEditPreimage(previous.name, previous_digest, before_pin,
+            successor.name, candidate_digest, after_pin, ack_tree_sha256, after_tree,
+            pins, owned_pins, name, old_sha, new_sha, live_id, candidate_id)
+        if (_reconstruct_learning_single_edit_images(previous=previous, successor=successor,
+                receipt=receipt, owned_known=owned, owner_uid=owner_uid) != (before, after) or
+                _release_hash(active, owner_uid) != ack_tree_sha256 or
+                _target_identity(_target(active / relative, owner_uid)[1]) != live_id or
+                owned != owned_known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_COMPILER_CHANGED")
+        return receipt
+
+    first = observe()
+    if observe() != first:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OBSERVATION_RACED")
+    return first
+
+
 def native_recheck_running_prepared_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str):

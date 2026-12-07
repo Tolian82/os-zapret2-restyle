@@ -306,6 +306,120 @@ class OriginalLockHandoffTests(unittest.TestCase):
             self.assertEqual(before, tuple((p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns,
                             p.stat().st_ctime_ns) for p in (self.config, self.segment)))
 
+    def test_prepared_preview_is_distinct_and_never_grants_ack(self):
+        import contextlib
+        import types
+        from unittest.mock import patch, MagicMock
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_original_v2_model as model
+        import shared_apply_operation as operation
+        generation, candidate = "a" * 32, "b" * 64
+        proof = types.SimpleNamespace(generation=generation, operation_id=generation,
+                                      owner_candidate_sha256=candidate)
+        record = {"phase": "prepared", "previous": {"id": generation, "candidate": candidate}}
+        reply = {"kind": "original-learning-prepared-preview", "generation": generation,
+                 "tree_sha256": "c" * 64, "ack_authorized": False}
+        payload = {"manual_hostlists": {"youtube": "", "user": ""}, "global_exclude": "",
+                   "config_snapshot_sha256": candidate}
+        writer = MagicMock()
+        with self.queue.exclusive():
+            args = dict(php_bin="php", php_script=PHP_FIXTURE, timeout=15,
+                        learning=True, running_preview="prepared")
+            for response in (reply, {**reply, "kind": "original-learning-running-preview"},
+                             {**reply, "ack_authorized": True}, {**reply, "generation": "d" * 32}):
+                with patch("voice_ipfw_adapter.require_lifecycle_lock") as fd9, \
+                     patch.object(handoff.subprocess, "run", return_value=subprocess.CompletedProcess(
+                         [], 0, json.dumps(response).encode(), b"")) as run:
+                    if response == reply:
+                        self.assertEqual(_original_completion_locked(self.queue, self.queue.pending / generation,
+                                                                     **args), reply)
+                        self.assertEqual(run.call_args.args[0][2], "preview-prepared-learning-with-fds")
+                        self.assertEqual(run.call_args.kwargs["pass_fds"], (self.queue.locked_fd, 9))
+                        fd9.assert_called_once()
+                    else:
+                        with self.assertRaises(OriginalLockRefused):
+                            _original_completion_locked(self.queue, self.queue.pending / generation, **args)
+        with contextlib.ExitStack() as stack:
+            for name, value in (("sys.platform", "freebsd15"), ("os.geteuid", lambda: 0),
+                                ("pwd.getpwnam", lambda name: types.SimpleNamespace(pw_gid=1))):
+                stack.enter_context(patch(name, value))
+            stack.enter_context(patch.object(handoff, "inherited_original_locks",
+                return_value=contextlib.nullcontext()))
+            stack.enter_context(patch.object(handoff, "DestinationCommit", return_value=writer))
+            stack.enter_context(patch.object(operation, "SharedApplyOperation",
+                return_value=types.SimpleNamespace(read=lambda: record)))
+            attest = stack.enter_context(patch.object(handoff, "_prepared_preview_owner", return_value=proof))
+            terminal = stack.enter_context(patch.object(handoff, "_running_preview_owner",
+                side_effect=AssertionError("terminal owner")))
+            locked = stack.enter_context(patch.object(model, "preview_original_acked_learning_tree_locked",
+                return_value="c" * 64))
+            mutate = stack.enter_context(patch.object(model, "process_original_learning_cycle",
+                side_effect=AssertionError("P1 writer")))
+            self.assertEqual(handoff._native_fd_child(generation, payload, learning=True,
+                                                     running_preview="prepared"), reply)
+            writer.exclusive_targets.assert_called_once_with(existing_only=True)
+            locked.assert_called_once(); mutate.assert_not_called(); terminal.assert_not_called()
+            self.assertTrue(all(call.args == (record,) and call.kwargs == {"config_fd": 4}
+                                for call in attest.call_args_list))
+            locked.reset_mock()
+            for bad_id, bad_payload in (("d"*32, payload), (generation, {**payload,
+                    "config_snapshot_sha256": "d"*64})):
+                with self.assertRaises(OriginalLockRefused):
+                    handoff._native_fd_child(bad_id, bad_payload, learning=True, running_preview="prepared")
+            locked.assert_not_called(); mutate.assert_not_called()
+
+    def test_prepared_preview_owner_is_exact_and_private(self):
+        import contextlib
+        from dataclasses import replace
+        from unittest.mock import patch, Mock
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_owner as owner
+        import shared_apply_operation as operation
+        generation, candidate = "a"*32, "b"*64
+        prior = {"id": generation, "candidate": candidate, "page": "strategies"}
+        detail = {"id": "d"*32, "base": candidate, "candidate": "c"*64,
+                  "page": "strategies", "changed_fields": ["hostlist.youtubedomains"]}
+        record = {"schema": 1, "phase": "prepared", "detail": detail, "previous": prior,
+                  "manifest": {"schema": 2}, "previous_manifest": {"schema": 2}}
+        proof = owner.LearningGenerationProof(owner.OwnerToken(1234, "birth", owner.CHILD_EXEC),
+            generation, generation, candidate, "e"*64, "f"*64, ())
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("sys.platform", "freebsd15"))
+            stack.enter_context(patch("os.geteuid", return_value=0))
+            fd9 = stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            store = Mock(read=Mock(return_value=record))
+            stack.enter_context(patch.object(operation, "SharedApplyOperation", return_value=store))
+            pins = stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            native = stack.enter_context(patch.object(owner, "_attest_core", return_value=proof))
+            child = stack.enter_context(patch.object(owner, "attest_prepared_ordinary_learning_predecessor",
+                                                      return_value=(proof, "1"*64)))
+            self.assertEqual(handoff._prepared_preview_owner(record), proof)
+            self.assertEqual(native.call_args.kwargs["pending_ordinary_record"], record)
+            child.assert_not_called()
+            self.assertEqual(handoff._prepared_preview_owner(record, config_fd=4), proof)
+            child.assert_called_once_with(record, 4)
+            self.assertEqual(pins.call_count, 4)
+            for invalid in ({**record, "phase": "committed"}, {**record, "found": {}},
+                            {**record, "previous_manifest": {"schema": 1}},
+                            {**record, "detail": {**detail, "changed_fields": ["general.waninterface"]}},
+                            {**record, "detail": {**detail, "changed_fields": ["hostlist.youtubedomains"]*2}}):
+                self.assertFalse(handoff._prepared_preview_scope(invalid))
+                with self.assertRaises(OriginalLockRefused):
+                    handoff._prepared_preview_owner(invalid)
+            native.return_value = replace(proof, owner_candidate_sha256="9"*64)
+            with self.assertRaises(OriginalLockRefused):
+                handoff._prepared_preview_owner(record)
+            native.return_value = proof
+            store.read.side_effect = (record, {**record, "phase": "restored"})
+            with self.assertRaises(OriginalLockRefused):
+                handoff._prepared_preview_owner(record)
+            store.read.side_effect = None
+            fd9.side_effect = RuntimeError("no FD9")
+            native.reset_mock()
+            with self.assertRaises(RuntimeError):
+                handoff._prepared_preview_owner(record)
+            native.assert_not_called()
+
     def test_running_preview_child_never_enters_writer_or_ack_path(self):
         import contextlib
         import types

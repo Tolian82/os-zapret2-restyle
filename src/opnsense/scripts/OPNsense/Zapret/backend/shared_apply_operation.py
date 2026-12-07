@@ -276,7 +276,9 @@ def _managed_batch_rows(record: dict) -> dict:
     """Decode the compact batch in the original journal; no new authority."""
     from managed_batch_wal import unpack_batch, BatchRefused
 
-    if record["detail"]["base"] == record["detail"]["candidate"] or not record["detail"]["changed_fields"]:
+    if (record["detail"]["base"] == record["detail"]["candidate"] or not record["detail"]["changed_fields"] or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
         raise SharedOperationError("managed batch requires distinct Config")
 
     def validate(row):
@@ -290,6 +292,11 @@ def _managed_batch_rows(record: dict) -> dict:
 
 def _managed_config_ready(record: dict) -> bool:
     row = record["managed"]
+    # The existing schema1 terminal path would publish the fresh logical
+    # candidate as a physical generation. Learning needs its own proven
+    # same-epoch terminal semantics before any Config save can be admitted.
+    if "learning" in row:
+        return False
     if "rows" in row:
         batch = _managed_batch_rows(record)
         return not batch["rollback"] and all("installed" in item for item in batch["rows"])
@@ -303,6 +310,95 @@ def _validate_managed_write(record: dict) -> None:
         _validate_managed_single(record)
 
 
+def _managed_learning_intent(record: dict, receipt, *, running_sha256: str,
+                             epoch_sha256: str) -> dict:
+    """Encode a qualified same-epoch preimage in the existing managed WAL.
+
+    The native caller must still independently attest FD9, FD4, P2a, P1,
+    running process and epoch. This is data binding, not that authority.
+    Existing physical and logical IDs/Config/seals are already in the WAL.
+    """
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    if (type(receipt) is not LearningSingleEditPreimage or
+            receipt.authorization != "NONE" or receipt.physical_transition_allowed is not False or
+            (receipt.physical_generation, receipt.physical_candidate_sha256,
+             receipt.physical_seal_sha256) != (record["previous"]["id"],
+                record["previous"]["candidate"], record["previous_manifest"]["seal_sha256"]) or
+            (receipt.logical_generation, receipt.logical_candidate_sha256,
+             receipt.logical_seal_sha256) != (record["detail"]["id"],
+                record["detail"]["candidate"], record["manifest"]["seal_sha256"])):
+        raise SharedOperationError("managed learning preimage identity changed")
+    row = {"name": receipt.name, "before_sha256": receipt.before_sha256,
+           "after_sha256": receipt.after_sha256, "before_identity": list(receipt.live_identity),
+           "running_sha256": running_sha256, "learning": {
+               "schema": 1, "epoch_sha256": epoch_sha256,
+               "before_tree_sha256": receipt.before_tree_sha256,
+               "after_tree_sha256": receipt.after_tree_sha256,
+               "acked_postimages": [list(item) for item in receipt.acked_postimages],
+               "owned_source_sha256": [list(item) for item in receipt.owned_source_sha256],
+               "candidate_identity": list(receipt.candidate_identity)}}
+    _validate_managed_single({**record, "phase": MANAGED_WRITING, "managed": row})
+    return row
+
+
+def _managed_learning_receipt(record: dict):
+    """Read the exact immutable intent; no inferred ownership or P1 bytes."""
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    _validate_managed_single(record)
+    row = record["managed"]
+    pins = row["learning"]
+    return LearningSingleEditPreimage(record["previous"]["id"], record["previous"]["candidate"],
+        record["previous_manifest"]["seal_sha256"], record["detail"]["id"],
+        record["detail"]["candidate"], record["manifest"]["seal_sha256"],
+        pins["before_tree_sha256"], pins["after_tree_sha256"],
+        tuple(map(tuple, pins["acked_postimages"])), tuple(map(tuple, pins["owned_source_sha256"])),
+        row["name"], row["before_sha256"], row["after_sha256"],
+        tuple(row["before_identity"]), tuple(pins["candidate_identity"]))
+
+
+def _validate_managed_identity(identity: object) -> None:
+    if (type(identity) is not list or len(identity) != 9 or
+            any(type(n) is not int or n < 0 for n in identity) or
+            not identity[1] or identity[8] != 1 or not stat.S_ISREG(identity[5]) or
+            identity[5] & 0o022):
+        raise SharedOperationError("invalid managed file identity")
+
+
+def _validate_managed_learning(record: dict, row: dict) -> None:
+    pins = row["learning"]
+    names = ("user", "youtube")
+    paths = tuple("managed/hostlist-" + name + ".txt" for name in ("youtube", "user"))
+    fields = {"hostlist." + name + "domains" for name in names}
+    detail = record["detail"]
+    if (record["phase"] != MANAGED_WRITING or record["previous"]["page"] != "strategies" or
+            detail["base"] == detail["candidate"] or not detail["changed_fields"] or
+            not set(detail["changed_fields"]).issubset(fields) or
+            row["name"] not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+            "running_sha256" not in row or type(pins) is not dict or set(pins) != {
+                "schema", "epoch_sha256", "before_tree_sha256", "after_tree_sha256",
+                "acked_postimages", "owned_source_sha256", "candidate_identity"} or
+            type(pins["schema"]) is not int or pins["schema"] != 1 or
+            any(type(pins[k]) is not str or not DIGEST.fullmatch(pins[k]) for k in
+                ("epoch_sha256", "before_tree_sha256", "after_tree_sha256")) or
+            pins["before_tree_sha256"] == pins["after_tree_sha256"]):
+        raise SharedOperationError("invalid managed learning intent")
+    for key, expected in (("acked_postimages", paths), ("owned_source_sha256", names)):
+        pairs = pins[key]
+        if (type(pairs) is not list or len(pairs) != len(expected) or
+                any(type(pair) is not list or len(pair) != 2 or pair[0] != name or
+                    type(pair[1]) is not str or not DIGEST.fullmatch(pair[1])
+                    for pair, name in zip(pairs, expected))):
+            raise SharedOperationError("invalid managed learning source pins")
+    if dict(pins["acked_postimages"])["managed/" + row["name"]] != row["before_sha256"]:
+        raise SharedOperationError("managed learning before-image differs from ACK")
+    _validate_managed_identity(pins["candidate_identity"])
+    _validate_managed_identity(row["before_identity"])
+    if pins["candidate_identity"][:2] == row["before_identity"][:2]:
+        raise SharedOperationError("managed learning candidate aliases live file")
+
+
 def _validate_managed_single(record: dict) -> None:
     from neutral_effective_diff import _REF_FILE
 
@@ -311,15 +407,19 @@ def _validate_managed_single(record: dict) -> None:
                         "previous_manifest", "managed"} or
             record["detail"]["page"] != "strategies" or
             record["previous"]["candidate"] != record["detail"]["base"] or
-            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
             type(row) is not dict or not _MANAGED_BASE <= row.keys() or
-            row.keys() - _MANAGED_BASE - {"ready", "barrier", "installed", "restore", "running_sha256"} or
+            row.keys() - _MANAGED_BASE - {"ready", "barrier", "installed", "restore", "running_sha256", "learning"} or
             type(row["name"]) is not str or not _REF_FILE.fullmatch(row["name"]) or
             any(type(row[k]) is not str or not DIGEST.fullmatch(row[k])
                 for k in ("before_sha256", "after_sha256")) or
             row["before_sha256"] == row["after_sha256"] or
             ("ready" not in row and ("installed" in row or "restore" in row))):
         raise SharedOperationError("invalid original managed write intent")
+    schema = 2 if "learning" in row else 1
+    if record["manifest"]["schema"] != schema or record["previous_manifest"]["schema"] != schema:
+        raise SharedOperationError("invalid original managed write intent")
+    if "learning" in row:
+        _validate_managed_learning(record, row)
     if "running_sha256" in row and (type(row["running_sha256"]) is not str or
                                     not DIGEST.fullmatch(row["running_sha256"])):
         raise SharedOperationError("invalid managed running owner digest")
@@ -332,12 +432,7 @@ def _validate_managed_single(record: dict) -> None:
     for key in ("before_identity", "installed"):
         if key not in row:
             continue
-        identity = row[key]
-        if (type(identity) is not list or len(identity) != 9 or
-                any(type(n) is not int or n < 0 for n in identity) or
-                not identity[1] or identity[8] != 1 or not stat.S_ISREG(identity[5]) or
-                identity[5] & 0o022):
-            raise SharedOperationError("invalid managed file identity")
+        _validate_managed_identity(row[key])
     for key, digest in (("ready", "after_sha256"), ("restore", "before_sha256")):
         if key in row:
             pin = row[key]
@@ -800,6 +895,8 @@ def _validate_running_auto_origin(record: dict) -> None:
     marker = record["running_auto_origin"]
     fields = {"schema", "retirement", "cleanup", "wal_sha256",
               "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
+    if type(marker) is dict and marker.get("schema") == 2:
+        fields.add("retired_postimages")
     recovery = type(marker) is dict and "recovery" in marker
     rebuilt = type(marker) is dict and "rebuilt" in marker
     if recovery:
@@ -818,12 +915,20 @@ def _validate_running_auto_origin(record: dict) -> None:
                       RUNNING_AUTO_RESTORE_REQUIRED) or
             not required <= set(record) or set(record) - allowed or
             type(marker) is not dict or set(marker) != fields or
-            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            type(marker["schema"]) is not int or marker["schema"] not in (1, 2) or
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
                 for key in ("wal_sha256", "retired_tree_sha256", "retired_ready_sha256")) or
             type(marker["idle_producer"]) is not list or
             any(type(row) is not list for row in marker["idle_producer"])):
         raise SharedOperationError("untrusted RUNNING Auto retired handoff")
+    if marker["schema"] == 2:
+        paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+        pins = marker["retired_postimages"]
+        if (type(pins) is not list or len(pins) != len(paths) or
+                any(type(row) is not list or len(row) != 2 or row[0] != path or
+                    type(row[1]) is not str or not DIGEST.fullmatch(row[1])
+                    for path, row in zip(paths, pins))):
+            raise SharedOperationError("RUNNING Auto retired managed pins refused")
     original_detail = record["detail"]
     if recovery:
         transfer = marker["recovery"]
@@ -2127,7 +2232,7 @@ class SharedApplyOperation:
         if saved_base is not None and not recovering_save:
             raise SharedOperationError("managed restore requires exact saved base")
         if (expected["phase"] == "prepared" and type(managed) is dict and
-                managed.keys() - {"running_sha256"} == _MANAGED_BASE):
+                managed.keys() - {"running_sha256", "learning"} == _MANAGED_BASE):
             next_record.update(phase=MANAGED_WRITING, managed=managed)
         elif expected["phase"] == MANAGED_WRITING or recovering_save:
             if managed is None:
@@ -6071,6 +6176,7 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
     import contextlib
     import io
     from auto_detect_owner import PendingAutoLearningScope
+    from auto_detect_origin_map import observe_retired_managed_postimages
     from auto_detect_minute import native_retired_ready
     from auto_detect_post_drop import _original_epoch_queue
     from neutral_schema3_quiescent_preimage import (
@@ -6099,6 +6205,8 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         tree = _native_bound_terminal_acked_tree(
             previous["id"], previous["candidate"], WORK / previous["id"],
             COMMON_ACTIVE, 0, _pending_auto_scope=scope)
+        pins = observe_retired_managed_postimages(
+            WORK / previous["id"], COMMON_ACTIVE, tree, owner=0)
         queue, receipts = _original_epoch_queue()
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise SharedOperationError("RUNNING Auto handoff original queue scope refused")
@@ -6112,7 +6220,7 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         if (scope.require_empty_ipfw() != before[0] or
                 _observe_pending_auto_retirement(store, record, scope) != before):
             raise SharedOperationError("RUNNING Auto handoff preimage raced")
-        return before, tree, ready, idle
+        return before, tree, ready, idle, pins
 
     # Read-only original terminal readiness includes physical P2b census.
     # No new retirement/P1 attempt is authorized by this handoff.
@@ -6126,11 +6234,12 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         raise SharedOperationError("RUNNING Auto handoff evidence changed")
     result = {"schema": SCHEMA, "phase": "prepared", "detail": record["detail"],
               "previous": previous, "previous_manifest": record["previous_manifest"],
-              "running_auto_origin": {"schema": 1,
+              "running_auto_origin": {"schema": 2,
                   "retirement": record["running_auto_retirement"],
                   "cleanup": record["stop_cleanup"], "wal_sha256": scope.wal_sha256,
                   "retired_tree_sha256": first[1], "retired_ready_sha256": first[2],
-                  "idle_producer": [list(row) for row in first[3]]}}
+                  "idle_producer": [list(row) for row in first[3]],
+                  "retired_postimages": [list(row) for row in first[4]]}}
     _validate_record(result)
     require_lifecycle_lock()
     if store.read() != record:
@@ -6199,11 +6308,7 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
         if (json.loads(raw) != sealed or hashlib.sha256(raw).hexdigest() !=
                 _running_auto_candidate_seal_sha256(record)):
             raise SharedOperationError("RUNNING Auto recovery failed candidate seal changed")
-        if _running_auto_retired_projection(record):
-            from auto_detect_origin_map import verify_learning_retired_successor
-            verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
-                                               marker["retired_tree_sha256"])
-        else:
+        if not _running_auto_retired_projection(record):
             verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
         # Exact native base classification: no save or restoration of Config
         # through a second writer. A candidate-image/foreign image refuses.
@@ -6229,8 +6334,19 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
         postimages = tuple((path, hashlib.sha256(
             _capture_file(COMMON_ACTIVE / path, MAX_BYTES, 0)).hexdigest())
             for path in ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt"))
+        if (marker["schema"] == 2 and
+                postimages != tuple(tuple(row) for row in marker["retired_postimages"])):
+            raise SharedOperationError("RUNNING Auto recovery retired managed pins changed")
         if _release_hash(COMMON_ACTIVE, 0) != tree:
             raise SharedOperationError("RUNNING Auto recovery managed tree raced")
+        if _running_auto_retired_projection(record):
+            # Independently re-observe the retired ACK image before using it
+            # to verify the transferred immutable successor. In schema 2
+            # the same pair must also match the original durable WAL pins.
+            from auto_detect_origin_map import verify_learning_retired_successor
+            if verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
+                    tree, retired_postimages=postimages) != postimages:
+                raise SharedOperationError("RUNNING Auto recovery successor managed pins changed")
         queue, receipts = _original_epoch_queue()
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise SharedOperationError("RUNNING Auto recovery queue scope refused")
@@ -6380,7 +6496,7 @@ def native_bound_running_auto_rebuild_gate(operation: str, fresh: str,
         if sealed:
             signature = verify_seal(work, owner=0)
             if (verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
-                                                  history[1]) != history[4] or
+                                                  history[1], retired_postimages=history[4]) != history[4] or
                     verify_seal(work, owner=0) != signature):
                 raise SharedOperationError("RUNNING Auto rebuild lost retired postimages")
         if (_capture_file(work / "plan.json", 65536, 0) != plan or
@@ -8119,7 +8235,8 @@ def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str
         signature = None
         if sealed:
             signature = verify_seal(work, owner=0)
-            if (verify_learning_retired_successor(old, work, digest, digest, history[1]) != history[4] or
+            if (verify_learning_retired_successor(old, work, digest, digest, history[1],
+                                                  retired_postimages=history[4]) != history[4] or
                     verify_seal(work, owner=0) != signature):
                 raise SharedOperationError("RUNNING Auto recovery successor differs from retired image")
         if (_capture_file(work / "plan.json", 65536, 0) != plan or

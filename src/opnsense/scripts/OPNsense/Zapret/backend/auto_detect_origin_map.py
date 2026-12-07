@@ -1233,17 +1233,22 @@ def verify_learning_start_successor(previous: Path, successor: Path,
 
 def verify_learning_changed_successor(previous: Path, successor: Path,
                                       previous_digest: str,
-                                      candidate_digest: str) -> None:
-    """Read-only schedule-only Auto successor proof; never an activation permit.
+                                      candidate_digest: str, *,
+                                      owned_known: dict | None = None,
+                                      qualified_candidate_seal_sha256: str | None = None) -> None:
+    """Read-only Auto successor proof; never an activation permit.
 
     The native Config owner independently supplies the old/new logical
     digests. Both complete original seals and their XML/plan sources must
     agree. Do not treat a changed runtime profile, managed file, WAN, port
-    or Found write as a scheduler-only edit.
+    or Found write as a scheduler-only edit. An explicit known-list edit
+    requires the original compiler or an exact seal already qualified by
+    that compiler and bound by the caller's original transaction. This
+    detached check does not attest live P1, Config or the WAL authority.
     """
     from auto_detect_owner import MAX_MAP
     from shared_apply_operation import _changed_auto_plan_scope, _changed_auto_model_scope
-    from shared_apply_seal import _release_hash, verify_seal
+    from shared_apply_seal import _release_hash, _hash_file, verify_seal, MAX_BYTES
 
     if (type(previous_digest) is not str or type(candidate_digest) is not str or
             not re.fullmatch(r"[a-f0-9]{64}", previous_digest) or
@@ -1251,11 +1256,18 @@ def verify_learning_changed_successor(previous: Path, successor: Path,
             previous_digest == candidate_digest or previous.parent != successor.parent or
             previous == successor):
         raise AttributionError("learning_changed_successor_scope_required")
+    historical = qualified_candidate_seal_sha256 is not None
+    if historical and (owned_known is not None or
+            type(qualified_candidate_seal_sha256) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", qualified_candidate_seal_sha256)):
+        raise AttributionError("learning_known_edit_historical_scope_required")
     uid = os.geteuid()
     before = verify_seal(previous, owner=uid)
     after = verify_seal(successor, owner=uid)
 
     def observe():
+        if historical and _sha(_capture_file(successor / "bundle-seal.json", 1024, uid)) != qualified_candidate_seal_sha256:
+            raise AttributionError("learning_known_edit_historical_seal_changed")
         plan_raw = _capture_file(successor / "plan.json", 65536, uid)
         old_xml = _capture_file(previous / "candidate.xml", 16777216, uid)
         new_xml = _capture_file(successor / "candidate.xml", 16777216, uid)
@@ -1263,12 +1275,28 @@ def verify_learning_changed_successor(previous: Path, successor: Path,
                 _sha(old_xml) != before["sha256"]["candidate.xml"] or
                 _sha(new_xml) != after["sha256"]["candidate.xml"]):
             raise AttributionError("learning_changed_successor_sources_changed")
-        value = _changed_auto_plan_scope(json.loads(plan_raw), previous_digest)
-        _changed_auto_model_scope(old_xml, new_xml, value)
+        plan = json.loads(plan_raw)
+        managed = ()
+        if owned_known is not None or historical:
+            _learning_known_edit_models(old_xml, new_xml, plan, previous_digest)
+            paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+            postimages = tuple((path, _hash_file(successor / "release" / path, uid, MAX_BYTES))
+                               for path in paths)
+            if owned_known is not None:
+                _, expected = _learning_known_edit_postimages(old_xml, new_xml, plan,
+                                                              previous_digest, owned_known)
+                if postimages != expected:
+                    raise AttributionError("learning_known_edit_compiler_postimage_changed")
+            managed = tuple((path, _hash_file(previous / "release" / path, uid, MAX_BYTES), digest)
+                            for path, digest in postimages)
+            value = plan
+        else:
+            value = _changed_auto_plan_scope(plan, previous_digest)
+            _changed_auto_model_scope(old_xml, new_xml, value)
         projection = _learning_successor_projection(
             previous, successor.name, previous_digest, candidate_digest)
         verify_learning_promotion(successor, candidate_digest)
-        replacements = tuple(
+        replacements = managed + tuple(
             (name, _sha(_capture_file(previous / "release" / name,
                                      limit=MAX_MAP, owner_uid=uid)), _sha(data))
             for name, data in projection.items())
@@ -1276,22 +1304,149 @@ def verify_learning_changed_successor(previous: Path, successor: Path,
                 after["sha256"]["release"] or verify_seal(previous, owner=uid) != before or
                 verify_seal(successor, owner=uid) != after):
             raise AttributionError("learning_changed_successor_release_changed")
-        return value, tuple(sorted(projection.items()))
+        if historical and _sha(_capture_file(successor / "bundle-seal.json", 1024, uid)) != qualified_candidate_seal_sha256:
+            raise AttributionError("learning_known_edit_historical_seal_changed")
+        return value, managed, tuple(sorted(projection.items()))
 
     if observe() != observe():
         raise AttributionError("learning_changed_successor_witness_changed")
 
 
+def _retired_managed_projection(release: Path, postimages: tuple,
+                                retired_tree_sha256: str, *, owner: int) -> tuple:
+    """Project independently supplied retired P1 hashes; no write or authority.
+
+    An ACK-qualified retired full-tree digest is a caller prerequisite. The
+    candidate's managed files are not the authority for the old live image.
+    """
+    from shared_apply_seal import _release_hash, _hash_file, MAX_BYTES
+
+    paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+    if (type(postimages) is not tuple or len(postimages) != len(paths) or
+            type(retired_tree_sha256) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", retired_tree_sha256) or
+            any(type(row) is not tuple or len(row) != 2 or row[0] != path or
+                type(row[1]) is not str or not re.fullmatch(r"[a-f0-9]{64}", row[1])
+                for path, row in zip(paths, postimages))):
+        raise AttributionError("learning_retired_successor_managed_projection_invalid")
+    replacements = tuple((path, _hash_file(release / path, owner, MAX_BYTES), digest)
+                         for path, digest in postimages)
+    if _release_hash(release, owner, replacements=replacements) != retired_tree_sha256:
+        raise AttributionError("learning_retired_successor_managed_postimage_changed")
+    return replacements
+
+
+def observe_retired_managed_postimages(previous: Path, active: Path,
+                                       retired_tree_sha256: str, *, owner: int) -> tuple:
+    """Observe the exact ACK-qualified retired tree, never grant authority."""
+    from shared_apply_seal import _release_hash, _hash_file, verify_seal, MAX_BYTES
+
+    before = verify_seal(previous, owner=owner)
+    paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+
+    def observe():
+        pins = tuple((path, _hash_file(active / path, owner, MAX_BYTES)) for path in paths)
+        _retired_managed_projection(previous / "release", pins,
+                                    retired_tree_sha256, owner=owner)
+        if (_release_hash(active, owner) != retired_tree_sha256 or
+                verify_seal(previous, owner=owner) != before):
+            raise AttributionError("learning_retired_managed_observation_changed")
+        return pins
+
+    first = observe()
+    if observe() != first:
+        raise AttributionError("learning_retired_managed_observation_raced")
+    return first
+
+
+def _learning_known_edit_models(old_xml: bytes, new_xml: bytes, plan: dict,
+                                 previous_digest: str) -> tuple:
+    """Verify exact declared manual known-list delta, without reading P1."""
+    from auto_detect_owned_sources import KNOWN_HOSTLISTS
+    from config_projection_opnsense import xml_snapshot
+    from shared_apply_operation import _saved_start_plan_scope
+
+    if type(plan) is not dict:
+        raise AttributionError("learning_known_edit_scope_required")
+    fields = plan.get("changed_fields")
+    allowed = {"hostlist." + name + "domains" for name in KNOWN_HOSTLISTS}
+    if (type(fields) is not list or not fields or
+            any(type(field) is not str or field not in allowed for field in fields) or
+            len(set(fields)) != len(fields)):
+        raise AttributionError("learning_known_edit_scope_required")
+    _saved_start_plan_scope({**plan, "changed_fields": []}, previous_digest)
+    old, new = xml_snapshot(old_xml), xml_snapshot(new_xml)
+    old_host, new_host = old["hostlist"], new["hostlist"]
+    if (old["general"].get("enabled") != "1" or new["general"].get("enabled") != "1" or
+            old_host.get("mode") != "auto" or new_host.get("mode") != "auto"):
+        raise AttributionError("learning_known_edit_scope_required")
+    fields_expected = {"hostlist." + name + "domains" for name in KNOWN_HOSTLISTS
+                       if old_host.get(name + "domains") != new_host.get(name + "domains")}
+    planned = plan["candidate"]["hostlist"]
+    if (fields_expected != set(fields) or any(
+            type(old_host.get(name + "domains")) is not str or
+            type(new_host.get(name + "domains")) is not str or
+            planned.get(name + "domains") != new_host.get(name + "domains")
+            for name in KNOWN_HOSTLISTS) or
+            {**old, "hostlist": {**old_host, **{
+                name + "domains": new_host[name + "domains"] for name in KNOWN_HOSTLISTS}}} != new):
+        raise AttributionError("learning_known_edit_model_changed")
+
+    return old_host, new_host
+
+
+def _learning_known_edit_images(old_xml: bytes, new_xml: bytes, plan: dict,
+                                     previous_digest: str, owned_known: dict) -> tuple:
+    """Use the original compiler to reconstruct exact before/after bytes.
+
+    This is detached byte parity only. The caller must attest the native
+    Config digests and owned snapshot under the original locks. Do not use
+    mutable current P1 sources to validate a historical candidate.
+    """
+    from auto_detect_owned_sources import KNOWN_HOSTLISTS
+    from neutral_resource_compiler import compile_known_hostlists
+
+    if type(owned_known) is not dict:
+        raise AttributionError("learning_known_edit_owned_snapshot_required")
+    old_host, new_host = _learning_known_edit_models(old_xml, new_xml, plan, previous_digest)
+
+    def compile_pair(host):
+        effective, _, _, supplied = compile_known_hostlists(
+            host["youtubedomains"].encode("utf-8"), host["userdomains"].encode("utf-8"),
+            owned_known)
+        if not supplied:
+            raise AttributionError("learning_known_edit_owned_snapshot_required")
+        return tuple(("managed/hostlist-" + name + ".txt", effective[name])
+                     for name in KNOWN_HOSTLISTS)
+
+    return compile_pair(old_host), compile_pair(new_host)
+
+
+def _learning_known_edit_postimages(old_xml: bytes, new_xml: bytes, plan: dict,
+                                     previous_digest: str, owned_known: dict) -> tuple:
+    """Digest projection of the same original compiler, not a second composer."""
+    return tuple(tuple((path, _sha(data)) for path, data in image)
+                 for image in _learning_known_edit_images(
+                     old_xml, new_xml, plan, previous_digest, owned_known))
+
+
 def verify_learning_retired_successor(previous: Path, successor: Path,
                                      previous_digest: str, candidate_digest: str,
-                                     retired_tree_sha256: str) -> tuple:
+                                     retired_tree_sha256: str, *,
+                                     retired_postimages: tuple | None = None,
+                                     owned_known: dict | None = None,
+                                     qualified_candidate_seal_sha256: str | None = None) -> tuple:
     """Immutable successor of the *qualified* retired P1 tree.
 
     The caller must independently obtain the full ACK-qualified old tree
-    digest from original FD9 WAL/Config/P2 evidence. The two managed files
-    in the NEW seal must reconstruct exactly that digest against the OLD
-    immutable seal. Then rebind only original generation identity bytes.
-    No untrusted GUI hash, seal rewrite, or physical authorization.
+    digest from original FD9 WAL/Config/P2 evidence. Legacy schedule/saved
+    Start requires unchanged managed postimages. An explicit detached known
+    edit requires independent retired pins plus a caller-attested P1 snapshot
+    and verifies both compiler outputs separately. No native admission or
+    physical authorization follows from this byte proof. Historical proof
+    requires the exact seal previously qualified by the original live compiler
+    and pinned by the original transaction. A caller-supplied hash alone is
+    not evidence of that qualification; this helper does not grant authority.
     """
     from auto_detect_owner import MAX_MAP
     from shared_apply_operation import _saved_start_plan_scope, _changed_auto_plan_scope, _changed_auto_model_scope
@@ -1301,12 +1456,21 @@ def verify_learning_retired_successor(previous: Path, successor: Path,
             for value in (previous_digest, candidate_digest, retired_tree_sha256)) or
             previous.parent != successor.parent or previous == successor):
         raise AttributionError("learning_retired_successor_scope_required")
+    historical = qualified_candidate_seal_sha256 is not None
+    if historical and (owned_known is not None or
+            type(qualified_candidate_seal_sha256) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", qualified_candidate_seal_sha256)):
+        raise AttributionError("learning_known_edit_historical_scope_required")
+    if (owned_known is not None or historical) and (retired_postimages is None or previous_digest == candidate_digest):
+        raise AttributionError("learning_known_edit_scope_required")
     uid = os.geteuid()
     before = verify_seal(previous, owner=uid)
     after = verify_seal(successor, owner=uid)
     paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
 
     def observe():
+        if historical and _sha(_capture_file(successor / "bundle-seal.json", 1024, uid)) != qualified_candidate_seal_sha256:
+            raise AttributionError("learning_known_edit_historical_seal_changed")
         plan_raw = _capture_file(successor / "plan.json", 65536, uid)
         old_xml = _capture_file(previous / "candidate.xml", 16777216, uid)
         new_xml = _capture_file(successor / "candidate.xml", 16777216, uid)
@@ -1315,7 +1479,13 @@ def verify_learning_retired_successor(previous: Path, successor: Path,
                 _sha(new_xml) != after["sha256"]["candidate.xml"]):
             raise AttributionError("learning_retired_successor_sources_changed")
         plan = json.loads(plan_raw)
-        if previous_digest == candidate_digest:
+        compiled = None
+        if owned_known is not None:
+            compiled = _learning_known_edit_postimages(old_xml, new_xml, plan,
+                                                        previous_digest, owned_known)
+        elif historical:
+            _learning_known_edit_models(old_xml, new_xml, plan, previous_digest)
+        elif previous_digest == candidate_digest:
             _saved_start_plan_scope(plan, previous_digest)
         else:
             value = _changed_auto_plan_scope(plan, previous_digest)
@@ -1323,18 +1493,28 @@ def verify_learning_retired_successor(previous: Path, successor: Path,
         identity = _learning_successor_projection(
             previous, successor.name, previous_digest, candidate_digest)
         verify_learning_promotion(successor, candidate_digest)
-        managed = tuple((path, _hash_file(previous / "release" / path, uid, MAX_BYTES),
-                         _hash_file(successor / "release" / path, uid, MAX_BYTES))
-                        for path in paths)
-        if _release_hash(previous / "release", uid, replacements=managed) != retired_tree_sha256:
-            raise AttributionError("learning_retired_successor_managed_postimage_changed")
-        replacements = managed + tuple(
+        postimages = tuple((path, _hash_file(successor / "release" / path, uid, MAX_BYTES))
+                           for path in paths)
+        retired = postimages if retired_postimages is None else retired_postimages
+        managed = _retired_managed_projection(previous / "release", retired,
+                                              retired_tree_sha256, owner=uid)
+        if compiled is None and not historical:
+            if retired != postimages:
+                raise AttributionError("learning_retired_successor_managed_postimage_changed")
+        elif compiled is not None and compiled != (retired, postimages):
+            raise AttributionError("learning_known_edit_compiler_postimage_changed")
+        candidate_managed = tuple((path, before_hash, new_hash)
+                                  for (path, before_hash, _), (_, new_hash)
+                                  in zip(managed, postimages))
+        replacements = candidate_managed + tuple(
             (name, _sha(_capture_file(previous / "release" / name, limit=MAX_MAP, owner_uid=uid)),
              _sha(raw)) for name, raw in identity.items())
         if (_release_hash(previous / "release", uid, replacements=replacements) !=
                 after["sha256"]["release"] or verify_seal(previous, owner=uid) != before or
                 verify_seal(successor, owner=uid) != after):
             raise AttributionError("learning_retired_successor_full_tree_changed")
+        if historical and _sha(_capture_file(successor / "bundle-seal.json", 1024, uid)) != qualified_candidate_seal_sha256:
+            raise AttributionError("learning_known_edit_historical_seal_changed")
         return tuple((name, digest) for name, _, digest in managed)
 
     result = observe()
@@ -1354,9 +1534,15 @@ def verify_learning_recovery_successor(record: dict, parent: Path) -> tuple:
     if not _running_auto_retired_projection(record):
         raise AttributionError("learning_recovery_successor_scope_required")
     detail = record["detail"]
-    return verify_learning_retired_successor(parent / record["previous"]["id"],
+    marker = record["running_auto_origin"]
+    pins = (tuple(tuple(row) for row in marker["retired_postimages"])
+            if marker["schema"] == 2 else None)
+    result = verify_learning_retired_successor(parent / record["previous"]["id"],
         parent / detail["id"], detail["base"], detail["candidate"],
-        record["running_auto_origin"]["retired_tree_sha256"])
+        marker["retired_tree_sha256"], **({"retired_postimages": pins} if pins is not None else {}))
+    if pins is not None and result != pins:
+        raise AttributionError("learning_recovery_retired_postimages_changed")
+    return result
 
 
 def promote_learning_release(workspace: Path, candidate_digest: str) -> dict:
