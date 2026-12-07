@@ -89,7 +89,7 @@ class OriginalSharedGeneration(unittest.TestCase):
     def build(self, strategy: str, *, voice_on=False, mode="auto",
               exclude_domains="", exclude_ipset="", youtube_domains="youtube.com",
               user_domains="example.org", rule_max="19010",
-              divert_port="19899"):
+              divert_port="19899", registered_ips=None):
         config = self.work / "rendered-zapret.conf"
         values = {
             "ZAPRET_ENABLED": "1", "HOSTLIST_MODE": mode,
@@ -101,9 +101,22 @@ class OriginalSharedGeneration(unittest.TestCase):
             "EXCLUDE_DOMAINS": exclude_domains,
             "EXCLUDE_IPSET": exclude_ipset, "EXTRA_ARGS": "",
         }
+        if registered_ips is not None:
+            assert set(registered_ips) == {"telegram", "discord", "x", "sip", "custom"}
+            values.update({name.upper() + "_IPS": value for name, value in registered_ips.items()})
         config.write_text("".join(k + "=" + shlex.quote(v) + "\n" for k, v in values.items()))
         write_xml(self.work / "candidate.xml", voice_on=voice_on,
                   mode=mode, divert_port=divert_port)
+        if registered_ips is not None:
+            xml = self.work / "candidate.xml"
+            tree = ET.parse(xml)
+            hostlist = tree.find("./OPNsense/Zapret/hostlist")
+            for name, value in registered_ips.items():
+                field = hostlist.find(name + "ips")
+                if field is None:
+                    field = ET.SubElement(hostlist, name + "ips")
+                field.text = value
+            tree.write(xml, encoding="utf-8")
         sources = "\n".join(". " + shlex.quote(str(BACKEND / (name + ".sh"))) for name in MODS)
         # Native configuration is source-only. The fake physical interface
         # avoids requiring any real WAN, Config daemon or packet processing.

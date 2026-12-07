@@ -819,17 +819,20 @@ class OriginalFd9SourceGate(unittest.TestCase):
             def render(path, raw, uid):
                 return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
                         config_factory=NativeConfigFacade, helpers_factory=Helpers)
-        def build(values):
+        def build(values, strategy=None):
+            strategy = strategy or fields["strategy"]["trafficargs"]
+            registered = {name: values.get(name+"ips", "91.108.13.10" if name == "telegram" else "")
+                          for name in ("telegram", "discord", "x", "sip", "custom")}
             fixture = self.p2e.OriginalSharedGeneration("runTest")
             fixture.setUp()
             self.addCleanup(fixture.doCleanups)
             if fixtures:
                 fixture.static = fixtures[0].static
             fixtures.append(fixture)
-            fixture.build(fields["strategy"]["trafficargs"], mode="list",rule_max="19099",
+            fixture.build(strategy, mode="list",rule_max="19099",
                           youtube_domains=values["youtubedomains"],user_domains=values["userdomains"],
                           exclude_domains=values["excludedomains"],
-                          exclude_ipset=values["excludeipset"])
+                          exclude_ipset=values["excludeipset"], registered_ips=registered)
             from neutral_resource_compiler import compile_known_hostlists
             known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
                 values["youtubedomains"].encode("utf-8"), values["userdomains"].encode("utf-8"), None)
@@ -843,24 +846,23 @@ class OriginalFd9SourceGate(unittest.TestCase):
             tree = ET.parse(xml)
             model = tree.find('./OPNsense/Zapret')
             ET.SubElement(model.find('general'), 'enabled').text = '1'
-            strategy = ET.SubElement(model, 'strategy')
-            ET.SubElement(strategy, 'trafficargs').text = fields['strategy']['trafficargs']
-            ET.SubElement(strategy, 'extraargs').text = ''
+            strategy_node = ET.SubElement(model, 'strategy')
+            ET.SubElement(strategy_node, 'trafficargs').text = strategy
+            ET.SubElement(strategy_node, 'extraargs').text = ''
             for name in ('youtube', 'user'):
                 ET.SubElement(model.find('hostlist'), name+'domains').text = values[name+'domains']
-            model.find('./hostlist/discordips').text = ''
             for name in ('discord', 'x', 'sip', 'custom'):
                 item = ET.SubElement(model.find('voice'), name)
                 ET.SubElement(item, 'enabled').text = '0'
                 ET.SubElement(item, 'args').text = ''
-            for name in ('xips', 'sipips', 'customips', 'excludeipset'):
-                ET.SubElement(model.find('hostlist'), name).text = values.get(name, '')
+            ET.SubElement(model.find('hostlist'), 'excludeipset').text = values['excludeipset']
             ET.SubElement(model.find('hostlist'), 'excludedomains').text = values['excludedomains']
             tree.write(xml, encoding='utf-8')
             self.original_plan(fixture)
             create_seal(fixture.work, owner=os.geteuid())
-            inputs = original_input(fields['strategy']['trafficargs'], mode='list',
+            inputs = original_input(strategy, mode='list',
                                     exclude=values['excludedomains'], exclude_ipset=values['excludeipset'])
+            inputs.update({name: value.encode() for name, value in registered.items()})
             inputs.update(youtube=values['youtubedomains'].encode(), user=values['userdomains'].encode())
             proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND, inputs=inputs,
                     owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version='v1.0.7')
@@ -988,6 +990,36 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
             finally:
                 new_xml.write_bytes(before)
+        # Registered IPSet content: existing active references and unchanged
+        # presence. One active logical change and a batch of inactive edits.
+        from ipset_policy import LISTS
+        registered = LISTS[:-1]
+        for i, name in enumerate(registered, 1):
+            values[name+'ips'] = f'198.51.100.{i}'
+        registered_strategy = "--filter-tcp=443\n<IPSET:telegram>\n--lua-desync=fake"
+        old, old_effective = build(values, registered_strategy)
+        values['telegramips'] = '198.51.100.11'
+        changed, changed_effective = build(values, registered_strategy)
+        self.assertIn('ipset-telegram.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'RESTART_REQUIRED'))
+        old, old_effective = changed, changed_effective
+        for i, name in enumerate(registered[1:], 12):
+            values[name+'ips'] = f'198.51.100.{i}'
+        changed, changed_effective = build(values, registered_strategy)
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'REFUSE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'198.51.100.1/24', b'0.0.0.0/0'):
+            try:
+                new_xml.write_bytes(before.replace(values['customips'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        print('S14_REGISTERED_IPSET_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_EXCLUDE_IPSET_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_EXCLUDE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
         if upstream is not None:

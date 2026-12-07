@@ -63,21 +63,25 @@ def _observe_model_pair(saved: Path, sealed: Path, saved_uid: int,
 
 
 def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict, dict]:
-    """Extract exact original HOSTLIST quoted-heredoc inputs, not shell code.
+    """Extract exact original list quoted-heredoc inputs, not shell code.
 
     All other rendered bytes must remain identical. Match the native shell
     command substitution / printf trailing-LF behavior without executing it.
     """
     from shared_apply_render import TARGETS
+    from ipset_policy import LISTS
     if type(images) is not dict or set(images) != set(TARGETS):
         raise ValueError("RELOAD_KNOWN_TEMPLATE_TARGETS")
     other = dict(images)
     conf = other['zapret.conf']
     prepared = {}
-    for name, field, upper in (('youtube', 'youtubedomains', 'YOUTUBE_DOMAINS'),
+    fields = (('youtube', 'youtubedomains', 'YOUTUBE_DOMAINS'),
                                ('user', 'userdomains', 'USER_DOMAINS'),
                                ('exclude', 'excludedomains', 'EXCLUDE_DOMAINS'),
-                               ('exclude_ipset', 'excludeipset', 'EXCLUDE_IPSET')):
+                               ('exclude_ipset', 'excludeipset', 'EXCLUDE_IPSET')) + tuple(
+        ('ipset_' + name, name + 'ips', name.upper() + '_IPS')
+        for name in LISTS if name != 'exclude')
+    for name, field, upper in fields:
         marker = '__ZAPRET_' + upper + '__'
         start = (upper + "=$(cat <<'" + marker + "'\n").encode('ascii')
         end = ('\n' + marker + '\n)\n').encode('ascii')
@@ -105,10 +109,10 @@ def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict,
 def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
                              model: SavedModelEvidence, effective, sources: Path,
                              *, sealed_uid: int = 0, render=None, owned_reader=None):
-    """Limited ordinary All/List, Voice OFF, known HOSTLIST/global Exclude diff.
+    """Limited ordinary All/List, Voice OFF, stable known list content diff.
 
     The already attested old native snapshot is reused only after proving
-    that its original HOSTLIST bytes equal the existing compiler output and all
+    that its original managed list bytes equal the existing compiler output and all
     other native template inputs remain unchanged. No generation is built
     or authorized here. Structural changes and unknown sources fail closed.
     """
@@ -119,6 +123,7 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     from auto_detect_owned_sources import observe_owned_readonly, KNOWN_HOSTLISTS
     from shared_apply_render import observe_rendered_images
     from neutral_effective_diff import EffectiveSnapshot
+    from ipset_policy import LISTS
     if (type(effective) is not EffectiveSnapshot or effective.external_ref_count != 0 or
             model.matches is not False or model.enabled is not True):
         raise ValueError("RELOAD_KNOWN_OWNER_UNVERIFIED")
@@ -131,10 +136,13 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     if (old['general'].get('enabled') != '1' or old['hostlist'].get('mode') not in ('all', 'list') or
             any(v.get('enabled') not in (None, '0') for v in old['voice'].values())):
         raise ValueError("RELOAD_KNOWN_SCOPE_UNVERIFIED")
-    # Full scalar comparison except known HOSTLIST and global Exclude inputs.
+    # Full scalar comparison except the known registered and fixed list inputs.
+    registered = tuple(name for name in LISTS if name != 'exclude')
+    known_fields = ('youtubedomains', 'userdomains', 'excludedomains', 'excludeipset') + tuple(
+        name + 'ips' for name in registered)
     def without_known(tree):
         return {**tree, 'hostlist': {k: v for k, v in tree['hostlist'].items()
-                if k not in ('youtubedomains', 'userdomains', 'excludedomains', 'excludeipset')}}
+                if k not in known_fields}}
     if without_known(old) != without_known(new):
         raise ValueError("RELOAD_KNOWN_STRUCTURE_UNVERIFIED")
     render = observe_rendered_images if render is None else render
@@ -152,6 +160,10 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     new_images['exclude'], _ = _canonical_domain(new_input['exclude'], 'exclude')
     old_images['exclude_ipset'], _ = _canonical_ipset(old_input['exclude_ipset'], 'exclude')
     new_images['exclude_ipset'], _ = _canonical_ipset(new_input['exclude_ipset'], 'exclude')
+    for name in registered:
+        key = 'ipset_' + name
+        old_images[key], _ = _canonical_ipset(old_input[key], name)
+        new_images[key], _ = _canonical_ipset(new_input[key], name)
     # Global Exclude uses the original fixed root resource, not P1 or
     # the editor storage catalog. Its presence controls emitted references.
     # Changes in presence require the original structural builder; never
@@ -159,6 +171,8 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     if (old_manual_empty != new_manual_empty or old_empty != new_empty or
             bool(old_images['exclude']) != bool(new_images['exclude']) or
             bool(old_images['exclude_ipset']) != bool(new_images['exclude_ipset']) or
+            any(bool(old_images['ipset_' + name]) != bool(new_images['ipset_' + name])
+                for name in registered) or
             read_owned() != owned):
         raise ValueError("RELOAD_KNOWN_RESOURCE_PRESENCE_OR_OWNER_CHANGED")
     storage = parse_original_storage(_read(sources / 'storage.sh', sealed_uid, 128 * 1024))
@@ -166,6 +180,7 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
     names = {name: locators['hostlist.' + name] for name in KNOWN_HOSTLISTS}
     names['exclude'] = 'hostlist-exclude.txt'
     names['exclude_ipset'] = 'ipset-exclude.txt'
+    names.update({'ipset_' + name: locators['ipset.' + name] for name in registered})
     if len(set(names.values())) != len(names):
         raise ValueError("RELOAD_KNOWN_STORAGE_UNVERIFIED")
     prior = dict(effective.linked + effective.unlinked)
