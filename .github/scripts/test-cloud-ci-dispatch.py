@@ -131,6 +131,83 @@ class TestDispatch(unittest.TestCase):
                         self.run_job()
         self.api.assert_not_called()
 
+    def ack_recovery(self):
+        sha = "cce81a06f69a6789f0773f2bb68ef02ea1ebf414"
+        ref = "ci/native/s14-ack-reload/" + sha
+        route = "g07-ack-reload-recovery"
+        name = "g07-native-lifecycle.yml"
+        wid = 412447308
+        self.body = json.dumps(dict(self.job, source=sha, route=route,
+            reason="native-caller-qualification"), sort_keys=True,
+            separators=(",", ":")) + "\n"
+        self.responses["/git/ref/heads/" + ref] = {
+            "ref": "refs/heads/" + ref, "object": {"type": "commit", "sha": sha}}
+        self.responses["/actions/workflows/" + name] = {
+            "id": wid, "state": "active", "path": ".github/workflows/" + name}
+        self.responses["/contents/.github/workflows/" + name + "?ref=" + sha] = {
+            "type": "file", "path": ".github/workflows/" + name,
+            "sha": "43b3e5663a273655933bf1d1a5cdfd3d0bd15ed0"}
+        listing = "/actions/workflows/" + str(wid) + "/runs?head_sha=" + sha + "&per_page=1"
+        self.responses[listing] = {"total_count": 0, "workflow_runs": []}
+        post = "/actions/workflows/" + str(wid) + "/dispatches"
+        self.responses[post] = {"workflow_run_id": 55}
+        self.responses["/actions/runs/55"].update(workflow_id=wid, head_sha=sha, head_branch=ref)
+        return sha, ref, listing, post
+
+    def test_ack_recovery_exact_native_ref_and_one_post(self):
+        sha, ref, listing, post = self.ack_recovery()
+        report = self.run_job()
+        self.assertEqual(report["source"], sha)
+        self.assertEqual(report["route"], "g07-ack-reload-recovery")
+        self.assertEqual([c.args for c in self.posts()], [(post, {"ref": ref})])
+        self.assertLess([c.args[0] for c in self.api.call_args_list].index(listing),
+                        [c.args[0] for c in self.api.call_args_list].index(post))
+
+    def test_ack_recovery_refuses_any_existing_or_ambiguous_run(self):
+        _, _, listing, _ = self.ack_recovery()
+        for result in ({"total_count": 1, "workflow_runs": [{"status": "queued"}]},
+                       {"total_count": 1, "workflow_runs": [{"status": "completed"}]},
+                       {"total_count": 0, "workflow_runs": [{}]},
+                       {"total_count": 1, "workflow_runs": []},
+                       {"total_count": False, "workflow_runs": []}, {}, None):
+            with self.subTest(result=result):
+                self.api.reset_mock()
+                self.responses[listing] = result
+                with self.assertRaises(ValueError):
+                    self.run_job()
+                self.assertEqual(self.posts(), [])
+
+    def test_ack_recovery_is_pinned_to_reviewed_source_and_workflow(self):
+        sha, ref, _, _ = self.ack_recovery()
+        body = self.body
+        self.body = json.dumps(dict(json.loads(body), source="b" * 40),
+            sort_keys=True, separators=(",", ":")) + "\n"
+        with self.assertRaises(ValueError): self.run_job()
+        self.api.assert_not_called()
+        self.body = body
+        workflow = "/contents/.github/workflows/g07-native-lifecycle.yml?ref=" + sha
+        self.responses[workflow]["sha"] = "0" * 40
+        with self.assertRaises(ValueError): self.run_job()
+        self.assertEqual(self.posts(), [])
+        self.responses[workflow]["sha"] = "43b3e5663a273655933bf1d1a5cdfd3d0bd15ed0"
+        self.responses["/git/ref/heads/" + ref]["object"]["sha"] = "b" * 40
+        with self.assertRaises(ValueError): self.run_job()
+        self.assertEqual(self.posts(), [])
+
+    def test_ack_recovery_refuses_replay_wrong_sender_and_arbitrary_inputs(self):
+        self.ack_recovery()
+        with self.assertRaises(ValueError): self.run_job("2")
+        self.event["sender"]["id"] = 1
+        with self.assertRaises(ValueError): self.run_job()
+        self.event["sender"]["id"] = b.OWNER
+        body = self.body
+        for extra in ({"ref": "main"}, {"inputs": {}}, {"workflow": "release.yml"},
+                      {"reason": "routine"}):
+            self.body = json.dumps(dict(json.loads(body), **extra), sort_keys=True,
+                separators=(",", ":")) + "\n"
+            with self.assertRaises(ValueError): self.run_job()
+        self.api.assert_not_called()
+
     def test_ufs_is_not_routine_zfs(self):
         self.body = json.dumps(dict(self.job, route="schema3-ufs", reason="routine"), sort_keys=True, separators=(",", ":")) + "\n"
         with self.assertRaises(ValueError): b.parse(self.body)

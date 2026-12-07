@@ -15,6 +15,12 @@ OWNER = 309637356
 CONTROL = "refs/heads/ci/cloud-dispatch-bridge"
 REQUEST = ".github/cloud-ci-request.json"
 PROBE_SOURCE = "f4d059292b0729b9fed9563401476a87e60aad5e"
+# One exact recovery of the missing G07 push admission, not a generic ref
+# override or a new caller-selectable workflow. Keep the existing token.
+ACK_RECOVERY_ROUTE = "g07-ack-reload-recovery"
+ACK_RECOVERY_SOURCE = "cce81a06f69a6789f0773f2bb68ef02ea1ebf414"
+ACK_RECOVERY_WORKFLOW = 412447308
+ACK_RECOVERY_WORKFLOW_BLOB = "43b3e5663a273655933bf1d1a5cdfd3d0bd15ed0"
 # Reviewed, existing test-only workflows on the default branch. The first
 # route is an intentional UFS regression, never an equivalent ZFS result.
 ROUTES = {
@@ -29,6 +35,7 @@ ROUTES = {
     "g04-config": ("g04-native-disposable-config-init.yml", "native-caller-qualification"),
     "g06-voice": ("g06-native-shared-voice.yml", "native-caller-qualification"),
     "g07-lifecycle": ("g07-native-lifecycle.yml", "native-caller-qualification"),
+    ACK_RECOVERY_ROUTE: ("g07-native-lifecycle.yml", "native-caller-qualification"),
     "protected-pkg": ("protected-native-pkg-update.yml", "native-caller-qualification"),
     "g05-wan-tun": ("g05-native-running-wan-apply.yml", "native-caller-qualification"),
     "g06-voice-rollback": ("g06-native-fault-rollback.yml", "native-caller-qualification"),
@@ -52,6 +59,8 @@ def parse(body):
     require(type(obj["route"]) is str and obj["route"] in ROUTES, "Unknown cloud route")
     require(obj["reason"] == ROUTES[obj["route"]][1], "Route reason mismatch")
     require(obj["route"] != "dispatch-probe" or obj["source"] == PROBE_SOURCE, "Probe source not reviewed")
+    require(obj["route"] != ACK_RECOVERY_ROUTE or obj["source"] == ACK_RECOVERY_SOURCE,
+            "ACK recovery source not reviewed")
     require(body == json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n", "Noncanonical request")
     return obj
 
@@ -65,7 +74,8 @@ def dispatch(event, body, head, parent, changed, api, attempt, sleep=time.sleep)
             and changed == [REQUEST], "Only one direct request-only commit is permitted")
     job = parse(body)
     sha = job["source"]
-    ref = "ci/cloud/" + sha
+    ack_recovery = job["route"] == ACK_RECOVERY_ROUTE
+    ref = ("ci/native/s14-ack-reload/" if ack_recovery else "ci/cloud/") + sha
     ref_path = "/git/ref/heads/" + ref
     def check_ref():
         found = api(ref_path)
@@ -81,6 +91,16 @@ def dispatch(event, body, head, parent, changed, api, attempt, sleep=time.sleep)
     target = api("/contents/.github/workflows/" + name + "?ref=" + sha)
     require(target.get("type") == "file" and target.get("path") == wf["path"], "Workflow missing at source")
     check_ref()
+    if ack_recovery:
+        require(wid == ACK_RECOVERY_WORKFLOW and target.get("sha") == ACK_RECOVERY_WORKFLOW_BLOB,
+                "ACK recovery workflow not reviewed")
+        # Do not rely on a push-only list or dispatch on an ambiguous result.
+        # Any existing run (including terminal) fences this one-time recovery.
+        observed = api("/actions/workflows/" + str(wid) + "/runs?head_sha=" + sha + "&per_page=1")
+        require(type(observed) is dict and type(observed.get("total_count")) is int
+                and observed["total_count"] == 0 and observed.get("workflow_runs") == [],
+                "ACK recovery prior admission not excluded")
+        check_ref()
     # Exactly one POST. A timeout or ambiguous result is never retried.
     payload = {"ref": ref}
     if job["route"] == "dispatch-probe":
