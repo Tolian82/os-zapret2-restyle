@@ -975,6 +975,11 @@ def prepare_private_wan_assignment() -> tuple[str, str]:
     addr = command("/sbin/ifconfig", device, "inet",
                    "192.0.2.10", "netmask", "255.255.255.255", "up", timeout=15)
     require(addr.returncode == 0, "S13_WAN_FIXTURE_PRIVATE_ADDRESS_REFUSED")
+    # Keep the qualified IPv4 path and add a real static IPv6 address on
+    # the same disposable device; do not modify any existing interface.
+    addr6 = command("/sbin/ifconfig", device, "inet6",
+                    "2001:db8::10", "prefixlen", "128", "alias", timeout=15)
+    require(addr6.returncode == 0, "S14_WAN_FIXTURE_IPV6_ADDRESS_REFUSED")
     # Native Config API, not a raw write to config.xml. This only creates
     # a guest network fixture; backup=false avoids a config-event reload.
     # No production plugin code, GUI model override or second owner.
@@ -1002,6 +1007,8 @@ try {
     $entry->addChild('enable', '1');
     $entry->addChild('ipaddr', '192.0.2.10');
     $entry->addChild('subnet', '32');
+    $entry->addChild('ipaddrv6', '2001:db8::10');
+    $entry->addChild('subnetv6', '128');
     $c->save('Disposable S13 WAN test assignment', false);
     echo $name, "\n";
 } finally {
@@ -1025,6 +1032,7 @@ try {
     zapret = after.find("./OPNsense/Zapret")
     require(entry is not None and entry.findtext("if") == device and
             entry.findtext("ipaddr") == "192.0.2.10" and entry.findtext("subnet") == "32" and
+            entry.findtext("ipaddrv6") == "2001:db8::10" and entry.findtext("subnetv6") == "128" and
             [image(child) for child in interfaces if child.tag != logical] ==
             [image(child) for child in original_interfaces] and
             zapret is not None and image(zapret) == image(original_zapret) and
@@ -1045,6 +1053,37 @@ echo "accepted\n";
                 "S13_WAN_FIXTURE_NATIVE_MODEL_REFUSED:rc=" + str(reply.returncode))
     print("S13_NATIVE_WAN_ASSIGNED_OPT_FIXTURE=PASS", flush=True)
     return logical, device
+
+
+def verify_static_ipv6_reload(generation: str, logical: str, device: str, running_image) -> None:
+    """One read-only public check on the existing disposable assigned OPT."""
+    native_root()
+    require(re.fullmatch(r"[a-f0-9]{32}", generation) is not None and
+            re.fullmatch(r"opt[1-9][0-9]*", logical) is not None and
+            re.fullmatch(r"lo[1-9][0-9]*", device) is not None,
+            "S14_WAN_RELOAD_FIXTURE_IDENTITY")
+    entry = ET.fromstring(CONFIG.read_bytes()).find("./interfaces/" + logical)
+    require(entry is not None and entry.findtext("if") == device and
+            entry.findtext("ipaddrv6") == "2001:db8::10",
+            "S14_WAN_RELOAD_STATIC_IPV6_NOT_SAVED")
+    addresses = command("/sbin/ifconfig", device, timeout=15)
+    require(addresses.returncode == 0 and any(
+            row.split()[:2] == ["inet6", "2001:db8::10"] and
+            "tentative" not in row.split() and "duplicated" not in row.split()
+            for row in addresses.stdout.splitlines()),
+            "S14_WAN_RELOAD_STATIC_IPV6_NOT_PRESENT")
+    g07 = module("stage2-opnsense-g07-native-lifecycle.py")
+    s04 = module("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, SERVICE.parent / "backend")
+    def image():
+        return running_image(), s04.snapshot()
+    before = image()
+    reply = command(str(SERVICE), "reload", "--check", "--json", timeout=180)
+    after = image()
+    require(after == before, "S14_WAN_RELOAD_CHECK_MUTATED_STATE")
+    require(g07.reload_result(reply, generation, check=True),
+            "S14_WAN_RELOAD_CHECK_NOT_ELIGIBLE:rc=" + str(reply.returncode))
+    print("S14_NATIVE_STATIC_IPV6_RELOAD_CHECK=PASS", flush=True)
 
 
 def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
@@ -1921,6 +1960,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             results.append({"case":label,"generation":previous["detail"]["id"],
                             "pid":pid,"decision":"RESTART"})
             print("S13_NATIVE_" + label + "=PASS", flush=True)
+            if label == "RUNNING_WAN_CHANGE":
+                verify_static_ipv6_reload(previous["detail"]["id"], wan, device, running_image)
 
     # Establish one explicit Strategies-owned HOSTLIST selector. Use
     # reserved example domains, no Voice-owned IPSET edit or network probe.
@@ -2703,6 +2744,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             "running_structural_restart":True,"running_disable":True,
             "running_managed_reload":True,"running_managed_save_only":True,
             "running_multi_inactive_save_only":True,
+            "static_ipv6_reload_check":True,
             "running_early_exit_restored":True,"running_restored_retry":True,
             "running_old_generation":running_old_id,
             "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,

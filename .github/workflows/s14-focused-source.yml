@@ -69,6 +69,8 @@ jobs:
               ;;
             python-runtime)
               run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
+              run_check python3 scripts/test-nce-list-lifecycle-source.py
+              run_check python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
               run_check python3 scripts/test-tz6v5-s11-lifecycle-result.py
               run_check python3 scripts/test-tz6v5-s05e2-runtime-ipfw-producer.py
               run_check python3 scripts/test-voice-ipfw-adapter.py

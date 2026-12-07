@@ -214,5 +214,63 @@ class Route(unittest.TestCase):
             self.run_route()
 
 
+class StaticWanCheck(unittest.TestCase):
+    def test_disposable_static_ipv6_check_requires_exact_receipt_and_no_write(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("s14_wan_fixture", SOURCE)
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        g07 = native.module("stage2-opnsense-g07-native-lifecycle.py")
+        generation = "a" * 32
+        receipt = {
+            "decision": "RELOAD_SAFE", "authorization": "NONE",
+            "physical_transition_allowed": False, "semantic_diff_verified": True,
+            "lifecycle_result": {
+                "schema": 1, "action": "reload", "operation_id": None,
+                "code": "RELOAD_SAFE", "stage": "preflight", "exit_status": 0,
+                "runtime_before": "RUNNING", "runtime_after": "RUNNING",
+                "active_generation": generation, "verification": "verified",
+                "stderr_excerpt": None, "log_ref": None,
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.xml"
+            config.write_text("<opnsense><interfaces><opt1><if>lo1</if>"
+                              "<ipaddrv6>2001:db8::10</ipaddrv6></opt1>"
+                              "</interfaces></opnsense>")
+            for case in ("eligible", "mutated", "wrong-generation", "missing-address", "tentative"):
+                with self.subTest(case=case):
+                    row = copy.deepcopy(receipt)
+                    if case == "wrong-generation":
+                        row["lifecycle_result"]["active_generation"] = "b" * 32
+                    calls = []
+                    def run(*argv, timeout):
+                        calls.append(argv)
+                        if argv == ("/sbin/ifconfig", "lo1"):
+                            address = ("inet 192.0.2.10" if case == "missing-address" else
+                                       "inet6 2001:db8::10 tentative" if case == "tentative" else
+                                       "inet6 2001:db8::10 prefixlen 128")
+                            return SimpleNamespace(returncode=0, stdout=address+"\n", stderr="")
+                        self.assertEqual(argv, (str(native.SERVICE), "reload", "--check", "--json"))
+                        return SimpleNamespace(returncode=0, stdout=json.dumps(row)+"\n", stderr="")
+                    snapshots = iter(("original", "changed" if case == "mutated" else "original"))
+                    s04 = SimpleNamespace(ROOTS=(), snapshot=lambda: next(snapshots))
+                    with patch.object(native, "native_root"), patch.object(native, "CONFIG", config), \
+                            patch.object(native, "command", side_effect=run), \
+                            patch.object(native, "module", side_effect=lambda name: g07 if "g07" in name else s04), \
+                            contextlib.redirect_stdout(io.StringIO()) as out:
+                        if case == "eligible":
+                            native.verify_static_ipv6_reload(generation, "opt1", "lo1", lambda: "owner")
+                            self.assertIn("S14_NATIVE_STATIC_IPV6_RELOAD_CHECK=PASS", out.getvalue())
+                        else:
+                            expected = ("MUTATED_STATE" if case == "mutated" else
+                                        "NOT_ELIGIBLE" if case == "wrong-generation" else "NOT_PRESENT")
+                            with self.assertRaisesRegex(native.Refused, expected):
+                                native.verify_static_ipv6_reload(generation, "opt1", "lo1", lambda: "owner")
+                            self.assertNotIn("=PASS", out.getvalue())
+                    self.assertEqual(len(calls), 1 if case in ("missing-address", "tentative") else 2)
+
+
 if __name__ == "__main__":
     unittest.main()
