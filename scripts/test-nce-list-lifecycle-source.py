@@ -215,6 +215,57 @@ class Route(unittest.TestCase):
 
 
 class StaticWanCheck(unittest.TestCase):
+    def test_focused_wan_uses_one_original_apply_and_final_stop(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("s14_wan_route", SOURCE)
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        generation = "a" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            config, wal = Path(tmp) / "config.xml", Path(tmp) / "operation.json"
+            config.write_text("fixture")
+            wal.write_text("committed")
+            for drift in (False, True):
+                trace = []
+                config.write_text("fixture")
+                def apply(label, fields, enabled, mode, **kwargs):
+                    trace.append("apply")
+                    self.assertEqual(label, "STATIC_IPV6_WAN_FIRST_ON")
+                    self.assertTrue(enabled)
+                    self.assertEqual(mode, "list")
+                    self.assertEqual(fields["general"], {"waninterface": "opt1", "enabled": "1"})
+                    self.assertEqual(kwargs, {"stop_after": False, "wan": "opt1", "device": "lo1"})
+                def verify(ident, logical, device, observe):
+                    trace.append("check")
+                    self.assertEqual((ident, logical, device), (generation, "opt1", "lo1"))
+                    self.assertTrue(callable(observe))
+                def stop(verb):
+                    self.assertEqual(verb, "stop")
+                    trace.append("stop")
+                    if drift:
+                        config.write_text("changed")
+                with patch.object(native, "native_root"), patch.object(native.os.path, "lexists", return_value=False), \
+                        patch.object(native, "CONFIG", config), patch.object(native, "JOURNAL", wal), \
+                        patch.object(native, "reusable_config_projection", return_value=b"foreign"), \
+                        patch.object(native, "committed_id", return_value=generation), \
+                        patch.object(native, "verify_static_ipv6_reload", side_effect=verify), \
+                        patch.object(native, "service_action", side_effect=stop), \
+                        patch.object(native, "check_process", side_effect=lambda enabled: trace.append(("process", enabled))), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if drift:
+                        with self.assertRaisesRegex(native.Refused, "FINAL_STOP_DRIFT"):
+                            native.focused_static_ipv6_wan("b" * 40, "opt1", "lo1", apply,
+                                                           lambda enabled: trace.append(("kernel", enabled)))
+                    else:
+                        result = native.focused_static_ipv6_wan("b" * 40, "opt1", "lo1", apply,
+                                                               lambda enabled: trace.append(("kernel", enabled)))
+                        self.assertEqual(result["status"], "PASS_S14_STATIC_IPV6_WAN_RELOAD_CHECK")
+                        self.assertTrue(result["terminal_stopped"])
+                self.assertEqual(trace, ["apply", "check", "stop", ("process", False), ("kernel", False)])
+        with self.assertRaisesRegex(native.Refused, "MODE_CONFLICT"):
+            native.execute(wan_only=True, reusable_list=True)
+
     def test_disposable_static_ipv6_check_requires_exact_receipt_and_no_write(self):
         import importlib.util
         from unittest.mock import patch

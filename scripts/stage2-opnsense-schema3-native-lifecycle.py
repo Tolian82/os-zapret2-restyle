@@ -1086,6 +1086,49 @@ def verify_static_ipv6_reload(generation: str, logical: str, device: str, runnin
     print("S14_NATIVE_STATIC_IPV6_RELOAD_CHECK=PASS", flush=True)
 
 
+def focused_static_ipv6_wan(head: str, logical: str, device: str, apply, kernel) -> dict:
+    """Use the original clean-install and Apply fixture, without unrelated cases."""
+    native_root()
+    require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+            "S14_WAN_RELOAD_REUSABLE_GUEST_FORBIDDEN")
+    foreign = reusable_config_projection()
+    fields = managed_list_seed()
+    fields["general"] = {"waninterface": logical, "enabled": "1"}
+    fields["hostlist"]["mode"] = "list"
+    apply("STATIC_IPV6_WAN_FIRST_ON", fields, True, "list",
+          stop_after=False, wan=logical, device=device)
+    generation = committed_id()
+
+    def owner_image():
+        pid = check_process(True)
+        monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+        require(monitor.is_file() and not monitor.is_symlink(), "S14_WAN_RELOAD_MONITOR_MISSING")
+        ident = monitor.read_text().strip()
+        require(ident.isascii() and ident.isdecimal() and int(ident) > 1 and int(ident) != pid,
+                "S14_WAN_RELOAD_MONITOR_INVALID")
+        births = []
+        for value in (str(pid), ident):
+            reply = command("/bin/ps", "-ww", "-p", value, "-o", "lstart=", "-o", "command=", timeout=10)
+            require(reply.returncode == 0 and reply.stdout.strip(), "S14_WAN_RELOAD_BIRTH_UNREADABLE")
+            births.append(reply.stdout)
+        return (pid, ident, tuple(births), committed_id(),
+                config_identity(CONFIG.lstat()), config_identity(JOURNAL.lstat()))
+
+    verify_static_ipv6_reload(generation, logical, device, owner_image)
+    saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    service_action("stop")
+    check_process(False)
+    kernel(False)
+    require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal and
+            reusable_config_projection() == foreign and committed_id() == generation,
+            "S14_WAN_RELOAD_FINAL_STOP_DRIFT")
+    print("S14_NATIVE_STATIC_IPV6_WAN_FINAL_STOPPED=PASS", flush=True)
+    return {"status": "PASS_S14_STATIC_IPV6_WAN_RELOAD_CHECK", "source_sha": head,
+            "generation": generation, "static_ipv6_reload_check": True,
+            "terminal_stopped": True, "foreign_config_preserved": True,
+            "foreign_ipfw_preserved": True, "actual_power_reboot": False}
+
+
 def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
                              public_http: bool = False) -> dict:
     """One real saved-Config Remove; only an unused, exclusive test Lua file.
@@ -1427,7 +1470,7 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
 
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
                         reusable: bool = False, remove_trial: bool = False,
-                        remove_recovery: bool = False) -> dict:
+                        remove_recovery: bool = False, wan_only: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -1438,6 +1481,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
+    require(not wan_only or not any((reusable, first_on, remove_trial, remove_recovery)),
+            "S14_WAN_RELOAD_MODE_CONFLICT")
     require((not reusable or not first_on) and (not remove_trial or reusable) and
             (not remove_recovery or not any((reusable, first_on, remove_trial))), "NCE_LIST_MODE_CONFLICT")
     if reusable:
@@ -1568,6 +1613,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    if wan_only:
+        return focused_static_ipv6_wan(head, temporary_wan, temporary_device, apply, kernel)
     if remove_recovery:
         # Dedicated disposable guest, no TNAS reusable fault route.
         foreign_config = reusable_config_projection()
@@ -4419,7 +4466,17 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
             running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
-            remove_recovery: bool = False, remove_http: bool = False) -> dict:
+            remove_recovery: bool = False, remove_http: bool = False,
+            wan_only: bool = False) -> dict:
+    require(not wan_only or not any((crash, start_preflight, start_physical, stopped_p2c,
+            stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
+            retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
+            running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
+            running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot,
+            reusable_remove, remove_recovery, remove_http)), "S14_WAN_RELOAD_MODE_CONFLICT")
+    if wan_only:
+        require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S14_WAN_RELOAD_REUSABLE_GUEST_FORBIDDEN")
     require(sum((reusable_remove, remove_recovery, remove_http)) <= 1, "NCE_REMOVE_MODE_CONFLICT")
     remove_mode = os.environ.get("ZAPRET2_S13_REMOVE_MODE","list")
     require(remove_mode in ("list","auto") and (not remove_http or remove_mode == "auto"),
@@ -4526,6 +4583,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
     if reusable_list:
         return stopped_list_matrix(head, saved, reusable=True)
+    if wan_only:
+        return stopped_list_matrix(head, saved, wan_only=True)
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
     if start_physical or auto_no_change or retired_disable or retired_enable or retired_auto_change or running_auto_change:
@@ -6575,7 +6634,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6588,6 +6647,7 @@ def main() -> int:
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
+                         wan_only=sys.argv[1:] == ["--native-static-ipv6-wan"],
                           first_on=sys.argv[1:] == ["--native-first-on-list"],
                           reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
                          auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],

@@ -65,7 +65,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**']
     paths:
       - scripts/build-curl-impersonate.sh
       - scripts/stage2-opnsense-native-private-source.py
@@ -134,6 +134,11 @@ concurrency:
 
 jobs:
   source:
+    if: >-
+      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       github.ref == format('refs/heads/ci/native/s14-wan/{0}', github.sha)) }}
     name: Fail-closed canary syntax, source and non-FreeBSD refusal
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -144,7 +149,25 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: |
+      - name: Focused static IPv6 WAN preflight
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-wan/')
+        run: |
+          set -eu
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-wan/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3.13 -m pip install idna
+          python3.13 scripts/test-nce-list-lifecycle-source.py & p1=$!
+          python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
+          python3.13 scripts/test-tz6v5-s05f1-reload-check.py & p3=$!
+          rc=0
+          for pid in "$p1" "$p2" "$p3"; do wait "$pid" || rc=1; done
+          test "$rc" = 0
+          rc=0
+          refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan 2>&1) || rc=$?
+          test "$rc" = 2
+          test "$refusal" = 'TZ6V4_SCHEMA3_NATIVE=REFUSED:NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL'
+      - if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}
+        run: |
           set -eu
           sh -n scripts/build-curl-impersonate.sh
           python3.13 scripts/test-native-curl-ci-route.py
@@ -284,6 +307,7 @@ jobs:
           done
 
   native:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -338,7 +362,7 @@ jobs:
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 85
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && 30 || 85 }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -378,7 +402,9 @@ jobs:
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             # Keep the qualified first-OFF path for PR/manual regression;
             # draft push qualifies the distinct first-ON durable transaction.
-            if [ '${{ github.event_name }}' = push ]; then
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan
+            elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-first-on-list
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
