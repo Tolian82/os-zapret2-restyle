@@ -287,6 +287,7 @@ def preview_live_known_after_readonly(
         raise EffectiveKnownRefused("live_known_preview_owner_drift")
     return {
         "status": "read-only-live-after-images",
+        "owner_schema": witness["owner_schema"],
         "generation": witness["generation"],
         "operation": witness["operation"],
         "pid": witness["pid"],

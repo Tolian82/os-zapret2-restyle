@@ -745,6 +745,11 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.exercise_independent_cycles = True
         self.test_tz6v4_sealed_full_n_pretraffic_is_one_original_epoch()
 
+    def test_s14_running_minute_uses_real_live_preview(self):
+        """Original cycle consumes the real preview, not a fabricated receipt."""
+        self.native_cycle_case = "real-live-preview"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_inflight_action_projection(self):
         self.native_cycle_case = "rebind-stage-action"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -903,7 +908,26 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         config_fd = os.open(config, os.O_RDWR | os.O_NOFOLLOW)
         fcntl.flock(config_fd, fcntl.LOCK_EX)
 
+        real_live = getattr(self, "native_cycle_case", "") == "real-live-preview"
+        if real_live:
+            # Keep the original sealed epoch/proof intact. Only the detached
+            # preview fixture needs argv references relocated to private files.
+            from dataclasses import replace
+            from auto_detect_effective_known import preview_live_known_after_readonly
+            detached_args = (self.release / "dvtws.args").read_bytes().replace(
+                str(self.active).encode(), str(active).encode())
+            (active / "dvtws.args").write_bytes(detached_args)
+            detached_proof = replace(
+                proof, final_args_sha256=hashlib.sha256(detached_args).hexdigest())
+
         def live_preview(canonical, effects, **kwargs):
+            if real_live:
+                self.assertEqual(kwargs["active"], active)
+                self.assertEqual(kwargs["attest"](), proof)
+                # Same synthetic PID/birth/epoch, real inspector and composer.
+                # No manufactured receipt, only a private argv path adaptation.
+                return preview_live_known_after_readonly(
+                    canonical, effects, **{**kwargs, "attest": lambda: detached_proof})
             owned = read_owned(owned_dir, owner_uid=os.geteuid())
             shared = _target(writer.targets["auto"], os.geteuid())[0].decode()
             # This injected source-only attester replaces process/argv

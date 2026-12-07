@@ -42,6 +42,12 @@ jobs:
           python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py
           python3.13 -m py_compile scripts/stage2-opnsense-g07-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-g07-native-lifecycle.py --self-test
+          case "$GITHUB_REF" in
+            refs/heads/ci/native/s14-ack-reload/*)
+              python3.13 -m pip install idna jinja2
+              PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_s14_running_minute_uses_real_live_preview
+              PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-effective-known.py ;;
+          esac
 
   native-g07:
     needs: fast-g07

@@ -899,6 +899,7 @@ class EffectiveKnownTests(unittest.TestCase):
             manual, remove, active=active, owned_root=self.root,
             owner_uid=self.uid, attest=lambda: proof)
         self.assertEqual(preview["status"], "read-only-live-after-images")
+        self.assertEqual(preview["owner_schema"], 2)
         self.assertEqual(preview["changed"], ["youtube"])
         self.assertEqual(preview["files"]["youtube"]["after_sha256"],
                          hashlib.sha256(manual["youtube"].encode()).hexdigest())
@@ -963,6 +964,7 @@ class EffectiveKnownTests(unittest.TestCase):
         preview = preview_live_known_after_readonly(
             manual, effects, active=active, owned_root=self.root,
             owner_uid=self.uid, attest=lambda: proof)
+        self.assertEqual(preview["owner_schema"], 3)
         self.assertEqual(preview["changed"], ["youtube", "user"])
         self.assertEqual(
             preview["files"]["youtube"]["after_sha256"],
