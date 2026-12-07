@@ -976,11 +976,15 @@ class DestinationCommit:
             raise DestinationRefused("unqualified_destination_mapping")
 
     @contextmanager
-    def exclusive_targets(self):
-        """Lock the P1 snapshot and P2k2b CAS under the same root flock."""
+    def exclusive_targets(self, *, existing_only: bool = False):
+        """Lock the P1 snapshot and P2k2b CAS under the same root flock.
+
+        Detached observation uses the existing lock without creating a file.
+        """
         if getattr(self, "_gui_held", False):
             raise DestinationRefused("gui_lock_already_held")
-        with exclusive_destination_lock(self.gui_lock, self.receipts.uid):
+        with exclusive_destination_lock(self.gui_lock, self.receipts.uid,
+                                        existing_only=existing_only):
             self._gui_held = True
             try:
                 yield self

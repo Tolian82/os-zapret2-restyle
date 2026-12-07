@@ -30,9 +30,10 @@ PHP_FIXTURE = Path(__file__).with_suffix('.php')
 
 
 def probe_main(argv: list[str]) -> int:
-    if len(argv) != 2:
+    if len(argv) not in (2, 3) or (len(argv) == 3 and not re.fullmatch(r"[0-9a-f]{32}", argv[2])):
         return 64
-    root, config = map(Path, argv)
+    root, config = map(Path, argv[:2])
+    preview = argv[2] if len(argv) == 3 else None
     stage = 'payload'
     try:
         payload = json.loads(sys.stdin.read(3 * 1048576 + 1))
@@ -68,7 +69,10 @@ def probe_main(argv: list[str]) -> int:
                 else:
                     return 69
             # This fixture does not write destinations or ACK.
-            print(json.dumps({'kind': 'destination-and-cursor-committed',
+            print(json.dumps({'kind': 'original-learning-running-preview',
+                              'generation': preview, 'tree_sha256': 'b'*64,
+                              'ack_authorized': False} if preview is not None else
+                             {'kind': 'destination-and-cursor-committed',
                               'ack_authorized': False}))
         return 0
     except (OriginalLockRefused, QueueSafetyError, KeyError, ValueError,
@@ -257,6 +261,98 @@ class OriginalLockHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(OriginalLockRefused, "invalid_original_pending_cycle"):
                 _original_completion_locked(self.queue, pending, php_bin="php",
                     php_script=PHP_FIXTURE, timeout=15, learning=True, preview_stop=True)
+
+    def test_running_preview_preserves_original_fds_and_refuses_mutation_receipts(self):
+        from unittest.mock import patch
+        generation = "a" * 32
+        pending = self.queue.pending / generation
+        accepted = {"kind": "original-learning-running-preview", "generation": generation,
+                    "tree_sha256": "b" * 64, "ack_authorized": False}
+        kwargs = dict(php_bin="php", php_script=PHP_FIXTURE, timeout=15, learning=True)
+        with self.queue.exclusive():
+            before = tuple((p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns,
+                            p.stat().st_ctime_ns) for p in (self.config, self.segment))
+            # Actual PHP -> Python descriptor transport, with fixture owner/model.
+            if not sys.platform.startswith("freebsd"):
+                with patch.dict(os.environ, self.environment()), \
+                     patch("voice_ipfw_adapter.require_lifecycle_lock", side_effect=AssertionError("FD9")):
+                    self.assertEqual(_original_completion_locked(self.queue, pending, **kwargs,
+                                         running_preview="detached"), accepted)
+            for mode in ("locked", "detached"):
+                for reply in (accepted, {**accepted, "ack_authorized": True},
+                              {**accepted, "generation": "c" * 32},
+                              {**accepted, "kind": "original-learning-minute-completed"}):
+                    with patch("voice_ipfw_adapter.require_lifecycle_lock") as fd9, \
+                         patch("auto_detect_original_lock_handoff.subprocess.run",
+                               return_value=subprocess.CompletedProcess([], 0,
+                                   json.dumps(reply).encode(), b"")) as run:
+                        if reply == accepted:
+                            self.assertEqual(_original_completion_locked(self.queue, pending, **kwargs,
+                                                 running_preview=mode), accepted)
+                            self.assertEqual(run.call_args.args[0][2],
+                                "preview-running-learning-with-fds" if mode == "locked" else
+                                "observe-running-learning-with-fds")
+                            self.assertEqual(run.call_args.kwargs["pass_fds"],
+                                (self.queue.locked_fd, 9) if mode == "locked" else (self.queue.locked_fd,))
+                        else:
+                            with self.assertRaisesRegex(OriginalLockRefused, "unqualified_original_running_preview"):
+                                _original_completion_locked(self.queue, pending, **kwargs, running_preview=mode)
+                        self.assertEqual(fd9.call_count, int(mode == "locked"))
+            for change in ({"learning": False}, {"stopped_learning": True},
+                           {"retired": True}, {"preview_stop": True}, {"running_preview": "invalid"}):
+                with self.assertRaisesRegex(OriginalLockRefused, "invalid_original_pending_cycle"):
+                    _original_completion_locked(self.queue, pending,
+                        **{**kwargs, "running_preview": "detached", **change})
+            self.assertEqual(before, tuple((p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns,
+                            p.stat().st_ctime_ns) for p in (self.config, self.segment)))
+
+    def test_running_preview_child_never_enters_writer_or_ack_path(self):
+        import contextlib
+        import types
+        from unittest.mock import patch, MagicMock
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_original_v2_model as model
+        import shared_apply_operation as operation
+        generation = "a" * 32
+        candidate = "b" * 64
+        proof = types.SimpleNamespace(generation=generation, operation_id=generation,
+                                      owner_candidate_sha256=candidate)
+        payload = {"manual_hostlists": {"youtube": "", "user": ""},
+                   "global_exclude": "", "config_snapshot_sha256": candidate}
+        record = {"phase": "committed", "detail": {"id": generation, "candidate": candidate}}
+        writer = MagicMock()
+        for mode in ("locked", "detached"):
+            with contextlib.ExitStack() as stack:
+                for name, value in (("sys.platform", "freebsd15"),
+                                    ("os.geteuid", lambda: 0),
+                                    ("pwd.getpwnam", lambda name: types.SimpleNamespace(pw_gid=1))):
+                    stack.enter_context(patch(name, value))
+                stack.enter_context(patch.object(handoff, "inherited_original_locks",
+                    return_value=contextlib.nullcontext()))
+                stack.enter_context(patch.object(handoff, "DestinationCommit", return_value=writer))
+                stack.enter_context(patch.object(operation, "SharedApplyOperation",
+                    return_value=types.SimpleNamespace(read=lambda: record)))
+                attest = stack.enter_context(patch.object(handoff, "_running_preview_owner", return_value=proof))
+                locked = stack.enter_context(patch.object(model, "preview_original_acked_learning_tree_locked",
+                                                          return_value="c" * 64))
+                detached = stack.enter_context(patch.object(model, "observe_original_acked_learning_tree_locked",
+                                                            return_value="c" * 64))
+                mutate = stack.enter_context(patch.object(model, "process_original_learning_cycle",
+                                                         side_effect=AssertionError("P1 writer")))
+                writer.reset_mock()
+                reply = handoff._native_fd_child(generation, payload, learning=True, running_preview=mode)
+                self.assertEqual(reply, {"kind": "original-learning-running-preview", "generation": generation,
+                    "tree_sha256": "c" * 64, "ack_authorized": False})
+                writer.exclusive_targets.assert_called_once_with(existing_only=True)
+                called, unused = (locked, detached) if mode == "locked" else (detached, locked)
+                called.assert_called_once(); unused.assert_not_called(); mutate.assert_not_called()
+                self.assertTrue(all(call.kwargs == {"detached": mode == "detached"}
+                                    for call in attest.call_args_list))
+                called.reset_mock()
+                with self.assertRaisesRegex(OriginalLockRefused, "original_running_preview_config_changed"):
+                    handoff._native_fd_child(generation, {**payload, "config_snapshot_sha256": "d"*64},
+                                             learning=True, running_preview=mode)
+                called.assert_not_called(); mutate.assert_not_called()
 
     def test_stopped_learning_config_child_timeout_and_return_code_are_bounded(self):
         from unittest.mock import patch

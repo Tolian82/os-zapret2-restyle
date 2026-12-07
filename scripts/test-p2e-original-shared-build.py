@@ -1642,6 +1642,17 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     self.assertEqual(digest, _release_hash(active, os.geteuid()))
                     self.assertNotEqual(digest, verify_seal(self.work)["sha256"]["release"])
 
+                    def detached():
+                        with writer.exclusive_targets(existing_only=True):
+                            return model.observe_original_acked_learning_tree_locked(
+                                writer, proof, self.work, config_fd=config_fd,
+                                config_path=config, attest=lambda: proof)
+                    # No lifecycle lock or writer authorization in the detached
+                    # observer. Reuse the real original Config/P2a/target FDs.
+                    with patch("voice_ipfw_adapter.require_lifecycle_lock",
+                               side_effect=AssertionError("detached FD9")):
+                        self.assertEqual(detached(), digest)
+
                     def inventory():
                         return {str(p): (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
                                 for base in (root, active, self.work)
@@ -1652,6 +1663,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         with self.assertRaises((CursorChainRefused, DestinationRefused,
                                                 SharedBundleError, V2OriginalConfigRefused)):
                             project()
+                        self.assertEqual(inventory(), before)
+                        with self.assertRaises((CursorChainRefused, DestinationRefused,
+                                                SharedBundleError, V2OriginalConfigRefused)):
+                            detached()
                         self.assertEqual(inventory(), before)
 
                     slot = root / "00000000"

@@ -50,7 +50,7 @@ def _original_preimage():
     if detail is None or pin is None:
         raise ValueError('RELOAD_OWNER_UNBOUND')
     try:
-        witness = _native_bound_start_preimage(detail['id'], detail['page'])
+        witness = _native_bound_start_preimage(detail['id'], detail['page'], _reload_only=True)
     except SharedOperationError as exc:
         # The original S11 gate exposes only bound-start-preflight:<stage>.
         # Do not translate arbitrary lower-layer exception strings into causes.

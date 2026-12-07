@@ -69,7 +69,8 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
     from config_projection_opnsense import CONFIG
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_previous_physical import (
-        _full_prior_tree, _running_native, _running_executable_identity)
+        _full_prior_tree, _running_native, _running_executable_identity,
+        PreviousPhysicalRefused)
     from neutral_schema3_quiescent_preimage import (
         _observe_idle_producer, PRODUCER_ROOT)
     from reload_check_wan import observe_sealed_wan
@@ -105,6 +106,18 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
     if type(uid) is not int or uid <= 0:
         raise ValueError('RELOAD_OBSERVATION_CONFIG_OWNER')
 
+    def observe_tree():
+        try:
+            return _full_prior_tree(work, COMMON_ACTIVE, 0)
+        except PreviousPhysicalRefused as exc:
+            if (pin['schema'] != 2 or restored or
+                    str(exc) != 'PREVIOUS_FULL_ACTIVE_TREE_CHANGED'):
+                raise
+            # No FD9 and no mutation grant. The existing queue, native
+            # Config and existing GUI locks qualify the complete ACK tree.
+            from auto_detect_original_lock_handoff import preview_native_running_learning_tree
+            return preview_native_running_learning_tree(generation, detached=True)
+
     def observe():
         observe_clear_obligations()
         if store.read() != record:
@@ -121,7 +134,7 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
             engine_version=engine['engine_version'])
         if enabled is not True or effective.external_ref_count != 0:
             raise ValueError('RELOAD_OBSERVATION_EFFECTIVE_UNVERIFIED')
-        tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+        tree = observe_tree()
         manifest = shared_release_manifest(release)
         if (manifest['rule_base'],manifest['rule_max']) != (19000,19099):
             raise ValueError('RELOAD_OBSERVATION_IPFW_RANGE')
@@ -167,7 +180,7 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
                 model, effective, Path(__file__).resolve().parent)
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
         if (store.read() != record or _observe_model_pair(CONFIG, work / 'candidate.xml', uid) != model or
-                _full_prior_tree(work, COMMON_ACTIVE, 0) != tree):
+                observe_tree() != tree):
             raise ValueError('RELOAD_OBSERVATION_JOURNAL_CHANGED')
         observe_clear_obligations()
         return RunningObservation(generation,model,engine,effective,tree,

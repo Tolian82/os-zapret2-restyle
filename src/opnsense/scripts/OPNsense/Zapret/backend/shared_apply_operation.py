@@ -5058,7 +5058,8 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
                                  _retirement_only: bool = False,
                                  _inert_stop_only: bool = False,
                                  _running_auto_retirement: dict | None = None,
-                                 _early_remove: bool = False) -> tuple:
+                                 _early_remove: bool = False,
+                                 _reload_only: bool = False) -> tuple:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -5074,6 +5075,7 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_previous_physical import (
         _full_prior_tree, _running_executable_identity, _running_native,
+        PreviousPhysicalRefused,
     )
     from neutral_schema3_quiescent_preimage import (
         CHILD_PID, MONITOR_PID, DAEMON_PID, PRODUCER_ROOT,
@@ -5092,6 +5094,10 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
     runtime_state = "unclassified"
     try:
         require_lifecycle_lock()
+        if (type(_reload_only) is not bool or (_reload_only and (
+                force or _retirement_only or _inert_stop_only or _early_remove or
+                _running_auto_retirement is not None))):
+            raise SharedOperationError("private Reload preflight scope refused")
         store = SharedApplyOperation(owner=0)
         actual = store.read()
         record = actual
@@ -5184,7 +5190,16 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
                     raise SharedOperationError("inert Stop requires All/List owner")
             if not enabled and not _inert_stop_only:
                 raise SharedOperationError("sealed Start owner disabled")
-            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            try:
+                tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            except PreviousPhysicalRefused as exc:
+                # Explicit Reload only: a complete original P1 ACK chain may
+                # explain the tree difference. Never authorize Start or Force.
+                if (not _reload_only or not learning or restored or
+                        str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
+                    raise
+                from auto_detect_original_lock_handoff import preview_native_running_learning_tree
+                tree = preview_native_running_learning_tree(operation, detached=False)
             capture = json.loads(_read(release / "voice-plan.json", 0, 1_048_576))["capture"]
             stage = "wan"
             if not _inert_stop_only and _native_wan() != capture["wan"]:

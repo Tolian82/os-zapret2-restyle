@@ -5712,6 +5712,36 @@ class Coordinator(unittest.TestCase):
             rc, row = invoke()
             self.assertEqual((rc, row["decision"]), (2, "REFUSE"))
             self.assertEqual(image(), before)
+            # A learned Auto tree is eligible only on the exact original
+            # full-tree mismatch with a successful detached ACK observation.
+            import auto_detect_owner as owner
+            from auto_detect_fd import OwnerToken
+            auto_record = {**record, "manifest": pin(OLD, OLD_ROOT)}
+            self.store._persist_record(auto_record)
+            raw_auto = raw.replace(b"<mode>all</mode>", b"<mode>auto</mode>")
+            self.config.write_bytes(raw_auto)
+            (work / "candidate.xml").write_bytes(raw_auto)
+            epoch = owner.LearningGenerationProof(OwnerToken(123, "birth", live.CHILD_EXEC),
+                OLD, OLD, DIG, DIG, DIG, ())
+            with patch.object(owner, "_attest_core", return_value=epoch), \
+                 patch.object(physical, "_full_prior_tree", side_effect=physical.PreviousPhysicalRefused(
+                     "PREVIOUS_FULL_ACTIVE_TREE_CHANGED")), \
+                 patch.object(locks, "preview_native_running_learning_tree", return_value=TREE) as ack:
+                before = image()
+                rc, row = invoke()
+                self.assertEqual((rc, row["decision"]), (0, "RELOAD_SAFE"))
+                self.assertFalse(row["physical_transition_allowed"])
+                self.assertEqual(image(), before)
+                self.assertEqual(ack.call_count, 4)
+                self.assertTrue(all(c.args == (OLD,) and c.kwargs == {"detached": True}
+                                    for c in ack.call_args_list))
+                ack.side_effect = ValueError("incomplete original history")
+                self.assertEqual(invoke()[0], 2)
+                self.assertEqual(image(), before)
+                ack.reset_mock(side_effect=True)
+                self.config.write_bytes(raw_auto.replace(b"--foo=abc", b"--foo=xyz"))
+                self.assertEqual(invoke()[0], 2)
+                ack.assert_not_called()
             fd9.assert_not_called()
 
     def test_explicit_reload_uses_original_running_preimage_and_real_wal(self):
@@ -5778,6 +5808,36 @@ class Coordinator(unittest.TestCase):
             kill.side_effect = lose_owner
             self.assertEqual(reload.request()["code"], "RELOAD_UNCERTAIN")
             kill.assert_called_once_with(123, signal.SIGHUP)
+            kill.reset_mock(side_effect=True)
+            state["state"] = "ready"
+            # Separate Auto owner with actual WAL. The ordinary Start gate
+            # must still refuse drift; only explicit Reload may project ACKs.
+            import auto_detect_owner as owner
+            from auto_detect_fd import OwnerToken
+            self.store._persist_record({**record, "manifest": pin(OLD, OLD_ROOT)})
+            epoch = owner.LearningGenerationProof(OwnerToken(123, "birth", live.CHILD_EXEC),
+                OLD, OLD, DIG, DIG, DIG, ())
+            auto_before = (wal.read_bytes(), self.config.read_bytes(), wal.stat().st_ino,
+                           wal.stat().st_mtime_ns, wal.stat().st_ctime_ns)
+            with patch.object(owner, "attest_learning_running_generation", return_value=epoch), \
+                 patch.object(physical, "_full_prior_tree", side_effect=physical.PreviousPhysicalRefused(
+                     "PREVIOUS_FULL_ACTIVE_TREE_CHANGED")), \
+                 patch.object(locks, "preview_native_running_learning_tree", return_value=TREE) as ack:
+                with self.assertRaisesRegex(op.SharedOperationError, "bound-start-preflight:release"):
+                    op.native_bound_start_preflight(OLD, "strategies")
+                ack.assert_not_called()
+                self.assertEqual(reload.request()["code"], "RELOAD_REQUESTED")
+                kill.assert_called_once_with(123, signal.SIGHUP)
+                self.assertTrue(all(c.args == (OLD,) and c.kwargs == {"detached": False}
+                                    for c in ack.call_args_list))
+                kill.reset_mock()
+                ack.side_effect = ValueError("incomplete history")
+                self.assertEqual(reload.request()["code"], "RELOAD_REFUSED")
+                kill.assert_not_called()
+                self.assertEqual(auto_before, (wal.read_bytes(), self.config.read_bytes(),
+                    wal.stat().st_ino, wal.stat().st_mtime_ns, wal.stat().st_ctime_ns))
+            # The fixture intentionally changed the WAL between scenarios.
+            before = auto_before
         self.assertEqual(before, (wal.read_bytes(), self.config.read_bytes(),
                                   wal.stat().st_ino, wal.stat().st_mtime_ns,
                                   wal.stat().st_ctime_ns))

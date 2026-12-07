@@ -191,6 +191,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                                 learning: bool = False,
                                 stopped_learning: bool = False,
                                 preview_stop: bool = False,
+                                running_preview: str = "",
                                 _pending_auto_scope: PendingAutoLearningScope | None = None) -> dict:
     """One genuine PHP Config-held completion while ORIGINAL queue FD is held.
 
@@ -205,6 +206,10 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
             (learning and retired) or
             (stopped_learning and (retired or not learning)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
+            type(running_preview) is not str or
+            running_preview not in ("", "locked", "detached") or
+            (running_preview and (not learning or retired or stopped_learning or
+                                  preview_stop or _pending_auto_scope is not None)) or
             (_pending_auto_scope is not None and (
                 type(_pending_auto_scope) is not PendingAutoLearningScope or
                 not stopped_learning or preview_stop or
@@ -216,7 +221,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
     if not learning and pending not in queue.segments():
         raise OriginalLockRefused('original_pending_missing')
     original_fd = queue.locked_fd
-    if retired or learning:
+    lifecycle = (retired or learning) and running_preview != "detached"
+    if lifecycle:
         from voice_ipfw_adapter import require_lifecycle_lock
         require_lifecycle_lock()
     if _pending_auto_scope is not None:
@@ -225,6 +231,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
         result = subprocess.run(
             [php_bin, str(php_script),
              'commit-pending-auto-learning-with-fds' if _pending_auto_scope is not None else
+             'observe-running-learning-with-fds' if running_preview == 'detached' else
+             'preview-running-learning-with-fds' if running_preview == 'locked' else
              'preview-stopped-learning-with-fds' if preview_stop else
              'commit-stopped-learning-with-fds' if stopped_learning else
              'commit-learning-with-fds' if learning else
@@ -233,7 +241,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
                  [_pending_auto_scope.wal_sha256] if _pending_auto_scope is not None else []),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            pass_fds=(original_fd, 9) if retired or learning else (original_fd,),
+            pass_fds=(original_fd, 9) if lifecycle else (original_fd,),
             timeout=timeout, check=False, close_fds=True)
     except subprocess.TimeoutExpired as exc:
         # A PHP parent has an independently bounded native Config/P1 child.
@@ -259,15 +267,18 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
         response = json.loads(result.stdout)
     except (UnicodeError, ValueError) as exc:
         raise OriginalLockRefused('invalid_original_owner_result') from exc
-    if preview_stop:
+    if preview_stop or running_preview:
+        kind = ("original-learning-stop-preview" if preview_stop else
+                "original-learning-running-preview")
         if (type(response) is not dict or set(response) != {
                 "kind", "generation", "tree_sha256", "ack_authorized"} or
-                response["kind"] != "original-learning-stop-preview" or
+                response["kind"] != kind or
                 response["generation"] != pending.name or
                 type(response["tree_sha256"]) is not str or
                 not re.fullmatch(r"[a-f0-9]{64}", response["tree_sha256"]) or
                 response["ack_authorized"] is not False):
-            raise OriginalLockRefused("unqualified_original_stop_preview")
+            raise OriginalLockRefused("unqualified_original_stop_preview" if preview_stop else
+                                      "unqualified_original_running_preview")
         return response
     if (not isinstance(response, dict) or
             response.get('kind') != ('original-learning-minute-completed' if learning
@@ -442,6 +453,67 @@ def preview_native_stopped_learning_cleanup(operation: str) -> str:
     return result["tree_sha256"]
 
 
+def _running_preview_owner(operation: str, *, detached: bool):
+    """Exact terminal learning owner; detached observation has no FD9 grant."""
+    from auto_detect_owner import (_attest_core, attest_learning_running_generation,
+                                   LearningGenerationProof)
+    from shared_apply_operation import DEFAULT_ROOT, SharedApplyOperation
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_seal import WORK
+    from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(detached) is not bool or type(operation) is not str or
+            not re.fullmatch(r"[a-f0-9]{32}", operation)):
+        raise OriginalLockRefused("original_running_preview_scope_required")
+    if not detached:
+        require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            record.get("manifest", {}).get("schema") != 2 or
+            record.get("detail", {}).get("id") != operation or
+            {"found", "failure", "stop_force", "stop_cleanup"} & record.keys()):
+        raise OriginalLockRefused("original_running_preview_owner_required")
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    proof = (_attest_core(journal=DEFAULT_ROOT, work_root=WORK, active=COMMON_ACTIVE,
+                          child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+                          runner=subprocess.run, owner_uid=0, learning_schema3=True)
+             if detached else attest_learning_running_generation())
+    if (type(proof) is not LearningGenerationProof or
+            (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+            (operation, operation, record["detail"]["candidate"]) or
+            store.read() != record):
+        raise OriginalLockRefused("original_running_preview_owner_changed")
+    verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+    if not detached:
+        require_lifecycle_lock()
+    return proof
+
+
+def preview_native_running_learning_tree(operation: str, *, detached: bool) -> str:
+    """Original P2a -> Config FD4 -> target-lock preview, never P1/ACK.
+
+    Direct Reload retains its original FD9; reload --check never acquires or
+    forwards it. A result is a tree observation only, not a signal permit.
+    """
+    from auto_detect_post_drop import _original_epoch_queue
+    proof = _running_preview_owner(operation, detached=detached)
+    names = tuple(Path(path).name for _, _, path in proof.learning)
+    queue, _ = _original_epoch_queue(names)
+    with queue.exclusive(existing_only=True):
+        result = _original_completion_locked(
+            queue, queue.pending / operation, php_bin="/usr/local/bin/php",
+            php_script=PHP_CONFIG, timeout=25, learning=True,
+            running_preview="detached" if detached else "locked")
+        if _running_preview_owner(operation, detached=detached) != proof:
+            raise OriginalLockRefused("original_running_preview_owner_changed")
+    if _running_preview_owner(operation, detached=detached) != proof:
+        raise OriginalLockRefused("original_running_preview_owner_changed")
+    return result["tree_sha256"]
+
+
 # The 4-MiB per-manual fields, preserved 1-MiB exclusions, JSON metadata and
 # escaping need a separate *finite* original PHP->Python FD payload budget.
 # This is NOT a configd argv, HTTP POST or mutable system/PHP memory limit.
@@ -466,6 +538,7 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                      retired: bool = False, learning: bool = False,
                      stopped_learning: bool = False,
                      preview_stop: bool = False,
+                     running_preview: str = "",
                      _pending_auto_wal_sha256: str | None = None) -> dict:
     """Original PHP Config child with BOTH verified inherited lock descriptors."""
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
@@ -474,6 +547,10 @@ def _native_fd_child(pending_name: str, payload: dict, *,
             (learning and retired) or
             (stopped_learning and (not learning or retired)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
+            type(running_preview) is not str or
+            running_preview not in ("", "locked", "detached") or
+            (running_preview and (not learning or retired or stopped_learning or
+                                  preview_stop or _pending_auto_wal_sha256 is not None)) or
             (_pending_auto_wal_sha256 is not None and (
                 not stopped_learning or preview_stop or
                 type(_pending_auto_wal_sha256) is not str or
@@ -506,6 +583,29 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                 attest_learning_stopped_generation, WORK,
             )
             from auto_detect_original_v2_model import process_original_learning_cycle
+            if running_preview:
+                from auto_detect_original_v2_model import (
+                    preview_original_acked_learning_tree_locked,
+                    observe_original_acked_learning_tree_locked)
+                from shared_apply_operation import SharedApplyOperation
+                record = SharedApplyOperation(owner=0).read()
+                detached = running_preview == "detached"
+                def attest():
+                    if SharedApplyOperation(owner=0).read() != record:
+                        raise OriginalLockRefused("original_running_preview_owner_changed")
+                    return _running_preview_owner(pending_name, detached=detached)
+                proof = attest()
+                if payload["config_snapshot_sha256"] != proof.owner_candidate_sha256:
+                    raise OriginalLockRefused("original_running_preview_config_changed")
+                project = (observe_original_acked_learning_tree_locked if detached else
+                           preview_original_acked_learning_tree_locked)
+                with writer.exclusive_targets(existing_only=True):
+                    tree = project(writer, proof, WORK / proof.operation_id,
+                                   config_fd=4, config_path=CONFIG_PATH, attest=attest)
+                    if attest() != proof:
+                        raise OriginalLockRefused("original_running_preview_owner_changed")
+                return dict(kind="original-learning-running-preview", generation=proof.generation,
+                            tree_sha256=tree, ack_authorized=False)
             pending_scope = (PendingAutoLearningScope(pending_name, _pending_auto_wal_sha256)
                              if _pending_auto_wal_sha256 is not None else None)
             learning_attest = (pending_scope if pending_scope is not None else
@@ -576,7 +676,8 @@ def main(argv: list[str] | None = None) -> int:
     pending_auto = len(argv) == 3 and argv[0] == "commit-pending-auto-learning-fds"
     ordinary = len(argv) == 2 and argv[0] in (
         "commit-fds", "commit-retired-fds", "commit-learning-fds",
-        "commit-stopped-learning-fds", "preview-stopped-learning-fds")
+        "commit-stopped-learning-fds", "preview-stopped-learning-fds",
+        "preview-running-learning-fds", "observe-running-learning-fds")
     if (not (pending_auto or ordinary) or
             (pending_auto and not re.fullmatch(r"[0-9a-f]{64}", argv[2])) or
             not sys.platform.startswith("freebsd") or os.geteuid() != 0):
@@ -587,11 +688,14 @@ def main(argv: list[str] | None = None) -> int:
                                     learning=argv[0] in (
                                         "commit-learning-fds",
                                         "commit-stopped-learning-fds",
-                                        "preview-stopped-learning-fds", "commit-pending-auto-learning-fds"),
+                                        "preview-stopped-learning-fds", "commit-pending-auto-learning-fds",
+                                        "preview-running-learning-fds", "observe-running-learning-fds"),
                                     stopped_learning=argv[0] in (
                                         "commit-stopped-learning-fds", "preview-stopped-learning-fds",
                                         "commit-pending-auto-learning-fds"),
                                     preview_stop=argv[0] == "preview-stopped-learning-fds",
+                                    running_preview={"preview-running-learning-fds": "locked",
+                                        "observe-running-learning-fds": "detached"}.get(argv[0], ""),
                                     _pending_auto_wal_sha256=argv[2] if pending_auto else None)
         print(json.dumps(response, sort_keys=True, separators=(",", ":")))
         return 0

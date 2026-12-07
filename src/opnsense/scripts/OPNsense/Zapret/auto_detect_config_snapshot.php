@@ -281,9 +281,11 @@ final class AutoDetectConfigSnapshot
      */
     public static function withLockedOriginalModel(
         object $config, callable $modelFactory, callable $operation,
-        bool $learning = false, bool $previewStop = false
+        bool $learning = false, bool $previewStop = false, string $runningPreview = ''
     ): array {
-        if ($previewStop && !$learning) {
+        if (($previewStop && !$learning) ||
+            !in_array($runningPreview, ['', 'locked', 'detached'], true) ||
+            ($runningPreview !== '' && (!$learning || $previewStop))) {
             throw new \RuntimeException('Unqualified original Stop preview');
         }
         $config->lock();
@@ -305,12 +307,15 @@ final class AutoDetectConfigSnapshot
                 'global_exclude' => $manual['global_exclude'],
                 'config_snapshot_sha256' => $digest,
             ]);
+            $preview = $previewStop || $runningPreview !== '';
+            $kind = $previewStop ? 'original-learning-stop-preview' :
+                ($runningPreview !== '' ? 'original-learning-running-preview' :
+                    ($learning ? 'original-learning-minute-completed' : 'destination-and-cursor-committed'));
             if (!is_array($result) ||
-                ($result['kind'] ?? null) !== ($previewStop ? 'original-learning-stop-preview' :
-                    ($learning ? 'original-learning-minute-completed' : 'destination-and-cursor-committed')) ||
+                ($result['kind'] ?? null) !== $kind ||
                 ($learning && preg_match('/^[0-9a-f]{32}$/D', $result['generation'] ?? '') !== 1) ||
-                ($learning && !$previewStop && !is_bool($result['processed'] ?? null)) ||
-                ($previewStop && (count($result) !== 4 ||
+                ($learning && !$preview && !is_bool($result['processed'] ?? null)) ||
+                ($preview && (count($result) !== 4 ||
                     !is_string($result['tree_sha256'] ?? null) ||
                     preg_match('/^[0-9a-f]{64}$/D', $result['tree_sha256']) !== 1)) ||
                 ($result['ack_authorized'] ?? null) !== false) {
@@ -345,19 +350,32 @@ final class AutoDetectConfigSnapshot
     public static function commitWithInheritedOriginalLocks(
         object $config, callable $modelFactory, int $queueFd,
         string $queuePath, string $configPath, array $pythonCommand,
-        bool $retired = false, bool $learning = false, bool $previewStop = false
+        bool $retired = false, bool $learning = false, bool $previewStop = false,
+        string $runningPreview = ''
     ): array {
-        if (($previewStop && !$learning) || ($retired && $learning) || $queueFd < 3 || $queueFd > 1024 || $queuePath === '' ||
+        if (!in_array($runningPreview, ['', 'locked', 'detached'], true) ||
+            ($runningPreview !== '' && (!$learning || $retired || $previewStop)) ||
+            ($previewStop && !$learning) || ($retired && $learning) || $queueFd < 3 || $queueFd > 1024 || $queuePath === '' ||
             $configPath === '' || !str_starts_with($queuePath, '/') ||
             !str_starts_with($configPath, '/') ||
             !$pythonCommand || !array_is_list($pythonCommand) ||
             array_filter($pythonCommand, static fn($arg) => !is_string($arg) || $arg === '')) {
             throw new \RuntimeException('Unqualified original queue/Config bridge');
         }
+        // The detached preview can never invoke a mutation child without FD9.
+        if ($runningPreview !== '' && PHP_OS_FAMILY === 'BSD' &&
+            (count($pythonCommand) !== 4 || $pythonCommand[0] !== self::NATIVE_PYTHON ||
+                $pythonCommand[1] !== self::FD_COMMIT ||
+                $pythonCommand[2] !== ($runningPreview === 'detached' ?
+                    'observe-running-learning-fds' : 'preview-running-learning-fds') ||
+                preg_match('/^[0-9a-f]{32}$/D', $pythonCommand[3]) !== 1)) {
+            throw new \RuntimeException('Unqualified original running preview');
+        }
         $s13Diagnostic = $learning && self::s13CiDiagnostic();
+        $useLifecycle = ($retired || $learning) && $runningPreview !== 'detached';
         return self::withLockedOriginalModel(
             $config, $modelFactory,
-            static function (array $source) use ($config, $queueFd, $queuePath, $configPath, $pythonCommand, $retired, $learning, $s13Diagnostic): array {
+            static function (array $source) use ($config, $queueFd, $queuePath, $configPath, $pythonCommand, $useLifecycle, $s13Diagnostic): array {
                 // Both descriptors come from their ORIGINAL owners. The
                 // child receives duped open-file descriptions, not newly
                 // opened paths or guessed flock ownership.
@@ -392,7 +410,7 @@ final class AutoDetectConfigSnapshot
                     // lifecycle lock. Normal running-minute descriptors
                     // remain unchanged.
                     $lifecycle = null;
-                    if ($retired || $learning) {
+                    if ($useLifecycle) {
                         SharedApplyLifecycleLock::assertHeld();
                         $lifecycle = @fopen('php://fd/9', 'r+b');
                         if (!is_resource($lifecycle)) {
@@ -402,7 +420,7 @@ final class AutoDetectConfigSnapshot
                     $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'],
                                     2 => ['file', '/dev/null', 'a'],
                                     3 => $queueStream, 4 => $handle];
-                    if ($retired || $learning) {
+                    if ($useLifecycle) {
                         $descriptors[9] = $lifecycle;
                     }
                     $childEnvironment = ['LC_ALL' => 'C'];
@@ -511,7 +529,7 @@ final class AutoDetectConfigSnapshot
                 } finally {
                     fclose($queueStream);
                 }
-            }, $learning, $previewStop
+            }, $learning, $previewStop, $runningPreview
         );
     }
 
@@ -748,6 +766,7 @@ final class AutoDetectConfigSnapshot
                           'commit-with-fds', 'commit-retired-with-fds',
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                           'commit-pending-auto-learning-with-fds',
                       ], true) &&
                       ($pendingAuto || $argv[1] !== 'commit-pending-auto-learning-with-fds') &&
@@ -755,6 +774,7 @@ final class AutoDetectConfigSnapshot
                       preg_match(in_array($argv[1], [
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                           'commit-pending-auto-learning-with-fds',
                       ], true) ? '/^[0-9a-f]{32}$/D' :
                         '/^[0-9a-f]{32}-[0-9a-f]{32}\.txt$/D', $argv[3]) === 1) {
@@ -765,23 +785,30 @@ final class AutoDetectConfigSnapshot
                     (int)$argv[2], '/var/db/zapret2-auto-detect/worker.lock',
                     '/conf/config.xml',
                     array_merge([self::NATIVE_PYTHON, self::FD_COMMIT,
-                     $pendingAuto ? 'commit-pending-auto-learning-fds' :
-                     ($argv[1] === 'preview-stopped-learning-with-fds' ?
-                         'preview-stopped-learning-fds' :
-                     ($argv[1] === 'commit-stopped-learning-with-fds' ?
-                         'commit-stopped-learning-fds' :
-                         ($argv[1] === 'commit-learning-with-fds' ?
-                             'commit-learning-fds' :
-                             ($argv[1] === 'commit-retired-with-fds' ?
-                                 'commit-retired-fds' : 'commit-fds')))),
+                     match ($argv[1]) {
+                         'commit-pending-auto-learning-with-fds' => 'commit-pending-auto-learning-fds',
+                         'preview-stopped-learning-with-fds' => 'preview-stopped-learning-fds',
+                         'preview-running-learning-with-fds' => 'preview-running-learning-fds',
+                         'observe-running-learning-with-fds' => 'observe-running-learning-fds',
+                         'commit-stopped-learning-with-fds' => 'commit-stopped-learning-fds',
+                         'commit-learning-with-fds' => 'commit-learning-fds',
+                         'commit-retired-with-fds' => 'commit-retired-fds',
+                         'commit-with-fds' => 'commit-fds',
+                     },
                      $argv[3]], $pendingAuto ? [$argv[4]] : []),
                     $argv[1] === 'commit-retired-with-fds',
                     in_array($argv[1], [
                         'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                         'preview-stopped-learning-with-fds',
+                        'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                         'commit-pending-auto-learning-with-fds',
                     ], true),
-                    $argv[1] === 'preview-stopped-learning-with-fds'
+                    $argv[1] === 'preview-stopped-learning-with-fds',
+                    match ($argv[1]) {
+                        'preview-running-learning-with-fds' => 'locked',
+                        'observe-running-learning-with-fds' => 'detached',
+                        default => '',
+                    }
                 );
             } else {
                 return 64;

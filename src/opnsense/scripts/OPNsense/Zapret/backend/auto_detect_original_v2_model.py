@@ -4606,11 +4606,31 @@ def preview_original_acked_learning_tree_locked(
     No Start, ACK, P1 completion, rollover recovery, or new lock is authorized.
     A partial cursor/plan belongs to a separate recovery path.
     """
+    return _preview_original_acked_learning_tree(
+        writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+        attest=attest, detached=False)
+
+
+def observe_original_acked_learning_tree_locked(
+        writer, proof, workspace, *, config_fd, config_path, attest):
+    """Detached read-only projection; no FD9, ACK or physical authorization.
+
+    Original queue, native Config and existing target locks still protect the
+    complete history. The caller must independently repeat its saved/native
+    owner observations. Never use this result as a lifecycle permit.
+    """
+    return _preview_original_acked_learning_tree(
+        writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+        attest=attest, detached=True)
+
+
+def _preview_original_acked_learning_tree(
+        writer, proof, workspace, *, config_fd, config_path, attest, detached):
     from auto_detect_original_history import _held
-    from shared_apply_seal import _project_acked_learning_tree
+    from shared_apply_seal import _project_acked_learning_tree, _project_learning_tree
 
     def snapshot():
-        if sys.platform.startswith("freebsd"):
+        if not detached and sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
             require_lifecycle_lock()
         _held(writer, proof, workspace, config_fd, config_path, attest)
@@ -4626,13 +4646,19 @@ def preview_original_acked_learning_tree_locked(
                 queue.locked_fd != fd):
             raise V2OriginalConfigRefused("learning_projection_incomplete_history")
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if sys.platform.startswith("freebsd"):
+        if not detached and sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
         return tip
 
     first = snapshot()
-    digest = _project_acked_learning_tree(
-        workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
+    if detached:
+        # The integrity primitive is not an FD9/physical transition grant.
+        # Keep the original FD9-only ACK projection entrypoint unchanged.
+        digest, _, _ = _project_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
+    else:
+        digest = _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=writer.receipts.uid)
     if snapshot() != first:
         raise V2OriginalConfigRefused("learning_projection_history_changed")
     return digest
