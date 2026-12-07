@@ -1859,13 +1859,19 @@ def _ordinary_effective_decision(old, candidate) -> EffectiveDecision:
     No atomic multi-file active update has been proved for this path. An
     active list change together with any other managed list change must
     therefore be classified before mutation, not upgraded to Restart
-    after a failed Reload. Inactive-only edits remain SAVE_ONLY.
+    after a failed Reload. The original IPSet batch also binds every
+    registered IPSet's bytes in ipset-manifest.json (and Voice metadata).
+    An active IPSet change cannot use the single-managed-file writer.
+    Inactive-only edits retain SAVE_ONLY and the exact release-hash fence.
     """
     if old is None:
         return EffectiveDecision("RESTART_REQUIRED", (), ())
     decision = plan(old[0], candidate[0])
+    from ipset_policy import LISTS
+    registered_ipsets = {"ipset-" + name + ".txt" for name in LISTS}
     if (decision.kind == "RELOAD_SAFE_CANDIDATE" and
-            len(decision.changed_active) + len(decision.changed_inactive) > 1):
+            (len(decision.changed_active) + len(decision.changed_inactive) > 1 or
+             registered_ipsets.intersection(decision.changed_active))):
         return EffectiveDecision("RESTART_REQUIRED", decision.changed_active,
                                  decision.changed_inactive)
     return decision

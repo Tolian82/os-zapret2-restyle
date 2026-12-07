@@ -926,9 +926,66 @@ class OriginalFd9SourceGate(unittest.TestCase):
             replacements.append((relative, hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest()))
         self.assertEqual(_release_hash(old, os.geteuid(), replacements=tuple(replacements)), _release_hash(new, os.geteuid()))
 
+    def test_s14_active_ipset_requires_original_restart_before_wal(self):
+        from neutral_effective_diff import EffectiveSnapshot, plan
+        from shared_apply_seal import _release_hash
+        from ipset_policy import LISTS
+        fixtures, effective = [], []
+        for value in ("192.0.2.0/25", "192.0.2.128/25"):
+            fixture = self.p2e.OriginalSharedGeneration("runTest")
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            if fixtures:
+                fixture.static = fixtures[0].static
+            fixtures.append(fixture)
+            fixture.build(STRATEGY, mode="list", rule_max="19099", exclude_ipset=value)
+            self.original_plan(fixture)
+            create_seal(fixture.work, owner=os.geteuid())
+            proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND,
+                inputs=original_input(STRATEGY, mode="list", exclude="", exclude_ipset=value),
+                owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version="v1.0.7")
+            effective.append(proof.effective)
+        old, new = effective
+        releases = [fixture.release for fixture in fixtures]
+        images = [{p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in root.rglob("*") if p.is_file()} for root in releases]
+        self.assertEqual(set(images[0]), set(images[1]))
+        self.assertEqual({name for name in images[0] if images[0][name] != images[1][name]},
+                         {"managed/ipset-exclude.txt", "ipset-manifest.json", "voice-plan.json"})
+        self.assertEqual(old.structural_sha256, new.structural_sha256)
+        self.assertEqual(old.argv_sha256, new.argv_sha256)
+        self.assertEqual(plan(old, new).kind, "RELOAD_SAFE_CANDIDATE")
+        name = "managed/ipset-exclude.txt"
+        old_hash, new_hash = (_release_hash(root, os.geteuid()) for root in releases)
+        projected = _release_hash(releases[0], os.geteuid(),
+            replacements=((name, images[0][name], images[1][name]),))
+        self.assertNotEqual(projected, new_hash)
+        decision = gate._ordinary_effective_decision((old, True), (new, True))
+        self.assertEqual((decision.kind, decision.changed_active, decision.changed_inactive),
+                         ("RESTART_REQUIRED", ("ipset-exclude.txt",), ()))
+        self.assertEqual(gate._managed_names(decision, "RESTART"), ())
+        self.assertEqual(gate._bound_list_apply_choice((old, True), (new, True),
+            config_changed=True, old_hash=old_hash, new_hash=new_hash, projected_hash=None), "RESTART")
+        for changed, final in ((False, new_hash), (True, old_hash)):
+            with self.assertRaises(gate.BoundListChoiceRefused):
+                gate._bound_list_apply_choice((old, True), (new, True), config_changed=changed,
+                    old_hash=old_hash, new_hash=final, projected_hash=None)
+        # Every registered IPSet participates in the original batch manifest.
+        for registered in LISTS:
+            with self.subTest(registered=registered):
+                filename = "ipset-" + registered + ".txt"
+                prior = EffectiveSnapshot("a"*64, "b"*64, ((filename, "c"*64),), (), 0)
+                candidate = replace(prior, linked=((filename, "d"*64),))
+                self.assertEqual(gate._ordinary_effective_decision((prior, True),
+                    (candidate, True)).kind, "RESTART_REQUIRED")
+                inactive = replace(prior, linked=(), unlinked=prior.linked)
+                inactive_changed = replace(candidate, linked=(), unlinked=candidate.linked)
+                self.assertEqual(gate._ordinary_effective_decision((inactive, True),
+                    (inactive_changed, True)).kind, "SAVE_ONLY")
+
     def test_s13_public_list_choice_before_prepared(self):
         from neutral_effective_diff import EffectiveSnapshot
-        links = (("hostlist-youtube.txt", "1" * 64), ("ipset-custom.txt", "2" * 64))
+        links = (("hostlist-youtube.txt", "1" * 64), ("hostlist-user.txt", "2" * 64))
         draft = (("hostlist-exclude.txt", "3" * 64),)
         old = EffectiveSnapshot("4" * 64, "5" * 64, links, draft, 0)
         single = replace(old, linked=(links[0], (links[1][0], "6" * 64)))
@@ -964,9 +1021,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(select(single, enabled=False), "STOP")
         self.assertEqual(select(inactive, enabled=False), "STOP")
         self.assertEqual(select(old, enabled=False, final="old"), "STOP")
-        two_drafts = replace(old, unlinked=draft + (("hostlist-user.txt", "a" * 64),))
+        two_drafts = replace(old, unlinked=draft + (("hostlist-extra.txt", "a" * 64),))
         two_changed = replace(two_drafts, unlinked=((draft[0][0], "b" * 64),
-                                                   ("hostlist-user.txt", "c" * 64)))
+                                                   ("hostlist-extra.txt", "c" * 64)))
         self.assertEqual(select(two_changed, before=two_drafts), "SAVE_ONLY")
         for after, kwargs in ((old, {}), (old, {"changed": False}),
                               (single, {"changed": False}), (single, {"projected": None}),
@@ -1950,9 +2007,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
         import neutral_schema3_previous_physical as physical
         from neutral_effective_diff import EffectiveSnapshot
         old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
-        old = EffectiveSnapshot("1"*64, "2"*64, (("ipset-custom.txt", "3"*64),),
+        old = EffectiveSnapshot("1"*64, "2"*64, (("hostlist-user.txt", "3"*64),),
                                 (("hostlist-exclude.txt", "3"*64),), 0)
-        changed = replace(old, linked=(("ipset-custom.txt", "4"*64),))
+        changed = replace(old, linked=(("hostlist-user.txt", "4"*64),))
         inactive = replace(old, unlinked=(("hostlist-exclude.txt", "4"*64),))
         prior = {"id": old_id, "page": "strategies", "candidate": base,
                  "base": base, "changed_fields": []}
@@ -1991,7 +2048,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 enabled = not (case.startswith("off") or case == "voice-off")
                 new = (old if equal else replace(changed, structural_sha256="9"*64) if structural and enabled else
                        inactive if saving else changed)
-                name = "hostlist-exclude.txt" if saving else "ipset-custom.txt"
+                name = "hostlist-exclude.txt" if saving else "hostlist-user.txt"
                 proposal = ("RESTART" if enabled else "STOP") if structural else ("SAVE_ONLY" if saving else "RELOAD")
                 root = Path(folder)
                 work = root / operation
@@ -2009,7 +2066,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                      [idle,idle,None] if case == "restart-idle-after" else None),
                         return_value=idle))
                 fields = ([] if equal else ["general.enabled"] if not enabled else
-                          ["voice.telegram.enabled"] if voice_page == "voice" else ["hostlist.customips"])
+                          ["voice.telegram.enabled"] if voice_page == "voice" else ["hostlist.userdomains"])
                 digest = base if equal else candidate
                 plan = {"page": "strategies" if case == "voice-wrong-page" else page,
                         "result": "prepared", "dependencies": base,

@@ -71,6 +71,12 @@ jobs:
               run_check python3 scripts/test-auto-detect-owned-sources.py
               run_check python3 scripts/test-tz6v5-s08b-native-resource-voice-parity.py
               run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+                OriginalFd9SourceGate.test_s14_active_ipset_requires_original_restart_before_wal \
+                OriginalFd9SourceGate.test_s10_ordinary_reload_fences_unproven_multi_list_changes \
+                OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
+                OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
+                OriginalFd9SourceGate.test_s10_locked_running_recheck_uses_same_original_source_and_decision
               run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
               run_check python3 scripts/test-nce-list-lifecycle-source.py
               run_check python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
