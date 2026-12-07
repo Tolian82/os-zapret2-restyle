@@ -430,6 +430,179 @@ def verify_batch_restore(g06, web, head, first, foreign):
             "abrupt_worker_death_tested": False, "power_loss_tested": False}
 
 
+def verify_force_boundaries(g06, web, head, before):
+    """S14.7: actual bound Auto Force with exact foreign boundary witnesses.
+
+    Reuse the native Auto owner/retirement checks; suspend only the attested
+    child in the disposable guest to exercise the already specified force path.
+    No production signal or alternate service owner is introduced.
+    """
+    import subprocess
+    require_disposable_boundary_scope()
+    need(os.environ.get("ZAPRET2_S14_FORCE_BOUNDARY_DISPOSABLE") == "1" and
+         not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+         "S14_FORCE_BOUNDARY_DISPOSABLE_REQUIRED")
+    schema3 = load("stage2-opnsense-schema3-native-lifecycle.py")
+    node = web.api("GET", "/api/zapret/settings/get")["zapret"]
+    baseline = node["hostlist"]["telegramips"]
+    need(isinstance(baseline, str), "S14_FORCE_BOUNDARY_FORM_UNQUALIFIED")
+    fields = {"general": {"enabled": "1", "waninterface": "lo0"},
+              "strategy": {"trafficargs": schema3.MANAGED_SEED_STRATEGY},
+              "hostlist": {"mode": "auto", "youtubedomains": "example.org"}}
+    reply = subprocess.run([str(g06.SERVICE), "shared-apply-run", "strategies",
+                           schema3.envelope(fields, baseline)],
+                          env=schema3.owner_service_environment(), capture_output=True,
+                          text=True, timeout=420, check=False)
+    need(reply.returncode == 0, "S14_FORCE_BOUNDARY_AUTO_SEED_REFUSED:rc=" + str(reply.returncode))
+    initial = schema3.committed_id()
+    need(reply.stdout.splitlines().count("applied-id=" + initial) == 1,
+         "S14_FORCE_BOUNDARY_AUTO_SEED_RECEIPT")
+    saved = g06.CONFIG.read_bytes(), schema3.config_identity(g06.CONFIG.lstat())
+    model = ET.fromstring(saved[0]).find("./OPNsense/Zapret")
+    need(model is not None and model.findtext("general/enabled") == "1" and
+         model.findtext("general/waninterface") == "lo0" and model.findtext("hostlist/mode") == "auto" and
+         model.findtext("hostlist/youtubedomains") == "example.org" and
+         model.findtext("strategy/trafficargs") == schema3.MANAGED_SEED_STRATEGY,
+         "S14_FORCE_BOUNDARY_SEED_CONFIG")
+    owned, foreign = g06.rule_sets()
+    need(len(owned) == 1 and owned[0].startswith("19000 divert ") and
+         (g06.cold_default_rules(foreign) if before is None else before == ([], foreign)),
+         "S14_FORCE_BOUNDARY_SEED_KERNEL")
+    require_default_policy(g06)
+
+    def unchanged_config():
+        return (g06.CONFIG.read_bytes(), schema3.config_identity(g06.CONFIG.lstat())) == saved
+
+    def running(expected_foreign):
+        ident = schema3.committed_id()
+        pid = schema3.check_process(True)
+        wal = json.loads(g06.JOURNAL.read_bytes())
+        need(wal["phase"] == "committed" and wal["detail"]["id"] == ident and
+             wal["manifest"]["schema"] == 2 and pid is not None and
+             g06.rule_sets() == (owned, expected_foreign) and unchanged_config(),
+             "S14_FORCE_BOUNDARY_RUNNING_OWNER")
+        learning, debug = schema3.schema3_receipts(ident, pid)
+        return ident, pid, wal, learning, debug
+
+    def retired(prior):
+        ident, _, _, learning, debug = prior
+        archive = schema3.EPOCHS / ident / "learning-retirement"
+        ready = json.loads((archive / "ready.json").read_bytes())
+        need(ready.get("generation") == ident and ready.get("intent_sha256") ==
+             hashlib.sha256((archive / "intent.json").read_bytes()).hexdigest() and
+             (archive / "old-debug.log").stat().st_ino == debug and
+             all(not Path(row["auto_inbox"]).exists() and
+                 (archive / ("old-" + Path(row["auto_inbox"]).name)).is_file()
+                 for row in learning), "S14_FORCE_BOUNDARY_RETIREMENT")
+
+    # The independent owner attestation and test-only suspension both occur
+    # inside the original FD9. No caller-supplied PID is signalled directly.
+    def suspend(prior):
+        ident, pid, wal, _, _ = prior
+        probe = r'''
+import os, signal, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from auto_detect_owner import attest_learning_running_generation
+from neutral_root_stage import verify_original_operation_pins
+from shared_apply_operation import SharedApplyOperation
+from shared_apply_seal import WORK
+from voice_ipfw_adapter import require_lifecycle_lock
+require_lifecycle_lock()
+if (os.environ.get('ZAPRET2_S14_FORCE_BOUNDARY_DISPOSABLE') != '1' or
+        os.environ.get('GITHUB_ACTIONS') != 'true' or
+        os.path.lexists('/root/zapret2-ci-tools/universal-v1')):
+    raise RuntimeError('S14_FORCE_SUSPEND_SCOPE')
+store = SharedApplyOperation(owner=0)
+record = store.read()
+verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+proof = attest_learning_running_generation()
+if (record['phase'] != 'committed' or record['manifest']['schema'] != 2 or
+        record['detail']['id'] != sys.argv[2] or
+        proof.operation_id != sys.argv[2] or proof.generation != sys.argv[2] or
+        proof.owner_candidate_sha256 != record['detail']['candidate'] or
+        proof.owner.pid != int(sys.argv[3]) or store.read() != record or
+        attest_learning_running_generation() != proof):
+    raise RuntimeError('S14_FORCE_SUSPEND_OWNER_CHANGED')
+os.kill(proof.owner.pid, signal.SIGSTOP)
+print('S14_FORCE_SUSPENDED_EXACT_OWNER=PASS')
+'''
+        result = g06.run("/bin/sh", "-c",
+            'exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 && exec "$@"',
+            "s14-force-boundary", str(g06.SERVICE.with_name("python_runtime.sh")),
+            "-c", probe, str(g06.SERVICE.parent / "backend"), ident, str(pid), timeout=90)
+        need(result.returncode == 0 and result.stdout.splitlines() ==
+             ["S14_FORCE_SUSPENDED_EXACT_OWNER=PASS"] and
+             g06.output("/bin/ps", "-p", str(pid), "-o", "state=").strip().startswith("T") and
+             json.loads(g06.JOURNAL.read_bytes()) == wal and unchanged_config(),
+             "S14_FORCE_BOUNDARY_SUSPEND_REFUSED")
+
+    def force(verb):
+        need(verb in ("start", "restart", "stop"), "S14_FORCE_BOUNDARY_VERB")
+        return subprocess.run([str(g06.SERVICE), verb, "--force"],
+                              env=schema3.owner_service_environment(), capture_output=True,
+                              text=True, timeout=420, check=False)
+
+    def replacement(verb, prior, expected_foreign, *, killed):
+        result = force(verb)
+        need(result.returncode == 0, "S14_FORCE_BOUNDARY_" + verb.upper() + "_REFUSED:rc=" + str(result.returncode))
+        current = running(expected_foreign)
+        ident, pid, wal, _, _ = current
+        lines = result.stdout.splitlines()
+        need(ident != prior[0] and pid != prior[1] and wal["previous"] == prior[2]["detail"] and
+             wal["previous_manifest"] == prior[2]["manifest"] and
+             wal["detail"]["candidate"] == prior[2]["detail"]["candidate"] and
+             lines[-1:] == ["native-common-boot=" + ident] and
+             lines.count("native-common-stop-force=killed") == int(killed) and
+             lines.count("native-common-stopped=" + prior[0]) == int(killed),
+             "S14_FORCE_BOUNDARY_" + verb.upper() + "_RECEIPT")
+        retired(prior)
+        return current
+
+    prior = running(foreign)
+    schema3.service_action("stop")
+    schema3.stopped_receipts(prior[0], prior[3], prior[4])
+    need(schema3.check_process(False) is None and g06.rule_sets() == ([], foreign) and
+         json.loads(g06.JOURNAL.read_bytes()) == prior[2] and unchanged_config(),
+         "S14_FORCE_BOUNDARY_SEED_STOP")
+    with boundary_witnesses(g06, BOUNDARY_NUMBERS):
+        _, boundary_foreign = g06.rule_sets()
+        # Unqualified residual ordinary upper bound must not be repaired by force.
+        with boundary_witnesses(g06, (19099,), require_absent=True) as expected:
+            refused = force("start")
+            need(refused.returncode != 0 and not any(line.startswith("native-common-boot=")
+                 for line in refused.stdout.splitlines()) and not g06.PID.exists() and
+                 json.loads(g06.JOURNAL.read_bytes()) == prior[2] and unchanged_config() and
+                 boundary_rows(g06.output("/sbin/ipfw", "-q", "list", timeout=15).splitlines()) == expected,
+                 "S14_FORCE_BOUNDARY_UPPER_ORDINARY_FALSE_ADMISSION")
+        print("S14_NATIVE_FORCE_19099_REFUSAL=PASS", flush=True)
+        prior = replacement("start", prior, boundary_foreign, killed=False)
+        print("S14_NATIVE_FORCE_START_STOPPED_BOUNDARIES=PASS", flush=True)
+        suspend(prior)
+        prior = replacement("restart", prior, boundary_foreign, killed=True)
+        print("S14_NATIVE_FORCE_RESTART_BOUNDARIES=PASS", flush=True)
+        suspend(prior)
+        prior = replacement("start", prior, boundary_foreign, killed=True)
+        print("S14_NATIVE_FORCE_START_BLOCKER_BOUNDARIES=PASS", flush=True)
+        suspend(prior)
+        result = force("stop")
+        lines = result.stdout.splitlines()
+        need(result.returncode == 0 and lines.count("native-common-stop-force=killed") == 1 and
+             lines.count("native-common-stopped=" + prior[0]) == 1 and
+             schema3.check_process(False) is None and g06.rule_sets() == ([], boundary_foreign) and
+             json.loads(g06.JOURNAL.read_bytes()) == prior[2] and unchanged_config(),
+             "S14_FORCE_BOUNDARY_STOP_REFUSED:rc=" + str(result.returncode))
+        schema3.stopped_receipts(prior[0], prior[3], prior[4])
+        print("S14_NATIVE_FORCE_STOP_BOUNDARIES=PASS", flush=True)
+    need(g06.rule_sets() == ([], foreign) and unchanged_config(), "S14_FORCE_BOUNDARY_FINAL_BASELINE")
+    return {"status": "PASS_S14_NATIVE_FORCE_IPFW_BOUNDARIES", "source_sha": head,
+            "forced_stop": True, "forced_restart": True, "forced_start_blocker": True,
+            "stopped_force_start": True, "unqualified_19099_refused": True,
+            "own_19000_attested": True, "foreign_boundary_numbers": list(BOUNDARY_NUMBERS),
+            "foreign_ipfw_and_config_unchanged": True, "native_default_accept_confirmed": True,
+            "final_stopped": True, "operator_device_touched": False}
+
+
 def self_test():
     original = (ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py").read_bytes()
     altered = render_batch_fault(original, "a" * 32, Path("/tmp/s14-fixture-only/first-cas.json"))
@@ -757,7 +930,12 @@ def verify_explicit_reload(g06, current):
     print("G07_EXPLICIT_RELOAD_" + ("STOPPED" if current is None else "RUNNING") + "=PASS", flush=True)
 
 
-def execute(*, negative_policy=False, batch_restore=False):
+def execute(*, negative_policy=False, batch_restore=False, force_boundaries=False):
+    if force_boundaries:
+        need(not (negative_policy or batch_restore) and
+             os.environ.get("ZAPRET2_S14_FORCE_BOUNDARY_DISPOSABLE") == "1" and
+             not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+             "S14_FORCE_BOUNDARY_DISPOSABLE_REQUIRED")
     if batch_restore:
         need(not negative_policy and os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1",
              "S14_BATCH_DISPOSABLE_REQUIRED")
@@ -798,7 +976,7 @@ def execute(*, negative_policy=False, batch_restore=False):
     web = core.GuestHttps()
     core.login(web)
     status(web, "stopped")
-    if not batch_restore:
+    if not (batch_restore or force_boundaries):
         refused_first_start(web, core)
     need(g06.CONFIG.read_bytes() == original and
          g06.prestart_rule_sets() == before and not g06.PID.exists() and
@@ -813,6 +991,8 @@ def execute(*, negative_policy=False, batch_restore=False):
 
     if negative_policy:
         return verify_negative_policy(g06, web, head)
+    if force_boundaries:
+        return verify_force_boundaries(g06, web, head, before)
 
     # First real lower GUI Apply with valid saved WAN and enabled=1.
     # The later ordinary profile is deliberately unscoped by HOSTLIST.
@@ -963,10 +1143,11 @@ def main():
         self_test()
         return 0
     try:
-        need(sys.argv[1:] in (["run"], ["run-negative-policy"], ["run-batch-restore"]),
+        need(sys.argv[1:] in (["run"], ["run-negative-policy"], ["run-batch-restore"], ["run-force-boundaries"]),
              "G07_RUN_OR_SELF_TEST_REQUIRED")
         record = execute(negative_policy=sys.argv[1:] == ["run-negative-policy"],
-                         batch_restore=sys.argv[1:] == ["run-batch-restore"])
+                         batch_restore=sys.argv[1:] == ["run-batch-restore"],
+                         force_boundaries=sys.argv[1:] == ["run-force-boundaries"])
     except (Refusal, OSError, ValueError, KeyError, TypeError,
             urllib.error.URLError, ET.ParseError) as error:
         print("G07_NATIVE_LIFECYCLE=REFUSED:" + str(error), file=sys.stderr)
