@@ -2766,6 +2766,9 @@ shared_apply_activate_and_commit_service()
                         record-early-start "$_shared_apply_id" \
                         "$APPLY_EARLY_ENGINE_FAILURE" \
                         ${APPLY_EARLY_ENGINE_STDERR_CODE:+"$APPLY_EARLY_ENGINE_STDERR_CODE"} >/dev/null || return 70
+                    "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                        ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" \
+                        "$APPLY_EARLY_ENGINE_FAILURE" || return 70
                     ;;
             esac
             # Emit the private marker only after the SAME original FD9
@@ -2776,7 +2779,8 @@ shared_apply_activate_and_commit_service()
                 "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
                     record-ipfw-attach "$_shared_apply_id" rule-add-rejected \
                     ${APPLY_IPFW_ATTACH_STDERR_CODE:+"$APPLY_IPFW_ATTACH_STDERR_CODE"} >/dev/null || return 70
-                printf '%s\n' 'ipfw-attach-failure=rule-add-rejected'
+                "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                    ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" rule-add-rejected || return 70
             fi
         fi
         printf '%s\n' 'shared-apply-guard=activate' >&2

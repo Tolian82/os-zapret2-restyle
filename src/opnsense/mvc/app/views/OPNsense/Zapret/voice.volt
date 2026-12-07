@@ -450,6 +450,38 @@ $(document).ready(function () {
     // still mutating or retained crash evidence. Do not offer blind retries.
     var voiceApplyNeedsReview = false;
     var voiceMutationPending = false;
+    function localizeApplyFailure(receipt, page, russian) {
+        if (!receipt || receipt.result !== 'failed' || receipt.applied !== false ||
+            receipt.requires_review !== true) return null;
+        const d = receipt.lifecycle_result;
+        const codes = {
+            ENGINE_START_NO_LIVE_PID: ['D16', 'При запуске не подтверждён PID работающего движка.', 'No live engine PID was verified during startup.'],
+            ENGINE_START_STABILITY_UNVERIFIED: ['D16', 'Стабильность движка не подтверждена.', 'Engine stability was not verified.'],
+            IPFW_ATTACH_FAILED: ['D17', 'IPFW отклонил правило Zapret2.', 'IPFW rejected a Zapret2 rule.']
+        };
+        if (!d || typeof d !== 'object' || Array.isArray(d) || Object.keys(d).length !== 12 ||
+            !Object.prototype.hasOwnProperty.call(codes, d.code)) return null;
+        const row = codes[d.code];
+        const engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+            'out of memory', 'bind (DIVERT4): Address already in use',
+            'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+        const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied', 'No buffer space available',
+            'Cannot allocate memory', 'File exists', 'No such process'].map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+        if (d.schema !== 1 || d.action !== (page === 'voice' ? 'voice-apply' : 'apply') ||
+            d.stage !== row[0] || d.exit_status !== 70 || d.runtime_before !== 'UNKNOWN' ||
+            d.runtime_after !== 'UNKNOWN' || d.active_generation !== null || d.verification !== 'uncertain' ||
+            typeof d.operation_id !== 'string' || d.operation_id.length !== 32 || !/^[a-f0-9]{32}$/.test(d.operation_id) ||
+            typeof d.log_ref !== 'string' || d.log_ref.length !== 127 ||
+            !d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') ||
+            !/^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2] || '') ||
+            (d.stderr_excerpt !== null && !(row[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt))) return null;
+        return row[russian ? 1 : 2] + ' ' + (russian ? 'Применение не подтверждено. Проверьте состояние службы перед повторной попыткой. Диагностика: ' :
+            'Apply not confirmed. Inspect service state before retrying. Diagnostic: ') + d.stage + ' / ' + d.code +
+            (russian ? '; код возврата команды: 70; операция: ' : '; command rc: 70; operation: ') + d.operation_id +
+            (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
+            (russian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;
+    }
+
     $('#voiceApply').on('click', function () {
         var button = $(this);
         if (button.prop('disabled') || voiceMutationPending ||
@@ -485,8 +517,9 @@ $(document).ready(function () {
                     ? text.noChange : reply.apply_decision === 'SAVE_ONLY' ? text.saveOnly : text.applied);
             } else if (reply && reply.requires_review === true) {
                 voiceApplyNeedsReview = true;
-                $('#voiceValidationStatus').text(reply.reason === 'ipfw-attach-failed'
-                    ? text.ipfwAttachFailed : text.applyReview);
+                $('#voiceValidationStatus').text(localizeApplyFailure(reply, 'voice', isRussian) ||
+                    (!Object.prototype.hasOwnProperty.call(reply, 'lifecycle_result') &&
+                        reply.reason === 'ipfw-attach-failed' ? text.ipfwAttachFailed : text.applyReview));
             } else {
                 $('#voiceValidationStatus').text(formFailure(text.applyFailed, reply && reply.validations));
             }

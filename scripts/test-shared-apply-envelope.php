@@ -64,6 +64,31 @@ foreach (["apply-decision=START\napplied-id=bad",
           "apply-decision=NO_CHANGE\napply-decision=NO_CHANGE\napplied-id=".$applyId] as $badReceipt) {
     invalid(fn()=>Envelope::decisionFromReceipt($badReceipt));
 }
+// A native Apply refusal must never be treated as a successful commit.
+foreach (['strategies','voice'] as $page) {
+    foreach ([['D16','ENGINE_START_NO_LIVE_PID','bind (DIVERT4): Address already in use'],
+              ['D16','ENGINE_START_STABILITY_UNVERIFIED',null],
+              ['D17','IPFW_ATTACH_FAILED','ipfw: getsockopt(IP_FW_XADD): Invalid argument']] as [$stage,$code,$excerpt]) {
+        $ref = 'original-shared-apply-journal:' . $applyId . ':' . str_repeat('d',64);
+        $d = ['schema'=>1,'action'=>$page === 'voice' ? 'voice-apply' : 'apply',
+            'operation_id'=>$applyId,'code'=>$code,'stage'=>$stage,'exit_status'=>70,
+            'runtime_before'=>'UNKNOWN','runtime_after'=>'UNKNOWN','active_generation'=>null,
+            'verification'=>'uncertain','stderr_excerpt'=>$excerpt,'log_ref'=>$ref];
+        $prefix = 'zapret-api-apply-diagnostic-v1=';
+        $wire = $prefix.json_encode($d,JSON_UNESCAPED_SLASHES);
+        must(Envelope::failureFromReceipt($wire,$page) === $d, 'Original Apply diagnostic lost');
+        foreach ([$wire."\napplied-id=".$applyId, $wire."\n".$wire, $wire.'secret',
+                  $prefix.json_encode(array_replace($d,['verification'=>'verified']),JSON_UNESCAPED_SLASHES),
+                  $prefix.json_encode(array_replace($d,['stderr_excerpt'=>'secret.example']),JSON_UNESCAPED_SLASHES),
+                  str_replace($ref,str_replace($applyId,str_repeat('b',32),$ref),$wire)] as $bad) {
+            invalid(fn()=>Envelope::failureFromReceipt($bad,$page));
+        }
+        invalid(fn()=>Envelope::failureFromReceipt($wire,$page === 'voice' ? 'strategies' : 'voice'));
+    }
+}
+must(Envelope::failureFromReceipt('ipfw-attach-failure=rule-add-rejected','voice') === null &&
+     Envelope::failureFromReceipt('applied-id='.$applyId,'strategies') === null,
+     'Historical Apply receipts changed');
 invalid(fn()=>Envelope::encode('unknown',[],['snapshot'=>'x']));
 invalid(fn()=>Envelope::encode('voice',[],['telegramips_baseline'=>'old']));
 invalid(fn()=>Envelope::encode('strategies',[],['snapshot'=>'bad']));

@@ -152,6 +152,47 @@ final class SharedApplyEnvelope
         return $current;
     }
 
+    /** Same-request ordinary Apply failure; no later Status lookup or raw stderr. */
+    public static function failureFromReceipt(string $receipt, string $page): ?array
+    {
+        $prefix = 'zapret-api-apply-diagnostic-v1=';
+        if (!str_contains($receipt, $prefix)) {
+            return null;
+        }
+        if (!in_array($page, ['strategies', 'voice'], true) || strlen($receipt) > 1024 ||
+            !str_starts_with($receipt, $prefix)) {
+            throw new \InvalidArgumentException('Malformed native Apply failure receipt');
+        }
+        $raw = substr($receipt, strlen($prefix));
+        $d = json_decode($raw, true);
+        $stages = ['ENGINE_START_NO_LIVE_PID' => 'D16', 'ENGINE_START_STABILITY_UNVERIFIED' => 'D16',
+            'IPFW_ATTACH_FAILED' => 'D17'];
+        $code = $d['code'] ?? null;
+        $id = $d['operation_id'] ?? null;
+        $ref = $d['log_ref'] ?? null;
+        $excerpt = $d['stderr_excerpt'] ?? null;
+        $engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+            'out of memory', 'bind (DIVERT4): Address already in use',
+            'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+        $ipfw = array_map(static function ($s) { return 'ipfw: getsockopt(IP_FW_XADD): ' . $s; },
+            ['Invalid argument', 'Operation not permitted', 'Permission denied', 'No buffer space available',
+                'Cannot allocate memory', 'File exists', 'No such process']);
+        if (!is_array($d) || !is_string($code) || !isset($stages[$code]) ||
+            !is_string($id) || !preg_match('/\A[a-f0-9]{32}\z/D', $id) ||
+            !is_string($ref) || !preg_match('/\Aoriginal-shared-apply-journal:' . $id . ':[a-f0-9]{64}\z/D', $ref) ||
+            ($excerpt !== null && !in_array($excerpt, $stages[$code] === 'D16' ? $engine : $ipfw, true))) {
+            throw new \InvalidArgumentException('Malformed native Apply failure receipt');
+        }
+        $expected = ['schema'=>1, 'action'=>$page === 'voice' ? 'voice-apply' : 'apply',
+            'operation_id'=>$id, 'code'=>$code, 'stage'=>$stages[$code], 'exit_status'=>70,
+            'runtime_before'=>'UNKNOWN', 'runtime_after'=>'UNKNOWN', 'active_generation'=>null,
+            'verification'=>'uncertain', 'stderr_excerpt'=>$excerpt, 'log_ref'=>$ref];
+        if (json_encode($expected, JSON_UNESCAPED_SLASHES) !== $raw) {
+            throw new \InvalidArgumentException('Malformed native Apply failure receipt');
+        }
+        return $expected;
+    }
+
     /** Accept only an exact typed native receipt; legacy receipts stay legacy. */
     public static function decisionFromReceipt(string $receipt): ?string
     {

@@ -361,6 +361,11 @@ class SettingsController extends ApiMutableModelControllerBase
                 $wanOnlyCandidate ? [$encoded] : ['strategies', $encoded],
                 false, 600
             ));
+            $diagnostic = SharedApplyEnvelope::failureFromReceipt($response, 'strategies');
+            if ($diagnostic !== null) {
+                return ['result' => 'failed', 'applied' => false, 'requires_review' => true,
+                    'reason' => 'physical-activation-failed', 'lifecycle_result' => $diagnostic];
+            }
             // Root preflight receipts are definitive: shared_apply_run returns
             // them only before journal PREPARED / Config / runtime / IPFW changes.
             // A generic requires_review here would freeze the GUI for a

@@ -126,6 +126,46 @@ class EarlyOriginal(unittest.TestCase):
                     read_qualified_failure(facts(), reader=lambda: forged)
                 self.assertEqual(saved, path.read_bytes())
 
+    def test_ordinary_apply_public_failure_matches_wal(self):
+        from status_error_original import ordinary_apply_failure_payload
+        for page in ("strategies", "voice"):
+            for cause, stderr, stage, code, excerpt in (
+                ("no-live-pid", "divert4-address-in-use", "D16", "ENGINE_START_NO_LIVE_PID",
+                 "bind (DIVERT4): Address already in use"),
+                ("stability-unverified", None, "D16", "ENGINE_START_STABILITY_UNVERIFIED", None),
+                ("rule-add-rejected", "invalid-argument", "D17", "IPFW_ATTACH_FAILED",
+                 "ipfw: getsockopt(IP_FW_XADD): Invalid argument"),
+            ):
+                with self.subTest(page=page, cause=cause), tempfile.TemporaryDirectory() as tmp:
+                    store = SharedApplyOperation(Path(tmp) / "journal", owner=os.geteuid())
+                    owner = detail()
+                    owner["page"] = page
+                    for phase in ("prepared", "activating", "requires-review"):
+                        store.advance(phase, owner)
+                    writer = store.record_ipfw_attach_failure if stage == "D17" else store.record_early_start_failure
+                    record = writer(owner["id"], cause, stderr_code=stderr)
+                    path = store.root / "operation.json"
+                    snapshot = path.read_bytes()
+                    diagnostic = ordinary_apply_failure_payload(owner["id"], page, cause, reader=store.read)
+                    status = read_qualified_failure(facts(), reader=store.read)
+                    self.assertEqual(diagnostic, {
+                        "schema": 1, "action": "voice-apply" if page == "voice" else "apply",
+                        "operation_id": owner["id"], "code": code, "stage": stage, "exit_status": 70,
+                        "runtime_before": "UNKNOWN", "runtime_after": "UNKNOWN", "active_generation": None,
+                        "verification": "uncertain", "stderr_excerpt": excerpt, "log_ref": status["log_ref"],
+                    })
+                    self.assertIsNone(record["failure"]["exit_status"])
+                    for ident, other_page, other_cause in (
+                        ("f" * 32, page, cause), (owner["id"], "voice" if page == "strategies" else "strategies", cause),
+                        (owner["id"], page, "no-live-pid" if cause != "no-live-pid" else "rule-add-rejected"),
+                    ):
+                        with self.assertRaises(ValueError):
+                            ordinary_apply_failure_payload(ident, other_page, other_cause, reader=store.read)
+                    reads = iter((record, None))
+                    with self.assertRaises(ValueError):
+                        ordinary_apply_failure_payload(owner["id"], page, cause, reader=lambda: next(reads))
+                    self.assertEqual(snapshot, path.read_bytes())
+
     def test_stale_owner_wrong_phase_cause_and_conflict_are_no_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, owner = self.setup_owner(Path(tmp) / "journal", "activating")

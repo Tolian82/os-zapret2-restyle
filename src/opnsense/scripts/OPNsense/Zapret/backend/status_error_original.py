@@ -249,8 +249,47 @@ def verify_saved_start_failure_reply(raw: bytes, operation: str, *, reader) -> s
     return marker
 
 
+def ordinary_apply_failure_payload(operation: str, page: str, cause: str, *, reader) -> dict:
+    """Project this FD9 request's original failure, never a later Status error."""
+    from shared_apply_operation import _validate_record, _failure_stderr_excerpt
+    cases = {
+        "no-live-pid": ("D16", "ENGINE_START_UNVERIFIED", "ENGINE_START_NO_LIVE_PID"),
+        "stability-unverified": ("D16", "ENGINE_START_UNVERIFIED", "ENGINE_START_STABILITY_UNVERIFIED"),
+        "rule-add-rejected": ("D17", "IPFW_ATTACH_FAILED", "IPFW_ATTACH_FAILED"),
+    }
+    if (type(operation) is not str or re.fullmatch(r"[a-f0-9]{32}", operation) is None or
+            page not in ("strategies", "voice") or cause not in cases):
+        raise ValueError("S14_APPLY_FAILURE_INPUT")
+    stage, event_code, code = cases[cause]
+    first = reader()
+    record = _validate_record(first)
+    event = record.get("failure")
+    if (record["phase"] != "requires-review" or "found" in record or
+            record["detail"]["id"] != operation or record["detail"]["page"] != page or
+            type(event) is not dict or event["operation_id"] != operation or
+            event["code"] != event_code or event["cause"] != cause or reader() != first):
+        raise ValueError("S14_APPLY_FAILURE_MISMATCH")
+    # The command refuses with rc70; the child wait status is unknown.
+    # A qualified D17 cause does not resolve the entire Apply transaction.
+    return {"schema": 1, "action": "voice-apply" if page == "voice" else "apply",
+            "operation_id": operation, "code": code, "stage": stage, "exit_status": 70,
+            "runtime_before": "UNKNOWN", "runtime_after": "UNKNOWN", "active_generation": None,
+            "verification": "uncertain", "stderr_excerpt": _failure_stderr_excerpt(event_code, event.get("stderr_code")),
+            "log_ref": _event_log_ref(event)}
+
+
 def _main_saved_start_receipt(argv: list[str]) -> int:
     import sys
+    if len(argv) == 4 and argv[0] == "ordinary-apply-failure":
+        try:
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from shared_apply_operation import SharedApplyOperation
+            require_lifecycle_lock()
+            payload = ordinary_apply_failure_payload(*argv[1:], reader=SharedApplyOperation(owner=0).read)
+            print("zapret-api-apply-diagnostic-v1=" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+            return 69
+        return 0
     if len(argv) != 2 or argv[0] != "verify-saved-start-receipt":
         return 64
     try:
