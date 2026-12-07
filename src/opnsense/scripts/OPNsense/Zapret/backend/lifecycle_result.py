@@ -32,7 +32,7 @@ STATUS_CODES = frozenset((
 ))
 RELOAD_CODES = frozenset((
     "NOT_RUNNING", "RELOAD_NOT_SUPPORTED", "RELOAD_CHECK_UNAVAILABLE",
-    "RELOAD_SAFE",
+    "RELOAD_SAFE", "RESTART_REQUIRED",
 ))
 
 
@@ -67,8 +67,8 @@ def _readonly_result(action: str, code: str, stage: str, exit_status: int,
             raise LifecycleResultRefused("STATUS_RESULT_INCONSISTENT")
     else:
         # Positive preflight is only an observation, never a delivered request.
-        if code == "RELOAD_SAFE":
-            if (state, exit_status, verification) != ("RUNNING", 0, "verified"):
+        if code in ("RELOAD_SAFE", "RESTART_REQUIRED"):
+            if (state, exit_status, verification) != ("RUNNING", 0 if code == "RELOAD_SAFE" else 2, "verified"):
                 raise LifecycleResultRefused("RELOAD_RESULT_NOT_A_PHYSICAL_RECEIPT")
         elif (verification != "refused" or
                 (state == "STOPPED") != (code == "NOT_RUNNING") or
@@ -124,24 +124,26 @@ def project_reload_check(report: dict) -> dict:
             report.get("authorization") != "NONE" or
             report.get("physical_transition_allowed") is not False or
             type(report.get("decision")) is not str or
-            report.get("decision") not in ("NOT_RUNNING", "REFUSE", "RELOAD_SAFE") or
+            report.get("decision") not in ("NOT_RUNNING", "REFUSE", "RELOAD_SAFE", "RESTART_REQUIRED") or
             type(report.get("code")) is not str):
         raise LifecycleResultRefused("RELOAD_CHECK_UNQUALIFIED")
     code, state = report.get("code"), report.get("runtime_state")
-    if report["decision"] == "RELOAD_SAFE":
+    if report["decision"] in ("RELOAD_SAFE", "RESTART_REQUIRED"):
         generation = report.get("active_generation")
-        if (code != "RELOAD_SAFE" or state != "RUNNING" or
-                report.get("reason") != "committed-reread-eligible" or
+        reasons = (("committed-reread-eligible", "candidate-reload-eligible") if code == "RELOAD_SAFE"
+                   else ("candidate-restart-required",))
+        if (code != report["decision"] or state != "RUNNING" or
+                report.get("reason") not in reasons or
                 report.get("semantic_diff_verified") is not True or
                 report.get("runtime_verification") != "verified" or
                 report.get("verification") != "verified" or
                 type(generation) is not str or not re.fullmatch(r"[0-9a-f]{32}", generation)):
             raise LifecycleResultRefused("RELOAD_CHECK_UNQUALIFIED")
-        result = _readonly_result("reload", code, "preflight", 0, state, "verified")
+        result = _readonly_result("reload", code, "preflight", 0 if code == "RELOAD_SAFE" else 2, state, "verified")
         result["active_generation"] = generation
         return result
     if (report.get("semantic_diff_verified") is not False or
-            report.get("active_generation") is not None or code == "RELOAD_SAFE" or
+            report.get("active_generation") is not None or code in ("RELOAD_SAFE", "RESTART_REQUIRED") or
             (code == "NOT_RUNNING") != (report["decision"] == "NOT_RUNNING")):
         raise LifecycleResultRefused("RELOAD_DECISION_CODE_MISMATCH")
     expected_source_verification = (

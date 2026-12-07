@@ -62,6 +62,107 @@ def _observe_model_pair(saved: Path, sealed: Path, saved_uid: int,
         hashlib.sha256(sealed_raw).hexdigest())
 
 
+def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict, dict]:
+    """Extract the two exact original quoted-heredoc inputs, not shell code.
+
+    All other rendered bytes must remain identical. Match the native shell
+    command substitution / printf trailing-LF behavior without executing it.
+    """
+    from shared_apply_render import TARGETS
+    if type(images) is not dict or set(images) != set(TARGETS):
+        raise ValueError("RELOAD_KNOWN_TEMPLATE_TARGETS")
+    other = dict(images)
+    conf = other['zapret.conf']
+    prepared = {}
+    for name in ('youtube', 'user'):
+        upper = name.upper() + '_DOMAINS'
+        marker = '__ZAPRET_' + upper + '__'
+        start = (upper + "=$(cat <<'" + marker + "'\n").encode('ascii')
+        end = ('\n' + marker + '\n)\n').encode('ascii')
+        if conf.count(start) != 1 or conf.count(end) != 1:
+            raise ValueError("RELOAD_KNOWN_TEMPLATE_INPUT")
+        prefix, _, tail = conf.partition(start)
+        value, sep, suffix = tail.partition(end)
+        if not sep or value != model['hostlist'].get(name + 'domains', '').encode('utf-8'):
+            raise ValueError("RELOAD_KNOWN_TEMPLATE_INPUT")
+        # The quoted heredoc terminator is never a domain input line.
+        if marker.encode('ascii') in value.splitlines():
+            raise ValueError("RELOAD_KNOWN_TEMPLATE_INPUT")
+        prepared[name] = value.rstrip(b'\n') + b'\n'
+        conf = prefix + start + end + suffix
+    other['zapret.conf'] = conf
+    return prepared, other
+
+
+def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
+                             model: SavedModelEvidence, effective, sources: Path,
+                             *, sealed_uid: int = 0, render=None, owned_reader=None):
+    """Limited ordinary All/List, Voice OFF, known HOSTLIST-only diff.
+
+    The already attested old native snapshot is reused only after proving
+    that its original known bytes equal the existing compiler output and all
+    other native template inputs remain unchanged. No generation is built
+    or authorized here. Structural changes and unknown sources fail closed.
+    """
+    from dataclasses import replace
+    from config_projection_opnsense import MAX_CONFIG
+    from neutral_shared_apply_source_gate import _read
+    from neutral_resource_compiler import compile_known_hostlists, parse_original_storage
+    from auto_detect_owned_sources import observe_owned_readonly, KNOWN_HOSTLISTS
+    from shared_apply_render import observe_rendered_images
+    from neutral_effective_diff import EffectiveSnapshot
+    if (type(effective) is not EffectiveSnapshot or effective.external_ref_count != 0 or
+            model.matches is not False or model.enabled is not True):
+        raise ValueError("RELOAD_KNOWN_OWNER_UNVERIFIED")
+    old_raw = _read(sealed, sealed_uid, MAX_CONFIG)
+    new_raw = _read(saved, saved_uid, MAX_CONFIG)
+    if (hashlib.sha256(old_raw).hexdigest() != model.sealed_sha256 or
+            hashlib.sha256(new_raw).hexdigest() != model.saved_sha256):
+        raise ValueError("RELOAD_KNOWN_CONFIG_CHANGED")
+    old, new = _parse_model(old_raw), _parse_model(new_raw)
+    if (old['general'].get('enabled') != '1' or old['hostlist'].get('mode') not in ('all', 'list') or
+            any(v.get('enabled') not in (None, '0') for v in old['voice'].values())):
+        raise ValueError("RELOAD_KNOWN_SCOPE_UNVERIFIED")
+    # Full scalar comparison except the two registered known sources.
+    def without_known(tree):
+        return {**tree, 'hostlist': {k: v for k, v in tree['hostlist'].items()
+                if k not in ('youtubedomains', 'userdomains')}}
+    if without_known(old) != without_known(new):
+        raise ValueError("RELOAD_KNOWN_STRUCTURE_UNVERIFIED")
+    render = observe_rendered_images if render is None else render
+    old_input, old_other = _known_template_inputs(render(sealed, old_raw, sealed_uid), old)
+    new_input, new_other = _known_template_inputs(render(saved, new_raw, saved_uid), new)
+    if old_other != new_other:
+        raise ValueError("RELOAD_KNOWN_STRUCTURE_UNVERIFIED")
+    read_owned = observe_owned_readonly if owned_reader is None else owned_reader
+    owned = read_owned()
+    old_images, old_manual_empty, old_empty, _ = compile_known_hostlists(
+        old_input['youtube'], old_input['user'], owned)
+    new_images, new_manual_empty, new_empty, _ = compile_known_hostlists(
+        new_input['youtube'], new_input['user'], owned)
+    # Changes in presence require the original structural builder; never
+    # claim unchanged selectors when a formerly empty resource becomes live.
+    if (old_manual_empty != new_manual_empty or old_empty != new_empty or
+            read_owned() != owned):
+        raise ValueError("RELOAD_KNOWN_RESOURCE_PRESENCE_OR_OWNER_CHANGED")
+    storage = parse_original_storage(_read(sources / 'storage.sh', sealed_uid, 128 * 1024))
+    locators = {row.storage_key: row.locator for row in storage.entries if row.provider == 'managed'}
+    names = {name: locators['hostlist.' + name] for name in KNOWN_HOSTLISTS}
+    if len(set(names.values())) != len(KNOWN_HOSTLISTS):
+        raise ValueError("RELOAD_KNOWN_STORAGE_UNVERIFIED")
+    prior = dict(effective.linked + effective.unlinked)
+    if any(prior.get(names[name]) != hashlib.sha256(old_images[name]).hexdigest()
+           for name in KNOWN_HOSTLISTS):
+        raise ValueError("RELOAD_KNOWN_OLD_BYTES_UNVERIFIED")
+    updated = {names[name]: hashlib.sha256(new_images[name]).hexdigest() for name in KNOWN_HOSTLISTS}
+    if (_read(saved, saved_uid, MAX_CONFIG) != new_raw or
+            _read(sealed, sealed_uid, MAX_CONFIG) != old_raw):
+        raise ValueError("RELOAD_KNOWN_CONFIG_CHANGED")
+    return replace(effective,
+        linked=tuple((name, updated.get(name, digest)) for name, digest in effective.linked),
+        unlinked=tuple((name, updated.get(name, digest)) for name, digest in effective.unlinked))
+
+
 def observe_native_saved_model() -> SavedModelEvidence:
     """Fixed paths, current sealed owner; no user-supplied generation/path."""
     import os

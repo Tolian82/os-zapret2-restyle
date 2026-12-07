@@ -38,7 +38,7 @@ jobs:
           test "$GITHUB_REF" = "refs/heads/ci/source/s14/$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --check HEAD^ HEAD
-          python3 -m pip install idna
+          python3 -m pip install idna jinja2
           command -v php sh node jq
       - name: Selected changed-path regressions
         shell: bash
@@ -68,6 +68,7 @@ jobs:
               run_check python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
               ;;
             python-runtime)
+              run_check python3 scripts/test-auto-detect-owned-sources.py
               run_check python3 scripts/test-tz6v5-s08b-native-resource-voice-parity.py
               run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
               run_check python3 scripts/test-tz6v5-s05f1-reload-check.py

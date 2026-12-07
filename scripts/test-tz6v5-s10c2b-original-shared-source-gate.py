@@ -750,6 +750,39 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(rejected.returncode,42)
         values = dict(fields["hostlist"])
         fixtures = []
+        import xml.etree.ElementTree as ET
+        from jinja2 import Environment, FileSystemLoader
+        from shared_apply_render import observe_rendered_images, TARGETS
+        from reload_check_config import _observe_model_pair, _observe_known_candidate, _parse_model
+        from reload_check_runtime import RunningObservation
+        import reload_check_readonly as cli
+        from component_inventory import classify
+
+        class NativeConfigFacade:
+            def __init__(self, path): self.path = Path(path)
+            def get(self):
+                return {"OPNsense": {"Zapret": _parse_model(self.path.read_bytes())}}
+        class Helpers:
+            def __init__(self, data): self.data = data
+            def exists(self, tag):
+                node = self.data
+                for part in tag.split('.'):
+                    if part not in node: return False
+                    node = node[part]
+                return True
+        class NativeTemplateFacade:
+            def __init__(self):
+                self._j2_env = Environment(loader=FileSystemLoader(str(
+                    ROOT/'src/opnsense/service/templates')), trim_blocks=True,
+                    extensions=['jinja2.ext.do', 'jinja2.ext.loopcontrols'])
+            def list_module(self, name):
+                assert name == 'OPNsense/Zapret'
+                return {'+TARGETS': TARGETS}
+            def set_config(self, value): self._config = value
+            def generate(self, *args): raise AssertionError('writer forbidden')
+        def render(path, raw, uid):
+            return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
+                    config_factory=NativeConfigFacade, helpers_factory=Helpers)
         def build(values):
             fixture = self.p2e.OriginalSharedGeneration("runTest")
             fixture.setUp()
@@ -765,8 +798,63 @@ class OriginalFd9SourceGate(unittest.TestCase):
             self.assertEqual((manual_empty, effective_empty, owned_supplied), ((), (), False))
             self.assertEqual(known, {name: (fixture.release / "managed" / ("hostlist-"+name+".txt")).read_bytes()
                                      for name in ("youtube", "user")})
-            return fixture.release
-        old = build(values)
+            # Fill the original fixture's incomplete XML with the exact
+            # scalars passed to its real shell builder. Render installed
+            # template source via Jinja with only the native modules facaded.
+            xml = fixture.work / 'candidate.xml'
+            tree = ET.parse(xml)
+            model = tree.find('./OPNsense/Zapret')
+            ET.SubElement(model.find('general'), 'enabled').text = '1'
+            strategy = ET.SubElement(model, 'strategy')
+            ET.SubElement(strategy, 'trafficargs').text = fields['strategy']['trafficargs']
+            ET.SubElement(strategy, 'extraargs').text = ''
+            for name in ('youtube', 'user'):
+                ET.SubElement(model.find('hostlist'), name+'domains').text = values[name+'domains']
+            model.find('./hostlist/discordips').text = ''
+            for name in ('discord', 'x', 'sip', 'custom'):
+                item = ET.SubElement(model.find('voice'), name)
+                ET.SubElement(item, 'enabled').text = '0'
+                ET.SubElement(item, 'args').text = ''
+            for name in ('xips', 'sipips', 'customips', 'excludedomains', 'excludeipset'):
+                ET.SubElement(model.find('hostlist'), name).text = ''
+            tree.write(xml, encoding='utf-8')
+            self.original_plan(fixture)
+            create_seal(fixture.work, owner=os.geteuid())
+            inputs = original_input(fields['strategy']['trafficargs'], mode='list', exclude='', exclude_ipset='')
+            inputs.update(youtube=values['youtubedomains'].encode(), user=values['userdomains'].encode())
+            proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND, inputs=inputs,
+                    owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version='v1.0.7')
+            return fixture.release, proof.effective
+        old, old_effective = build(values)
+        baseline, baseline_effective = old, old_effective
+        def check_candidate(previous, effective, current, expected, rc):
+            old_xml, new_xml = (p.parent/'candidate.xml' for p in (previous, current))
+            def image():
+                return [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                        for p in (old_xml, new_xml)]
+            before = image()
+            model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+            candidate = _observe_known_candidate(new_xml, old_xml, uid, model, effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            self.assertEqual(candidate, expected)
+            observation = RunningObservation(previous.parent.name, model, {}, effective, 'tree',
+                        None, (), {}, None, 'lo0', None, False, None, candidate=candidate)
+            facts = classify({'plugin':'installed', 'engine':'valid', 'config':'initialized',
+                              'manifest':'valid', 'runtime':'RUNNING'})
+            with patch.object(cli, 'collect', return_value=facts), \
+                    patch('reload_check_runtime.observe_native_running_pair', return_value=(observation, observation)), \
+                    patch('builtins.print') as emit:
+                actual = cli.main(['reload_check_readonly.py', '--json'])
+            result = json.loads(emit.call_args.args[0])
+            self.assertEqual((actual, result['decision']), rc)
+            self.assertFalse(result['physical_transition_allowed'])
+            self.assertEqual(result['authorization'], 'NONE')
+            self.assertEqual(result['lifecycle_result']['exit_status'], actual)
+            self.assertEqual(image(), before)
+            with self.assertRaises(ValueError):
+                _observe_known_candidate(new_xml, old_xml, uid, model, effective, BACKEND,
+                    sealed_uid=uid, render=render, owned_reader=lambda: {'youtube': b'foreign.example\n', 'user': b''})
+            return candidate
         uid = os.geteuid()
         for name,field,before,after,choice in canary.MANAGED_LIST_CASES:
             with self.subTest(choice=choice):
@@ -775,14 +863,32 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                  choice=="RELOAD")
                 self.assertEqual((old/"managed"/name).read_text().splitlines(),[before])
                 values[field] = after
-                changed = build(values)
+                changed, changed_effective = build(values)
+                check_candidate(old, old_effective, changed, changed_effective,
+                                (0, 'RELOAD_SAFE') if choice == 'RELOAD' else (2, 'REFUSE'))
                 former,wanted = ((p/"managed"/name).read_bytes() for p in (old,changed))
                 self.assertEqual(wanted.decode().splitlines(),[after])
                 self.assertNotEqual(former,wanted)
                 self.assertEqual(_release_hash(old,uid,replacement=("managed/"+name,
                     hashlib.sha256(former).hexdigest(),hashlib.sha256(wanted).hexdigest())),
                     _release_hash(changed,uid))
-                old = changed
+                old, old_effective = changed, changed_effective
+        check_candidate(baseline, baseline_effective, old, old_effective, (2, 'RESTART_REQUIRED'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (baseline, old))
+        before = new_xml.read_bytes()
+        for bad in (before.replace(b'<mode>list</mode>', b'<mode>all</mode>'),
+                    before.replace(b'<divertport>19899</divertport>', b'<divertport>19898</divertport>'),
+                    before.replace(values['youtubedomains'].encode(), b''),
+                    before.replace(values['youtubedomains'].encode(), b'not a domain!')):
+            self.assertNotEqual(bad, before)
+            try:
+                new_xml.write_bytes(bad)
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, baseline_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
 
     def test_rl4_multi_inactive_real_release_projection(self):
         """Real Strategies fields + original generator, no synthetic list names."""

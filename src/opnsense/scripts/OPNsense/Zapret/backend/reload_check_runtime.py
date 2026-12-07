@@ -3,8 +3,8 @@
 
 Reuse original sealed-model, engine, runtime, IPFW and native owner readers.
 No CLI, signal, Config writer or lifecycle lock acquisition. Public caller
-may project explicit reread eligibility from two identical observations;
-changed prospective candidate/diff and native parity remain OPEN.
+may project explicit reread or the narrowly qualified ordinary known-list
+candidate from two identical observations.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ class RunningObservation:
     wan_observation: object
     restored: bool
     restored_layout: object
+    candidate: object = None
     authorization: str = 'NONE'
     physical_transition_allowed: bool = False
 
@@ -111,7 +112,7 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
         restored_layout = _observe_restored_inert_layout(record) if restored else None
         model = _observe_model_pair(CONFIG, work / 'candidate.xml', uid)
-        if not model.matches or model.enabled is not True:
+        if model.enabled is not True or (not model.matches and (pin['schema'] != 1 or restored)):
             raise ValueError('RELOAD_OBSERVATION_CONFIG_CHANGED')
         engine = _observe_bound_engine()
         effective, enabled = _read_pinned_effective(
@@ -159,12 +160,19 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
             # Existing-only P2 lock; the original function cannot create a
             # producer/lock in this mode. It is not FD9 or a second owner.
             epoch = _observe_idle_producer(PRODUCER_ROOT, 0)
+        candidate = None
+        if not model.matches:
+            from reload_check_config import _observe_known_candidate
+            candidate = _observe_known_candidate(CONFIG, work / 'candidate.xml', uid,
+                model, effective, Path(__file__).resolve().parent)
         verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
-        if store.read() != record:
+        if (store.read() != record or _observe_model_pair(CONFIG, work / 'candidate.xml', uid) != model or
+                _full_prior_tree(work, COMMON_ACTIVE, 0) != tree):
             raise ValueError('RELOAD_OBSERVATION_JOURNAL_CHANGED')
         observe_clear_obligations()
         return RunningObservation(generation,model,engine,effective,tree,
-            running,executable,manifest,epoch,device,wan_observation,restored,restored_layout)
+            running,executable,manifest,epoch,device,wan_observation,restored,restored_layout,
+            candidate=candidate)
 
     first = observe()
     second = observe()

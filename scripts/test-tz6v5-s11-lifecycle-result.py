@@ -159,6 +159,28 @@ class ReadonlyLifecycleResult(unittest.TestCase):
                 for forbidden in ("RELOAD_REQUESTED", "RELOAD_SAFE", "RELOAD_APPLIED"):
                     self.assertNotIn(forbidden, raw)
 
+    def test_candidate_check_result_is_never_a_physical_transition_receipt(self):
+        for code, reason, rc in (("RELOAD_SAFE", "candidate-reload-eligible", 0),
+                                 ("RESTART_REQUIRED", "candidate-restart-required", 2)):
+            report = {"schema": 1, "action": "reload-check", "code": code, "decision": code,
+                      "reason": reason, "runtime_state": "RUNNING", "runtime_verification": "verified",
+                      "verification": "verified", "semantic_diff_verified": True,
+                      "active_generation": "a" * 32, "authorization": "NONE",
+                      "physical_transition_allowed": False}
+            receipt = result.project_reload_check(report)
+            self.assertEqual((receipt["exit_status"], receipt["code"], receipt["stage"],
+                              receipt["operation_id"], receipt["active_generation"]),
+                             (rc, code, "preflight", None, "a" * 32))
+            self.assertEqual(receipt["runtime_before"], "RUNNING")
+            self.assertEqual(receipt["runtime_after"], "RUNNING")
+            for edits in ({"physical_transition_allowed": True}, {"authorization": "FD9"},
+                          {"semantic_diff_verified": False}, {"active_generation": "other"},
+                          {"runtime_verification": "uncertain"}, {"runtime_state": "STOPPED"},
+                          {"reason": "unknown"}, {"decision": "REFUSE"},
+                          {"verification": "requested"}):
+                with self.subTest(code=code, edits=edits), self.assertRaises(result.LifecycleResultRefused):
+                    result.project_reload_check({**report, **edits})
+
     def test_reload_unsupported_or_unavailable_remains_unknown(self):
         with patch.object(reload_cli, "collect",
                           side_effect=OSError("private.example --filter-tcp=443")), \

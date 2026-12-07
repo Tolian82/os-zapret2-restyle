@@ -181,11 +181,12 @@ def _replace(path: Path, current: bytes, expected: bytes, uid: int, *,
 
 
 @contextmanager
-def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
+def exclusive_destination_lock(gui_lock: Path, owner_uid: int, *, existing_only: bool = False):
     """Shared native root flock for GUI save/read and P2k4 destination writes.
 
     This lock is intentionally independent of queue/FD9/Config locks; GUI
     edits neither assume nor acquire authority to mutate config.xml.
+    existing_only is the detached noncreating observation of this same flock.
     """
     path = Path(gui_lock)
     if not path.is_absolute():
@@ -194,7 +195,8 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid
             or parent.st_mode & 0o022):
         raise DestinationRefused("unsafe_gui_lock_directory")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDONLY if existing_only else os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
         st = os.fstat(fd)
         name = path.lstat()
@@ -207,7 +209,15 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
         except BlockingIOError:
             raise DestinationRefused("gui_writer_busy") from None
         try:
+            def identity(info):
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode,
+                        info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+            if existing_only and identity(st) != identity(path.lstat()):
+                raise DestinationRefused("unsafe_gui_lock")
             yield
+            if existing_only and (identity(st) != identity(path.lstat()) or
+                                  identity(st) != identity(os.fstat(fd))):
+                raise DestinationRefused("unsafe_gui_lock")
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
