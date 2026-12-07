@@ -67,21 +67,26 @@ def real_native():
     g03 = s04.load("s05b2b2_g03", "stage2-opnsense-g03-first-install.py")
     protected = s04.load("s05b2b2_stable", "stage5-native-protected-update.py")
     protected.seed_qualified_stable_tag_for_disposable_guest(g03, early_start=True)
+    print("S14_NATIVE_D16_PHASE=UPSTREAM_SETUP", flush=True)
     s04.upstream()
+    print("S14_NATIVE_D16_PHASE=PERSISTED_BASELINE", flush=True)
     g04 = s04.load("s05b2b2_g04", "stage2-opnsense-g04-native-runtime.py")
     model = g04.model()
     traffic = model.findtext("strategy/trafficargs") or ""
     hosts = model.findtext("hostlist/youtubedomains") or ""
     s04.need(traffic.count("--new") == 1 and len(hosts.splitlines()) == 10,
              "S05B2B2_BASELINE_UNQUALIFIED")
+    print("S14_NATIVE_D16_PHASE=HTTPS_LOGIN", flush=True)
     voice = s04.load("s05b2b2_https", "stage2-opnsense-real-native-voice-http.py")
     web = voice.GuestHttps()
     voice.login(web)
+    print("S14_NATIVE_D16_PHASE=HTTPS_BASELINE", flush=True)
     saved = web.api("GET", "/api/zapret/settings/get").get("zapret")
     s04.need(isinstance(saved, dict) and
              g04.same_gui_multiline(saved.get("strategy", {}).get("trafficargs"), traffic) and
              g04.same_gui_multiline(saved.get("hostlist", {}).get("youtubedomains"), hosts),
              "S05B2B2_INITIAL_HTTPS_CONFIG_CHANGED")
+    print("S14_NATIVE_D16_PHASE=ORIGINAL_OWNER_BASELINE", flush=True)
     before_config = g04.CONFIG.read_bytes()
     before_foreign = g04.foreign_rules()
     s04.need(not PID.exists() and not JOURNAL.exists(),
@@ -117,6 +122,7 @@ def real_native():
             return
         witness["error"] = "NO_REAL_NATIVE_START_WINDOW"
 
+    print("S14_NATIVE_D16_PHASE=PHYSICAL_FAULT_AND_APPLY", flush=True)
     worker = threading.Thread(target=fault, daemon=True)
     worker.start()
     try:
@@ -125,6 +131,7 @@ def real_native():
     finally:
         stop.set()
         worker.join(timeout=12)
+    print("S14_NATIVE_D16_PHASE=PHYSICAL_FAULT_WITNESS", flush=True)
     s04.need(witness["killed"] is True and witness["error"] is None,
              "S05B2B2_EARLY_FAULT_NOT_VERIFIED_" + str(witness["error"]))
     s04.need(response.get("result") != "saved",
@@ -135,6 +142,7 @@ def real_native():
         s04.need(g04.foreign_rules() == before_foreign,
                  "S05B2B2_FOREIGN_IPFW_DRIFT")
 
+    print("S14_NATIVE_D16_PHASE=ORIGINAL_WAL", flush=True)
     result = None
     for _ in range(12):
         if JOURNAL.is_file():
@@ -152,8 +160,10 @@ def real_native():
              and result["failure"]["exit_status"] is None
              and result["failure"]["operation_id"] == result["detail"]["id"],
              "S05B2B2_ORIGINAL_JOURNAL_RECEIPT_MISSING")
+    print("S14_NATIVE_D16_PHASE=HTTP_WAL_MATCH", flush=True)
     s04.need(public_failure_matches(response, result), "S14_NATIVE_HTTP_D16_RECEIPT_MISMATCH")
     print("S14_NATIVE_HTTP_D16_WAL_MATCH=PASS", flush=True)
+    print("S14_NATIVE_D16_PHASE=READONLY_STATUS", flush=True)
     before = s04.snapshot()
     status = s04.run([str(SERVICE), "status", "--json"], timeout=70)
     after = s04.snapshot()
