@@ -750,6 +750,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(rejected.returncode,42)
         values = dict(fields["hostlist"])
         values["excludedomains"] = "blocked.example"
+        values["excludeipset"] = "192.0.2.0/25"
         fixtures = []
         import xml.etree.ElementTree as ET
         from jinja2 import Environment, FileSystemLoader
@@ -827,7 +828,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
             fixtures.append(fixture)
             fixture.build(fields["strategy"]["trafficargs"], mode="list",rule_max="19099",
                           youtube_domains=values["youtubedomains"],user_domains=values["userdomains"],
-                          exclude_domains=values["excludedomains"])
+                          exclude_domains=values["excludedomains"],
+                          exclude_ipset=values["excludeipset"])
             from neutral_resource_compiler import compile_known_hostlists
             known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
                 values["youtubedomains"].encode("utf-8"), values["userdomains"].encode("utf-8"), None)
@@ -852,13 +854,13 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 ET.SubElement(item, 'enabled').text = '0'
                 ET.SubElement(item, 'args').text = ''
             for name in ('xips', 'sipips', 'customips', 'excludeipset'):
-                ET.SubElement(model.find('hostlist'), name).text = ''
+                ET.SubElement(model.find('hostlist'), name).text = values.get(name, '')
             ET.SubElement(model.find('hostlist'), 'excludedomains').text = values['excludedomains']
             tree.write(xml, encoding='utf-8')
             self.original_plan(fixture)
             create_seal(fixture.work, owner=os.geteuid())
             inputs = original_input(fields['strategy']['trafficargs'], mode='list',
-                                    exclude=values['excludedomains'], exclude_ipset='')
+                                    exclude=values['excludedomains'], exclude_ipset=values['excludeipset'])
             inputs.update(youtube=values['youtubedomains'].encode(), user=values['userdomains'].encode())
             proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND, inputs=inputs,
                     owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version='v1.0.7')
@@ -961,6 +963,32 @@ class OriginalFd9SourceGate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'RELOAD_KNOWN_EXCLUDE_TEMPLATE_UNVERIFIED'):
             _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
                 BACKEND, sealed_uid=uid, render=tampered_render, owned_reader=lambda: None)
+        # Active global Exclude IPSet changes the original batch manifest
+        # and Voice plan as well as the managed file. Never claim Reload.
+        old, old_effective = changed, changed_effective
+        values['excludeipset'] = '192.0.2.128/25'
+        changed, changed_effective = build(values)
+        self.assertIn('ipset-exclude.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        images = [{p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in root.rglob("*") if p.is_file()} for root in (old, changed)]
+        self.assertEqual(set(images[0]), set(images[1]))
+        self.assertEqual({name for name in images[0] if images[0][name] != images[1][name]},
+                         {"managed/ipset-exclude.txt", "ipset-manifest.json", "voice-plan.json"})
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'RESTART_REQUIRED'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'192.0.2.1/25', b'0.0.0.0/0'):
+            try:
+                new_xml.write_bytes(before.replace(values['excludeipset'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        print('S14_EXCLUDE_IPSET_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_EXCLUDE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
         if upstream is not None:
             print("S14_STOCK_OPNSENSE_TEMPLATE_PARITY=PASS", flush=True)
