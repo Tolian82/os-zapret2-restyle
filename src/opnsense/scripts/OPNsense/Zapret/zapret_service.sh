@@ -3440,8 +3440,15 @@ shared_apply_run_service()
                 [ "$_shared_auto_start_old" != "$_shared_auto_start_id" ] || return 69
             extra_resources_block_pending_start_service || return 69
             wan_first_service require || return $?
+            _shared_auto_start_rc=0
             _shared_auto_start_reply=$(shared_apply_saved_start_public_service \
-                "$_shared_auto_start_old" "$_shared_auto_start_id") || return $?
+                "$_shared_auto_start_old" "$_shared_auto_start_id") || _shared_auto_start_rc=$?
+            if [ "$_shared_auto_start_rc" -ne 0 ]; then
+                case "$_shared_auto_start_rc:$_shared_auto_start_reply" in
+                    70:zapret-api-apply-diagnostic-v1=*) printf '%s\n' "$_shared_auto_start_reply" ;;
+                esac
+                return "$_shared_auto_start_rc"
+            fi
             [ "$_shared_auto_start_reply" = "native-common-boot=$_shared_auto_start_id" ] || return 70
             printf 'apply-decision=START\napplied-id=%s\n' "$_shared_auto_start_id"
             return 0
@@ -4059,7 +4066,17 @@ shared_apply_saved_start_public_service()
                         *'"log_ref":"original-shared-apply-journal:'*)
                             printf 'zapret-api-lifecycle-diagnostic-v1=%s\n' "$_s11_public_reply" ;;
                     esac ;;
-                *) printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
+                *)
+                    # Only the detached Strategies Apply caller supplies a
+                    # second ID. Boot, Lab, force and CLI keep their output.
+                    if [ "$#" -eq 2 ] && [ -z "${_service_receipt_action:-}" ]; then
+                        case "$_s11_public_reply" in
+                            *'"log_ref":"original-shared-apply-journal:'*)
+                                printf '%s' "$_s11_public_reply" | "$PYTHON_RUNTIME" \
+                                    "$BACKEND_DIR/status_error_original.py" project-saved-start-apply-receipt "$_s11_public_new" || return 70 ;;
+                        esac
+                    fi
+                    printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
             esac
         fi
         return 70

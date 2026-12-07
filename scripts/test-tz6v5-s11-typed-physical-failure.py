@@ -153,6 +153,25 @@ printf '%s\\n' "$MARKER"
                         "zapret-api-lifecycle-v1:" + verb + ":refused:" + marker + "\n" +
                         "zapret-api-lifecycle-diagnostic-v1=" + expected + "\n"
                         if bad == 'none' else ''), "S14_EXTENDED_REPLY_OR_REPROOF")
+    # The existing saved-start-id branch must not lose rc70 diagnostics
+    # in command substitution, nor misclassify a failed Apply as committed.
+    route = extract(source, '            _shared_auto_start_rc=0\n',
+                    '            ;;\n        prepared-id=*)')
+    frame = 'zapret-api-apply-diagnostic-v1={"operation_id":"' + NEW + '"}'
+    route_harness = r'''
+shared_apply_saved_start_public_service() { printf '%s\n' "$REPLY"; return "$JOIN_RC"; }
+route() {
+    _shared_auto_start_old="$OLD"
+    _shared_auto_start_id="$NEW"
+''' + route + '\n}\nroute\n'
+    for rc, reply, expected_rc, expected in (
+        (70, frame, 70, frame + '\n'), (70, '', 70, ''),
+        (69, frame, 69, ''), (0, 'native-common-boot=' + NEW, 0,
+                               'apply-decision=START\napplied-id=' + NEW + '\n'),
+        (0, frame, 70, ''),
+    ):
+        got, out, err = execute(route_harness, REPLY=reply, JOIN_RC=str(rc), OLD=OLD, NEW=NEW)
+        require((got, out, err) == (expected_rc, expected, ''), 'S14_LINKED_APPLY_FRAME_LOST')
     print("S11C_TYPED_PHYSICAL_FAILURE_SOURCE=PASS")
 
 

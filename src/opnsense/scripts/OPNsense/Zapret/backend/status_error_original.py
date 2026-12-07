@@ -249,6 +249,13 @@ def verify_saved_start_failure_reply(raw: bytes, operation: str, *, reader) -> s
     return marker
 
 
+def saved_start_apply_failure_payload(raw: bytes, operation: str, *, reader) -> dict:
+    """Project a verified linked saved Start into its Strategies Apply request."""
+    verify_saved_start_failure_reply(raw, operation, reader=reader)
+    terminal = json.loads(raw.decode("ascii"))["lifecycle_result"]
+    return {**terminal, "action": "apply"}
+
+
 def ordinary_apply_failure_payload(operation: str, page: str, cause: str, *, reader) -> dict:
     """Project this FD9 request's original failure, never a later Status error."""
     from shared_apply_operation import _validate_record, _failure_stderr_excerpt
@@ -290,15 +297,19 @@ def _main_saved_start_receipt(argv: list[str]) -> int:
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
             return 69
         return 0
-    if len(argv) != 2 or argv[0] != "verify-saved-start-receipt":
+    if len(argv) != 2 or argv[0] not in ("verify-saved-start-receipt", "project-saved-start-apply-receipt"):
         return 64
     try:
         from voice_ipfw_adapter import require_lifecycle_lock
         from shared_apply_operation import SharedApplyOperation
         require_lifecycle_lock()
-        marker = verify_saved_start_failure_reply(sys.stdin.buffer.read(1025), argv[1],
-                                                   reader=SharedApplyOperation(owner=0).read)
-        print(marker)
+        raw = sys.stdin.buffer.read(1025)
+        reader = SharedApplyOperation(owner=0).read
+        if argv[0] == "project-saved-start-apply-receipt":
+            payload = saved_start_apply_failure_payload(raw, argv[1], reader=reader)
+            print("zapret-api-apply-diagnostic-v1=" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        else:
+            print(verify_saved_start_failure_reply(raw, argv[1], reader=reader))
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
         return 69
     return 0

@@ -83,6 +83,16 @@ foreach (['strategies','voice'] as $page) {
                   str_replace($ref,str_replace($applyId,str_repeat('b',32),$ref),$wire)] as $bad) {
             invalid(fn()=>Envelope::failureFromReceipt($bad,$page));
         }
+        $restored = array_replace($d, ['runtime_before'=>'STOPPED', 'runtime_after'=>'STOPPED', 'verification'=>'verified']);
+        $restoredWire = $prefix.json_encode($restored,JSON_UNESCAPED_SLASHES);
+        if ($page === 'strategies') {
+            must(Envelope::failureFromReceipt($restoredWire,$page) === $restored, 'Linked Saved Start diagnostic lost');
+            foreach (['runtime_before'=>'UNKNOWN', 'runtime_after'=>'RUNNING', 'verification'=>'uncertain'] as $key=>$value) {
+                invalid(fn()=>Envelope::failureFromReceipt($prefix.json_encode(array_replace($restored,[$key=>$value]),JSON_UNESCAPED_SLASHES),$page));
+            }
+        } else {
+            invalid(fn()=>Envelope::failureFromReceipt($restoredWire,$page));
+        }
         invalid(fn()=>Envelope::failureFromReceipt($wire,$page === 'voice' ? 'strategies' : 'voice'));
     }
 }

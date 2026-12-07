@@ -53,6 +53,14 @@ for (const [stage,code,excerpt] of [
             {...receipt,lifecycle_result:{...d,log_ref:ref.replace(id,'b'.repeat(32))}}]) {
             if (localizeApplyFailure(bad,page,ru)!==null) throw Error('forged diagnostic');
         }
+        const restored={...receipt,lifecycle_result:{...d,runtime_before:'STOPPED',runtime_after:'STOPPED',verification:'verified'}};
+        const restoredText=localizeApplyFailure(restored,page,ru);
+        if (page==='strategies') {
+            if (!restoredText || !restoredText.includes(ref) || !restoredText.includes(ru?'служба остановлена':'service stopped')) throw Error('linked Saved Start diagnostic lost');
+            for (const bad of [{runtime_before:'UNKNOWN'},{runtime_after:'RUNNING'},{verification:'uncertain'}]) {
+                if (localizeApplyFailure({...restored,lifecycle_result:{...restored.lifecycle_result,...bad}},page,ru)!==null) throw Error('false restored diagnostic');
+            }
+        } else if (restoredText!==null) throw Error('foreign linked Saved Start diagnostic');
         if (localizeApplyFailure(receipt,page==='voice'?'strategies':'voice',ru)!==null) throw Error('foreign page');
     }
 }

@@ -152,7 +152,7 @@ final class SharedApplyEnvelope
         return $current;
     }
 
-    /** Same-request ordinary Apply failure; no later Status lookup or raw stderr. */
+    /** Same-request Apply failure; no later Status lookup or raw stderr. */
     public static function failureFromReceipt(string $receipt, string $page): ?array
     {
         $prefix = 'zapret-api-apply-diagnostic-v1=';
@@ -183,10 +183,13 @@ final class SharedApplyEnvelope
             ($excerpt !== null && !in_array($excerpt, $stages[$code] === 'D16' ? $engine : $ipfw, true))) {
             throw new \InvalidArgumentException('Malformed native Apply failure receipt');
         }
+        // Verified STOPPED is admitted only for the linked Strategies Saved Start.
+        $restored = $page === 'strategies' && ($d['verification'] ?? null) === 'verified';
+        $state = $restored ? 'STOPPED' : 'UNKNOWN';
         $expected = ['schema'=>1, 'action'=>$page === 'voice' ? 'voice-apply' : 'apply',
             'operation_id'=>$id, 'code'=>$code, 'stage'=>$stages[$code], 'exit_status'=>70,
-            'runtime_before'=>'UNKNOWN', 'runtime_after'=>'UNKNOWN', 'active_generation'=>null,
-            'verification'=>'uncertain', 'stderr_excerpt'=>$excerpt, 'log_ref'=>$ref];
+            'runtime_before'=>$state, 'runtime_after'=>$state, 'active_generation'=>null,
+            'verification'=>$restored ? 'verified' : 'uncertain', 'stderr_excerpt'=>$excerpt, 'log_ref'=>$ref];
         if (json_encode($expected, JSON_UNESCAPED_SLASHES) !== $raw) {
             throw new \InvalidArgumentException('Malformed native Apply failure receipt');
         }

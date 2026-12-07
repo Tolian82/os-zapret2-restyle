@@ -952,16 +952,20 @@
                 'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
             const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied', 'No buffer space available',
                 'Cannot allocate memory', 'File exists', 'No such process'].map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+            const restored = page === 'strategies' && d.verification === 'verified';
+            const state = restored ? 'STOPPED' : 'UNKNOWN';
             if (d.schema !== 1 || d.action !== (page === 'voice' ? 'voice-apply' : 'apply') ||
-                d.stage !== row[0] || d.exit_status !== 70 || d.runtime_before !== 'UNKNOWN' ||
-                d.runtime_after !== 'UNKNOWN' || d.active_generation !== null || d.verification !== 'uncertain' ||
+                d.stage !== row[0] || d.exit_status !== 70 || d.runtime_before !== state ||
+                d.runtime_after !== state || d.active_generation !== null || d.verification !== (restored ? 'verified' : 'uncertain') ||
                 typeof d.operation_id !== 'string' || d.operation_id.length !== 32 || !/^[a-f0-9]{32}$/.test(d.operation_id) ||
                 typeof d.log_ref !== 'string' || d.log_ref.length !== 127 ||
                 !d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') ||
                 !/^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2] || '') ||
                 (d.stderr_excerpt !== null && !(row[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt))) return null;
-            return row[russian ? 1 : 2] + ' ' + (russian ? 'Применение не подтверждено. Проверьте состояние службы перед повторной попыткой. Диагностика: ' :
-                'Apply not confirmed. Inspect service state before retrying. Diagnostic: ') + d.stage + ' / ' + d.code +
+            return row[russian ? 1 : 2] + ' ' + (restored ? (russian ?
+                'Применение не выполнено. Конфигурация сохранена; служба остановлена. Проверьте причину перед повторной попыткой. Диагностика: ' :
+                'Apply failed. Configuration preserved; service stopped. Inspect the cause before retrying. Diagnostic: ') : (russian ? 'Применение не подтверждено. Проверьте состояние службы перед повторной попыткой. Диагностика: ' :
+                'Apply not confirmed. Inspect service state before retrying. Diagnostic: ')) + d.stage + ' / ' + d.code +
                 (russian ? '; код возврата команды: 70; операция: ' : '; command rc: 70; operation: ') + d.operation_id +
                 (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
                 (russian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;

@@ -5485,6 +5485,12 @@ class Coordinator(unittest.TestCase):
                 encode = lambda row: json.dumps(row, separators=(',', ':'), ensure_ascii=True).encode('ascii')
                 self.assertEqual(verify_saved_start_failure_reply(encode(php), NEW,
                     reader=self.store.read), marker)
+                from status_error_original import saved_start_apply_failure_payload
+                self.assertEqual(saved_start_apply_failure_payload(encode(php), NEW,
+                    reader=self.store.read), {**php['lifecycle_result'], 'action':'apply'})
+                raced = iter((restored, None))
+                with self.assertRaises(ValueError):
+                    saved_start_apply_failure_payload(encode(php), NEW, reader=lambda: next(raced))
                 forged_reply = copy.deepcopy(php)
                 forged_reply['lifecycle_result']['log_ref'] = None
                 with self.assertRaises(ValueError):
