@@ -819,7 +819,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
             def render(path, raw, uid):
                 return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
                         config_factory=NativeConfigFacade, helpers_factory=Helpers)
-        def build(values, strategy=None):
+        def build(values, strategy=None, *, voice_on=False):
             strategy = strategy or fields["strategy"]["trafficargs"]
             registered = {name: values.get(name+"ips", "91.108.13.10" if name == "telegram" else "")
                           for name in ("telegram", "discord", "x", "sip", "custom")}
@@ -829,7 +829,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
             if fixtures:
                 fixture.static = fixtures[0].static
             fixtures.append(fixture)
-            fixture.build(strategy, mode="list",rule_max="19099",
+            fixture.build(strategy, mode="list",rule_max="19099", voice_on=voice_on,
                           youtube_domains=values["youtubedomains"],user_domains=values["userdomains"],
                           exclude_domains=values["excludedomains"],
                           exclude_ipset=values["excludeipset"], registered_ips=registered)
@@ -1019,6 +1019,39 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
             finally:
                 new_xml.write_bytes(before)
+        # Combined Voice + Strategies: the original common release must
+        # be identical except for the one attached HOSTLIST, including the
+        # Voice capture/plan and exact final argv. This is not a Voice edit.
+        values['telegramips'] = '91.108.13.10'
+        old, old_effective = build(values, voice_on=True)
+        values['youtubedomains'] = 'voice-hostlist.example'
+        changed, changed_effective = build(values, voice_on=True)
+        capture = json.loads((old / 'voice-plan.json').read_bytes())['capture']
+        self.assertTrue(capture['voice'])
+        self.assertIn('hostlist-youtube.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        name = 'managed/hostlist-youtube.txt'
+        former, wanted = ((p / name).read_bytes() for p in (old, changed))
+        self.assertNotEqual(former, wanted)
+        self.assertEqual(_release_hash(old, uid, replacement=(name,
+            hashlib.sha256(former).hexdigest(), hashlib.sha256(wanted).hexdigest())),
+            _release_hash(changed, uid))
+        check_candidate(old, old_effective, changed, changed_effective, (0, 'RELOAD_SAFE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for original, altered in ((b'91.108.13.10', b'91.108.13.11'),
+                                  (b'--filter-udp=3478', b'--filter-udp=3479')):
+            self.assertIn(original, before)
+            try:
+                new_xml.write_bytes(before.replace(original, altered))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        print('S14_COMBINED_VOICE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_REGISTERED_IPSET_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_EXCLUDE_IPSET_ORIGINAL_PARITY=PASS', flush=True)
         print('S14_EXCLUDE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)

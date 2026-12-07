@@ -109,7 +109,7 @@ def _known_template_inputs(images: dict[str, bytes], model: dict) -> tuple[dict,
 def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
                              model: SavedModelEvidence, effective, sources: Path,
                              *, sealed_uid: int = 0, render=None, owned_reader=None):
-    """Limited ordinary All/List, Voice OFF, stable known list content diff.
+    """All/List, stable known list content diff; Voice requires fixed IPSet.
 
     The already attested old native snapshot is reused only after proving
     that its original managed list bytes equal the existing compiler output and all
@@ -134,12 +134,17 @@ def _observe_known_candidate(saved: Path, sealed: Path, saved_uid: int,
         raise ValueError("RELOAD_KNOWN_CONFIG_CHANGED")
     old, new = _parse_model(old_raw), _parse_model(new_raw)
     if (old['general'].get('enabled') != '1' or old['hostlist'].get('mode') not in ('all', 'list') or
-            any(v.get('enabled') not in (None, '0') for v in old['voice'].values())):
+            any(v.get('enabled') not in (None, '0', '1') for v in old['voice'].values())):
         raise ValueError("RELOAD_KNOWN_SCOPE_UNVERIFIED")
     # Full scalar comparison except the known registered and fixed list inputs.
     registered = tuple(name for name in LISTS if name != 'exclude')
-    known_fields = ('youtubedomains', 'userdomains', 'excludedomains', 'excludeipset') + tuple(
-        name + 'ips' for name in registered)
+    known_fields = ('youtubedomains', 'userdomains', 'excludedomains')
+    # The common Voice producer uses the saved Voice settings and IPSet
+    # inputs, not HOSTLIST content (including the omitted XML digest in
+    # stage_common_runtime). Changing a Voice-enabled IPSet can also change
+    # profile/capture metadata. Do not reuse the old structure in that case.
+    if not any(v.get('enabled') == '1' for v in old['voice'].values()):
+        known_fields += ('excludeipset',) + tuple(name + 'ips' for name in registered)
     def without_known(tree):
         return {**tree, 'hostlist': {k: v for k, v in tree['hostlist'].items()
                 if k not in known_fields}}
