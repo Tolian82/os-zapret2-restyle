@@ -151,7 +151,7 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "verification": "uncertain",
             "stderr_excerpt": None, "log_ref": _event_log_ref(event),
         }
-    if phase == "requires-review" and "failure" in stable:
+    if phase in ("requires-review", "activating") and "failure" in stable:
         # The original launcher attested only a failed readiness check;
         # absence of a live PID cannot prove child exit or native exit rc.
         event = stable["failure"]
@@ -271,7 +271,7 @@ def ordinary_apply_failure_payload(operation: str, page: str, cause: str, *, rea
     first = reader()
     record = _validate_record(first)
     event = record.get("failure")
-    if (record["phase"] != "requires-review" or "found" in record or
+    if (record["phase"] not in ("requires-review", "activating") or "found" in record or
             record["detail"]["id"] != operation or record["detail"]["page"] != page or
             type(event) is not dict or event["operation_id"] != operation or
             event["code"] != event_code or event["cause"] != cause or reader() != first):

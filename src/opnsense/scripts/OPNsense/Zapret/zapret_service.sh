@@ -4532,6 +4532,19 @@ shared_apply_original_source_gate()
         fi
         return 0
     fi
+    if [ "$_shared_original_gate_rc" -eq 70 ] && [ "${3:-}" = --first-inert-apply ]; then
+        _first_inert_cause=
+        case "$_shared_original_gate_output" in
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_NO_LIVE_PID) _first_inert_cause=no-live-pid ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_STABILITY_UNVERIFIED) _first_inert_cause=stability-unverified ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_IPFW_ATTACH_FAILED) _first_inert_cause=rule-add-rejected ;;
+        esac
+        if [ -n "$_first_inert_cause" ]; then
+            "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                ordinary-apply-failure "$1" strategies "$_first_inert_cause" || return 70
+            return 70
+        fi
+    fi
     case "$_shared_original_gate_output" in
         ORIGINAL_SOURCE_GATE_REFUSAL=*)
             _shared_original_gate_reason=${_shared_original_gate_output#ORIGINAL_SOURCE_GATE_REFUSAL=}
@@ -6495,13 +6508,34 @@ service_dispatch()
             else
                 set -- "/var/db/zapret2/shared-work/$1/release" 1 "$1"
             fi
-            apply_runtime_activate "$@" >/dev/null 4<&- || {
-                    case "$APPLY_ACTIVATION_STEP" in
-                        D14|D15|D16|D17|D18|D19|D20)
-                            printf '%s\n' "S10_FIRST_TRACE=$APPLY_ACTIVATION_STEP" >&2 ;;
+            _first_enabled_rc=0
+            apply_runtime_activate "$@" >/dev/null 4<&- || _first_enabled_rc=$?
+            if [ "$_first_enabled_rc" -ne 0 ]; then
+                case "$APPLY_ACTIVATION_STEP" in
+                    D14|D15|D16|D17|D18|D19|D20)
+                        printf '%s\n' "S10_FIRST_TRACE=$APPLY_ACTIVATION_STEP" >&2 ;;
+                esac
+                # Only first inert physical failure. Auto retains its own
+                # original recovery scope. Never forward raw engine stderr.
+                if [ "$#" -eq 3 ]; then
+                    _first_diag_code=-
+                    case "${APPLY_ACTIVATION_STEP:-}:$_first_enabled_rc:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                        D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|divert4-permission-denied|divert4-operation-not-permitted)
+                                    _first_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D16:%s:%s:%s\n' "$_first_enabled_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$_first_diag_code" >&2 ;;
+                        D17:1::rule-add-rejected)
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    _first_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D17:1:rule-add-rejected:%s\n' "$_first_diag_code" >&2 ;;
                     esac
-                    return 70
-                }
+                fi
+                return 70
+            fi
             printf '%s\n' S10_FIRST_TRACE=D20 >&2
             [ "$APPLY_PHASE" = activated ] &&
             [ "$APPLY_NEW_RUNNING" = 1 ] && [ "$APPLY_OLD_RUNNING" = 0 ] &&

@@ -2717,6 +2717,12 @@ def native_install_first_enabled_bound_locked(record: dict, *, preimage: Quiesce
     _relay_first_enabled_trace(reply.stderr)
     if (reply.returncode != 0 or
             reply.stdout != b"first-enabled-physical=activated\n"):
+        if (not learning and reply.returncode == 70 and reply.stdout == b"" and
+                store.read() == record):
+            from shared_apply_operation import _first_inert_physical_diagnostic
+            if _first_inert_physical_diagnostic(reply.stderr) is not None:
+                store._record_first_inert_physical_failure_locked(record, reply.stderr,
+                                                                   config_fd=config_fd)
         raise QuiescentPreimageRefused("FIRST_ENABLED_INSTALL_OUTCOME_UNCERTAIN")
     _first_enabled_checkpoint("D21")
     # No optimistic success. The original writer independently verifies the
@@ -3728,7 +3734,9 @@ def _finish_first_pristine_locked(store, record: dict, *, config_fd: int,
         return observed == (expected_live, None, kernel, *first[3:]) and observe() == observed
 
     result = store._advance_bound_ordinary("restored", record, exact)
-    if result != {**record, "phase": "restored"} or store.read() != result:
+    expected = {**record, "phase": "restored"}
+    expected.pop("failure", None)  # Only after the original exact recovery.
+    if result != expected or store.read() != result:
         raise QuiescentPreimageRefused("FIRST_BOUND_PRISTINE_READBACK_REQUIRED")
     return result
 
@@ -4145,6 +4153,10 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
         result = store.read()
         expected = {**record, "phase": phase}
         expected.pop("managed", None)
+        if phase == "restored":
+            from shared_apply_operation import _first_inert_pending_failure_scope
+            if _first_inert_pending_failure_scope(record):
+                expected.pop("failure", None)
         if result != expected:
             raise QuiescentPreimageRefused("BOUND_COLD_RESTORE_READBACK_REQUIRED")
         return result

@@ -166,6 +166,83 @@ class EarlyOriginal(unittest.TestCase):
                         ordinary_apply_failure_payload(owner["id"], page, cause, reader=lambda: next(reads))
                     self.assertEqual(snapshot, path.read_bytes())
 
+    def test_first_inert_pending_failure_scope_and_projection(self):
+        from shared_apply_operation import _validate_record, _first_inert_physical_diagnostic
+        from status_error_original import ordinary_apply_failure_payload
+        owner = detail()
+        pin = {"schema": 1, "generation": owner["id"], "root_sha256": "d"*64,
+               "seal_sha256": "e"*64, "candidate_sha256": owner["candidate"]}
+        for stage, cause, code, action, rc in (
+            ("D16", "no-live-pid", "ENGINE_START_UNVERIFIED", "engine-start", 70),
+            ("D16", "stability-unverified", "ENGINE_START_UNVERIFIED", "engine-start", 1),
+            ("D17", "rule-add-rejected", "IPFW_ATTACH_FAILED", "ipfw-attach", 1)):
+            raw = f"S10_FIRST_TRACE={stage}\nS10_FIRST_DIAGNOSTIC={stage}:{rc}:{cause}:-\n".encode()
+            self.assertEqual(_first_inert_physical_diagnostic(raw), (stage, cause, None))
+            for bad in (raw[:-1], raw + raw, raw.replace(b":-", b":private"),
+                        raw.replace(b"S10_FIRST_TRACE=", b"OTHER="),
+                        raw.replace(b":-", b":x\nsecret")):
+                self.assertIsNone(_first_inert_physical_diagnostic(bad))
+            event = {"schema": 1, "code": code, "action": action, "operation_id": owner["id"],
+                     "observed_at": "2026-12-07T08:00:00Z", "exit_status": None, "cause": cause}
+            record = {"schema": 1, "phase": "activating", "detail": owner,
+                      "manifest": pin, "failure": event}
+            self.assertEqual(_validate_record(record), record)
+            projection = ordinary_apply_failure_payload(owner["id"], "strategies", cause, reader=lambda: record)
+            self.assertEqual(projection["stage"], stage)
+            self.assertEqual(projection["verification"], "uncertain")
+            self.assertEqual(projection["runtime_after"], "UNKNOWN")
+            self.assertEqual(read_qualified_failure(facts(), reader=lambda: record)["log_ref"], projection["log_ref"])
+            for bad in ({**record, "manifest": {**pin, "schema": 2}},
+                        {**record, "detail": {**owner, "page": "voice"}},
+                        {**record, "phase": "activated"},
+                        {**record, "previous": detail("f"*32)},
+                        {**record, "failure": {**event, "exit_status": 1}}):
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(bad)
+            with self.assertRaises(ValueError):
+                ordinary_apply_failure_payload("f"*32, "strategies", cause, reader=lambda: record)
+            reads = iter((record, None))
+            with self.assertRaises(ValueError):
+                ordinary_apply_failure_payload(owner["id"], "strategies", cause, reader=lambda: next(reads))
+
+    def test_first_inert_writer_and_recovery_keep_original_phase(self):
+        from unittest.mock import patch
+        from shared_apply_operation import DEFAULT_ROOT
+        owner = detail()
+        pin = {"schema": 1, "generation": owner["id"], "root_sha256": "d"*64,
+               "seal_sha256": "e"*64, "candidate_sha256": owner["candidate"]}
+        before = {"schema": 1, "phase": "activating", "detail": owner, "manifest": pin}
+        raw = b"S10_FIRST_TRACE=D16\nS10_FIRST_DIAGNOSTIC=D16:70:no-live-pid:-\n"
+        store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+        state = [before]
+        def persist(value):
+            state[0] = value
+            return value
+        with patch.object(sys, "platform", "freebsd"), patch.object(os, "geteuid", return_value=0), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"), \
+                patch("neutral_root_stage.verify_original_operation_pins"), \
+                patch.object(store, "read", side_effect=lambda: state[0]), \
+                patch.object(store, "_persist_record", side_effect=persist) as writer:
+            for bad, fd in ((raw+raw, 4), (raw, 5), (raw[:-1], 4)):
+                with self.assertRaises(SharedOperationError):
+                    store._record_first_inert_physical_failure_locked(before, bad, config_fd=fd)
+            writer.assert_not_called()
+            pending = store._record_first_inert_physical_failure_locked(before, raw, config_fd=4)
+            self.assertEqual(pending["phase"], "activating")
+            self.assertEqual(pending["failure"]["cause"], "no-live-pid")
+            self.assertEqual({k:v for k,v in pending.items() if k != "failure"}, before)
+            for phase in ("activated", "requires-review", "restore-failed"):
+                with self.assertRaises(SharedOperationError):
+                    store._advance_bound_ordinary(phase, pending, lambda: True)
+            with self.assertRaises(SharedOperationError):
+                store._advance_bound_ordinary("restored", pending, lambda: False)
+            self.assertEqual(writer.call_count, 1)
+            self.assertEqual(state[0], pending)
+            result = store._advance_bound_ordinary("restored", pending, lambda: True)
+            self.assertEqual(result, {**before, "phase": "restored"})
+            self.assertEqual(writer.call_count, 2)
+
     def test_stale_owner_wrong_phase_cause_and_conflict_are_no_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, owner = self.setup_owner(Path(tmp) / "journal", "activating")

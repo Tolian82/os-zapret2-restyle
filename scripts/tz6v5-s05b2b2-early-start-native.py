@@ -35,7 +35,10 @@ def public_failure_matches(response, result):
         operation = result["detail"]["id"]
         code = {"no-live-pid": "ENGINE_START_NO_LIVE_PID",
                 "stability-unverified": "ENGINE_START_STABILITY_UNVERIFIED"}[event["cause"]]
-        if (result["phase"] != "requires-review" or event["operation_id"] != operation or
+        if (result["phase"] != "activating" or
+                set(result) != {"schema", "phase", "detail", "manifest", "failure"} or
+                result["manifest"]["schema"] != 1 or result["manifest"]["generation"] != operation or
+                result["detail"]["page"] != "strategies" or event["operation_id"] != operation or
                 event["code"] != "ENGINE_START_UNVERIFIED" or event["exit_status"] is not None or
                 event.get("stderr_code") is not None):
             return False
@@ -173,7 +176,7 @@ def real_native():
                 candidate = json.loads(JOURNAL.read_bytes())
             except (ValueError, OSError):
                 candidate = None
-            if (type(candidate) is dict and candidate.get("phase") == "requires-review"
+            if (type(candidate) is dict and candidate.get("phase") == "activating"
                     and isinstance(candidate.get("failure"), dict)):
                 result = candidate
                 break
@@ -224,7 +227,9 @@ def main(argv):
                             ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")):
             event = {"operation_id": operation, "code": "ENGINE_START_UNVERIFIED",
                      "cause": cause, "exit_status": None}
-            result = {"detail": {"id": operation}, "phase": "requires-review", "failure": event}
+            result = {"schema": 1, "detail": {"id": operation, "page": "strategies"},
+                      "manifest": {"schema": 1, "generation": operation},
+                      "phase": "activating", "failure": event}
             digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             row = {"schema": 1, "action": "apply", "operation_id": operation, "code": code,
                    "stage": "D16", "exit_status": 70, "runtime_before": "UNKNOWN",
@@ -238,7 +243,10 @@ def main(argv):
                                ("verification", "verified"), ("stderr_excerpt", "private"), ("log_ref", "other")):
                 assert not public_failure_matches({**reply, "lifecycle_result": {**row, key: value}}, result)
             assert not public_failure_matches({**reply, "applied": True}, result)
-            assert not public_failure_matches(reply, {**result, "phase": "restored"})
+            for phase in ("restored", "requires-review", "committed"):
+                assert not public_failure_matches(reply, {**result, "phase": phase})
+            assert not public_failure_matches(reply, {**result, "manifest": {"schema": 2, "generation": operation}})
+            assert not public_failure_matches(reply, {**result, "previous": {"id": "b"*32}})
             assert not public_failure_matches(reply, {**result, "failure": {**event, "operation_id": "b"*32}})
         print("S14_NATIVE_HTTP_D16_ORACLE_SOURCE=PASS")
         print("S05B2B2_SOURCE_GATE=PASS")

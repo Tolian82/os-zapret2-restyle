@@ -3334,6 +3334,16 @@ def native_run_first_enabled_apply_fd9(operation: str, raw_pipe: bytes, *,
     committed = {**activating, "phase": "committed"}
     saved = store.read()
     pins = {"first_running_sha256", "first_pretraffic_sha256"} if learning else {"first_running_sha256"}
+    if (not learning and reply.returncode == 70 and reply.stdout == b"" and
+            type(saved) is dict and "failure" in saved and
+            {k: v for k, v in saved.items() if k != "failure"} == activating):
+        from status_error_original import ordinary_apply_failure_payload
+        cause = saved["failure"]["cause"]
+        ordinary_apply_failure_payload(operation, before["detail"]["page"], cause, reader=store.read)
+        raise OriginalSourceGateRefused({
+            "no-live-pid": "S14_FIRST_INERT_NO_LIVE_PID",
+            "stability-unverified": "S14_FIRST_INERT_STABILITY_UNVERIFIED",
+            "rule-add-rejected": "S14_FIRST_INERT_IPFW_ATTACH_FAILED"}[cause])
     if (reply.returncode != 0 or type(reply.stdout) is not bytes or
             not 0 < len(reply.stdout) <= 4096 or reply.stdout.count(b"\n") != 1 or
             not reply.stdout.endswith(b"\n") or
@@ -4899,8 +4909,12 @@ def main(argv: list[str] | None = None) -> int:
                 args[0], sys.stdin.buffer.read(MAX_PIPE + 1), args[1])
             print("apply-decision=" + choice + "\napplied-id=" + args[0])
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
-            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_FIRST_INERT_APPLY_REFUSED", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as error:
+            reason = str(error) if type(error) is OriginalSourceGateRefused else ""
+            if reason not in ("S14_FIRST_INERT_NO_LIVE_PID", "S14_FIRST_INERT_STABILITY_UNVERIFIED",
+                              "S14_FIRST_INERT_IPFW_ATTACH_FAILED"):
+                reason = "S13_FIRST_INERT_APPLY_REFUSED"
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=" + reason, file=sys.stderr)
             return 70
     if "--first-auto-apply" in args:
         if len(args) != 3 or args[-1] != "--first-auto-apply":

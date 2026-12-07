@@ -1435,6 +1435,41 @@ def _validate_saved_start_failure(record: dict) -> None:
         raise SharedOperationError("untrusted original saved Start diagnostic time") from exc
 
 
+def _first_inert_pending_failure_scope(record: object) -> bool:
+    """An observed failure is not a new phase or recovery authorization."""
+    return (type(record) is dict and
+            set(record) - {"failure"} == {"schema", "phase", "detail", "manifest"} and
+            record.get("phase") == "activating" and
+            type(record.get("manifest")) is dict and record["manifest"].get("schema") == 1 and
+            type(record.get("detail")) is dict and record["detail"].get("page") == "strategies" and
+            record["detail"].get("base") != record["detail"].get("candidate") and
+            bool(record["detail"].get("changed_fields")))
+
+
+def _first_inert_physical_diagnostic(raw: bytes) -> tuple | None:
+    """Exact finite original first-enabled actuator refusal, never raw stderr."""
+    if (type(raw) is not bytes or len(raw) > 8192 or not raw.endswith(b"\n") or
+            raw.count(b"S10_FIRST_DIAGNOSTIC=") != 1):
+        return None
+    lines = raw.split(b"\n")[:-1]
+    if len(lines) > 64:
+        return None
+    match = next((re.fullmatch(
+        rb"S10_FIRST_DIAGNOSTIC=(D16|D17):(1|70):(no-live-pid|stability-unverified|rule-add-rejected):(-|[a-z0-9-]{1,40})", line)
+        for line in lines if line.startswith(b"S10_FIRST_DIAGNOSTIC=")), None)
+    if match is None:
+        return None
+    stage, rc, cause, stderr = (part.decode("ascii") for part in match.groups())
+    if [line for line in lines if re.fullmatch(rb"S10_FIRST_TRACE=D(?:1[4-9]|20)", line)] != [b"S10_FIRST_TRACE=" + match[1]]:
+        return None
+    code = "ENGINE_START_UNVERIFIED" if stage == "D16" else "IPFW_ATTACH_FAILED"
+    if ((stage == "D16" and cause not in EARLY_START_CAUSES) or
+            (stage == "D17" and (rc != "1" or cause != "rule-add-rejected")) or
+            (stderr != "-" and _failure_stderr_excerpt(code, stderr) is None)):
+        return None
+    return stage, cause, None if stderr == "-" else stderr
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1455,8 +1490,9 @@ def _validate_record(record: object) -> dict:
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
                      "auto_remove_restore", "auto_remove_recovery",
                      "auto_remove_cold_successor", "auto_remove_cold_activation", "auto_remove_cold_staged"}) not in allowed or
-            ("failure" in record and (record.get("phase") not in
-                                      ("committed", "requires-review", "restored") or
+            ("failure" in record and ((record.get("phase") not in
+                                      ("committed", "requires-review", "restored") and
+                                      not _first_inert_pending_failure_scope(record)) or
                                       "found" in record)) or
             type(record["schema"]) is not int or record["schema"] != SCHEMA or
             record["phase"] not in PHASES):
@@ -1555,7 +1591,7 @@ def _validate_record(record: object) -> dict:
         failure = record["failure"]
         late_restored = _restored_inert_shape(record)
         late = record["phase"] == "committed" or late_restored
-        early = record["phase"] == "requires-review"
+        early = record["phase"] == "requires-review" or _first_inert_pending_failure_scope(record)
         base_fields = {"schema", "code", "action", "operation_id",
                        "observed_at", "exit_status"}
         expected_fields = base_fields if late else base_fields | {"cause"}
@@ -2267,6 +2303,12 @@ class SharedApplyOperation:
                                                   ("config-saved", "committed"))):
             raise SharedOperationError("unscoped STOPPED Remove Config lock")
         next_record = {**before, "phase": phase}
+        if _first_inert_pending_failure_scope(before) and "failure" in before:
+            # Only the existing attested pristine recovery may clear this
+            # pending event. Never use a diagnostic as an activation permit.
+            if phase != "restored":
+                raise SharedOperationError("first inert physical failure requires original recovery")
+            next_record.pop("failure")
         if _saved_start_failure is not None:
             if (before["phase"] != "activating" or phase != "restored" or
                     not _restored_linked_start_shape(next_record)):
@@ -3137,6 +3179,36 @@ class SharedApplyOperation:
         self._persist_record(result)
         if self.read() != result:
             raise SharedOperationError("original bound Remove restored readback refused")
+        return result
+
+    def _record_first_inert_physical_failure_locked(self, expected: dict, raw: bytes, *,
+                                                    config_fd: int) -> dict:
+        """Same original FD9/FD4 writer; leave ACTIVATING recovery intact."""
+        import sys
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from neutral_root_stage import verify_original_operation_pins
+        from shared_apply_seal import WORK
+        from voice_ipfw_adapter import require_lifecycle_lock
+        diagnostic = _first_inert_physical_diagnostic(raw)
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                self.owner != 0 or self.root != DEFAULT_ROOT or config_fd != 4 or
+                not _first_inert_pending_failure_scope(expected) or "failure" in expected or
+                diagnostic is None):
+            raise SharedOperationError("first inert failure writer scope refused")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if self.read() != expected:
+            raise SharedOperationError("first inert failure owner changed")
+        verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
+        stage, cause, stderr = diagnostic
+        event = _saved_start_failure_event(expected["detail"]["id"], stage, cause, stderr)
+        event["action"] = "engine-start" if stage == "D16" else "ipfw-attach"
+        if self.read() != expected:
+            raise SharedOperationError("first inert failure owner raced")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        result = self._persist_record({**expected, "failure": event})
+        if self.read() != result:
+            raise SharedOperationError("first inert failure readback refused")
         return result
 
     def record_early_start_failure(self, operation_id: str, cause: str, *,
