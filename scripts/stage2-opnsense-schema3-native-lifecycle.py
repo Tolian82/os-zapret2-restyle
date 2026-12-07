@@ -1156,6 +1156,24 @@ def known_reload_receipt(reply, generation: str, decision: str, reason: str) -> 
                 "stderr_excerpt": None, "log_ref": None})
 
 
+def known_stock_save_result(reply) -> str:
+    """Bounded fixture receipt; arbitrary PHP stderr stays private."""
+    if (reply.returncode == 0 and reply.stdout == "S14_STOCK_SAVE=PASS\n" and
+            not reply.stderr):
+        return "PASS"
+    stages = ("BOOTSTRAP", "ARGUMENTS", "CONFIG_LOCK", "MODEL", "PREIMAGE_YOUTUBE",
+              "PREIMAGE_USER", "PREIMAGE_ENABLED", "PREIMAGE_WAN", "PREIMAGE_MODE",
+              "PREIMAGE_AUTORESTART", "SET_YOUTUBE", "SET_USER", "VALIDATION",
+              "SERIALIZE", "SAVE", "UNLOCK")
+    if reply.returncode == 70 and not reply.stdout:
+        markers = [line for line in reply.stderr.splitlines() if line.startswith("S14_STOCK_SAVE=")]
+        if len(markers) == 1:
+            for stage in stages:
+                if markers[0] == "S14_STOCK_SAVE=REFUSED:" + stage:
+                    return stage
+    return "UNCONFIRMED"
+
+
 def focused_known_reload(head: str, apply, kernel) -> dict:
     """Dedicated clean ZFS guest only; stock model save, no fault overlay.
 
@@ -1210,25 +1228,58 @@ def focused_known_reload(head: str, apply, kernel) -> dict:
     structural = model_image(base)
     # Exact finite fixture transition, stock native Config::save. Existing
     # lifecycle lock acquired without creating a file; release before check.
-    php = r"""require_once('script/load_phalcon.php');
-$c = \OPNsense\Core\Config::getInstance();
-$c->lock();
+    php = r"""$stage = 'BOOTSTRAP';
 try {
-  $m = new \OPNsense\Zapret\Zapret();
-  $n = $m->getNodes();
-  if ($argc !== 5 || ($n['hostlist']['youtubedomains'] ?? null) !== $argv[1] ||
-      ($n['hostlist']['userdomains'] ?? null) !== $argv[2] ||
-      ($n['general']['enabled'] ?? null) !== '1' ||
-      ($n['general']['waninterface'] ?? null) !== 'lo0' ||
-      ($n['hostlist']['mode'] ?? null) !== 'list' ||
-      ($n['general']['autorestart'] ?? 'off') !== 'off' ||
-      !$m->setNodeByReference('hostlist.youtubedomains', $argv[3]) ||
-      !$m->setNodeByReference('hostlist.userdomains', $argv[4]) ||
-      count($m->performValidation(false)) !== 0 || !$m->serializeToConfig(false, true)) {
-    throw new \RuntimeException('S14 test-owned Config save refused');
-  }
-  $c->save(['description'=>'S14 dedicated known HOSTLIST test']);
-} finally { $c->unlock(); }"""
+  require_once('script/load_phalcon.php');
+  $stage = 'ARGUMENTS';
+  if ($argc !== 5) { throw new \RuntimeException('fixture arguments'); }
+  $stage = 'CONFIG_LOCK';
+  $c = \OPNsense\Core\Config::getInstance();
+  $c->lock();
+  try {
+    $stage = 'MODEL';
+    $m = new \OPNsense\Zapret\Zapret();
+    // getNodes() returns selected-option dictionaries for list fields.
+    // The stock scalar accessor is the original saved value.
+    foreach ([
+        ['PREIMAGE_YOUTUBE', 'hostlist.youtubedomains', $argv[1]],
+        ['PREIMAGE_USER', 'hostlist.userdomains', $argv[2]],
+        ['PREIMAGE_ENABLED', 'general.enabled', '1'],
+        ['PREIMAGE_WAN', 'general.waninterface', 'lo0'],
+        ['PREIMAGE_MODE', 'hostlist.mode', 'list'],
+        ['PREIMAGE_AUTORESTART', 'general.autorestart', 'off'],
+    ] as [$stage, $ref, $expected]) {
+      $node = $m->getNodeByReference($ref);
+      if ($node === null || $node->getValue() !== $expected) {
+        throw new \RuntimeException('fixture preimage refused');
+      }
+    }
+    $stage = 'SET_YOUTUBE';
+    if ($m->setNodeByReference('hostlist.youtubedomains', $argv[3]) !== true) {
+      throw new \RuntimeException('fixture setter refused');
+    }
+    $stage = 'SET_USER';
+    if ($m->setNodeByReference('hostlist.userdomains', $argv[4]) !== true) {
+      throw new \RuntimeException('fixture setter refused');
+    }
+    $stage = 'VALIDATION';
+    if (count($m->performValidation(false)) !== 0) {
+      throw new \RuntimeException('fixture validation refused');
+    }
+    $stage = 'SERIALIZE';
+    if (!$m->serializeToConfig(false, true)) {
+      throw new \RuntimeException('fixture serialization refused');
+    }
+    $stage = 'SAVE';
+    $c->save(['description'=>'S14 dedicated known HOSTLIST test']);
+    $stage = 'UNLOCK';
+  } finally { $c->unlock(); }
+} catch (\Throwable $e) {
+  // Only an enumerated stage, never the exception message or Config values.
+  fwrite(STDERR, 'S14_STOCK_SAVE=REFUSED:' . $stage . "\n");
+  exit(70);
+}
+echo "S14_STOCK_SAVE=PASS\n";"""
     def save(before, after):
         require(model_image(before) == structural and
                 reusable_config_projection() == foreign and
@@ -1236,7 +1287,9 @@ try {
         reply = command("/bin/sh", "-c",
             'set -eu; exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9; exec "$@"',
             "s14-test-save", "/usr/local/bin/php", "-r", php, "--", *before, *after, timeout=60)
-        require(reply.returncode == 0, "S14_KNOWN_RELOAD_STOCK_SAVE_REFUSED:rc=" + str(reply.returncode))
+        result = known_stock_save_result(reply)
+        require(result == "PASS", "S14_KNOWN_RELOAD_STOCK_SAVE_REFUSED:stage=" + result +
+                ":rc=" + str(reply.returncode))
         require(model_image(after) == structural and reusable_config_projection() == foreign and
                 without_config(image()) == without_config(original), "S14_KNOWN_RELOAD_SAVE_DRIFT")
     def check(decision, reason, label):

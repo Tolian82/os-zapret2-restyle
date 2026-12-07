@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -360,6 +361,89 @@ class KnownReloadCheck(unittest.TestCase):
                                       stdout=json.dumps({**json.loads(reply.stdout), **change})+"\n")
                 self.assertFalse(self.native.known_reload_receipt(bad, self.generation, decision, reason))
 
+    def test_stock_save_php_scalar_preimage_and_bounded_diagnostics(self):
+        # Execute the actual embedded PHP, replacing only the installed
+        # OPNsense bootstrap with a portable stock API contract facade.
+        # BaseListField::getNodeData() returns options; getValue() is scalar.
+        fn = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "focused_known_reload")
+        code = next(n.value.value for n in fn.body if isinstance(n, ast.Assign)
+                    and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "php")
+        self.assertEqual(code.count("require_once('script/load_phalcon.php');"), 1)
+        code = code.replace("require_once('script/load_phalcon.php');", "")
+        fixture = r"""
+namespace OPNsense\Core {
+class Config {
+    static $locked = false, $saved = false;
+    static function getInstance() { return new self(); }
+    function lock() { self::$locked = true; }
+    function unlock() { self::$locked = false; }
+    function save($revision) {
+        if (!self::$locked || !\OPNsense\Zapret\Zapret::$serialized) {
+            throw new \RuntimeException('private data');
+        }
+        if (getenv('S14_TEST_FAULT') === 'SAVE') { throw new \RuntimeException('private data'); }
+        self::$saved = true;
+    }
+}}
+namespace OPNsense\Zapret {
+class Field {
+    function __construct(private string $value) {}
+    function getValue(): string { return $this->value; }
+}
+class Zapret {
+    static $serialized = false;
+    private $fields = ['hostlist.youtubedomains'=>'example.com', 'hostlist.userdomains'=>'example.net',
+        'general.enabled'=>'1', 'general.waninterface'=>'lo0', 'hostlist.mode'=>'list', 'general.autorestart'=>'off'];
+    function getNodes() { return ['general'=>['enabled'=>'1', 'waninterface'=>['lo0'=>['selected'=>1]],
+        'autorestart'=>['off'=>['selected'=>1]]], 'hostlist'=>['mode'=>['list'=>['selected'=>1]],
+        'youtubedomains'=>'example.com', 'userdomains'=>'example.net']]; }
+    function getNodeByReference($ref) {
+        if (getenv('S14_TEST_FAULT') === 'PREIMAGE_WAN' && $ref === 'general.waninterface') { return new Field('wan'); }
+        return isset($this->fields[$ref]) ? new Field($this->fields[$ref]) : null;
+    }
+    function setNodeByReference($ref, $value) {
+        if (getenv('S14_TEST_FAULT') === 'SET_USER' && $ref === 'hostlist.userdomains') { return false; }
+        $this->fields[$ref]=$value; return true;
+    }
+    function performValidation($full) { return getenv('S14_TEST_FAULT') === 'VALIDATION' ? ['private data'] : []; }
+    function serializeToConfig($full, $disabled) {
+        if (getenv('S14_TEST_FAULT') === 'SERIALIZE') { return false; }
+        if ($this->fields['hostlist.youtubedomains'] !== 'example.org' ||
+            $this->fields['hostlist.userdomains'] !== 'example.net') { throw new \RuntimeException('private data'); }
+        self::$serialized=true; return true;
+    }
+}}
+namespace {
+register_shutdown_function(function() {
+    $expected = getenv('S14_TEST_FAULT') === '';
+    if (\OPNsense\Core\Config::$locked || \OPNsense\Core\Config::$saved !== $expected) {
+        fwrite(STDERR, "fixture save/lock invariant failed\n");
+    }
+});
+"""
+        import os
+        for fault in ("", "PREIMAGE_WAN", "SET_USER", "VALIDATION", "SERIALIZE", "SAVE"):
+            with self.subTest(fault=fault):
+                reply = subprocess.run(["php", "-r", fixture + code + "\n}", "--",
+                    "example.com", "example.net", "example.org", "example.net"],
+                    capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "S14_TEST_FAULT":fault})
+                self.assertEqual((reply.returncode, reply.stdout, reply.stderr),
+                    (70, "", "S14_STOCK_SAVE=REFUSED:" + fault + "\n") if fault else
+                    (0, "S14_STOCK_SAVE=PASS\n", ""))
+                self.assertEqual(self.native.known_stock_save_result(reply), fault or "PASS")
+        for rc, stdout, stderr, expected in (
+                (70, "", "PHP warning: private value\nS14_STOCK_SAVE=REFUSED:BOOTSTRAP\n", "BOOTSTRAP"),
+                (70, "", "S14_STOCK_SAVE=REFUSED:unknown private data\n", "UNCONFIRMED"),
+                (70, "", "S14_STOCK_SAVE=REFUSED:SAVE\nS14_STOCK_SAVE=REFUSED:MODEL\n", "UNCONFIRMED"),
+                (1, "", "S14_STOCK_SAVE=REFUSED:SAVE\n", "UNCONFIRMED"),
+                (0, "", "", "UNCONFIRMED"),
+                (0, "S14_STOCK_SAVE=PASS\n", "warning", "UNCONFIRMED")):
+            with self.subTest(rc=rc, expected=expected):
+                self.assertEqual(self.native.known_stock_save_result(SimpleNamespace(
+                    returncode=rc, stdout=stdout, stderr=stderr)), expected)
+
     def test_dedicated_route_restores_only_known_fields_and_never_retries(self):
         from unittest.mock import patch
         native = self.native
@@ -399,7 +483,7 @@ class KnownReloadCheck(unittest.TestCase):
                             self.assertEqual(tuple(argv[-4:-2]), values())
                             trace.append("save"); put(*argv[-2:])
                             if fault == "save-mutates": wal.write_text("changed")
-                            return SimpleNamespace(returncode=0,stdout="",stderr="")
+                            return SimpleNamespace(returncode=0,stdout="S14_STOCK_SAVE=PASS\n",stderr="")
                         self.assertEqual(argv,(str(native.SERVICE),"reload","--check","--json"))
                         trace.append("check")
                         decision,reason={
