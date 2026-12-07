@@ -280,7 +280,167 @@ def verify_negative_policy(g06, web, head):
             "rollback_qualified": False, "operator_device_touched": False}
 
 
+def render_batch_fault(original, old_id, witness):
+    """One disposable-only error after the first real managed CAS checkpoint."""
+    need(re.fullmatch(r"[a-f0-9]{32}", old_id) is not None and witness.is_absolute(),
+         "S14_BATCH_FAULT_SCOPE")
+    anchor = ("        record = _write_bound_managed_file_locked(store, record, preimage, parent=parent,\n"
+              "            active=active, attest=attest, batch_index=i)\n")
+    text = original.decode("utf-8")
+    need(text.count(anchor) == 1 and "S14_BATCH_DISPOSABLE_FIRST_CAS" not in text,
+         "S14_BATCH_FAULT_ANCHOR_REFUSED")
+    injected = f'''        if i == 0 and record["previous"]["id"] == {old_id!r}:
+            from shared_apply_operation import _managed_batch_rows
+            rows = _managed_batch_rows(record)["rows"]
+            if (store.read() != record or record["phase"] != "managed-writing" or
+                    names != ("hostlist-user.txt", "hostlist-youtube.txt") or
+                    set(record["detail"]["changed_fields"]) != {{"hostlist.userdomains", "hostlist.youtubedomains"}} or
+                    "installed" not in rows[0] or "ready" in rows[1] or
+                    _sha(_target(active / "managed" / names[0], store.owner)[0]) != rows[0]["after_sha256"] or
+                    _sha(_target(active / "managed" / names[1], store.owner)[0]) != rows[1]["before_sha256"]):
+                raise OSError("S14_BATCH_DISPOSABLE_UNQUALIFIED")
+            fd = os.open({str(witness)!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as stream:
+                json.dump(record, stream, sort_keys=True, separators=(",", ":"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            raise OSError("S14_BATCH_DISPOSABLE_FIRST_CAS")
+'''
+    result = text.replace(anchor, anchor + injected)
+    compile(result, "<disposable-batch-fault>", "exec")
+    return result.encode("utf-8")
+
+
+def verify_batch_restore(g06, web, head, first, foreign):
+    """Real original FD9 two-inactive-list SAVE_ONLY, one write then error.
+
+    This is synchronous failure recovery, not abrupt process death or power loss.
+    No fault seam in the shipped package and no manual restoration of runtime.
+    """
+    import tempfile
+    import subprocess
+    require_disposable_boundary_scope()
+    need(os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1",
+         "S14_BATCH_DISPOSABLE_REQUIRED")
+    schema3 = load("stage2-opnsense-schema3-native-lifecycle.py")
+    s04 = load("tz6v5-s04c-opnsense-native-inventory.py")
+    backend = g06.SERVICE.parent / "backend"
+    sys.path.insert(0, str(backend))
+    from shared_apply_seal import WORK, verify_seal, _release_hash
+    from shared_apply_operation import committed_owner, committed_manifest, _managed_batch_rows
+    model = web.api("GET", "/api/zapret/settings/get")["zapret"]
+    def apply(fields, baseline):
+        return subprocess.run([str(g06.SERVICE), "shared-apply-run", "strategies",
+                               schema3.envelope(fields, baseline)],
+                              env=schema3.owner_service_environment(), capture_output=True,
+                              text=True, timeout=420, check=False)
+    # Same already-qualified seed strategy as the native RL4 journey, with
+    # both authored HOSTLISTs present but unreferenced by the real argv.
+    seed = {"strategy": {"trafficargs": schema3.MANAGED_SEED_STRATEGY.replace(
+                "<HOSTLIST:youtube>", "<IPSET:telegram>")},
+            "hostlist": {"mode": "list", "telegramips": "192.0.2.10",
+                         "userdomains": "example.net", "youtubedomains": "example.org"}}
+    reply = apply(seed, model["hostlist"]["telegramips"])
+    need(reply.returncode == 0, "S14_BATCH_SEED_REFUSED:rc=" + str(reply.returncode))
+    old_id = schema3.committed_id()
+    need(old_id != first["id"] and reply.stdout.splitlines() ==
+         ["apply-decision=RESTART", "applied-id=" + old_id], "S14_BATCH_SEED_RECEIPT")
+    prior = json.loads(g06.JOURNAL.read_bytes())
+    old = WORK / old_id
+    old_seal = verify_seal(old, owner=0)
+    old_hash = old_seal["sha256"]["release"]
+    need(prior["manifest"]["schema"] == 1 and _release_hash(g06.ACTIVE, 0) == old_hash,
+         "S14_BATCH_SEED_OWNER_UNQUALIFIED")
+    saved = g06.CONFIG.read_bytes()
+    node = ET.fromstring(saved).find("./OPNsense/Zapret")
+    need(node.findtext("general/enabled") == "1" and node.findtext("hostlist/mode") == "list" and
+         all(node.findtext("hostlist/" + k) == v for k, v in seed["hostlist"].items()),
+         "S14_BATCH_SEED_CONFIG_UNQUALIFIED")
+    names = ("hostlist-user.txt", "hostlist-youtube.txt")
+    args = (g06.ACTIVE / "dvtws.args").read_bytes()
+    need(b"--ipset=" + str(g06.ACTIVE / "managed/ipset-telegram.txt").encode() in args and
+         all(str(g06.ACTIVE / "managed" / n).encode() not in args for n in names),
+         "S14_BATCH_INACTIVE_SCOPE_UNQUALIFIED")
+    pid = schema3.check_process(True)
+    need(pid != first["pid"] and g06.rule_sets()[1] == foreign and g06.rule_sets()[0],
+         "S14_BATCH_SEED_PHYSICAL_UNQUALIFIED")
+    monitor_file = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def physical():
+        mon = monitor_file.read_text().strip()
+        need(mon.isdecimal() and int(mon) > 1 and int(mon) != pid,
+             "S14_BATCH_MONITOR_UNQUALIFIED")
+        return (schema3.check_process(True), s04.file_record(g06.PID),
+                s04.file_record(monitor_file), s04.snapshot_process(), s04.snapshot_kernel(),
+                tuple(g06.output("/bin/ps", "-ww", "-p", ident, "-o", "lstart=", "-o", "command=")
+                      for ident in (str(pid), mon)), s04.file_record(g06.CONFIG))
+    before = physical()
+    old_bytes = {n: (g06.ACTIVE / "managed" / n).read_bytes() for n in names}
+    source = backend / "auto_detect_destination_commit.py"
+    original = (ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend" / source.name).read_bytes()
+    need(source.is_file() and not source.is_symlink() and source.read_bytes() == original,
+         "S14_BATCH_INSTALLED_SOURCE_MISMATCH")
+    with tempfile.TemporaryDirectory(prefix="s14-batch-") as temp:
+        witness = Path(temp) / "first-cas.json"
+        overlay = render_batch_fault(original, old_id, witness)
+        schema3._install_disposable_retirement_overlay(source, overlay, original)
+        try:
+            failed = apply({"hostlist": {"userdomains": "example.com", "youtubedomains": "example.edu"}},
+                           "192.0.2.10")
+        finally:
+            schema3._install_disposable_retirement_overlay(source, original, overlay)
+        need(witness.is_file() and not witness.is_symlink() and witness.stat().st_size <= 8192,
+             "S14_BATCH_ACTUAL_FIRST_CAS_NOT_OBSERVED")
+        pending = json.loads(witness.read_bytes())
+    rows = _managed_batch_rows(pending)["rows"]
+    aborted = pending["detail"]["id"]
+    new = WORK / aborted
+    candidate_seal = verify_seal(new, owner=0)
+    expected = {**{k: v for k, v in pending.items() if k != "managed"}, "phase": "restored"}
+    restored = json.loads(g06.JOURNAL.read_bytes())
+    need(failed.returncode != 0 and not any(line.startswith(("apply-decision=", "applied-id="))
+         for line in failed.stdout.splitlines()), "S14_BATCH_FALSE_SUCCESS")
+    need(aborted != old_id and pending["phase"] == "managed-writing" and
+         pending["previous"] == prior["detail"] and pending["previous_manifest"] == prior["manifest"] and
+         tuple(row["name"] for row in rows) == names and "installed" in rows[0] and "ready" not in rows[1],
+         "S14_BATCH_INTERRUPTION_WAL_NOT_EXACT")
+    # Independent immutable full-release projection; the marker alone is not proof.
+    replacements = tuple(("managed/" + name, hashlib.sha256(old_bytes[name]).hexdigest(),
+        hashlib.sha256((new / "release/managed" / name).read_bytes()).hexdigest()) for name in names)
+    need(all(a != b for _, a, b in replacements) and
+         _release_hash(old / "release", 0, replacements=replacements) == candidate_seal["sha256"]["release"],
+         "S14_BATCH_CANDIDATE_PROJECTION_MISMATCH")
+    need(restored == expected and committed_owner(restored) == prior["detail"] and
+         committed_manifest(restored) == prior["manifest"] and
+         g06.CONFIG.read_bytes() == saved and physical() == before and
+         _release_hash(g06.ACTIVE, 0) == old_hash and
+         all((g06.ACTIVE / "managed" / n).read_bytes() == old_bytes[n] for n in names) and
+         verify_seal(old, owner=0) == old_seal and verify_seal(new, owner=0) == candidate_seal and
+         source.read_bytes() == original, "S14_BATCH_ORIGINAL_ROLLBACK_NOT_PROVEN")
+    print("S14_NATIVE_BATCH_FIRST_CAS_ERROR_RESTORED=PASS", flush=True)
+    # A real ordinary Stop only after the restoration verdict; no replay.
+    schema3.service_action("stop")
+    need(schema3.check_process(False) is None and g06.rule_sets() == ([], foreign) and
+         g06.CONFIG.read_bytes() == saved and json.loads(g06.JOURNAL.read_bytes()) == restored,
+         "S14_BATCH_FINAL_STOP_DRIFT")
+    return {"status": "PASS_S14_NATIVE_BATCH_FIRST_CAS_ERROR_RESTORE", "source_sha": head,
+            "first_real_cas_observed": True, "second_not_started": True,
+            "old_owner_restored": True, "same_pid_and_supervisor": True,
+            "config_and_kernel_unchanged": True, "both_files_restored": True,
+            "original_seals_unchanged": True, "final_stopped": True,
+            "abrupt_worker_death_tested": False, "power_loss_tested": False}
+
+
 def self_test():
+    original = (ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py").read_bytes()
+    altered = render_batch_fault(original, "a" * 32, Path("/tmp/s14-fixture-only/first-cas.json"))
+    need(altered.count(b'S14_BATCH_DISPOSABLE_FIRST_CAS') == 1 and altered != original,
+         "S14_BATCH_FAST_OVERLAY_MISSING")
+    try:
+        render_batch_fault(altered, "a" * 32, Path("/tmp/s14-fixture-only/first-cas.json"))
+    except Refusal:
+        pass
+    else:
+        raise AssertionError("S14_BATCH_FAST_DOUBLE_OVERLAY_ACCEPTED")
     for values, rows, expected in (
         (("0", "0", "0", "0"), [NEGATIVE_DEFAULT], True),
         (("0", "0", "0", "0"), [ORPHAN_COUNTER, NEGATIVE_DEFAULT], True),
@@ -597,7 +757,10 @@ def verify_explicit_reload(g06, current):
     print("G07_EXPLICIT_RELOAD_" + ("STOPPED" if current is None else "RUNNING") + "=PASS", flush=True)
 
 
-def execute(*, negative_policy=False):
+def execute(*, negative_policy=False, batch_restore=False):
+    if batch_restore:
+        need(not negative_policy and os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1",
+             "S14_BATCH_DISPOSABLE_REQUIRED")
     if negative_policy:
         need(os.environ.get("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE") == "1",
              "S14_NEGATIVE_POLICY_DISPOSABLE_REQUIRED")
@@ -635,7 +798,8 @@ def execute(*, negative_policy=False):
     web = core.GuestHttps()
     core.login(web)
     status(web, "stopped")
-    refused_first_start(web, core)
+    if not batch_restore:
+        refused_first_start(web, core)
     need(g06.CONFIG.read_bytes() == original and
          g06.prestart_rule_sets() == before and not g06.PID.exists() and
          not g06.JOURNAL.exists() and not g06.JOURNAL.is_symlink(),
@@ -659,6 +823,9 @@ def execute(*, negative_policy=False):
     first = g06.running(engine_sha, foreign, voice=0, ordinary=0,
                         page="strategies")
     status(web, "started")
+
+    if batch_restore:
+        return verify_batch_restore(g06, web, head, first, foreign)
 
     with boundary_witnesses(g06, BOUNDARY_NUMBERS):
         _, boundary_foreign = g06.rule_sets()
@@ -796,8 +963,10 @@ def main():
         self_test()
         return 0
     try:
-        need(sys.argv[1:] in (["run"], ["run-negative-policy"]), "G07_RUN_OR_SELF_TEST_REQUIRED")
-        record = execute(negative_policy=sys.argv[1:] == ["run-negative-policy"])
+        need(sys.argv[1:] in (["run"], ["run-negative-policy"], ["run-batch-restore"]),
+             "G07_RUN_OR_SELF_TEST_REQUIRED")
+        record = execute(negative_policy=sys.argv[1:] == ["run-negative-policy"],
+                         batch_restore=sys.argv[1:] == ["run-batch-restore"])
     except (Refusal, OSError, ValueError, KeyError, TypeError,
             urllib.error.URLError, ET.ParseError) as error:
         print("G07_NATIVE_LIFECYCLE=REFUSED:" + str(error), file=sys.stderr)
