@@ -70,6 +70,46 @@ namespace {
             }
         }
     }
+    // Real joined PHP projection: diagnostic fields originate in the
+    // validated native event; old receipts stay byte-compatible.
+    require __DIR__ . '/../src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php';
+    $worker = \OPNsense\Zapret\Native\SharedApplyConfigWorker::class;
+    $projection = new \ReflectionMethod($worker, 'savedStartLifecycleResult');
+    $joined = new \ReflectionMethod($worker, 'savedStartJoinedFailure');
+    foreach ([
+        ['D16', 70, 'no-live-pid', 'ENGINE_START_NO_LIVE_PID', 'bind (DIVERT4): Address already in use'],
+        ['D16', 1, 'stability-unverified', 'ENGINE_START_STABILITY_UNVERIFIED', null],
+        ['D17', 1, 'rule-add-rejected', 'IPFW_ATTACH_FAILED', 'ipfw: getsockopt(IP_FW_XADD): Invalid argument'],
+    ] as [$stage, $activation, $cause, $code, $excerpt]) {
+        $ref = 'original-shared-apply-journal:' . $id . ':' . str_repeat('b', 64);
+        $reply = ['result'=>'saved-start-restored-failure', 'id'=>$id, 'stage'=>$stage,
+            'activation_exit_status'=>$activation, 'cause'=>$cause,
+            'stderr_excerpt'=>$excerpt, 'log_ref'=>$ref];
+        $canonical = json_encode($reply, JSON_UNESCAPED_SLASHES) . "\n";
+        $result = $projection->invoke(null, $reply, $id, 70);
+        if (!$joined->invoke(null, $canonical, $id) ||
+            $result['code'] !== $code || $result['runtime_after'] !== 'STOPPED' ||
+            $result['stderr_excerpt'] !== $excerpt || $result['log_ref'] !== $ref) {
+            throw new \RuntimeException('S14_PHP_JOINED_DIAGNOSTIC_LOST');
+        }
+        foreach ([
+            array_replace($reply, ['log_ref'=>null]),
+            array_replace($reply, ['log_ref'=>'original-shared-apply-journal:' . str_repeat('c', 32) . ':' . str_repeat('b', 64)]),
+            array_replace($reply, ['stderr_excerpt'=>'secret.example']),
+            array_replace($reply, ['stderr_excerpt'=>$stage === 'D16' ? 'ipfw: getsockopt(IP_FW_XADD): Invalid argument' : 'out of memory']),
+            array_replace($reply, ['extra'=>0]),
+        ] as $bad) {
+            if ($joined->invoke(null, json_encode($bad, JSON_UNESCAPED_SLASHES) . "\n", $id)) {
+                throw new \RuntimeException('S14_PHP_JOINED_FORGERY_ACCEPTED');
+            }
+        }
+        foreach ([$canonical . "secret", rtrim($canonical), $canonical . "\n"] as $bad) {
+            if ($joined->invoke(null, $bad, $id)) {
+                throw new \RuntimeException('S14_PHP_JOINED_NONCANONICAL_ACCEPTED');
+            }
+        }
+    }
+    echo "S14_PHP_JOINED_DIAGNOSTIC=PASS\n";
     echo "S14_PHP_READINESS_DIAGNOSTIC=PASS\n";
     echo "S11C_PHP_FIXED_PHYSICAL_FAILURE=PASS\n";
 }

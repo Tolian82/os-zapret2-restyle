@@ -5420,7 +5420,7 @@ class Coordinator(unittest.TestCase):
         self.assertNotIn('manifest',successor)
     def test_typed_failure_requires_restored_real_wal(self):
         from component_inventory import classify
-        from status_error_original import read_qualified_failure
+        from status_error_original import read_qualified_failure, verify_saved_start_failure_reply
         import hashlib
         import json
         for stage, rc, cause, stderr in (
@@ -5465,6 +5465,32 @@ class Coordinator(unittest.TestCase):
                 digest = hashlib.sha256(json.dumps(event, sort_keys=True,
                     separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
                 self.assertEqual(diagnostic['log_ref'], 'original-shared-apply-journal:' + NEW + ':' + digest)
+                payload = result.exception.receipt
+                self.assertEqual(payload, {
+                    'result':'saved-start-restored-failure', 'id':NEW, 'stage':stage,
+                    'activation_exit_status':rc, 'cause':cause,
+                    'stderr_excerpt':expected_excerpt, 'log_ref':diagnostic['log_ref'],
+                })
+                lifecycle_code, marker = {
+                    'no-live-pid': ('ENGINE_START_NO_LIVE_PID','engine-start-no-live-pid'),
+                    'stability-unverified': ('ENGINE_START_STABILITY_UNVERIFIED','engine-start-stability-unverified'),
+                    'rule-add-rejected': ('IPFW_ATTACH_FAILED','ipfw-attach-failed'),
+                }[cause]
+                php = {**payload, 'lifecycle_result': {
+                    'schema':1, 'action':'start', 'operation_id':NEW, 'code':lifecycle_code,
+                    'stage':stage, 'exit_status':70, 'runtime_before':'STOPPED',
+                    'runtime_after':'STOPPED', 'active_generation':None, 'verification':'verified',
+                    'stderr_excerpt':expected_excerpt, 'log_ref':diagnostic['log_ref'],
+                }}
+                encode = lambda row: json.dumps(row, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+                self.assertEqual(verify_saved_start_failure_reply(encode(php), NEW,
+                    reader=self.store.read), marker)
+                forged_reply = copy.deepcopy(php)
+                forged_reply['lifecycle_result']['log_ref'] = None
+                with self.assertRaises(ValueError):
+                    verify_saved_start_failure_reply(encode(forged_reply), NEW, reader=self.store.read)
+                with self.assertRaises((ValueError, op.SharedOperationError)):
+                    verify_saved_start_failure_reply(encode(php), OLD, reader=self.store.read)
                 for update in ({'operation_id':OLD}, {'stderr_code':'private.example'},
                                {'exit_status':1}, {'action':'runtime-failure'}):
                     forged = copy.deepcopy(restored)

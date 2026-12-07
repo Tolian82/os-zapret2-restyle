@@ -464,11 +464,15 @@ final class SharedApplyConfigWorker
             throw new \RuntimeException('Original saved Start result identity mismatch');
         }
         $running = $rc === 0 && $reply === ['result'=>'saved-start-committed', 'id'=>$id];
+        $baseKeys = ['result', 'id', 'stage', 'activation_exit_status', 'cause'];
+        $enriched = array_keys($reply) === array_merge($baseKeys, ['stderr_excerpt', 'log_ref']);
+        $stderr = null;
+        $logRef = null;
         if ($running) {
             $code = 'TERMINAL_RUNNING_CONFIRMED';
             $stage = 'before-after-state';
         } elseif ($rc === 70 &&
-            array_keys($reply) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
+            (array_keys($reply) === $baseKeys || $enriched) &&
             $reply['result'] === 'saved-start-restored-failure') {
             $stage = $reply['stage'];
             $cause = $reply['cause'];
@@ -483,6 +487,22 @@ final class SharedApplyConfigWorker
                 $code = 'IPFW_ATTACH_FAILED';
             } else {
                 throw new \RuntimeException('Original saved Start result cause mismatch');
+            }
+            if ($enriched) {
+                $stderr = $reply['stderr_excerpt'];
+                $logRef = $reply['log_ref'];
+                $engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+                    'out of memory', 'bind (DIVERT4): Address already in use',
+                    'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+                $ipfw = array_map(static function ($text) {
+                    return 'ipfw: getsockopt(IP_FW_XADD): ' . $text;
+                }, ['Invalid argument', 'Operation not permitted', 'Permission denied',
+                    'No buffer space available', 'Cannot allocate memory', 'File exists', 'No such process']);
+                if (($stderr !== null && !in_array($stderr, $stage === 'D16' ? $engine : $ipfw, true)) ||
+                    !is_string($logRef) || !preg_match('/\Aoriginal-shared-apply-journal:' . $id .
+                        ':[a-f0-9]{64}\z/D', $logRef)) {
+                    throw new \RuntimeException('Original saved Start diagnostic mismatch');
+                }
             }
         } else {
             throw new \RuntimeException('Original saved Start result outcome mismatch');
@@ -500,9 +520,27 @@ final class SharedApplyConfigWorker
             'runtime_after' => $running ? 'RUNNING' : 'STOPPED',
             'active_generation' => $running ? $id : null,
             'verification' => 'verified',
-            'stderr_excerpt' => null,
-            'log_ref' => null,
+            'stderr_excerpt' => $stderr,
+            'log_ref' => $logRef,
         ];
+    }
+
+    private static function savedStartJoinedFailure(string $output, string $id): bool
+    {
+        if (strlen($output) > 512) {
+            return false;
+        }
+        $failure = json_decode($output, true, 12);
+        if (!is_array($failure) ||
+            $output !== json_encode($failure, JSON_UNESCAPED_SLASHES) . "\n") {
+            return false;
+        }
+        try {
+            self::savedStartLifecycleResult($failure, $id, 70);
+            return true;
+        } catch (\RuntimeException $error) {
+            return false;
+        }
     }
 
     /** Preserve only the exact Remove context across the joined FD4 child.
@@ -670,22 +708,8 @@ final class SharedApplyConfigWorker
                         if ($failed) { @fwrite(STDERR, "S10_FIRST_TRACE=D32\n"); }
                         if ($output === '') { @fwrite(STDERR, "S10_FIRST_TRACE=D33\n"); }
                     }
-                    $savedStartFailure = false;
-                    if (!$failed && $savedStartExecute && $code === 70 && strlen($output) <= 256) {
-                        $failure = json_decode($output, true, 12);
-                        if (is_array($failure) &&
-                            array_keys($failure) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
-                            $failure['result'] === 'saved-start-restored-failure' &&
-                            $failure['id'] === $id &&
-                            (($failure['stage'] === 'D16' &&
-                              in_array($failure['activation_exit_status'], [1, 70], true) &&
-                              in_array($failure['cause'], ['no-live-pid', 'stability-unverified'], true)) ||
-                             ($failure['stage'] === 'D17' && $failure['activation_exit_status'] === 1 &&
-                              $failure['cause'] === 'rule-add-rejected')) &&
-                            $output === json_encode($failure, JSON_UNESCAPED_SLASHES) . "\n") {
-                            $savedStartFailure = true;
-                        }
-                    }
+                    $savedStartFailure = !$failed && $savedStartExecute && $code === 70 &&
+                        self::savedStartJoinedFailure($output, $id);
                     if ($failed || ($code !== 0 && !$savedStartFailure) || $output === '') {
                         throw new \RuntimeException('Original locked operation outcome uncertain after join');
                     }

@@ -199,3 +199,72 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
         "stderr_excerpt": None,
         "log_ref": None,
     }
+
+
+def saved_start_failure_payload(record: dict, operation: str, stage: str,
+                                activation_rc: int, cause: str) -> dict:
+    """Project only a matching, already terminal original saved Start event."""
+    from shared_apply_operation import _validate_record, _failure_stderr_excerpt
+    stable = _validate_record(record)
+    event = stable.get("saved_start_failure")
+    if (type(operation) is not str or re.fullmatch(r"[a-f0-9]{32}", operation) is None or
+            type(activation_rc) is not int or type(event) is not dict or
+            event["operation_id"] != operation or event["cause"] != cause or
+            not ((stage == "D16" and activation_rc in (1, 70) and
+                  event["code"] == "ENGINE_START_UNVERIFIED") or
+                 (stage == "D17" and activation_rc == 1 and
+                  event["code"] == "IPFW_ATTACH_FAILED"))):
+        raise ValueError("S14_SAVED_START_DIAGNOSTIC_MISMATCH")
+    return {"result": "saved-start-restored-failure", "id": operation,
+            "stage": stage, "activation_exit_status": activation_rc, "cause": cause,
+            "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
+            "log_ref": _event_log_ref(event)}
+
+
+def verify_saved_start_failure_reply(raw: bytes, operation: str, *, reader) -> str:
+    """Exact canonical PHP reply must agree with the same original WAL event."""
+    if type(raw) is not bytes or not 0 < len(raw) <= 1024:
+        raise ValueError("S14_SAVED_START_REPLY_SIZE")
+    reply = json.loads(raw.decode("ascii"))
+    if type(reply) is not dict:
+        raise ValueError("S14_SAVED_START_REPLY_SHAPE")
+    first = reader()
+    payload = saved_start_failure_payload(first, operation, reply["stage"],
+                                          reply["activation_exit_status"], reply["cause"])
+    code, marker = {
+        "no-live-pid": ("ENGINE_START_NO_LIVE_PID", "engine-start-no-live-pid"),
+        "stability-unverified": ("ENGINE_START_STABILITY_UNVERIFIED", "engine-start-stability-unverified"),
+        "rule-add-rejected": ("IPFW_ATTACH_FAILED", "ipfw-attach-failed"),
+    }[payload["cause"]]
+    expected = {**payload, "lifecycle_result": {
+        "schema": 1, "action": "start", "operation_id": operation,
+        "code": code, "stage": payload["stage"], "exit_status": 70,
+        "runtime_before": "STOPPED", "runtime_after": "STOPPED",
+        "active_generation": None, "verification": "verified",
+        "stderr_excerpt": payload["stderr_excerpt"], "log_ref": payload["log_ref"],
+    }}
+    if (raw != json.dumps(expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") or
+            reader() != first):
+        raise ValueError("S14_SAVED_START_REPLY_MISMATCH")
+    return marker
+
+
+def _main_saved_start_receipt(argv: list[str]) -> int:
+    import sys
+    if len(argv) != 2 or argv[0] != "verify-saved-start-receipt":
+        return 64
+    try:
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from shared_apply_operation import SharedApplyOperation
+        require_lifecycle_lock()
+        marker = verify_saved_start_failure_reply(sys.stdin.buffer.read(1025), argv[1],
+                                                   reader=SharedApplyOperation(owner=0).read)
+        print(marker)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        return 69
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(_main_saved_start_receipt(sys.argv[1:]))

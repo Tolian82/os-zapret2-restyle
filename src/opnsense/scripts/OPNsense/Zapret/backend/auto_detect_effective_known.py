@@ -34,11 +34,13 @@ class EffectiveKnownRefused(RuntimeError):
 class SavedStartPhysicalRestored(EffectiveKnownRefused):
     """An allowlisted actuator cause with independently restored prior state."""
 
-    def __init__(self, stage: str, activation_exit_status: int, cause: str):
+    def __init__(self, stage: str, activation_exit_status: int, cause: str, *,
+                 receipt: dict | None = None):
         super().__init__("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
         self.stage = stage
         self.activation_exit_status = activation_exit_status
         self.cause = cause
+        self.receipt = receipt
 
 
 def compose_known(manual: dict[str, str], owned: dict[str, str]) -> dict[str, str]:
@@ -3811,7 +3813,7 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
                 from shared_apply_operation import _saved_start_failure_event
                 diagnostic["saved_start_failure"] = _saved_start_failure_event(
                     operation, failure[0], failure[2], failure[3])
-            _native_restore_pristine_saved_start_locked(record, preimage,
+            restored = _native_restore_pristine_saved_start_locked(record, preimage,
                 config_fd=config_fd, queue_fd=queue_fd, **diagnostic)
             if recovery:
                 # The old bytes are STOPPED but the original obligation
@@ -3819,7 +3821,9 @@ def _native_execute_saved_start_locked(operation: str, config_digest: str, *,
                 raise EffectiveKnownRefused("S13_RECOVERY_RUNNING_STILL_REQUIRED")
             if failure is not None:
                 stage, activation_rc, cause, _ = failure
-                raise SavedStartPhysicalRestored(stage, activation_rc, cause)
+                from status_error_original import saved_start_failure_payload
+                receipt = saved_start_failure_payload(restored, operation, stage, activation_rc, cause)
+                raise SavedStartPhysicalRestored(stage, activation_rc, cause, receipt=receipt)
             raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_PRISTINE_RESTORED")
     if reply.returncode != 0 or reply.stdout != b"saved-start-physical=activated\n":
         raise EffectiveKnownRefused("S11_NATIVE_SAVED_START_OUTCOME_UNCERTAIN")
@@ -4430,10 +4434,12 @@ def main(argv: list[str] | None = None) -> int:
                              separators=(",", ":")))
             return 0
         except SavedStartPhysicalRestored as error:
-            print(json.dumps({"result": "saved-start-restored-failure", "id": argv[1],
-                              "stage": error.stage,
-                              "activation_exit_status": error.activation_exit_status,
-                              "cause": error.cause}, separators=(",", ":")))
+            receipt = error.receipt
+            if receipt is None:
+                receipt = {"result": "saved-start-restored-failure", "id": argv[1],
+                           "stage": error.stage, "activation_exit_status": error.activation_exit_status,
+                           "cause": error.cause}
+            print(json.dumps(receipt, separators=(",", ":")))
             return 70
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 subprocess.SubprocessError):

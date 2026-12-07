@@ -3966,8 +3966,8 @@ EOF_AUTO_RECOVERY
     [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf 'native-common-boot=%s\n' "$_running_resume_new"
 }
-# S11-C: only the five canonical PHP typed outcome shapes are evidence.
-# No stderr/configd parsing, guessing of codes, or second physical action.
+# S11-C/S14: exact canonical PHP typed outcomes, with current WAL evidence
+# for extended diagnostics. No raw stderr or second physical action.
 shared_apply_saved_start_failure_code_service()
 {
     [ "$#" -eq 2 ] || return 69
@@ -3990,6 +3990,14 @@ shared_apply_saved_start_failure_code_service()
             return 0
         fi
     done
+    # Extended PHP receipt: re-read the original WAL under the same FD9.
+    # The reader accepts only the exact canonical payload and current event.
+    case "$_s11_failure_reply" in
+        *'"log_ref":"original-shared-apply-journal:'*)
+            printf '%s' "$_s11_failure_reply" | "$PYTHON_RUNTIME" \
+                "$BACKEND_DIR/status_error_original.py" verify-saved-start-receipt "$_s11_failure_id"
+            return $? ;;
+    esac
     return 69
 }
 shared_apply_saved_start_public_service()
