@@ -4049,7 +4049,12 @@ shared_apply_saved_start_public_service()
             case "${_service_receipt_action:-}" in
                 start|restart)
                     printf 'zapret-api-lifecycle-v1:%s:refused:%s\n' \
-                        "$_service_receipt_action" "$_s11_public_cause" ;;
+                        "$_service_receipt_action" "$_s11_public_cause"
+                    # Only the already WAL-verified extended receipt can match.
+                    case "$_s11_public_reply" in
+                        *'"log_ref":"original-shared-apply-journal:'*)
+                            printf 'zapret-api-lifecycle-diagnostic-v1=%s\n' "$_s11_public_reply" ;;
+                    esac ;;
                 *) printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
             esac
         fi

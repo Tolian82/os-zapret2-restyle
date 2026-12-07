@@ -142,15 +142,17 @@ printf '%s\\n' "$MARKER"
             row = {**base, 'stderr_excerpt':excerpt, 'log_ref':ref, 'lifecycle_result':{
                 **terminal, 'stderr_excerpt':excerpt, 'log_ref':ref}}
             expected = json.dumps(row, separators=(',', ':'))
-            for bad in ('none', 'wal', 'status'):
-                rc, out, err = execute(helper + "\n" + public + "\n" + harness +
-                    '\nshared_apply_saved_start_public_service "$OLD"\n',
-                    REPLY=expected, EXPECTED=expected, JOIN_RC="70", BAD=bad,
-                    OLD=OLD, NEW=NEW, MARKER=marker, _service_receipt_action="start",
-                    BACKEND_DIR=tmp, PYTHON_RUNTIME=str(runtime))
-                require(rc == 70 and not err and out == (
-                    "zapret-api-lifecycle-v1:start:refused:" + marker + "\n"
-                    if bad == 'none' else ''), "S14_EXTENDED_REPLY_OR_REPROOF")
+            for verb in ('start', 'restart'):
+                for bad in ('none', 'wal', 'status'):
+                    rc, out, err = execute(helper + "\n" + public + "\n" + harness +
+                        '\nshared_apply_saved_start_public_service "$OLD"\n',
+                        REPLY=expected, EXPECTED=expected, JOIN_RC="70", BAD=bad,
+                        OLD=OLD, NEW=NEW, MARKER=marker, _service_receipt_action=verb,
+                        BACKEND_DIR=tmp, PYTHON_RUNTIME=str(runtime))
+                    require(rc == 70 and not err and out == (
+                        "zapret-api-lifecycle-v1:" + verb + ":refused:" + marker + "\n" +
+                        "zapret-api-lifecycle-diagnostic-v1=" + expected + "\n"
+                        if bad == 'none' else ''), "S14_EXTENDED_REPLY_OR_REPROOF")
     print("S11C_TYPED_PHYSICAL_FAILURE_SOURCE=PASS")
 
 

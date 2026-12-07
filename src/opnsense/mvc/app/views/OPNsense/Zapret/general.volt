@@ -1689,6 +1689,50 @@
                     'Укажите WAN-интерфейс.': 'Select a WAN interface'
                 };
                 const nativeError = response && response.errorMessage;
+                // The diagnostic suffix is a bounded canonical receipt from the
+                // same failing request, never a later Status error or raw stderr.
+                let diagnosticMessage = '';
+                if (action === 'start' && typeof nativeError === 'string' && nativeError.length <= 1024) {
+                    const parts = nativeError.split('\nZapret2 diagnostic: ');
+                    if (parts.length === 2 && Object.prototype.hasOwnProperty.call(nativeStartErrors, parts[0])) {
+                        const causes = {
+                            'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.': ['D16', 'ENGINE_START_NO_LIVE_PID'],
+                            'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.': ['D16', 'ENGINE_START_STABILITY_UNVERIFIED'],
+                            'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.': ['D17', 'IPFW_ATTACH_FAILED']
+                        };
+                        const expected = causes[parts[0]];
+                        try {
+                            const d = JSON.parse(parts[1]);
+                            const engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+                                'out of memory', 'bind (DIVERT4): Address already in use',
+                                'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+                            const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied',
+                                'No buffer space available', 'Cannot allocate memory', 'File exists', 'No such process']
+                                .map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+                            if (expected && d && typeof d.operation_id === 'string' && d.operation_id.length === 32 && /^[a-f0-9]{32}$/.test(d.operation_id) &&
+                                typeof d.log_ref === 'string' && d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') &&
+                                d.log_ref.split(':').length === 3 && d.log_ref.split(':')[2].length === 64 &&
+                                /^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2]) &&
+                                (d.stderr_excerpt === null || (expected[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt)) &&
+                                parts[1] === JSON.stringify({schema:1, action:'start', operation_id:d.operation_id,
+                                    code:expected[1], stage:expected[0], exit_status:70, runtime_before:'STOPPED',
+                                    runtime_after:'STOPPED', active_generation:null, verification:'verified',
+                                    stderr_excerpt:d.stderr_excerpt, log_ref:d.log_ref})) {
+                                diagnosticMessage = localizeStrategiesApplyError(parts[0]) + ' ' +
+                                    (isRussian ? 'Диагностика: ' : 'Diagnostic: ') + expected[0] + ' / ' + expected[1] +
+                                    (isRussian ? '; код возврата команды: 70' : '; command rc: 70') +
+                                    (isRussian ? '; операция: ' : '; operation: ') + d.operation_id +
+                                    (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
+                                    (isRussian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;
+                            }
+                        } catch (e) { /* Unqualified diagnostic remains unconfirmed. */ }
+                    }
+                }
+                if (diagnosticMessage) {
+                    showRuntimeError(runtimeText.serviceError, diagnosticMessage);
+                    refreshRuntime();
+                    return;
+                }
                 const knownStartError = action === 'start' &&
                     typeof nativeError === 'string' &&
                     Object.prototype.hasOwnProperty.call(nativeStartErrors, nativeError)

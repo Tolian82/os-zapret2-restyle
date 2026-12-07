@@ -70,6 +70,50 @@ namespace {
             }
         }
     }
+    // The verified failure stays an HTTP error, carrying only its canonical event.
+    $diagnosticMethod = new \ReflectionMethod(
+        \OPNsense\Zapret\Api\ServiceController::class, 'physicalStartFailureDiagnostic');
+    foreach ([
+        ['D16', 70, 'no-live-pid', 'ENGINE_START_NO_LIVE_PID', 'engine-start-no-live-pid', 'bind (DIVERT4): Address already in use', 'no live engine PID was verified during readiness checks.'],
+        ['D16', 1, 'stability-unverified', 'ENGINE_START_STABILITY_UNVERIFIED', 'engine-start-stability-unverified', null, 'engine stability was not verified.'],
+        ['D17', 1, 'rule-add-rejected', 'IPFW_ATTACH_FAILED', 'ipfw-attach-failed', 'ipfw: getsockopt(IP_FW_XADD): Invalid argument', 'IPFW rejected the rule.'],
+    ] as [$stage, $activation, $cause, $code, $marker, $excerpt, $reason]) {
+        $operation = str_repeat('b', 32);
+        $ref = 'original-shared-apply-journal:' . $operation . ':' . str_repeat('d', 64);
+        $terminal = ['schema'=>1, 'action'=>'start', 'operation_id'=>$operation, 'code'=>$code,
+            'stage'=>$stage, 'exit_status'=>70, 'runtime_before'=>'STOPPED', 'runtime_after'=>'STOPPED',
+            'active_generation'=>null, 'verification'=>'verified', 'stderr_excerpt'=>$excerpt, 'log_ref'=>$ref];
+        $reply = ['result'=>'saved-start-restored-failure', 'id'=>$operation, 'stage'=>$stage,
+            'activation_exit_status'=>$activation, 'cause'=>$cause, 'stderr_excerpt'=>$excerpt,
+            'log_ref'=>$ref, 'lifecycle_result'=>$terminal];
+        $line = 'zapret-api-lifecycle-diagnostic-v1=' . json_encode($reply, JSON_UNESCAPED_SLASHES) . "\n";
+        foreach (['start', 'restart'] as $verb) {
+            $header = $verb === 'restart' ? "native-common-stopped={$id}\n" : '';
+            $wire = $header . $prefix . $verb . ':refused:' . $marker . "\n";
+            if ($diagnosticMethod->invoke(null, $verb, $wire . $line) !== ['cause'=>$marker, 'terminal'=>$terminal]) {
+                throw new \RuntimeException('S14_PUBLIC_DIAGNOSTIC_LOST');
+            }
+            \OPNsense\Core\Backend::$raw = $wire . $line;
+            try {
+                $action->invoke($controller, $verb);
+                throw new \RuntimeException('S14_PUBLIC_DIAGNOSTIC_FALSE_SUCCESS');
+            } catch (\OPNsense\Base\UserException $exc) {
+                $expected = 'Zapret2 ' . ucfirst($verb) . ' failed: ' . $reason .
+                    " Configuration preserved; service stopped.\nZapret2 diagnostic: " . json_encode($terminal, JSON_UNESCAPED_SLASHES);
+                if ($exc->getMessage() !== $expected) {
+                    throw new \RuntimeException('S14_PUBLIC_DIAGNOSTIC_MESSAGE_MISMATCH');
+                }
+            }
+            foreach ([$wire . $line . 'SECRET', $wire . "\n" . $line,
+                $wire . str_replace($ref, str_replace($operation, $id, $ref), $line),
+                $wire . str_replace('"exit_status":70', '"exit_status":0', $line),
+                $wire . str_replace('"schema":1', '"schema":1,"schema":1', $line)] as $bad) {
+                if ($diagnosticMethod->invoke(null, $verb, $bad) !== null || $method->invoke(null, $verb, $bad) !== null) {
+                    throw new \RuntimeException('S14_PUBLIC_DIAGNOSTIC_FORGERY_ACCEPTED');
+                }
+            }
+        }
+    }
     // Real joined PHP projection: diagnostic fields originate in the
     // validated native event; old receipts stay byte-compatible.
     require __DIR__ . '/../src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php';
