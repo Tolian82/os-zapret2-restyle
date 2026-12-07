@@ -1,7 +1,7 @@
 # Documentation rules
 
 **Status:** CANONICAL · MANDATORY LEVEL 1
-**Updated:** 2026-11-26
+**Updated:** 2026-12-01
 
 This file is the single normative home for general rules about project documentation: structure, maintenance, reading, synchronization, archiving, rule references, and documentation integrity.
 
@@ -66,9 +66,9 @@ DOC-021. **`START_HERE.md` is the exact revision handoff.** It states what was j
 
 DOC-022. **The top of `START_HERE.md` provides direct orientation links.** `PROJECT_STATE.md` is first, followed by all six rule books, the master plan, and `INDEX.md`.
 
-DOC-023. **`START_HERE.md` is not a patch diary.** It carries the current `_N` boundary rather than a copy of every previous revision.
+DOC-023. **`START_HERE.md` records the current `_N` handoff.** Within a revision, update it when the next authorized action changes or a concrete blocker appears, changes or clears. State what the next session should do and link to the decisive evidence. Keep intermediate run output in Actions. Record its interpretation once in the existing issue when it affects the work.
 
-DOC-024. **Current-work documentation follows one state-flow: `START_HERE -> PROJECT_STATE -> archive`.** Active work and the immediate next boundary live in `START_HERE.md`. When a result becomes a durable current fact for the active second-component line, it flows into `PROJECT_STATE.md`. When that line closes, the final state flows into the version-line archive under `DOC-028`–`DOC-030`. The current ledger and deep records may preserve chronology, rationale, measurements, and proof, but they are not parallel owners of current state.
+DOC-024. **Current-work documentation follows one state-flow: `START_HERE -> PROJECT_STATE -> archive`.** Active work and the immediate next boundary live in `START_HERE.md`. Update `PROJECT_STATE.md` when evidence establishes or supersedes an accepted fact for the active version line. Record the fact, its scope and an evidence link. If the result also changes the handoff, put the next action and a pointer in `START_HERE.md`. When that line closes, the final state flows into the version-line archive under `DOC-028`–`DOC-030`. The current ledger and deep records may preserve chronology, rationale, measurements, and proof, but they are not parallel owners of current state.
 
 DOC-025. **The handoff names the exact next task.** A fresh session must not rediscover completed investigations merely to identify the next approved change.
 
