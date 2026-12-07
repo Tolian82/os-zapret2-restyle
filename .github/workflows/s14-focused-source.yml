@@ -47,50 +47,57 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
+          failed=0
+          run_check() {
+            printf 'CHECK_START %s %s\n' "$(date -u +%FT%TZ)" "$*"
+            if "$@"; then rc=0; else rc=$?; failed=1; fi
+            printf 'CHECK_END %s rc=%s %s\n' "$(date -u +%FT%TZ)" "$rc" "$*"
+          }
           case "$LANE" in
             python-wal)
-              python3 scripts/test-tz6v5-s05b1-original-apply-error.py
-              python3 scripts/test-tz6v5-s05b2a-original-late-exit.py
-              python3 scripts/test-tz6v5-s05b2b2-early-journal.py
-              python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
-              python3 scripts/test-shared-apply-operation.py
-              python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
-              python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+              run_check python3 scripts/test-tz6v5-s05b1-original-apply-error.py
+              run_check python3 scripts/test-tz6v5-s05b2a-original-late-exit.py
+              run_check python3 scripts/test-tz6v5-s05b2b2-early-journal.py
+              run_check python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
+              run_check python3 scripts/test-shared-apply-operation.py
+              run_check python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
                 OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
                 OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
                 OriginalFd9SourceGate.test_s13_remove_cli_reports_only_bounded_refusal
-              python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
+              run_check python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
               ;;
             python-runtime)
-              python3 scripts/test-tz6v5-s05f1-reload-check.py
-              python3 scripts/test-tz6v5-s11-lifecycle-result.py
-              python3 scripts/test-tz6v5-s05e2-runtime-ipfw-producer.py
-              python3 scripts/test-voice-ipfw-adapter.py
-              python3 scripts/test-voice-generator-interop.py
-              python3 scripts/test-shared-apply-found-upload.py
-              python3 scripts/test-s10-first-enabled-trace.py
+              run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
+              run_check python3 scripts/test-tz6v5-s11-lifecycle-result.py
+              run_check python3 scripts/test-tz6v5-s05e2-runtime-ipfw-producer.py
+              run_check python3 scripts/test-voice-ipfw-adapter.py
+              run_check python3 scripts/test-voice-generator-interop.py
+              run_check python3 scripts/test-shared-apply-found-upload.py
+              run_check python3 scripts/test-s10-first-enabled-trace.py
               ;;
             php)
-              php scripts/test-shared-apply-envelope.php
-              php scripts/test-shared-apply-config.php
-              php scripts/test-strategies-list-manifest.php
-              php scripts/test-voice-api-concurrency.php
-              php scripts/test-voice-settings-payload.php
-              php scripts/test-tz6v5-s11-typed-physical-failure.php
+              run_check php scripts/test-shared-apply-envelope.php
+              run_check php scripts/test-shared-apply-config.php
+              run_check php scripts/test-strategies-list-manifest.php
+              run_check php scripts/test-voice-api-concurrency.php
+              run_check php scripts/test-voice-settings-payload.php
+              run_check php scripts/test-tz6v5-s11-typed-physical-failure.php
               ;;
             shell)
               for f in zapret_service.sh backend/apply_runtime.sh backend/launcher.sh backend/firewall.sh; do
-                sh -n "src/opnsense/scripts/OPNsense/Zapret/$f"
+                run_check sh -n "src/opnsense/scripts/OPNsense/Zapret/$f"
               done
-              sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
-              sh scripts/test-tz6v5-s05b2b2-original-producer.sh
-              sh scripts/test-s13-stopped-apply-receipt.sh
-              python3 scripts/test-tz6v5-s11-typed-physical-failure.py
+              run_check sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
+              run_check sh scripts/test-tz6v5-s05b2b2-original-producer.sh
+              run_check sh scripts/test-s13-stopped-apply-receipt.sh
+              run_check python3 scripts/test-tz6v5-s11-typed-physical-failure.py
               ;;
             gui-node)
-              python3 scripts/test-strategies-i18n.py
-              python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
-              python3 scripts/test-voice-gui-contract.py
+              run_check python3 scripts/test-strategies-i18n.py
+              run_check python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+              run_check python3 scripts/test-voice-gui-contract.py
               ;;
             *) exit 69 ;;
           esac
+          exit "$failed"

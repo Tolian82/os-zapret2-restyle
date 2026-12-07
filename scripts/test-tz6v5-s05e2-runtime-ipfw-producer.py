@@ -67,7 +67,17 @@ source = "\n".join(actual(n) for n in (
     "apply_runtime_activate",
 ))
 mark = "ipfw-attach-failure=rule-add-rejected"
-need(all(mark in s for s in (firewall, service, settings, voice)), "ONE_FIXED_CAUSE_CHAIN")
+need(all(mark in s for s in (firewall, settings, voice)), "LEGACY_FIXED_CAUSE_COMPATIBILITY")
+need('ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" rule-add-rejected' in service,
+     "ORIGINAL_TYPED_CAUSE_CHAIN")
+envelope = (api / "SharedApplyEnvelope.php").read_text()
+status = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/backend/status_error_original.py").read_text()
+need("zapret-api-apply-diagnostic-v1=" in envelope and "zapret-api-apply-diagnostic-v1=" in status
+     and "IPFW_ATTACH_FAILED" in envelope and "IPFW_ATTACH_FAILED" in status,
+     "TYPED_RECEIPT_CONTRACT")
+need("SharedApplyEnvelope::failureFromReceipt($response, 'strategies')" in settings
+     and "SharedApplyEnvelope::failureFromReceipt($output, 'voice')" in voice,
+     "SAME_REQUEST_API_CONSUMER")
 need(all("ipfw-attach-failed" in s for s in (settings, voice, general, voice_gui)),
      "GUI_ALLOWED_CAUSE")
 need(all("IPFW отклонил правило" in s for s in (general, voice_gui)),

@@ -94,13 +94,24 @@ _shared_found_scope=found
 : > "$LOG"
 if shared_apply_activate_and_commit_service >/dev/null 2>&1; then fail "found accepted"; fi
 ! grep -Fq producer: "$LOG" || fail "found WAL bypassed by ordinary event"
-# Original FD9 must emit no IPFW reason without a successful journal write.
+# Original FD9 emits a typed receipt only after the writer and projection.
+FRAME='zapret-api-apply-diagnostic-v1={"schema":1,"action":"apply","operation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","code":"IPFW_ATTACH_FAILED","stage":"D17","exit_status":70,"runtime_before":"UNKNOWN","runtime_after":"UNKNOWN","active_generation":null,"verification":"uncertain","stderr_excerpt":null,"log_ref":"original-shared-apply-journal:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+export FRAME WRITE_RC PROJECT_RC
 cat > "$PYTHON_RUNTIME" <<'MOCK_IPFW'
 #!/bin/sh
-[ "$#" -eq 4 ] && [ "$1" = "$BACKEND_DIR/shared_apply_operation.py" ] &&
-[ "$2" = record-ipfw-attach ] && [ "$3" = "$ID" ] &&
-[ "$4" = rule-add-rejected ] || exit 69
-printf 'producer:%s\n' "$4" >> "$LOG"
+case "$1:$2" in
+    "$BACKEND_DIR/shared_apply_operation.py:record-ipfw-attach")
+        [ "$#" -eq 4 ] && [ "$3:$4" = "$ID:rule-add-rejected" ] || exit 69
+        printf 'producer:%s\n' "$4" >> "$LOG"
+        exit "$WRITE_RC" ;;
+    "$BACKEND_DIR/status_error_original.py:ordinary-apply-failure")
+        [ "$#" -eq 5 ] && [ "$3:$4:$5" = "$ID:strategies:rule-add-rejected" ] || exit 69
+        grep -Fxq producer:rule-add-rejected "$LOG" || exit 69
+        printf '%s\n' projection >> "$LOG"
+        [ "$PROJECT_RC" = 0 ] || exit "$PROJECT_RC"
+        printf '%s\n' "$FRAME" ;;
+    *) exit 69 ;;
+esac
 MOCK_IPFW
 chmod 700 "$PYTHON_RUNTIME"
 apply_runtime_activate() {
@@ -110,6 +121,7 @@ apply_runtime_activate() {
 }
 for _shared_found_scope in ordinary found; do
     for IPFW_CAUSE in rule-add-rejected unknown ""; do
+        WRITE_RC=0 PROJECT_RC=0
         : > "$LOG"
         if _ipfw_stdout=$(shared_apply_activate_and_commit_service 2>/dev/null); then
             fail "unexpected IPFW Apply success"
@@ -118,13 +130,29 @@ for _shared_found_scope in ordinary found; do
         fi
         case "$_shared_found_scope:$IPFW_CAUSE" in
             ordinary:rule-add-rejected)
-                [ "$_ipfw_stdout" = 'ipfw-attach-failure=rule-add-rejected' ] ||
-                    fail "verified native marker not forwarded"
-                grep -Fxq producer:rule-add-rejected "$LOG" || fail "original journal writer missed" ;;
+                [ "$_ipfw_stdout" = "$FRAME" ] || fail "verified typed receipt not forwarded"
+                [ "$(grep -E '^(producer:|projection$)' "$LOG")" = "$(printf 'producer:rule-add-rejected\nprojection')" ] || fail "journal/projection order" ;;
             *)
                 [ -z "$_ipfw_stdout" ] || fail "unqualified output surfaced"
-                ! grep -Fq producer: "$LOG" || fail "found/unknown cause persisted" ;;
+                ! grep -Eq '^(producer:|projection$)' "$LOG" || fail "found/unknown cause persisted" ;;
         esac
     done
 done
-echo "PASS: original FD9 IPFW cause emitted only after qualified ordinary journal"
+_shared_found_scope=ordinary
+IPFW_CAUSE=rule-add-rejected
+for FAILED in writer projection; do
+    WRITE_RC=0 PROJECT_RC=0
+    case "$FAILED" in writer) WRITE_RC=69 ;; projection) PROJECT_RC=69 ;; esac
+    : > "$LOG"
+    if _ipfw_stdout=$(shared_apply_activate_and_commit_service 2>/dev/null); then
+        fail "failed diagnostic accepted"
+    else
+        [ "$?" -eq 70 ] && [ -z "$_ipfw_stdout" ] || fail "failed diagnostic surfaced"
+    fi
+    grep -Fxq producer:rule-add-rejected "$LOG" || fail "writer not attempted"
+    case "$FAILED" in
+        writer) ! grep -Fxq projection "$LOG" || fail "projection after failed writer" ;;
+        projection) grep -Fxq projection "$LOG" || fail "projection not attempted" ;;
+    esac
+done
+echo "PASS: original FD9 IPFW cause emitted only after qualified ordinary journal and projection"
