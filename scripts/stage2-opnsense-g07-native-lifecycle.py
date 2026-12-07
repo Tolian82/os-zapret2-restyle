@@ -430,6 +430,18 @@ def verify_batch_restore(g06, web, head, first, foreign):
             "abrupt_worker_death_tested": False, "power_loss_tested": False}
 
 
+def force_seed_rules(manifest):
+    """Fixed fixture seed: no Voice, exactly TCP/443 and Auto RST feedback."""
+    expected = {
+        19000: "divert 989 tcp from any to any 443 out not diverted not sockarg xmit lo0".split(),
+        19001: "divert 989 tcp from any 443 to any tcpflags rst in not diverted recv lo0".split(),
+    }
+    need(manifest == {"rule_base": 19000, "rule_max": 19099,
+                      "rules": expected, "tables": {}},
+         "S14_FORCE_BOUNDARY_SEED_MANIFEST_UNQUALIFIED")
+    return [f"{n:05d} " + " ".join(argv) for n, argv in expected.items()]
+
+
 def verify_force_boundaries(g06, web, head, before):
     """S14.7: actual bound Auto Force with exact foreign boundary witnesses.
 
@@ -464,10 +476,24 @@ def verify_force_boundaries(g06, web, head, before):
          model.findtext("hostlist/youtubedomains") == "example.org" and
          model.findtext("strategy/trafficargs") == schema3.MANAGED_SEED_STRATEGY,
          "S14_FORCE_BOUNDARY_SEED_CONFIG")
+    # TCP Auto has the ordinary outbound rule AND the original narrowly
+    # scoped inbound RST rule. Attest both from the installed sealed release,
+    # rather than treating the latter as an unexpected ordinary rule.
+    sys.path.insert(0, str(g06.SERVICE.parent / "backend"))
+    from voice_ipfw_adapter import shared_release_manifest
+    from shared_apply_seal import WORK, verify_seal
+    work = WORK / initial
+    verify_seal(work, owner=0)
+    manifest = shared_release_manifest(work / "release")
+    expected = force_seed_rules(manifest)
     owned, foreign = g06.rule_sets()
-    need(len(owned) == 1 and owned[0].startswith("19000 divert ") and
-         (g06.cold_default_rules(foreign) if before is None else before == ([], foreign)),
-         "S14_FORCE_BOUNDARY_SEED_KERNEL")
+    foreign_ok = g06.cold_default_rules(foreign) if before is None else before == ([], foreign)
+    print("S14_FORCE_BOUNDARY_SEED_KERNEL_SCOPE=" + json.dumps({
+        "owned_count": len(owned), "expected_count": len(expected),
+        "owned_exact": owned == expected, "foreign_count": len(foreign),
+        "foreign_unchanged": foreign_ok, "cold": before is None,
+    }, sort_keys=True), flush=True)
+    need(owned == expected and foreign_ok, "S14_FORCE_BOUNDARY_SEED_KERNEL")
     require_default_policy(g06)
 
     def unchanged_config():
@@ -604,6 +630,24 @@ print('S14_FORCE_SUSPENDED_EXACT_OWNER=PASS')
 
 
 def self_test():
+    # Original manifest compiler produces two rules for the exact TCP Auto
+    # fixture. Reject an absent RST or any extra rule, not just wrong count.
+    sys.path.insert(0, str(ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend"))
+    from voice_firewall_transaction import prepare_desired
+    capture = {"schema": 1, "rule_base": 19000, "rule_max": 19099,
+               "ordinary_rule_base": 19000, "divert_port": 989,
+               "wan": "lo0", "voice": []}
+    seed = prepare_desired(capture, "443", "", auto_rst_tcp="443")
+    need(len(force_seed_rules(seed)) == 2, "S14_FORCE_SEED_RST_EXPECTED")
+    for wrong in (prepare_desired(capture, "443", ""),
+                  prepare_desired(capture, "443", "53", auto_rst_tcp="443"),
+                  prepare_desired(capture, "80", "", auto_rst_tcp="80")):
+        try:
+            force_seed_rules(wrong)
+        except Refusal:
+            pass
+        else:
+            raise AssertionError("S14_FORCE_WRONG_SEED_ACCEPTED")
     original = (ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py").read_bytes()
     altered = render_batch_fault(original, "a" * 32, Path("/tmp/s14-fixture-only/first-cas.json"))
     need(altered.count(b'S14_BATCH_DISPOSABLE_FIRST_CAS') == 1 and altered != original,
