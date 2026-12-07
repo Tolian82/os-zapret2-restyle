@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 from pathlib import Path
 import re
 import subprocess
@@ -76,7 +77,15 @@ def _assigned_device(raw: bytes, logical: str, names: frozenset[str]) -> str:
     # single-device proof is insufficient. No substitute resolver/guess.
     v6 = scalar('ipaddrv6', optional=True)
     if v6 and re.fullmatch(r'[A-Za-z0-9_-]+',v6) is None:
-        _refuse()
+        # Static IPv6 assignments use literal addresses, not mode keywords.
+        # Reject scopes, prefixes and malformed literals; only the existing
+        # assigned device is eligible, never a new inferred device.
+        if re.fullmatch(r'[0-9A-Fa-f:.]+', v6) is None:
+            _refuse()
+        try:
+            ipaddress.IPv6Address(v6)
+        except ValueError:
+            _refuse()
     if v6 in ('6rd','6to4'):
         alternate = logical + '_stf'
         if alternate != device and alternate in names:

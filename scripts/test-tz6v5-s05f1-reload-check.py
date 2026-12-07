@@ -264,6 +264,65 @@ service_with_lifecycle_lock 1 reload
                 if lab_rc:
                     lab.rmdir()
 
+    def test_sealed_wan_static_ipv6_readonly(self):
+        import hashlib
+        import reload_check_wan as wan
+        import voice_ipfw_adapter as ipfw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.xml"
+            for v6, names, address, stale, allowed in (
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 2001:db8::1", False, True),
+                ("2001:0db8:0:0:0:0:0:1", "em0 tun0 lo0", "inet6 2001:db8::1", False, True),
+                ("fd00::1", "em0 tun0 lo0", "inet6 fd00::1", False, True),
+                ("dhcp6", "em0 tun0 lo0", "inet 192.0.2.1", False, True),
+                ("6rd", "em0 tun0 opt1_stf lo0", "inet6 2001:db8::1", False, False),
+                ("6to4", "em0 tun0 opt1_stf lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::invalid", "em0 tun0 lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::1%tun0", "em0 tun0 lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 ::", False, False),
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 2001:db8::1", True, False),
+            ):
+                with self.subTest(v6=v6, names=names, address=address, stale=stale):
+                    raw = (f"<opnsense><interfaces><opt1><if>tun0</if><ipaddrv6>{v6}"
+                           "</ipaddrv6></opt1></interfaces><OPNsense><Zapret><general>"
+                           "<waninterface>opt1</waninterface></general></Zapret></OPNsense>"
+                           "</opnsense>").encode()
+                    config.write_bytes(raw)
+                    before = config.stat()
+                    digest = "0" * 64 if stale else hashlib.sha256(raw).hexdigest()
+
+                    def ifconfig(argv, **kwargs):
+                        self.assertTrue(kwargs["close_fds"])
+                        self.assertEqual(kwargs["pass_fds"], ())
+                        if argv == ("/sbin/ifconfig", "-l"):
+                            data = names + "\n"
+                        elif argv == ("/sbin/ifconfig", "tun0"):
+                            data = "tun0: flags=1\n    " + address + "\n"
+                        else:
+                            self.fail("unexpected native command")
+                        return subprocess.CompletedProcess(argv, 0, data.encode(), b"")
+
+                    with patch.object(subprocess, "run", side_effect=ifconfig) as run, \
+                            patch.object(ipfw, "require_lifecycle_lock", side_effect=AssertionError("FD9")) as lock:
+                        if allowed:
+                            result = wan.observe_sealed_wan(config, os.getuid(), digest,
+                                                           logical="opt1", device="tun0")
+                            self.assertEqual((result.logical, result.device, result.source,
+                                              result.config_sha256, result.authorization,
+                                              result.physical_transition_allowed),
+                                             ("opt1", "tun0", "assignment", digest, "NONE", False))
+                            self.assertEqual(run.call_count, 4)
+                        else:
+                            with self.assertRaises(ValueError):
+                                wan.observe_sealed_wan(config, os.getuid(), digest,
+                                                       logical="opt1", device="tun0")
+                        lock.assert_not_called()
+                    after = config.stat()
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_mode),
+                                     (after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_mode))
+
     def test_original_python_entrypoint_never_writes_import_bytecode(self):
         entry = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/python_runtime.sh").read_text()
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", entry)
