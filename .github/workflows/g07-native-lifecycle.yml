@@ -6,7 +6,7 @@ on:
     paths:
       - scripts/stage2-opnsense-g07-native-lifecycle.py
   push:
-    branches: ['ci/native/s14-default-policy/**', 'ci/native/s14-batch-restore/**']
+    branches: ['ci/native/s14-default-policy/**', 'ci/native/s14-batch-restore/**', 'ci/native/s14-ack-reload/**']
   workflow_dispatch:
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           set -eu
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             case "$GITHUB_REF" in
-              "refs/heads/ci/native/s14-default-policy/$GITHUB_SHA"|"refs/heads/ci/native/s14-batch-restore/$GITHUB_SHA") ;;
+              "refs/heads/ci/native/s14-default-policy/$GITHUB_SHA"|"refs/heads/ci/native/s14-batch-restore/$GITHUB_SHA"|"refs/heads/ci/native/s14-ack-reload/$GITHUB_SHA") ;;
               *) exit 2 ;;
             esac
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -76,6 +76,12 @@ jobs:
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true)
+                export ZAPRET2_S14_ACK_RELOAD_DISPOSABLE=1
+                /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-ack-reload
+                exit 0 ;;
+            esac
             case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/') }}" in
               true)
                 export ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE=1

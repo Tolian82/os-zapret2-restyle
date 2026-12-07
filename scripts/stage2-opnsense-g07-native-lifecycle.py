@@ -431,6 +431,11 @@ def verify_batch_restore(g06, web, head, first, foreign):
 
 
 def self_test():
+    good = "123 python kill(55,SIGHUP) = 0 (0x0)\n123 python kill(55,0) = 0 (0x0)\n"
+    need(exact_reload_signal(good, 55), "S14_ACK_RELOAD_SIGNAL_TRACE_REJECTED")
+    for wrong in (good.replace("55,SIGHUP", "56,SIGHUP"), good + good, good + "123 python kill(-1,SIGHUP) = 0 (0x0)\n",
+                  good.replace("SIGHUP", "SIGTERM"), good.replace("0 (0x0)", "ERR#3"), ""):
+        need(not exact_reload_signal(wrong, 55), "S14_ACK_RELOAD_BAD_TRACE_ACCEPTED")
     original = (ROOT.parent / "src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py").read_bytes()
     altered = render_batch_fault(original, "a" * 32, Path("/tmp/s14-fixture-only/first-cas.json"))
     need(altered.count(b'S14_BATCH_DISPOSABLE_FIRST_CAS') == 1 and altered != original,
@@ -757,7 +762,125 @@ def verify_explicit_reload(g06, current):
     print("G07_EXPLICIT_RELOAD_" + ("STOPPED" if current is None else "RUNNING") + "=PASS", flush=True)
 
 
-def execute(*, negative_policy=False, batch_restore=False):
+def exact_reload_signal(trace, pid):
+    """Test-only syscall witness, never log the raw trace."""
+    calls = re.findall(r"\bkill\((-?\d+),\s*([^,)]+)\)\s*=\s*([^\n]+)", trace)
+    signals = [(int(target), sig.strip(), result.strip()) for target, sig, result in calls
+               if sig.strip() not in ("0", "SIG0")]
+    return (len(signals) == 1 and signals[0][:2] in ((pid, "SIGHUP"), (pid, "1")) and
+            re.fullmatch(r"0(?:\s+\(0x0\))?", signals[0][2]) is not None)
+
+
+def verify_auto_acked_reload(g06, web, head, before):
+    """One original P1/ACK input, public check/request, no packet experiment."""
+    import subprocess
+    import tempfile
+    require_disposable_boundary_scope()
+    need(os.environ.get("ZAPRET2_S14_ACK_RELOAD_DISPOSABLE") == "1" and
+         not os.path.lexists("/root/zapret2-ci-tools/universal-v1"), "S14_ACK_RELOAD_DISPOSABLE_ONLY")
+    schema3 = load("stage2-opnsense-schema3-native-lifecycle.py")
+    c3 = load("test-tz6v5-s13-c3-real-stopped-owner-native.py")
+    node = web.api("GET", "/api/zapret/settings/get")["zapret"]
+    baseline = node["hostlist"]["telegramips"]
+    fields = {"general": {"enabled": "1", "waninterface": "lo0", "autorestart": "off"},
+              "strategy": {"trafficargs": schema3.MANAGED_SEED_STRATEGY},
+              "hostlist": {"mode": "auto", "youtubedomains": "example.org"}}
+    reply = subprocess.run([str(g06.SERVICE), "shared-apply-run", "strategies",
+                           schema3.envelope(fields, baseline)],
+                          env=schema3.owner_service_environment(), capture_output=True,
+                          text=True, timeout=420, check=False)
+    need(reply.returncode == 0, "S14_ACK_RELOAD_SEED_REFUSED:rc=" + str(reply.returncode))
+    generation = schema3.committed_id()
+    need(reply.stdout.splitlines().count("applied-id=" + generation) == 1,
+         "S14_ACK_RELOAD_SEED_RECEIPT")
+    pid = schema3.check_process(True)
+    learning, debug_inode = schema3.schema3_receipts(generation, pid)
+    row = c3.selected_learning_profile(learning)
+    need(len(learning) == 1 and row["hostlist"] == "youtube", "S14_ACK_RELOAD_SEED_PROFILE")
+    saved = g06.CONFIG.read_bytes(), schema3.config_identity(g06.CONFIG.lstat())
+    wal = g06.JOURNAL.read_bytes(), schema3.config_identity(g06.JOURNAL.lstat())
+    need(json.loads(wal[0])["manifest"]["schema"] == 2, "S14_ACK_RELOAD_SEED_WAL")
+    rules = g06.rule_sets()
+    need(len(rules[0]) == 2 and [int(r.split()[0]) for r in rules[0]] == [19000, 19001] and
+         (g06.cold_default_rules(rules[1]) if before is None else before == ([], rules[1])),
+         "S14_ACK_RELOAD_SEED_KERNEL")
+    sys.path.insert(0, str(g06.SERVICE.parent / "backend"))
+    from shared_apply_seal import WORK, verify_seal, _release_hash
+    work = WORK / generation
+    seal = verify_seal(work, owner=0)
+    active = schema3.ACTIVE
+    old_tree = _release_hash(active, 0)
+    need(old_tree == seal["sha256"]["release"], "S14_ACK_RELOAD_SEED_TREE")
+    native = Path(row["auto_inbox"])
+    debug = c3.PRODUCERS / "debug.log"
+    managed = active / "managed/hostlist-youtube.txt"
+    found = c3.OWNED / "youtube.txt"
+    domain = c3.ROOT.encode("ascii")
+    need(domain not in managed.read_bytes().splitlines() and domain not in found.read_bytes().splitlines()
+         and not c3.ack_files(generation, pristine_ok=True) and debug.stat().st_ino == debug_inode,
+         "S14_ACK_RELOAD_SEED_NOT_PRISTINE")
+    c3.append_once(native, (c3.HOST + "\n").encode("ascii"))
+    c3.append_once(debug, c3.event(row["native_number"], c3.HOST, native))
+    minute = g06.run("/usr/local/sbin/configctl", "zapret", "auto_detect_minute", timeout=85)
+    print("S14_ACK_RELOAD_MINUTE=" + json.dumps({"rc": minute.returncode,
+        "processed": "auto-detect-minute=processed" in minute.stdout,
+        "idle": "auto-detect-minute=idle" in minute.stdout}, sort_keys=True), flush=True)
+    need(minute.returncode == 0 and "auto-detect-minute=processed" in minute.stdout,
+         "S14_ACK_RELOAD_MINUTE_REFUSED")
+    ack = c3.ack_files(generation)
+    new_tree = _release_hash(active, 0)
+    need(ack and domain in managed.read_bytes().splitlines() and domain in found.read_bytes().splitlines()
+         and new_tree != old_tree and verify_seal(work, owner=0) == seal and
+         schema3.check_process(True) == pid and g06.rule_sets() == rules and
+         (g06.CONFIG.read_bytes(), schema3.config_identity(g06.CONFIG.lstat())) == saved and
+         (g06.JOURNAL.read_bytes(), schema3.config_identity(g06.JOURNAL.lstat())) == wal,
+         "S14_ACK_RELOAD_LEARNED_TREE_NOT_PROVEN")
+    print("S14_NATIVE_ACK_RELOAD_P1=PASS", flush=True)
+    s04 = load("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, g06.SERVICE.parent / "backend")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid").read_text().strip()
+    need(monitor.isdecimal(), "S14_ACK_RELOAD_MONITOR")
+    def image():
+        value = s04.snapshot()
+        value["birth"] = tuple(g06.output("/bin/ps", "-ww", "-p", ident,
+            "-o", "lstart=", "-o", "command=") for ident in (str(pid), monitor))
+        value["acks"] = c3.ack_files(generation)
+        return value
+    prior = image()
+    result = g06.run(str(g06.SERVICE), "reload", "--check", "--json", timeout=180)
+    need(reload_result(result, generation, check=True), "S14_ACK_RELOAD_CHECK_REFUSED:rc=" + str(result.returncode))
+    need(image() == prior, "S14_ACK_RELOAD_CHECK_MUTATED")
+    print("S14_NATIVE_ACK_RELOAD_CHECK=PASS", flush=True)
+    with tempfile.TemporaryDirectory(prefix="s14-ack-reload-", dir="/root") as folder:
+        trace = Path(folder) / "syscalls"
+        result = g06.run("/usr/bin/truss", "-f", "-o", str(trace), str(g06.SERVICE), "reload", timeout=300)
+        need(reload_result(result, generation, check=False), "S14_ACK_RELOAD_REQUEST_REFUSED:rc=" + str(result.returncode))
+        need(trace.is_file() and not trace.is_symlink() and 0 < trace.stat().st_size <= 64 * 1024 * 1024,
+             "S14_ACK_RELOAD_TRACE_UNAVAILABLE")
+        need(exact_reload_signal(trace.read_text(errors="replace"), pid), "S14_ACK_RELOAD_SIGNAL_NOT_ATTESTED")
+    after = image()
+    lock = "/var/run/zapret2-lifecycle.lock"
+    old_lock, new_lock = prior["tree"].pop(lock, None), after["tree"].pop(lock, None)
+    need(isinstance(old_lock, list) and isinstance(new_lock, list) and old_lock[:8] == new_lock[:8] and
+         prior == after and schema3.check_process(True) == pid and _release_hash(active, 0) == new_tree,
+         "S14_ACK_RELOAD_REQUEST_CHANGED_OWNER")
+    print("S14_NATIVE_ACK_RELOAD_EXACT_SIGNAL=PASS", flush=True)
+    schema3.service_action("stop")
+    schema3.stopped_receipts(generation, learning, debug_inode)
+    need(schema3.check_process(False) is None and g06.rule_sets() == ([], rules[1]) and
+         (g06.CONFIG.read_bytes(), schema3.config_identity(g06.CONFIG.lstat())) == saved,
+         "S14_ACK_RELOAD_FINAL_STOP")
+    return {"status": "PASS_S14_NATIVE_AUTO_ACKED_RELOAD", "source_sha": head,
+            "original_p1_ack": True, "check_readonly": True, "exact_sighup_syscall": True,
+            "unchanged_owner_config_ipfw_epoch": True, "final_stopped": True,
+            "upstream_packet_behavior_tested": False}
+
+
+def execute(*, negative_policy=False, batch_restore=False, ack_reload=False):
+    if ack_reload:
+        need(not (negative_policy or batch_restore) and
+             os.environ.get("ZAPRET2_S14_ACK_RELOAD_DISPOSABLE") == "1" and
+             not os.path.lexists("/root/zapret2-ci-tools/universal-v1"), "S14_ACK_RELOAD_DISPOSABLE_ONLY")
     if batch_restore:
         need(not negative_policy and os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1",
              "S14_BATCH_DISPOSABLE_REQUIRED")
@@ -798,7 +921,7 @@ def execute(*, negative_policy=False, batch_restore=False):
     web = core.GuestHttps()
     core.login(web)
     status(web, "stopped")
-    if not batch_restore:
+    if not (batch_restore or ack_reload):
         refused_first_start(web, core)
     need(g06.CONFIG.read_bytes() == original and
          g06.prestart_rule_sets() == before and not g06.PID.exists() and
@@ -813,6 +936,8 @@ def execute(*, negative_policy=False, batch_restore=False):
 
     if negative_policy:
         return verify_negative_policy(g06, web, head)
+    if ack_reload:
+        return verify_auto_acked_reload(g06, web, head, before)
 
     # First real lower GUI Apply with valid saved WAN and enabled=1.
     # The later ordinary profile is deliberately unscoped by HOSTLIST.
@@ -963,10 +1088,11 @@ def main():
         self_test()
         return 0
     try:
-        need(sys.argv[1:] in (["run"], ["run-negative-policy"], ["run-batch-restore"]),
+        need(sys.argv[1:] in (["run"], ["run-negative-policy"], ["run-batch-restore"], ["run-ack-reload"]),
              "G07_RUN_OR_SELF_TEST_REQUIRED")
         record = execute(negative_policy=sys.argv[1:] == ["run-negative-policy"],
-                         batch_restore=sys.argv[1:] == ["run-batch-restore"])
+                         batch_restore=sys.argv[1:] == ["run-batch-restore"],
+                         ack_reload=sys.argv[1:] == ["run-ack-reload"])
     except (Refusal, OSError, ValueError, KeyError, TypeError,
             urllib.error.URLError, ET.ParseError) as error:
         print("G07_NATIVE_LIFECYCLE=REFUSED:" + str(error), file=sys.stderr)
