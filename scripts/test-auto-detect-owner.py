@@ -578,6 +578,70 @@ class OwnerGenerationTests(unittest.TestCase):
             with self.assertRaises(owner_mod.GenerationRefused):
                 run(record, 4)
 
+    def test_managed_learning_reads_actual_held_config_base(self):
+        from contextlib import ExitStack
+        import fcntl
+        from unittest.mock import Mock
+        from auto_detect_epoch_receipts import _canonical
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd
+        xml = ('<opnsense><OPNsense><Zapret><general><enabled>1</enabled></general>'
+               '<hostlist><mode>auto</mode><youtubedomains>example.org</youtubedomains>'
+               '</hostlist></Zapret></OPNsense></opnsense>')
+        self._write(self.work / "candidate.xml", xml)
+        self.refresh()
+        seal = (self.work / "bundle-seal.json").read_bytes()
+        record = {"phase": "managed-writing", "previous": {"id": OP_ID},
+                  "previous_manifest": {"seal_sha256": hashlib.sha256(seal).hexdigest()}}
+        proof = owner_mod.LearningGenerationProof(
+            owner_mod.OwnerToken(PID, START, EXE), OP_ID, OP_ID, CANDIDATE,
+            "c" * 64, "d" * 64, ())
+        epoch = {"generation": OP_ID, "files": []}
+        live = self.journal.parent / "config.xml"
+        self._write(live, xml)
+        with ExitStack() as stack:
+            fd = stack.enter_context(live.open("r+b")).fileno()
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stack.enter_context(patch.object(owner_mod.sys, "platform", "freebsd15"))
+            stack.enter_context(patch.object(owner_mod.os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(owner_mod, "WORK", self.work_root))
+            secure = owner_mod._secure_bytes
+            stack.enter_context(patch.object(owner_mod, "_secure_bytes",
+                side_effect=lambda path, limit, uid: secure(path, limit, UID)))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd",
+                side_effect=lambda n, p, **kw: assert_inherited_config_fd(n, live, owner_uid=UID)))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch.object(owner_mod, "SharedApplyOperation",
+                return_value=Mock(read=Mock(return_value=record))))
+            core = stack.enter_context(patch.object(owner_mod, "_attest_core", return_value=proof))
+            receipts = stack.enter_context(patch("auto_detect_epoch_receipts.EpochReceipts"))
+            verify = receipts.return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            def run():
+                return owner_mod._attest_prepared_learning_predecessor(
+                    record, fd, ordinary=True, managed_learning=True)
+            expected = (proof, hashlib.sha256(_canonical(epoch)).hexdigest())
+            self.assertEqual(run(), expected)
+            self._write(live, xml.replace('example.org', 'foreign.net'))
+            core.reset_mock()
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            core.assert_not_called()
+            self._write(live, xml)
+            self.assertEqual(run(), expected)
+            def race(*args, **kwargs):
+                self._write(live, xml.replace('example.org', 'foreign.net'))
+                return epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            verify.side_effect = None
+            self._write(live, xml)
+            self.assertEqual(run(), expected)
+            with live.open('rb') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_freebsd_kernel_argv_above_ps_limit_and_malformed_refusal(self):
         long_argv = [EXE, "--port=989", "--lua-init=@" + "x" * 2200,
                      "--sockarg=0x200", "--user=nobody"]

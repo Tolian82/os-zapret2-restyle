@@ -843,7 +843,36 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
         raise GenerationRefused("native_prepared_ordinary_fd9_fd4_required" if ordinary else
                                 "native_prepared_found_fd9_fd4_required")
     try:
+        config_image = None
+
+        def observe_managed_base():
+            # The PHP plan witness alone does not attest bytes in its held
+            # Config descriptor. Reuse the canonical XML model projection
+            # and immutable predecessor seal; never open a second Config.
+            from config_projection_opnsense import xml_snapshot
+            from shared_apply_seal import FILES, SEAL
+            prior = WORK / record["previous"]["id"]
+            seal = _secure_bytes(prior / SEAL, 1024, 0)
+            if hashlib.sha256(seal).hexdigest() != record["previous_manifest"]["seal_sha256"]:
+                raise GenerationRefused("managed_learning_config_seal_changed")
+            expected = _secure_bytes(prior / "candidate.xml", FILES["candidate.xml"], 0)
+            if hashlib.sha256(expected).hexdigest() != json.loads(seal)["sha256"]["candidate.xml"]:
+                raise GenerationRefused("managed_learning_config_sealed_image_changed")
+            info = os.fstat(config_fd)
+            if not 0 < info.st_size <= FILES["candidate.xml"]:
+                raise GenerationRefused("managed_learning_config_size_refused")
+            def pin(st):
+                return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                        st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            raw = os.pread(config_fd, info.st_size + 1, 0)
+            if (len(raw) != info.st_size or pin(os.fstat(config_fd)) != pin(info) or
+                    xml_snapshot(raw) != xml_snapshot(expected)):
+                raise GenerationRefused("managed_learning_config_base_changed")
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            return pin(info), hashlib.sha256(raw).hexdigest()
+
         def attest():
+            nonlocal config_image
             require_lifecycle_lock()
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             if ordinary:
@@ -851,6 +880,10 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
                 verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             scope = {"pending_ordinary_record" if ordinary else "pending_found_record": record}
             if managed_learning:
+                observed = observe_managed_base()
+                if config_image is not None and observed != config_image:
+                    raise GenerationRefused("managed_learning_config_observation_changed")
+                config_image = observed
                 scope["managed_learning"] = True
             return _attest_core(
                 journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
@@ -877,6 +910,8 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             if SharedApplyOperation(Path("/var/db/zapret2/shared-apply"), owner=0).read() != record:
                 raise GenerationRefused("prepared_ordinary_learning_journal_changed")
+        if managed_learning and observe_managed_base() != config_image:
+            raise GenerationRefused("managed_learning_config_observation_changed")
         return proof, hashlib.sha256(_canonical(first)).hexdigest()
     except (OSError, ValueError, TypeError, KeyError, RuntimeError,
             subprocess.SubprocessError, ReceiptRefused) as exc:
