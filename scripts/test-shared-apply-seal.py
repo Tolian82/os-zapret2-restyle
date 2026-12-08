@@ -417,6 +417,67 @@ class TestBundleSeal(unittest.TestCase):
             self.assertEqual(before, {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes())
                                      for p in before})
 
+    def test_managed_learning_projection_across_ack_boundary(self):
+        from dataclasses import replace
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_seal import _project_managed_learning_tree, _release_hash
+        uid = os.geteuid()
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            job, active = self.projection_fixture(Path(tmp))
+            target = active / "managed/hostlist-youtube.txt"
+            user = active / "managed/hostlist-user.txt"
+            original, learned, manual, later = (b"original.example\n", b"learned.example\n",
+                b"manual.example\n", b"later.example\n")
+            target.write_bytes(learned)
+            before = _release_hash(active, uid)
+            target.write_bytes(manual)
+            after = _release_hash(active, uid)
+            successor = job.with_name("c" * 32)
+            shutil.copytree(job, successor)
+            (successor / "bundle-seal.json").unlink()
+            (successor / "release/managed/hostlist-youtube.txt").write_bytes(manual)
+            create_seal(successor)
+            edit = LearningSingleEditPreimage(job.name,"a"*64,
+                digest((job/"bundle-seal.json").read_bytes()), successor.name,"b"*64,
+                digest((successor/"bundle-seal.json").read_bytes()),before,after,
+                (("managed/hostlist-youtube.txt",digest(learned)),
+                 ("managed/hostlist-user.txt",digest(original))),(),
+                "hostlist-youtube.txt",digest(learned),digest(manual),(),())
+            epoch, ack1, ack2 = "1"*64, "2"*64, "3"*64
+            prefix = {"live":{"youtube":self.projection_row(active,"youtube",original,learned)}}
+            suffix = {"live":{"youtube":self.projection_row(active,"youtube",manual,later)}}
+            tip = dict(cycle=0,sequence=1,slot=None,intent=None,epoch_sha256=epoch,
+                previous_ack_sha256=ack1,acked_plans=(prefix,),acked_sha256=(ack1,))
+            def run(observation=tip, receipt=edit, anchor=(1,ack1)):
+                return _project_managed_learning_tree(job,active,observation,owner=uid,
+                    edit=receipt,epoch=epoch,anchor=anchor)
+            self.assertEqual(run(),after)
+            target.write_bytes(later)
+            continued = dict(tip,sequence=2,previous_ack_sha256=ack2,
+                acked_plans=(prefix,suffix),acked_sha256=(ack1,ack2))
+            self.assertEqual(run(continued),_release_hash(active,uid))
+            with self.assertRaises(SharedBundleError):
+                _project_acked_learning_tree(job,active,continued["acked_plans"],owner=uid)
+            for bad in (dict(continued,acked_sha256=("4"*64,ack2)),
+                        dict(continued,previous_ack_sha256="4"*64),
+                        dict(continued,cycle=1),dict(continued,slot=job),
+                        dict(continued,acked_plans=(prefix,dict(live={"youtube":
+                            self.projection_row(active,"youtube",learned,later)})))):
+                with self.assertRaises(SharedBundleError):
+                    run(bad)
+            for bad in (replace(edit,before_tree_sha256="0"*64),
+                        replace(edit,after_tree_sha256="0"*64),
+                        replace(edit,logical_seal_sha256="0"*64),
+                        replace(edit,acked_postimages=tuple(reversed(edit.acked_postimages)))):
+                with self.assertRaises(SharedBundleError):
+                    run(continued,bad)
+            with self.assertRaises(SharedBundleError):
+                run(continued,anchor=(0,epoch))
+            user.write_bytes(b"foreign.example\n")
+            with self.assertRaises(SharedBundleError):
+                run(continued)
+
     def test_acked_projection_refuses_unproven_and_foreign_changes(self):
         for case in ("missing-history", "broken-chain", "wrong-path", "foreign-target",
                      "bad-digest", "unexpected-managed", "unexpected-other", "missing-file",

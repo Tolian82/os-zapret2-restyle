@@ -404,6 +404,51 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
     return digest
 
 
+def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
+                                   owner: int, edit, epoch: str, anchor: tuple) -> str:
+    """Project one original managed CAS between qualified cycle-zero ACKs.
+
+    This is read-only integrity, not an ACK validator or a save/owner grant.
+    Caller supplies the original CursorChain projection under original locks
+    and a separately qualified immutable WAL edit, never GUI input.
+    """
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    def digest(value):
+        return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if (type(edit) is not LearningSingleEditPreimage or edit.authorization != "NONE" or
+            edit.physical_transition_allowed is not False or work.name != edit.physical_generation or
+            not ID.fullmatch(edit.logical_generation) or edit.logical_generation == work.name or
+            not digest(epoch) or type(anchor) is not tuple or len(anchor) != 2 or
+            type(anchor[0]) is not int or not digest(anchor[1]) or type(tip) is not dict or
+            tip.get("cycle") != 0 or tip.get("slot") is not None or tip.get("intent") is not None or
+            tip.get("debug_cut_pending") is not None or tip.get("epoch_sha256") != epoch or
+            type(tip.get("sequence")) is not int or not 0 <= anchor[0] <= tip["sequence"] <= 512 or
+            type(tip.get("acked_plans")) is not tuple or type(tip.get("acked_sha256")) is not tuple or
+            len(tip["acked_plans"]) != tip["sequence"] or len(tip["acked_sha256"]) != tip["sequence"] or
+            not all(digest(value) for value in tip["acked_sha256"]) or
+            (epoch, *tip["acked_sha256"])[anchor[0]] != anchor[1] or
+            (epoch, *tip["acked_sha256"])[-1] != tip.get("previous_ack_sha256") or
+            len(set((epoch, *tip["acked_sha256"]))) != tip["sequence"] + 1):
+        raise SharedBundleError("invalid managed learning ACK boundary")
+    successor = work.with_name(edit.logical_generation)
+    def sealed():
+        prior, logical = verify_seal(work, owner=owner), verify_seal(successor, owner=owner)
+        if (_hash_file(work / SEAL, owner, 1024) != edit.physical_seal_sha256 or
+                _hash_file(successor / SEAL, owner, 1024) != edit.logical_seal_sha256 or
+                edit.name not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+                _hash_file(successor / "release" / "managed" / edit.name, owner, MAX_BYTES) != edit.after_sha256):
+            raise SharedBundleError("managed learning sealed boundary changed")
+        return prior, logical
+    pins = sealed()
+    result, _, _ = _project_learning_tree(work, active, tip["acked_plans"], owner=owner,
+        _managed_boundary=(anchor[0], edit))
+    if sealed() != pins:
+        raise SharedBundleError("managed learning boundary seals raced")
+    return result
+
+
 def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
                                    pending: dict, *, owner: int,
                                    checkpointed: bool = False) -> dict:
@@ -427,7 +472,8 @@ def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
 
 def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int,
                            pending: dict | None = None, checkpointed: bool = False,
-                           _retired_logical_active: Path | None = None):
+                           _retired_logical_active: Path | None = None,
+                           _managed_boundary: tuple | None = None):
     # Historical Remove compares the archived physical trial against plans
     # which still name the ORIGINAL live paths. No pending plan may use it.
     if _retired_logical_active is not None and (
@@ -449,7 +495,30 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
                for name in ("youtube", "user")}
     originals = {}
     current = {}
-    for plan in plans:
+    def apply_managed_boundary():
+        _, edit = _managed_boundary
+        for path in allowed.values():
+            if path not in originals:
+                originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+                current[path] = originals[path]
+        if tuple((path, current[path]) for path in allowed.values()) != edit.acked_postimages:
+            raise SharedBundleError("managed learning ACK postimages changed")
+        def projected():
+            return _release_hash(release, owner, replacements=tuple(
+                (path, originals[path], current[path]) for path in sorted(originals)))
+        path = "managed/" + edit.name
+        if (path not in current or current[path] != edit.before_sha256 or
+                edit.before_sha256 == edit.after_sha256 or projected() != edit.before_tree_sha256):
+            raise SharedBundleError("managed learning before-tree changed")
+        current[path] = edit.after_sha256
+        if projected() != edit.after_tree_sha256:
+            raise SharedBundleError("managed learning after-tree changed")
+
+    if _managed_boundary is not None and (pending is not None or _retired_logical_active is not None):
+        raise SharedBundleError("invalid managed learning boundary projection scope")
+    for index, plan in enumerate(plans):
+        if _managed_boundary is not None and index == _managed_boundary[0]:
+            apply_managed_boundary()
         if type(plan) is not dict or type(plan.get("live", {})) is not dict:
             raise SharedBundleError("invalid ACK projection plan")
         live = plan.get("live", {})
@@ -469,6 +538,8 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
             if row["before"] != current[path]:
                 raise SharedBundleError("ACK projection chain discontinuity")
             current[path] = row["after"]
+    if _managed_boundary is not None and len(plans) == _managed_boundary[0]:
+        apply_managed_boundary()
     # A pending plan is NOT another ACK. Its before image must continue
     # the full ACK chain even when the physical write has not happened.
     pins = {}

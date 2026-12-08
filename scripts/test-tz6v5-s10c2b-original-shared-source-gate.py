@@ -915,7 +915,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
             "after": digest} for path,digest in pins
             if hashlib.sha256((old.release/path).read_bytes()).hexdigest() != digest}},)
         tip = dict(root=old.work/"chain",cycle=0,sequence=1,slot=None,intent=None,
-            acked_plans=plans,epoch_sha256=epoch,previous_ack_sha256="8"*64)
+            acked_plans=plans,epoch_sha256=epoch,previous_ack_sha256="8"*64,
+            acked_sha256=("8"*64,))
         for fault in (False, True):
             store._persist_record(prepared)
             receipt = observe()

@@ -2757,7 +2757,8 @@ def _managed_names(decision: EffectiveDecision, proposal: str) -> tuple[str, ...
 
 def _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace: Path, *,
                                         queue_fd: int, epoch: str,
-                                        expected_tree: str | None = None) -> tuple:
+                                        expected_tree: str | None = None,
+                                        installed_edit=None, installed_anchor=None) -> tuple:
     """Bind the original complete ACK prefix to the same-epoch CAS boundary.
 
     Caller holds original FD9/P2a/FD4/target locks and independently attests
@@ -2770,7 +2771,7 @@ def _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace: Path,
     from auto_detect_gui_hostlist import AUTO_HOSTLIST
     from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
     from neutral_schema3_previous_physical import COMMON_ACTIVE
-    from shared_apply_seal import _project_acked_learning_tree
+    from shared_apply_seal import _project_acked_learning_tree, _project_managed_learning_tree
     from voice_ipfw_adapter import require_lifecycle_lock
 
     if (type(proof) is not LearningGenerationProof or
@@ -2805,6 +2806,14 @@ def _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace: Path,
     if expected_tree is not None and _project_acked_learning_tree(
             workspace, COMMON_ACTIVE, first["acked_plans"], owner=0) != expected_tree:
         raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_TREE_CHANGED")
+    if installed_edit is not None:
+        if (expected_tree is not None or installed_anchor !=
+                (first["sequence"], first["previous_ack_sha256"]) or
+                _project_managed_learning_tree(workspace, COMMON_ACTIVE, first, owner=0,
+                    edit=installed_edit, epoch=epoch, anchor=installed_anchor) != installed_edit.after_tree_sha256):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_INSTALLED_TREE_CHANGED")
+    elif installed_anchor is not None:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_INSTALLED_SCOPE_REQUIRED")
     if snapshot() != first:
         raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_HISTORY_CHANGED")
     return first["sequence"], first["previous_ack_sha256"]
@@ -3639,6 +3648,8 @@ def native_attest_managed_learning_config_fd9(operation: str, witness_sha256: st
             before = owned()
             _attest_bound_managed_installed_locked(store, record, parent=WORK,
                 active=COMMON_ACTIVE, learning_owned=owned)
+            _managed_learning_ack_anchor_locked(queue, receipts, proof, WORK / proof.operation_id,
+                queue_fd=queue_fd, epoch=epoch, installed_edit=edit, installed_anchor=anchor)
             attest()
             if owned() != before or store.read() != record:
                 raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OBSERVATION_CHANGED")

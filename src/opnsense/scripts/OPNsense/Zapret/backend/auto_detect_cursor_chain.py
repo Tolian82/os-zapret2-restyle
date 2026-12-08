@@ -1216,6 +1216,7 @@ class CursorChain:
                       intent=None, epoch_sha256=_digest(epoch_raw))
         if projection:
             result["acked_plans"] = ()
+            result["acked_sha256"] = ()
         if not root.exists() and not root.is_symlink():
             return result
         _directory(root, self.receipts.uid)
@@ -1294,6 +1295,7 @@ class CursorChain:
                 raise CursorChainRefused("learning_cycle_ack_not_original_checkpoint")
             if projection:
                 result["acked_plans"] += (plan,)
+                result["acked_sha256"] += (_digest(ack_raw),)
             result.update(sequence=sequence + 1, state=progress,
                           debug=ack["debug"], previous_ack_sha256=_digest(ack_raw),
                           slot=None, intent=None)

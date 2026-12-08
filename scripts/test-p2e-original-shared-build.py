@@ -1665,6 +1665,16 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     digest = project()
                     self.assertEqual(digest, _release_hash(active, os.geteuid()))
                     self.assertNotEqual(digest, verify_seal(self.work)["sha256"]["release"])
+                    from auto_detect_cursor_chain import CursorChain
+                    with writer.exclusive_targets(existing_only=True):
+                        tip = CursorChain(writer.receipts, queue).learning_tip(
+                            proof, self.work, reclaim_unsealed=False,
+                            _projection_targets=writer.targets)
+                    self.assertEqual(tip["sequence"], 2)
+                    self.assertEqual(tip["acked_sha256"], tuple(hashlib.sha256(
+                        (root / f"{i:08d}" / "ack.json").read_bytes()).hexdigest()
+                        for i in range(2)))
+                    self.assertEqual(tip["previous_ack_sha256"], tip["acked_sha256"][-1])
 
                     def detached():
                         with writer.exclusive_targets(existing_only=True):
