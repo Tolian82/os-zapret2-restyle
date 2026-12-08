@@ -3499,6 +3499,93 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     return expected
 
 
+def native_attest_managed_learning_config_fd9(operation: str, witness_sha256: str, *,
+                                               config_fd: int, queue_fd: int) -> dict:
+    """Private installed-image observation before original Config save.
+
+    Reuse the original FD9/P2a/FD4/target locks and durable CAS intent.
+    Returning the observed WAL is NOT permission to save, publish or ACK.
+    The eventual checkpoint must repeat the proof under the same locks;
+    until terminal same-epoch publication is integrated the Config gate
+    remains deliberately closed.
+    """
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_bound_managed_installed_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_original_lock_handoff import (
+        CONFIG_PATH, assert_inherited_config_fd, inherited_original_locks)
+    from auto_detect_owner import attest_managed_learning_predecessor
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS, read_owned
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_previous_physical import COMMON_ACTIVE
+    from shared_apply_operation import (SharedApplyOperation, MANAGED_WRITING,
+        DIGEST, _validate_record, _config_save_witness, _managed_learning_receipt)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(witness_sha256) is not str or not DIGEST.fullmatch(witness_sha256) or
+            type(config_fd) is not int or type(queue_fd) is not int or
+            min(config_fd, queue_fd) < 3 or config_fd == queue_fd or
+            9 in (config_fd, queue_fd)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != MANAGED_WRITING or
+            record["detail"]["id"] != operation or "learning" not in record["managed"] or
+            not {"ready", "barrier", "installed"} <= record["managed"].keys() or
+            "restore" in record["managed"]):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_INSTALLED_REQUIRED")
+    _validate_record(record)
+    row = record["managed"]
+    edit = _managed_learning_receipt(record)
+    proof, epoch = attest_managed_learning_predecessor(record, config_fd)
+    if (epoch != row["learning"]["epoch_sha256"] or
+            (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+            (edit.physical_generation, edit.physical_generation, edit.physical_candidate_sha256)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_EPOCH_CHANGED")
+    queue, _ = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+    prior_release = WORK / edit.physical_generation / "release"
+
+    def owned():
+        data = read_owned(OWNED_ROOT, owner_uid=0)
+        if (type(data) is not dict or set(data) != set(KNOWN_HOSTLISTS) or
+                any(type(value) is not str for value in data.values())):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_P1_REQUIRED")
+        result = {name: data[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
+        if _learning_owned_source_pins(result) != edit.owned_source_sha256:
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_P1_CHANGED")
+        return result
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        seal = verify_seal(WORK / operation, owner=0)
+        if (_config_save_witness(record["detail"], seal["sha256"]["plan.json"]) != witness_sha256 or
+                store.read() != record or
+                attest_managed_learning_predecessor(record, config_fd) != (proof, epoch) or
+                _native_managed_running_digest(prior_release, config_fd) != row["running_sha256"]):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OWNER_CHANGED")
+
+    with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
+        with exclusive_destination_lock(AUTO_LOCK, 0, existing_only=True):
+            attest()
+            before = owned()
+            _attest_bound_managed_installed_locked(store, record, parent=WORK,
+                active=COMMON_ACTIVE, learning_owned=owned)
+            attest()
+            if owned() != before or store.read() != record:
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OBSERVATION_CHANGED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if store.read() != record:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OWNER_CHANGED")
+    return record
+
+
 def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
                                          config_fd: int, saved: bool) -> dict:
     """Original PHP owner: durable intent before save, exact commit after relock."""

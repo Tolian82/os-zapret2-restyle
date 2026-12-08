@@ -893,6 +893,35 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         self.assertIn("installed",result["managed"])
                         self.assertFalse(_managed_config_ready(result))
                         self.assertEqual(target.read_bytes(),after)
+                        # Fresh original Config-held evidence after CAS, before any save.
+                        from shared_apply_operation import _config_save_witness
+                        witness = _config_save_witness(detail, new_seal["sha256"]["plan.json"])
+                        def pre_save(**changes):
+                            args = dict(operation=detail["id"], witness_sha256=witness,
+                                        config_fd=4, queue_fd=3)
+                            with patch.object(gate.sys, "platform", "freebsd"):
+                                return gate.native_attest_managed_learning_config_fd9(**dict(args, **changes))
+                        self.assertEqual(pre_save(), result)
+                        for bad in (dict(witness_sha256="0"*64), dict(queue_fd=4),
+                                    dict(queue_fd=9), dict(queue_fd=None),
+                                    dict(operation=prior["id"])):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save(**bad)
+                        with patch("auto_detect_owned_sources.read_owned", return_value={
+                                **{k:v.decode() for k,v in owned.items()},
+                                "youtube":owned["youtube"].decode()+"youtube.com\n"}):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        with patch("auto_detect_owner.attest_managed_learning_predecessor",
+                                   return_value=(proof,"0"*64)):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        with patch.object(gate,"_native_managed_running_digest",return_value="0"*64):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        self.assertEqual(store.read(), result)
+                        self.assertEqual(target.read_bytes(), after)
+                        self.assertFalse(_managed_config_ready(result))
                         _restore_bound_managed_file_locked(store,result,**opts)
                 self.assertTrue(pending_attest.called)
                 self.assertEqual(store.read()["phase"],"restored")
