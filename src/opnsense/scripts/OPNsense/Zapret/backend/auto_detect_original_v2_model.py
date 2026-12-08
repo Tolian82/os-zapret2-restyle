@@ -3695,6 +3695,7 @@ def _commit_with_original_learning_slot(
         global_exclude: str, attest, inspect=probe_pending_fd,
         psl: PublicSuffixList | None = None,
         sequence: int = 2, prepare=None, stopped: bool = False,
+        _managed_terminal_record=None,
 ) -> dict:
     """Original schema3 source -> SAME Found/managed P2k2b WAL.
 
@@ -3737,8 +3738,11 @@ def _commit_with_original_learning_slot(
         raise V2OriginalConfigRefused(
             "learning_third_original_config_fd9_model_required")
 
-    if type(stopped) is not bool:
+    if type(stopped) is not bool or (stopped and _managed_terminal_record is not None):
         raise V2OriginalConfigRefused("learning_forward_invalid_stop_mode")
+
+    if _managed_terminal_record is not None:
+        attest, _, _, _ = _managed_terminal_attester(_managed_terminal_record, proof, config_fd)
 
     def config_held():
         assert_inherited_config_fd(
@@ -3785,6 +3789,13 @@ def _commit_with_original_learning_slot(
                      intent.get("kind") != "original-learning-cycle-prepared")):
                 raise V2OriginalConfigRefused(
                     "learning_forward_third_slot_not_original")
+            if _managed_terminal_record is not None:
+                _preflight_original_managed_learning_open_locked(
+                    writer, proof, workspace, config_fd=config_fd,
+                    config_path=config_path, owned_root=owned_root,
+                    manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                    attest=attest, inspect=inspect, psl=psl,
+                    managed_terminal_record=_managed_terminal_record)
             source = _original_source_plan_fields(slot, intent, writer.receipts.uid)
             raw = _canonical({"observations": intent["observations"]})
             checkpoint_file = slot / "destination" / "checkpoint.json"
@@ -4731,21 +4742,25 @@ def _preview_original_acked_learning_tree(
 def preview_original_partial_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
-        psl=None):
-    """Read-only, pre-checkpoint original cycle-zero P1 recovery evidence.
+        psl=None, managed_terminal_record=None):
+    """Read-only, pre-checkpoint original P1 recovery evidence.
 
     No new plan, native cleanup, checkpoint, ACK, or physical Start grant.
-    Checkpointed-but-unACKed and rollover histories are separate cases.
+    Ordinary STOPPED remains cycle-zero; a RUNNING managed pair may use its
+    qualified rollover anchor. Checkpointed-but-unACKed remains separate.
     """
     from auto_detect_original_history import _held
-    from shared_apply_seal import _project_partial_learning_tree
+    from shared_apply_seal import _project_partial_learning_tree, _project_managed_learning_tree
     from auto_detect_destination_commit import _file_identity
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
 
     def snapshot():
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
             require_lifecycle_lock()
-            if attest_original_stopped_learning_for_scope(attest) != proof:
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_partial_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -4754,8 +4769,10 @@ def preview_original_partial_learning_tree_locked(
         chain = CursorChain(writer.receipts, queue)
         tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
                                  _projection_targets=writer.targets,
-                                 _projection_open=True)
-        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
                 len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
             raise V2OriginalConfigRefused("learning_partial_open_history_required")
@@ -4773,9 +4790,14 @@ def preview_original_partial_learning_tree_locked(
             manual_hostlists=manual_hostlists, global_exclude=global_exclude,
             attest=attest, inspect=inspect, psl=psl, config_fd=config_fd,
             config_path=config_path, _preview_only=True)
-        projected = _project_partial_learning_tree(
-            workspace, COMMON_ACTIVE, tip["acked_plans"], qualified["plan"],
-            owner=writer.receipts.uid)
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], qualified["plan"],
+                owner=writer.receipts.uid)
+        else:
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=writer.receipts.uid,
+                edit=edit, epoch=epoch, anchor=anchor, pending=qualified["plan"])
         if projected["installed_live"] and qualified["remaining_found"]:
             raise V2OriginalConfigRefused("learning_partial_live_before_found")
         # Pin all original destination bytes and identities, including
@@ -4792,7 +4814,7 @@ def preview_original_partial_learning_tree_locked(
             raise V2OriginalConfigRefused("learning_partial_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_original_stopped_learning_for_scope(attest) != proof:
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_partial_stopped_owner_changed")
         return tip, qualified, projected, pins
 
@@ -4955,11 +4977,12 @@ def _s13_c3_ctime_phase(samples: list) -> str:
 
 def preview_original_checkpointed_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
-        attest, inspect=probe_pending_fd):
+        attest, inspect=probe_pending_fd, managed_terminal_record=None):
     """Read-only original checkpoint without ACK, before native cleanup.
 
-    Requires one full cycle-zero ACK prefix, one original open intent, exact
-    P1 checkpoint, unchanged postimage Found and immutable managed tree.
+    Requires one full ACK prefix (cycle-zero for ordinary STOPPED; a
+    qualified rollover anchor for the RUNNING managed pair), one original
+    open intent, exact P1 checkpoint, unchanged Found and managed tree.
     This is NOT ACK authority or permission to restart the original P1.
     An already-started rebind/delete/progress has a distinct recovery path.
     """
@@ -4967,13 +4990,16 @@ def preview_original_checkpointed_learning_tree_locked(
     from auto_detect_original_history import _held
     from auto_detect_cursor_chain import learning_cycle_checkpoint
     from auto_detect_destination_commit import _file_identity
-    from shared_apply_seal import _project_partial_learning_tree
+    from shared_apply_seal import _project_partial_learning_tree, _project_managed_learning_tree
 
     if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
             set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
             any(writer.targets[name] != owned_root / (name + ".txt")
                 for name in KNOWN_HOSTLISTS)):
         raise V2OriginalConfigRefused("learning_checkpoint_original_targets_required")
+
+    if managed_terminal_record is not None:
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
 
     s13_atime_pins = []  # CI read-only observation, no authorization.
     # Every phase reads only the same active managed-YouTube inode. This is
@@ -5002,7 +5028,7 @@ def preview_original_checkpointed_learning_tree_locked(
         if sys.platform.startswith("freebsd"):
             from voice_ipfw_adapter import require_lifecycle_lock
             require_lifecycle_lock()
-            if attest_original_stopped_learning_for_scope(attest) != proof:
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_checkpoint_not_stopped_owner")
         _held(writer, proof, workspace, config_fd, config_path, attest)
         queue = writer.queue
@@ -5012,9 +5038,11 @@ def preview_original_checkpointed_learning_tree_locked(
         chain = CursorChain(writer.receipts, queue)
         tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
                                  _projection_targets=writer.targets,
-                                 _projection_open=True)
+                                 _projection_open=True,
+                                 _managed_projection=managed_terminal_record is not None)
         s13_phase("tip")
-        if (tip["cycle"] != 0 or tip["slot"] is None or tip["intent"] is None or
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or
+                tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
                 len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
             raise V2OriginalConfigRefused("learning_checkpoint_open_history_required")
@@ -5055,9 +5083,14 @@ def preview_original_checkpointed_learning_tree_locked(
             if hashlib.sha256(data).hexdigest() != row["after"]:
                 raise V2OriginalConfigRefused("learning_checkpoint_found_postimage_changed")
         s13_phase("found")
-        projected = _project_partial_learning_tree(
-            workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
-            owner=writer.receipts.uid, checkpointed=True)
+        if managed_terminal_record is None:
+            projected = _project_partial_learning_tree(
+                workspace, COMMON_ACTIVE, tip["acked_plans"], plan,
+                owner=writer.receipts.uid, checkpointed=True)
+        else:
+            projected = _project_managed_learning_tree(
+                workspace, COMMON_ACTIVE, tip, owner=writer.receipts.uid,
+                edit=edit, epoch=epoch, anchor=anchor, pending=plan, checkpointed=True)
         if projected["remaining_live"]:
             raise V2OriginalConfigRefused("learning_checkpoint_managed_not_complete")
         s13_phase("projection")
@@ -5082,7 +5115,7 @@ def preview_original_checkpointed_learning_tree_locked(
             raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
-            if attest_original_stopped_learning_for_scope(attest) != proof:
+            if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_checkpoint_stopped_owner_changed")
         s13_phase("return")
         return tip, cp, cp_raw, plan, projected, pins
@@ -5779,6 +5812,76 @@ def _preflight_original_stopped_learning_resume_locked(
     return "checkpoint"
 
 
+def _preflight_original_managed_learning_open_locked(
+        writer, proof, workspace, *, config_fd, config_path, owned_root,
+        manual_hostlists, global_exclude, attest, inspect, psl,
+        managed_terminal_record):
+    """Use the original slot, never a new intent or plan to recover an open P1.
+
+    Covers sealed intent, partial destination, and completed checkpoint before
+    native cleanup. A cleanup already in progress needs its own original proof.
+    No mutations or independent lifecycle authority here.
+    """
+    import os
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _project_managed_learning_tree
+    attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
+    chain = CursorChain(writer.receipts, writer.queue)
+    def snapshot():
+        if sys.platform.startswith("freebsd"):
+            from voice_ipfw_adapter import require_lifecycle_lock
+            require_lifecycle_lock()
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        writer.queue._verify()
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+            _projection_targets=writer.targets, _projection_open=True,
+            _managed_projection=True)
+        if (tip["slot"] is None or tip["intent"] is None or
+                tip.get("debug_cut_pending") is not None or writer.queue.segments()):
+            raise V2OriginalConfigRefused("managed_learning_open_history_required")
+        intent = tip["intent"]
+        if (intent.get("kind") != "original-learning-cycle-prepared" or
+                intent.get("generation") != proof.generation or
+                intent.get("operation_id") != proof.operation_id or
+                intent.get("owner_candidate_sha256") != proof.owner_candidate_sha256 or
+                intent.get("final_args_sha256") != proof.final_args_sha256 or
+                intent.get("native_map_sha256") != proof.native_map_sha256):
+            raise V2OriginalConfigRefused("managed_learning_open_owner_changed")
+        return tip
+    tip = snapshot()
+    slot, intent = tip["slot"], tip["intent"]
+    destination = slot / "destination"
+    checkpoint = destination / "checkpoint.json"
+    plan = destination / "plan.json"
+    if checkpoint.exists() or checkpoint.is_symlink():
+        preview_original_checkpointed_learning_tree_locked(
+            writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+            owned_root=owned_root, attest=attest, inspect=inspect,
+            managed_terminal_record=managed_terminal_record)
+    elif plan.exists() or plan.is_symlink():
+        preview_original_partial_learning_tree_locked(
+            writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+            owned_root=owned_root, manual_hostlists=manual_hostlists,
+            global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
+            managed_terminal_record=managed_terminal_record)
+    else:
+        if set(os.listdir(slot)) != {"intent.json", "native"}:
+            raise V2OriginalConfigRefused("managed_learning_prepared_has_effects")
+        prefix = chain.attest_learning_cycle_prefix(
+            proof, workspace, slot, intent, attest=attest, inspect=inspect)
+        if (prefix["p2b_drained"] is not True or prefix["commit_authorized"] is not False or
+                prefix["ack_authorized"] is not False):
+            raise V2OriginalConfigRefused("managed_learning_prepared_source_refused")
+        _project_managed_learning_tree(workspace, COMMON_ACTIVE, tip,
+            owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor, prepared=True)
+        if (set(os.listdir(slot)) != {"intent.json", "native"} or
+                chain.attest_learning_cycle_prefix(
+                    proof, workspace, slot, intent, attest=attest, inspect=inspect) != prefix):
+            raise V2OriginalConfigRefused("managed_learning_prepared_source_raced")
+    if snapshot() != tip:
+        raise V2OriginalConfigRefused("managed_learning_open_history_changed")
+
+
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
@@ -5815,14 +5918,26 @@ def process_original_learning_cycle(
         # finish its remaining native/Config/P1 WAL without inventing a
         # new live log or treating a stopped PID as a running collector.
         rotated = False
+        managed_open = False
         if context is not None:
-            # Private closed-history path only. Recover an interrupted
-            # anchor swap before debug/source work; an open P1 requires its
-            # own exact managed partial-history proof before public admission.
+            # An open pre-checkpoint plan must continue the same managed
+            # ACK projection. Never fold or rotate an unACKed plan.
             chain.ensure_capacity(proof, workspace=workspace, attest=attest,
                                   _managed_context=context)
-            _fold_original_managed_learning_locked(chain, proof, workspace, context)
-        if not stopped:
+            tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                _projection_targets=writer.targets, _projection_open=True,
+                _managed_projection=True)
+            managed_open = tip["intent"] is not None
+            if managed_open:
+                _preflight_original_managed_learning_open_locked(
+                    writer, proof, workspace, config_fd=config_fd,
+                    config_path=config_path, owned_root=owned_root,
+                    manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                    attest=attest, inspect=inspect, psl=psl,
+                    managed_terminal_record=_managed_terminal_record)
+            else:
+                _fold_original_managed_learning_locked(chain, proof, workspace, context)
+        if not stopped and not managed_open:
             rotated = chain.rotate_learning_debug_once(
                 proof, workspace, attest=attest, inspect=inspect)
         if context is None:
@@ -5838,7 +5953,8 @@ def process_original_learning_cycle(
         writer, proof, workspace, config_fd=config_fd, config_path=config_path,
         owned_root=owned_root, manual_hostlists=manual_hostlists,
         global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
-        sequence=sequence, prepare=prepare, stopped=stopped)
+        sequence=sequence, prepare=prepare, stopped=stopped,
+        _managed_terminal_record=_managed_terminal_record)
     slot = prepared["slot"]
     intent = json.loads(_read(slot / "intent.json", writer.receipts.uid))
     with writer.exclusive_targets():
@@ -5850,6 +5966,15 @@ def process_original_learning_cycle(
                 manual_hostlists=manual_hostlists,
                 global_exclude=global_exclude, attest=attest,
                 inspect=inspect, psl=psl)
+        if context is not None:
+            # Recheck the committed tree under the reacquired original lock
+            # before touching native N. The checkpoint must not replay P1.
+            _preflight_original_managed_learning_open_locked(
+                writer, proof, workspace, config_fd=config_fd,
+                config_path=config_path, owned_root=owned_root,
+                manual_hostlists=manual_hostlists, global_exclude=global_exclude,
+                attest=attest, inspect=inspect, psl=psl,
+                managed_terminal_record=_managed_terminal_record)
         _complete_original_learning_cycle_locked(
             writer, proof, workspace, slot, intent, owned_root=owned_root,
             manual_hostlists=manual_hostlists, global_exclude=global_exclude,

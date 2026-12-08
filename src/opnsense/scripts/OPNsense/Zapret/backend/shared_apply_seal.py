@@ -411,12 +411,19 @@ def _managed_learning_boundary_digest(edit, epoch, anchor):
 
 
 def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
-                                   owner: int, edit, epoch: str, anchor: tuple) -> str:
+                                   owner: int, edit, epoch: str, anchor: tuple,
+                                   pending: dict | None = None, checkpointed: bool = False,
+                                   prepared: bool = False):
     """Project one original managed CAS across qualified ACKs and cursor anchors.
 
     A rolled-over anchor is produced only by the original locked cursor swap
     after full readback. It carries two managed hashes, not a second journal.
     Caller authenticates the original cursor anchor and immutable WAL pair.
+    An optional ONE open, separately qualified plan is not an ACK and never
+    grants commit/cleanup permission. Its live prefix is checked by the
+    existing partial projection against the managed-adjusted ACK history.
+    For a separately reattested source intent without destination effects,
+    prepared=True projects only the closed ACK prefix.
     """
     from neutral_shared_apply_source_gate import LearningSingleEditPreimage
 
@@ -429,7 +436,16 @@ def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
             not digest(epoch) or type(anchor) is not tuple or len(anchor) != 2 or
             type(anchor[0]) is not int or not 0 <= anchor[0] <= 512 or not digest(anchor[1]) or
             type(tip) is not dict or type(tip.get("cycle")) is not int or tip["cycle"] < 0 or
-            tip.get("slot") is not None or tip.get("intent") is not None or
+            type(prepared) is not bool or type(checkpointed) is not bool or
+            (prepared and (pending is not None or checkpointed)) or
+            (checkpointed and pending is None) or
+            (pending is not None and type(pending) is not dict) or
+            (pending is None and not prepared and (tip.get("slot") is not None or tip.get("intent") is not None)) or
+            ((pending is not None or prepared) and (
+             tip.get("slot") is None or type(tip.get("intent")) is not dict or
+             tip["intent"].get("kind") != "original-learning-cycle-prepared" or
+             tip["intent"].get("sequence") != tip.get("sequence") or
+             tip["intent"].get("cycle") != tip["cycle"])) or
             tip.get("debug_cut_pending") is not None or tip.get("epoch_sha256") != epoch or
             type(tip.get("sequence")) is not int or not 0 <= tip["sequence"] <= 512 or
             type(tip.get("acked_plans")) is not tuple or type(tip.get("acked_sha256")) is not tuple or
@@ -464,10 +480,15 @@ def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
             raise SharedBundleError("managed learning sealed boundary changed")
         return prior, logical
     pins = sealed()
-    result, _, _ = _project_learning_tree(work, active, tip["acked_plans"], owner=owner, **kwargs)
+    result, installed, remaining = _project_learning_tree(
+        work, active, tip["acked_plans"], owner=owner, pending=pending, checkpointed=checkpointed, **kwargs)
     if sealed() != pins:
         raise SharedBundleError("managed learning boundary seals raced")
-    return result
+    if pending is None:
+        return result
+    return dict(tree_sha256=result, installed_live=installed,
+                remaining_live=remaining, checkpointed=checkpointed,
+                commit_authorized=False, ack_authorized=False)
 
 
 def _fold_managed_learning_tree(work, active, tip, *, owner, edit, epoch, anchor):
@@ -553,7 +574,7 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
     if _managed_projection_base is not None:
         base = _managed_projection_base
         images = base.get("postimages") if type(base) is dict else None
-        if (_managed_boundary is not None or pending is not None or _retired_logical_active is not None or
+        if (_managed_boundary is not None or _retired_logical_active is not None or
                 type(images) is not dict or set(images) != set(allowed) or
                 any(type(v) is not str or re.fullmatch(r"[0-9a-f]{64}", v) is None for v in images.values())):
             raise SharedBundleError("invalid managed learning rollover postimages")
@@ -564,7 +585,7 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
                 (path, originals[path], current[path]) for path in sorted(originals))) != base.get("tree_sha256"):
             raise SharedBundleError("managed learning rollover base tree changed")
 
-    if _managed_boundary is not None and (pending is not None or _retired_logical_active is not None):
+    if _managed_boundary is not None and _retired_logical_active is not None:
         raise SharedBundleError("invalid managed learning boundary projection scope")
     for index, plan in enumerate(plans):
         if _managed_boundary is not None and index == _managed_boundary[0]:

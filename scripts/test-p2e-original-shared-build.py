@@ -1644,7 +1644,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     return
                 if case == "managed-terminal-projection":
                     from auto_detect_cursor_chain import CursorChain, CursorChainRefused
-                    from auto_detect_destination_commit import _target_identity
+                    from auto_detect_destination_commit import _target_identity, _replace, DestinationRefused
                     from managed_inode_barrier import seed
                     from neutral_shared_apply_source_gate import (LearningSingleEditPreimage,
                         _learning_owned_source_pins)
@@ -1673,7 +1673,9 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     successor = self.work.with_name(detail["id"])
                     shutil.copytree(self.work,successor)
                     (successor/"bundle-seal.json").unlink()
-                    changed = old+b"manual.example.org\n"
+                    from auto_detect_effective_known import compose_known
+                    changed = compose_known(dict(manual, youtube=manual["youtube"]+"manual.example.org\n"),
+                        read_owned(owned_dir, owner_uid=uid))["youtube"].encode()
                     image = successor/"release/managed/hostlist-youtube.txt"
                     image.write_bytes(changed)
                     create_seal(successor,owner=uid)
@@ -1714,11 +1716,78 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         user.write_bytes(b"mail.example.net\n")
                         with debug.open("ab") as out:
                             out.write(native_debug(proof.learning[1][0],"mail.example.net",str(user)))
-                        self.assertTrue(run(_managed_terminal_record=terminal))
-                        self.assertTrue((root/"00000001"/"ack.json").is_file())
                         def inventory():
                             return {str(p):(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
-                                for base in (active,self.work,successor,root,store.root) for p in base.rglob("*") if p.is_file()}
+                                for base in (active,self.work,successor,root,store.root,owned_dir,queue.root)
+                                for p in base.rglob("*") if p.is_file()}
+                        def crash_at(target):
+                            def interrupt(path, *args, **kwargs):
+                                _replace(path, *args, **kwargs)
+                                if path == target:
+                                    raise DestinationRefused("injected_managed_partial_cas")
+                            with patch("auto_detect_destination_commit._replace", interrupt):
+                                with self.assertRaises((V2OriginalConfigRefused, DestinationRefused)):
+                                    run(_managed_terminal_record=terminal)
+                        def observe_partial(**kwargs):
+                            args = dict(config_fd=config_fd, config_path=config,
+                                owned_root=owned_dir, manual_hostlists=manual, global_exclude="",
+                                attest=lambda:proof, inspect=drained, psl=self._tz6v4_psl_for_fixtures(),
+                                managed_terminal_record=terminal)
+                            args.update(kwargs)
+                            before = inventory()
+                            try:
+                                with writer.exclusive_targets(), patch.object(writer, "_locked_commit",
+                                        side_effect=AssertionError("preview wrote")):
+                                    return model.preview_original_partial_learning_tree_locked(writer,proof,self.work,**args)
+                            finally:
+                                self.assertEqual(inventory(),before)
+                        def resume_partial(name, slot):
+                            with patch.object(model,"_commit_with_original_learning_slot",
+                                              side_effect=OSError("injected_before_destination_plan")):
+                                with self.assertRaisesRegex(OSError,"injected_before_destination_plan"):
+                                    run(_managed_terminal_record=terminal)
+                            self.assertTrue((slot/"intent.json").exists())
+                            self.assertFalse((slot/"destination").exists())
+                            original_intent = (slot/"intent.json").read_bytes()
+                            crash_at(writer.targets[name])
+                            self.assertEqual((slot/"intent.json").read_bytes(),original_intent)
+                            self.assertFalse((slot/"destination/checkpoint.json").exists())
+                            self.assertFalse((slot/"ack.json").exists())
+                            plan = (slot/"destination/plan.json").read_bytes()
+                            evidence = observe_partial()
+                            self.assertEqual(evidence["installed_found"], (name,))
+                            self.assertEqual(evidence["remaining_live"], (name,))
+                            self.assertFalse(evidence["ack_authorized"])
+                            with self.assertRaises(V2OriginalConfigRefused):
+                                observe_partial(manual_hostlists=dict(manual, **{name:"foreign.example\n"}))
+                            target = managed/("hostlist-"+name+".txt")
+                            crash_at(target)
+                            after = observe_partial()
+                            self.assertEqual(after["installed_live"], (name,))
+                            self.assertEqual(after["plan_sha256"], evidence["plan_sha256"])
+                            self.assertEqual(after["previous_ack_sha256"], evidence["previous_ack_sha256"])
+                            other = managed/("hostlist-"+ ("user" if name == "youtube" else "youtube")+".txt")
+                            original = other.read_bytes()
+                            other.write_bytes(original+b"foreign.example\n")
+                            before = inventory()
+                            with self.assertRaises((SharedBundleError,V2OriginalConfigRefused)):
+                                run(_managed_terminal_record=terminal)
+                            self.assertEqual(inventory(),before)
+                            other.write_bytes(original)
+                            with patch.object(model,"_complete_original_learning_cycle_locked",
+                                              side_effect=OSError("injected_before_managed_ack")):
+                                with self.assertRaisesRegex(OSError,"injected_before_managed_ack"):
+                                    run(_managed_terminal_record=terminal)
+                            checkpoint = (slot/"destination/checkpoint.json").read_bytes()
+                            self.assertFalse((slot/"ack.json").exists())
+                            with patch.object(writer,"_locked_commit",
+                                              side_effect=AssertionError("checkpoint replay rewrote P1")):
+                                self.assertTrue(run(_managed_terminal_record=terminal))
+                            self.assertTrue((slot/"ack.json").is_file())
+                            self.assertEqual((slot/"destination/checkpoint.json").read_bytes(),checkpoint)
+                            self.assertEqual((slot/"destination/plan.json").read_bytes(),plan)
+                            self.assertEqual(project(),after["tree_sha256"])
+                        resume_partial("user",root/"00000001")
                         snapshot = inventory()
                         self.assertEqual(project(),_release_hash(active,uid))
                         self.assertEqual(snapshot,inventory())
@@ -1767,7 +1836,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         youtube.write_bytes(b"new-rollover.example.org\n")
                         with debug.open("ab") as out:
                             out.write(native_debug(proof.learning[0][0],"new-rollover.example.org",str(youtube)))
-                        self.assertTrue(run(_managed_terminal_record=terminal))
+                        resume_partial("youtube",root/"00000000")
                         self.assertEqual(project(),_release_hash(active,uid))
                         self.assertEqual(chain.learning_tip(proof,self.work)["cycle"],1)
                         # Foreign folded boundary and tampered postimage cannot authorize a tree.
