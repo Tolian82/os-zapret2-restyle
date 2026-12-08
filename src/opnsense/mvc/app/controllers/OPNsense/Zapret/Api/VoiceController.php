@@ -537,9 +537,18 @@ class VoiceController extends ApiControllerBase
             return ['state' => 'inspection-error', 'can_activate' => false,
                     'remedy' => 'invalid-status'];
         }
+        // Require the original read-only refusal envelope for this detail.
+        // An Inspect response never grants activation authority.
+        if (($payload['condition'] ?? null) === 'managed-learning-owner-pair-required' &&
+            ($payload['state'] !== 'inspection-error' ||
+             ($payload['source'] ?? null) !== 'native-common' ||
+             $payload['can_activate'] !== false)) {
+            return ['state' => 'inspection-error', 'can_activate' => false,
+                    'remedy' => 'invalid-status'];
+        }
         $result = [
             'state' => $payload['state'],
-            'can_activate' => $payload['can_activate'] === true,
+            'can_activate' => false,
             'condition' => (string)($payload['condition'] ?? ''),
             'service' => (string)($payload['service'] ?? ''),
             'rule_count' => (int)($payload['rule_count'] ?? 0),
