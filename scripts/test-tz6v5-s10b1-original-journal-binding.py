@@ -810,11 +810,14 @@ class OriginalManagedFileCAS(unittest.TestCase):
 
     def test_auto_managed_config_saved_base_rollback_resumes(self):
         import tempfile
+        import fcntl
+        from contextlib import ExitStack
+        from types import SimpleNamespace
         from auto_detect_destination_commit import (
             _write_bound_managed_file_locked, _restore_bound_managed_file_locked,
             _target_identity, _sha)
         from neutral_shared_apply_source_gate import LearningSingleEditPreimage, _learning_owned_source_pins
-        from shared_apply_operation import committed_owner
+        from shared_apply_operation import committed_owner, _config_observation_witness, _config_save_witness
         from shared_apply_seal import _release_hash
         uid = os.geteuid()
         prior = dict(id="a"*32,page="strategies",base="b"*64,candidate="c"*64,changed_fields=[])
@@ -869,14 +872,133 @@ class OriginalManagedFileCAS(unittest.TestCase):
                 config["image"] = detail["base"]
                 self.assertEqual(store.read(),saving)
                 self.assertEqual(target.read_bytes(),after)
+                # Exercise the original live recovery coordinator with real
+                # inherited queue/Config/target locks and the original CAS.
+                import neutral_schema3_quiescent_preimage as recovery
+                import neutral_shared_apply_source_gate as gate
+                from auto_detect_queue import DurableInbox
+                from auto_detect_original_lock_handoff import assert_inherited_config_fd, inherited_original_locks
+                from auto_detect_destination_commit import exclusive_destination_lock
+                from shared_apply_seal import _stat
+                from auto_detect_queue import QueueSafetyError
+                qroot = parent/"queue"
+                qroot.mkdir(mode=0o700)
+                (qroot/"pending").mkdir(mode=0o700)
+                (qroot/"inbox.txt").touch(mode=0o600)
+                queue = DurableInbox(qroot,owner_uid=uid)
+                borrowed = DurableInbox(qroot,owner_uid=uid)
+                cfg, lock = parent/"config.xml", parent/"target.lock"
+                cfg.write_bytes(b"base")
+                lock.touch(mode=0o600)
+                proof = SimpleNamespace(operation_id=prior["id"],generation=prior["id"],
+                                        owner_candidate_sha256=prior["candidate"],learning=())
+                epoch = "4"*64
+                ack = [(0,epoch)]
+                live_owned = [{k:v.decode() for k,v in owned.items()}]
+                def recover(record, image=detail["base"], *, alias=False, joined=False):
+                    with ExitStack() as stack:
+                        stack.enter_context(queue.exclusive())
+                        qfd = fcntl.fcntl(queue.locked_fd,fcntl.F_DUPFD,20)
+                        stack.callback(os.close,qfd)
+                        cf = stack.enter_context(cfg.open("r+b"))
+                        cfd = fcntl.fcntl(cf.fileno(),fcntl.F_DUPFD,20)
+                        stack.callback(os.close,cfd)
+                        fcntl.flock(cfd,fcntl.LOCK_EX)
+                        def owner(current,fd,**scope):
+                            self.assertEqual(current,store.read())
+                            self.assertEqual(scope,{"recover_base":True})
+                            if os.pread(fd,1024,0)!=b"base":
+                                raise ValueError("foreign Config")
+                            return proof,epoch
+                        def history(*args,**kw):
+                            self.assertEqual(borrowed.locked_fd,qfd)
+                            for path in (cfg,queue.lock,lock):
+                                with path.open("rb") as other, self.assertRaises(BlockingIOError):
+                                    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                            return ack[0]
+                        stack.enter_context(patch.object(recovery,"WORK",parent))
+                        stack.enter_context(patch.object(recovery,"COMMON_ACTIVE",active))
+                        stack.enter_context(patch.object(sys,"platform","freebsd"))
+                        stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                        stack.enter_context(patch.object(recovery,"require_lifecycle_lock"))
+                        stack.enter_context(patch("shared_apply_seal._stat",side_effect=lambda path,owner,**kw:_stat(path,uid,**kw)))
+                        stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd",
+                            side_effect=lambda fd,path,**kw:assert_inherited_config_fd(fd,cfg,owner_uid=uid)))
+                        stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",
+                            side_effect=lambda q,qf,cf,p,**kw:inherited_original_locks(q,qf,cf,cfg,owner_uid=uid)))
+                        stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                            side_effect=lambda p,u,**kw:exclusive_destination_lock(lock,uid,**kw)))
+                        stack.enter_context(patch("auto_detect_owner.attest_managed_learning_predecessor",side_effect=owner))
+                        stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(borrowed,object())))
+                        stack.enter_context(patch("auto_detect_owned_sources.read_owned",side_effect=lambda *a,**kw:live_owned[0]))
+                        stack.enter_context(patch.object(gate,"_managed_learning_ack_anchor_locked",side_effect=history,create=True))
+                        stack.enter_context(patch.object(gate,"_native_managed_running_digest",return_value="3"*64))
+                        forward = stack.enter_context(patch.object(gate,"_native_checkpoint_managed_learning_config_fd9",create=True))
+                        plan = "a"*64
+                        stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"plan.json":plan}}))
+                        if joined:
+                            stack.enter_context(patch.object(recovery,"SharedApplyOperation",return_value=store))
+                            witness = _config_observation_witness(detail,plan,image)
+                            def confirm(operation,save_witness,*,config_fd,queue_fd,saved):
+                                self.assertEqual((operation,save_witness,config_fd,queue_fd,saved),
+                                    (detail["id"],_config_save_witness(detail,plan),cfd,qfd,True))
+                                if os.pread(cfd,1024,0)!=b"candidate":
+                                    raise ValueError("foreign saved Config")
+                                return store._checkpoint_managed_config(record,saved=True,attest=lambda:True,
+                                    shared_work_parent=parent,managed_learning=True)
+                            forward.side_effect = confirm
+                            reply = recovery.finish_managed_config_recovery_locked(detail["id"],witness,
+                                config_fd=cfd,queue_fd=cfd if alias else qfd)
+                            phase = "committed" if image==detail["candidate"] else "restored"
+                            self.assertEqual(reply,{"result":"original-managed-config-"+phase,"id":detail["id"]})
+                            if phase=="committed":
+                                forward.assert_called_once()
+                            else:
+                                forward.assert_not_called()
+                            return store.read()
+                        return recovery._finish_managed_learning_recovery_locked(store,record,
+                            config_fd=cfd,queue_fd=cfd if alias else qfd,saved_image=image)
+                for bad in (None, "f"*64):
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        recover(saving,bad)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    recover(saving,alias=True)
+                cfg.write_bytes(b"foreign")
+                with self.assertRaises((ValueError,RuntimeError)):
+                    recover(saving)
+                cfg.write_bytes(b"base")
+                ack[0] = (1,"b"*64)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    recover(saving)
+                ack[0] = (0,epoch)
+                live_owned[0] = {**live_owned[0],"user":"foreign.example"}
+                with self.assertRaises((ValueError,RuntimeError)):
+                    recover(saving)
+                live_owned[0] = {k:v.decode() for k,v in owned.items()}
+                self.assertEqual(store.read(),saving)
+                # Separate fixture branch: post-save Recovery must select the
+                # original checkpoint rather than touch the installed file.
+                rollback_store = store
+                store = SharedApplyOperation(parent/"saved-journal",owner=uid)
+                store._persist_record(saving)
+                cfg.write_bytes(b"candidate")
+                terminal = recover(saving,detail["candidate"],joined=True)
+                self.assertEqual(terminal["phase"],"committed")
+                self.assertEqual(terminal["managed_learning_terminal"],saving["managed"])
+                self.assertEqual(target.read_bytes(),after)
+                store = rollback_store
+                cfg.write_bytes(b"base")
+                self.assertEqual(store.read(),saving)
                 real_replace = os.replace
                 def interrupted(src,dst,**kwargs):
                     if Path(dst)==target:
                         raise OSError("fault before restore rename")
                     return real_replace(src,dst,**kwargs)
                 with patch("os.replace",side_effect=interrupted), \
-                        self.assertRaisesRegex(OSError,"fault before restore rename"):
-                    _restore_bound_managed_file_locked(store,saving,saved_base=detail["base"],**opts)
+                        self.assertRaises(QueueSafetyError) as fault:
+                    recover(saving)
+                self.assertIsInstance(fault.exception.__cause__,OSError)
+                self.assertEqual(str(fault.exception.__cause__),"fault before restore rename")
                 pending = store.read()
                 self.assertEqual(pending["phase"],"managed-config-saving")
                 self.assertIn("restore",pending["managed"])
@@ -895,13 +1017,17 @@ class OriginalManagedFileCAS(unittest.TestCase):
                         raise OSError("fault after restore rename")
                     return result
                 with patch("os.replace",side_effect=after_rename), \
-                        self.assertRaisesRegex(OSError,"fault after restore rename"):
-                    _restore_bound_managed_file_locked(store,pending,saved_base=detail["base"],**opts)
+                        self.assertRaises(QueueSafetyError) as fault:
+                    recover(pending)
+                self.assertIsInstance(fault.exception.__cause__,OSError)
+                self.assertEqual(str(fault.exception.__cause__),"fault after restore rename")
                 pending = store.read()
                 self.assertEqual(pending["phase"],"managed-config-saving")
                 self.assertEqual(target.read_bytes(),before)
                 self.assertEqual(pending["managed"]["learning"],saving["managed"]["learning"])
-                restored = _restore_bound_managed_file_locked(store,pending,saved_base=detail["base"],**opts)
+                with self.assertRaises((ValueError,RuntimeError)):
+                    recover(pending,detail["candidate"],joined=True)
+                restored = recover(pending,joined=True)
                 self.assertEqual(store.read(),restored)
                 self.assertEqual(restored["phase"],"restored")
                 self.assertEqual(committed_owner(restored),prior)
