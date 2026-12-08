@@ -106,6 +106,22 @@ class TestJournal(unittest.TestCase):
             # a physical owner from the newly committed Config identity.
             with self.assertRaises(SharedOperationError):
                 committed_owner(terminal)
+            # Public read-only Inspect must report the existing paired-owner
+            # refusal, without weakening the native owner's mutation fence.
+            from contextlib import redirect_stdout
+            from io import StringIO
+            import voice_live_inspect as inspector
+            expected_inspection = dict(state="inspection-error", can_activate=False,
+                remedy="manual-inspection", source="native-common",
+                condition="managed-learning-owner-pair-required")
+            original_bytes = (store.root / "operation.json").read_bytes()
+            output = StringIO()
+            with patch.object(inspector, "SharedApplyOperation", return_value=store), \
+                    patch.object(inspector, "examine_shared", side_effect=AssertionError("unqualified runtime observation")), \
+                    redirect_stdout(output):
+                self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+            self.assertEqual(json.loads(output.getvalue()), expected_inspection)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
             with self.assertRaises(SharedOperationError):
                 native_committed_owner_witness(store.root)
             with self.assertRaises(SharedOperationError):
@@ -128,7 +144,17 @@ class TestJournal(unittest.TestCase):
                 mutate(bad)
                 with self.assertRaises(SharedOperationError):
                     _validate_record(bad)
+                # Even a corrupted in-memory receipt must not be given the
+                # more specific validated-pair explanation by Inspect.
+                output = StringIO()
+                with patch.object(inspector, "SharedApplyOperation") as read, redirect_stdout(output):
+                    read.return_value.read.return_value = bad
+                    self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    state="inspection-error", can_activate=False,
+                    remedy="manual-inspection", error="SharedOperationError"))
             self.assertEqual(store.read(),terminal)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
 
 
     def test_voice_detached_refusal_diagnostics_allowlist(self):

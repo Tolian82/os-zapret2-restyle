@@ -290,14 +290,15 @@ if (!helpRu.includes('другие Lua-действия') ||
             "const enText=text;\n" + status_helper.group(0) + "\n"
             + """function eq(a,b){if(a!==b)throw Error(JSON.stringify([a,b]));}
 for(const [locale,words] of [
- [ruText,['частично','проверенным файлам','остались объекты IPFW']],
- [enText,['partially running','not verified','IPFW kernel objects remain']]
+ [ruText,['частично','проверенным файлам','остались объекты IPFW','согласованность сохранённых настроек и службы']],
+ [enText,['partially running','not verified','IPFW kernel objects remain','saved settings and runtime']]
 ]) {
   text=locale;
   const states=[
     ['interrupted','common-runtime-partial'],
     ['interrupted','common-runtime-unverified-release'],
-    ['foreign-or-modified-rules','common-stopped-with-kernel-objects']
+    ['foreign-or-modified-rules','common-stopped-with-kernel-objects'],
+    ['inspection-error','managed-learning-owner-pair-required']
   ];
   states.forEach(([state,condition],i) => {
     const description=localizeVoiceInspectionDetail(state,condition,false);
@@ -310,6 +311,10 @@ for(const [locale,words] of [
   eq(localizeVoiceInspectionDetail('interrupted','common-stopped-with-kernel-objects',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','common-runtime-partial',false),'');
   eq(localizeVoiceInspectionDetail('interrupted','untrusted PRIVATE CONFIG',false),'');
+  for(const state of ['ready','stopped','interrupted','foreign-or-modified-rules']) {
+    eq(localizeVoiceInspectionDetail(state,'managed-learning-owner-pair-required',false),'');
+  }
+  eq(localizeVoiceInspectionDetail('inspection-error','untrusted PRIVATE CONFIG',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','<img onerror=alert(1)>',false),'');
 }
 """

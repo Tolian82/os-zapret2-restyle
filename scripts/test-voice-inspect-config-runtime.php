@@ -207,6 +207,14 @@ namespace {
         }
     }
 
+    $pair = $inspect(['state'=>'inspection-error', 'can_activate'=>false,
+        'remedy'=>'manual-inspection', 'source'=>'native-common',
+        'condition'=>'managed-learning-owner-pair-required']);
+    verify($pair['state'] === 'inspection-error' &&
+        $pair['condition'] === 'managed-learning-owner-pair-required' &&
+        $pair['can_activate'] === false && !isset($pair['profiles']),
+        'paired-owner refusal must remain read-only through the original API');
+
     $pending = ['state'=>'interrupted', 'can_activate'=>false,
                 'condition'=>'shared-apply-activating'];
     verify(!isset($inspect($pending)['profiles']),

@@ -24,6 +24,7 @@ $(document).ready(function () {
         sharedApplyRequiresReview: 'Общее применение требует проверки Config, службы и IPFW',
         commonConfigMismatch: 'Сохранённый Config не совпадает с активным профилем — требуется проверка',
         commonProfileUnverified: 'Профиль не подтверждён — проверьте Config и runtime',
+        managedLearningPairRequired: 'Не подтверждена согласованность сохранённых настроек и службы после изменения списка — требуется проверка',
         commonRuntimePartial: 'Общий движок запущен частично: dvtws2 и монитор не согласованы — проверьте службу',
         commonRuntimeReleaseUnverified: 'Активный выпуск движка не соответствует проверенным файлам — требуется проверка',
         commonStoppedKernelObjects: 'Служба остановлена, но в ядре остались объекты IPFW — проверьте владельца правил',
@@ -63,6 +64,7 @@ $(document).ready(function () {
         sharedApplyRequiresReview: 'Shared Apply needs Config, service and IPFW review',
         commonConfigMismatch: 'Saved Config differs from active profile — review required',
         commonProfileUnverified: 'Profile not verified — inspect Config and runtime',
+        managedLearningPairRequired: 'Consistency between saved settings and runtime after a list edit is not verified — inspection required',
         commonRuntimePartial: 'Shared engine is only partially running: dvtws2 and monitor disagree — inspect the service',
         commonRuntimeReleaseUnverified: 'Active engine release files are not verified — inspection required',
         commonStoppedKernelObjects: 'Service is stopped but IPFW kernel objects remain — inspect rule ownership',
@@ -737,6 +739,9 @@ $(document).ready(function () {
         if (state === 'foreign-or-modified-rules') {
             return condition === 'common-stopped-with-kernel-objects'
                 ? text.commonStoppedKernelObjects : '';
+        }
+        if (state === 'inspection-error' && condition === 'managed-learning-owner-pair-required') {
+            return text.managedLearningPairRequired;
         }
         if (state !== 'interrupted') {
             return '';
