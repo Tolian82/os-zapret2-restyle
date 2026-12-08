@@ -808,6 +808,107 @@ class OriginalManagedFileCAS(unittest.TestCase):
             row = (other, row)
         return store, prepared, row, parent, active, target, before, after
 
+    def test_auto_managed_config_saved_base_rollback_resumes(self):
+        import tempfile
+        from auto_detect_destination_commit import (
+            _write_bound_managed_file_locked, _restore_bound_managed_file_locked,
+            _target_identity, _sha)
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage, _learning_owned_source_pins
+        from shared_apply_operation import committed_owner
+        from shared_apply_seal import _release_hash
+        uid = os.geteuid()
+        prior = dict(id="a"*32,page="strategies",base="b"*64,candidate="c"*64,changed_fields=[])
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],candidate="e"*64,
+                      changed_fields=["hostlist.youtubedomains"])
+        def manifest(owner, seal):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=seal)
+        prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail,"1"*64),previous_manifest=manifest(prior,"2"*64))
+        before, after = b"learned.example\n", b"manual.example\n"
+        owned = {"user":b"user.example\n", "youtube":before}
+        name = "hostlist-youtube.txt"
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("neutral_root_stage.verify_original_operation_pins"):
+            parent = Path(folder)
+            active = parent/"runtime-v2"
+            old = parent/prior["id"]/"release"
+            new = parent/detail["id"]/"release"
+            for root, data in ((old,before),(new,after),(active,before)):
+                (root/"managed").mkdir(parents=True,mode=0o700)
+                (root/"managed"/name).write_bytes(data)
+                (root/"managed"/"hostlist-user.txt").write_bytes(owned["user"])
+            source, wanted, target = (root/"managed"/name for root in (old,new,active))
+            old_hash, new_hash = _release_hash(old,uid), _release_hash(new,uid)
+            edit = LearningSingleEditPreimage(prior["id"],prior["candidate"],"2"*64,
+                detail["id"],detail["candidate"],"1"*64,old_hash,new_hash,
+                (("managed/"+name,_sha(before)),("managed/hostlist-user.txt",_sha(owned["user"]))),
+                _learning_owned_source_pins(owned),name,_sha(before),_sha(after),
+                _target_identity(target.stat()),_target_identity(wanted.stat()))
+            # This test isolates recovery from the previously tested compiler;
+            # the original file CAS, barrier, fsync, full tree and WAL are real.
+            with patch("auto_detect_destination_commit._managed_write_images",return_value=(
+                    before,source.stat(),after,wanted.stat(),old_hash,new_hash)):
+                store = SharedApplyOperation(parent/"journal",owner=uid)
+                store._persist_record(prepared)
+                config = {"image":detail["base"]}
+                opts = dict(parent=parent,active=active,attest=lambda:config["image"]==detail["base"],
+                            learning_owned=lambda:dict(owned))
+                writing = _write_bound_managed_file_locked(store,prepared,edit,**opts,
+                    running_sha256="3"*64,learning_epoch_sha256="4"*64,
+                    learning_ack_anchor=(0,"4"*64))
+                saving = store._checkpoint_managed_config(writing,saved=False,attest=opts["attest"],
+                    shared_work_parent=parent,managed_learning=True)
+                for bad in (None,detail["candidate"]):
+                    with self.assertRaises((ValueError,RuntimeError)):
+                        _restore_bound_managed_file_locked(store,saving,saved_base=bad,**opts)
+                config["image"] = detail["candidate"]
+                with self.assertRaises((ValueError,RuntimeError)):
+                    _restore_bound_managed_file_locked(store,saving,saved_base=detail["base"],**opts)
+                config["image"] = detail["base"]
+                self.assertEqual(store.read(),saving)
+                self.assertEqual(target.read_bytes(),after)
+                real_replace = os.replace
+                def interrupted(src,dst,**kwargs):
+                    if Path(dst)==target:
+                        raise OSError("fault before restore rename")
+                    return real_replace(src,dst,**kwargs)
+                with patch("os.replace",side_effect=interrupted), \
+                        self.assertRaisesRegex(OSError,"fault before restore rename"):
+                    _restore_bound_managed_file_locked(store,saving,saved_base=detail["base"],**opts)
+                pending = store.read()
+                self.assertEqual(pending["phase"],"managed-config-saving")
+                self.assertIn("restore",pending["managed"])
+                self.assertEqual(pending["managed"]["learning"],saving["managed"]["learning"])
+                self.assertEqual(target.read_bytes(),after)
+                with self.assertRaises(SharedOperationError):
+                    store._checkpoint_managed_config(pending,saved=True,attest=lambda:True,
+                        shared_work_parent=parent,managed_learning=True)
+                forged = dict(pending,phase="committed",managed_learning_terminal=pending["managed"])
+                forged.pop("managed")
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(forged)
+                def after_rename(src,dst,**kwargs):
+                    result = real_replace(src,dst,**kwargs)
+                    if Path(dst)==target:
+                        raise OSError("fault after restore rename")
+                    return result
+                with patch("os.replace",side_effect=after_rename), \
+                        self.assertRaisesRegex(OSError,"fault after restore rename"):
+                    _restore_bound_managed_file_locked(store,pending,saved_base=detail["base"],**opts)
+                pending = store.read()
+                self.assertEqual(pending["phase"],"managed-config-saving")
+                self.assertEqual(target.read_bytes(),before)
+                self.assertEqual(pending["managed"]["learning"],saving["managed"]["learning"])
+                restored = _restore_bound_managed_file_locked(store,pending,saved_base=detail["base"],**opts)
+                self.assertEqual(store.read(),restored)
+                self.assertEqual(restored["phase"],"restored")
+                self.assertEqual(committed_owner(restored),prior)
+                self.assertNotIn("managed",restored)
+                self.assertEqual(target.read_bytes(),before)
+                self.assertEqual(_release_hash(active,uid),old_hash)
+
     def test_managed_batch_actual_cas_and_config_gate(self):
         from auto_detect_destination_commit import (
             _write_bound_managed_batch_locked, _restore_bound_managed_file_locked,

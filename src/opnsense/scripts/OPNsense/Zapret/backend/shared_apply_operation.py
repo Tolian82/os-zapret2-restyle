@@ -378,7 +378,7 @@ def _validate_managed_learning(record: dict, row: dict) -> None:
     detail = record["detail"]
     if (record["phase"] not in (MANAGED_WRITING, MANAGED_CONFIG_SAVING) or
             (record["phase"] == MANAGED_CONFIG_SAVING and
-             (not {"ready", "barrier", "installed"} <= row.keys() or "restore" in row)) or
+             not {"ready", "barrier", "installed"} <= row.keys()) or
             record["previous"]["page"] != "strategies" or
             detail["base"] == detail["candidate"] or not detail["changed_fields"] or
             not set(detail["changed_fields"]).issubset(fields) or
@@ -483,7 +483,8 @@ def _managed_learning_terminal_pending(record: dict) -> dict:
             "previous", "manifest", "previous_manifest", "managed_learning_terminal"} or
             record["phase"] != "committed" or
             type(record["managed_learning_terminal"]) is not dict or
-            "learning" not in record["managed_learning_terminal"]):
+            ("learning" not in record["managed_learning_terminal"] or
+             "restore" in record["managed_learning_terminal"])):
         raise SharedOperationError("invalid original managed learning terminal scope")
     pending = {**record, "phase": MANAGED_CONFIG_SAVING}
     pending["managed"] = pending.pop("managed_learning_terminal")

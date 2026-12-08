@@ -2065,7 +2065,7 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
     if "learning" in row:
         from shared_apply_operation import _managed_learning_receipt
         from neutral_shared_apply_source_gate import _learning_owned_source_pins
-        if batch_index is not None or saved_base is not None or not callable(learning_owned):
+        if batch_index is not None or not callable(learning_owned):
             raise DestinationRefused("original_managed_learning_restore_scope")
         receipt = _managed_learning_receipt(record)
         physical_attest = attest
