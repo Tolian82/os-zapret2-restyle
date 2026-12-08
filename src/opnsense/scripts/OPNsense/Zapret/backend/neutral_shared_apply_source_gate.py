@@ -2755,6 +2755,61 @@ def _managed_names(decision: EffectiveDecision, proposal: str) -> tuple[str, ...
     return ()
 
 
+def _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace: Path, *,
+                                        queue_fd: int, epoch: str,
+                                        expected_tree: str | None = None) -> tuple:
+    """Bind the original complete ACK prefix to the same-epoch CAS boundary.
+
+    Caller holds original FD9/P2a/FD4/target locks and independently attests
+    the owner and P1. Before mutation also prove the full live ACK tree;
+    afterwards the installed-image attester checks the new tree instead.
+    No ACK, rollover, recovery or mutable history operation is allowed.
+    """
+    from auto_detect_cursor_chain import CursorChain, MAX_STEPS
+    from auto_detect_owner import LearningGenerationProof
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
+    from neutral_schema3_previous_physical import COMMON_ACTIVE
+    from shared_apply_seal import _project_acked_learning_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (type(proof) is not LearningGenerationProof or
+            proof.operation_id != proof.generation or workspace.name != proof.generation or
+            type(queue_fd) is not int or queue_fd < 3 or queue_fd == 9 or
+            queue.uid != 0 or receipts.uid != 0 or
+            type(epoch) is not str or re.fullmatch(r"[a-f0-9]{64}", epoch) is None):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_SCOPE_REQUIRED")
+    targets = {"auto": AUTO_HOSTLIST, **{name: OWNED_ROOT / (name + ".txt")
+                                       for name in KNOWN_HOSTLISTS}}
+    chain = CursorChain(receipts, queue)
+
+    def snapshot():
+        require_lifecycle_lock()
+        queue._verify()
+        if queue.locked_fd != queue_fd or queue.segments():
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_QUEUE_CHANGED")
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=targets)
+        seq, ack = tip["sequence"], tip["previous_ack_sha256"]
+        if (tip["root"].parent.name != proof.generation or tip["cycle"] != 0 or
+                tip["slot"] is not None or tip["intent"] is not None or
+                tip.get("debug_cut_pending") is not None or tip["epoch_sha256"] != epoch or
+                type(seq) is not int or not 0 <= seq <= MAX_STEPS or
+                type(tip["acked_plans"]) is not tuple or len(tip["acked_plans"]) != seq or
+                type(ack) is not str or re.fullmatch(r"[a-f0-9]{64}", ack) is None or
+                (seq == 0) != (ack == epoch) or queue.segments() or queue.locked_fd != queue_fd):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_HISTORY_REQUIRED")
+        return tip
+
+    first = snapshot()
+    if expected_tree is not None and _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=0) != expected_tree:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_TREE_CHANGED")
+    if snapshot() != first:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_HISTORY_CHANGED")
+    return first["sequence"], first["previous_ack_sha256"]
+
+
 def native_write_running_managed_file_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
@@ -2805,15 +2860,14 @@ def native_write_running_managed_file_fd9(
             raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_SCOPE_REQUIRED")
         prior_release = WORK / physical.previous_generation / "release"
         running_sha256 = _managed_running_digest(physical.running, physical.executable_identity)
-        intent = _managed_learning_intent(record, edit, running_sha256=running_sha256,
-                                         epoch_sha256=physical.epoch_sha256)
         proof, epoch = attest_prepared_ordinary_learning_predecessor(record, config_fd)
         if (epoch != physical.epoch_sha256 or
                 (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
                 (physical.previous_generation, physical.previous_generation, config_digest) or
                 (proof.owner.pid, proof.owner.started) != (physical.running.pid, physical.running.started)):
             raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_EPOCH_CHANGED")
-        queue, _ = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+        queue, receipts = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+        workspace = WORK / proof.operation_id
 
         def matches_pending(current):
             return (type(current) is dict and current.get("phase") == MANAGED_WRITING and
@@ -2833,6 +2887,8 @@ def native_write_running_managed_file_fd9(
             else:
                 return False
             return (observed == (proof, epoch) and
+                    _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace,
+                        queue_fd=queue_fd, epoch=epoch) == anchor and
                     _native_managed_running_digest(prior_release, config_fd) == running_sha256 and
                     store.read() == current)
 
@@ -2847,12 +2903,16 @@ def native_write_running_managed_file_fd9(
 
         with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
             with exclusive_destination_lock(AUTO_LOCK, 0, existing_only=True):
+                anchor = _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace,
+                    queue_fd=queue_fd, epoch=epoch, expected_tree=edit.before_tree_sha256)
+                intent = _managed_learning_intent(record, edit, running_sha256=running_sha256,
+                    epoch_sha256=epoch, ack_anchor=anchor)
                 if store.read() != record or not attest():
                     raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_OWNER_CHANGED")
                 try:
                     return _write_bound_managed_file_locked(store, record, edit, parent=WORK,
                         active=COMMON_ACTIVE, attest=attest, running_sha256=running_sha256,
-                        learning_owned=owned, learning_epoch_sha256=epoch)
+                        learning_owned=owned, learning_epoch_sha256=epoch, learning_ack_anchor=anchor)
                 except (OSError, ValueError, RuntimeError):
                     pending = store.read()
                     if matches_pending(pending):
@@ -3547,7 +3607,8 @@ def native_attest_managed_learning_config_fd9(operation: str, witness_sha256: st
             (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
             (edit.physical_generation, edit.physical_generation, edit.physical_candidate_sha256)):
         raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_EPOCH_CHANGED")
-    queue, _ = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+    queue, receipts = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+    anchor = (row["learning"]["ack_sequence"], row["learning"]["ack_sha256"])
     prior_release = WORK / edit.physical_generation / "release"
 
     def owned():
@@ -3567,6 +3628,8 @@ def native_attest_managed_learning_config_fd9(operation: str, witness_sha256: st
         if (_config_save_witness(record["detail"], seal["sha256"]["plan.json"]) != witness_sha256 or
                 store.read() != record or
                 attest_managed_learning_predecessor(record, config_fd) != (proof, epoch) or
+                _managed_learning_ack_anchor_locked(queue, receipts, proof, WORK / proof.operation_id,
+                    queue_fd=queue_fd, epoch=epoch) != anchor or
                 _native_managed_running_digest(prior_release, config_fd) != row["running_sha256"]):
             raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OWNER_CHANGED")
 

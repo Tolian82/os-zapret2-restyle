@@ -711,6 +711,54 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(verify_seal(new.work,owner=uid),new_seal)
         self.assertEqual(_release_hash(live,uid),retired)
 
+    def test_s14_managed_learning_ack_anchor_refuses_history_substitution(self):
+        from unittest.mock import Mock
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        import auto_detect_cursor_chain as chain
+        epoch, ack = "2"*64, "8"*64
+        generation = "a"*32
+        proof = LearningGenerationProof(OwnerToken(5432,"birth","dvtws2"),
+            generation,generation,"d"*64,"3"*64,"4"*64,())
+        work = Path("/original") / generation
+        queue = Mock(uid=0, locked_fd=3)
+        queue.segments.return_value = []
+        receipts = Mock(uid=0)
+        tip = dict(root=work/"chain", cycle=0, sequence=1, slot=None,
+            intent=None, acked_plans=({},), epoch_sha256=epoch,
+            previous_ack_sha256=ack)
+        with patch.object(chain,"CursorChain") as factory, \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("shared_apply_seal._project_acked_learning_tree",return_value="c"*64) as project:
+            read = factory.return_value.learning_tip
+            read.return_value = tip
+            def run(**extra):
+                return gate._managed_learning_ack_anchor_locked(queue,receipts,proof,
+                    work,queue_fd=3,epoch=epoch,**extra)
+            self.assertEqual(run(expected_tree="c"*64),(1,ack))
+            project.assert_called_once()
+            self.assertEqual(run(),(1,ack))
+            for change in (dict(cycle=1),dict(slot=work),dict(intent={}),
+                           dict(debug_cut_pending=work),dict(sequence=2),
+                           dict(epoch_sha256="0"*64),dict(previous_ack_sha256="bad"),
+                           dict(previous_ack_sha256=epoch)):
+                read.return_value = {**tip,**change}
+                with self.assertRaises((ValueError,RuntimeError)):
+                    run()
+            read.return_value = {**tip,"sequence":0,"acked_plans":(),"previous_ack_sha256":epoch}
+            self.assertEqual(run(),(0,epoch))
+            read.side_effect = [tip,{**tip,"previous_ack_sha256":"9"*64}]
+            with self.assertRaises((ValueError,RuntimeError)):
+                run()
+            read.side_effect = None
+            read.return_value = tip
+            queue.segments.return_value = [work]
+            with self.assertRaises((ValueError,RuntimeError)):
+                run()
+            queue.segments.return_value = []
+            project.return_value = "0"*64
+            with self.assertRaises((ValueError,RuntimeError)):
+                run(expected_tree="c"*64)
+
     def test_s14_auto_single_list_original_wal_cas_rollback(self):
         from auto_detect_destination_commit import (
             _write_bound_managed_file_locked, _restore_bound_managed_file_locked,
@@ -769,10 +817,12 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     if fault:
                         with self.assertRaisesRegex(OSError, "S14 injected after rename"):
                             _write_bound_managed_file_locked(store, prepared, receipt, **opts,
-                                running_sha256="1"*64, learning_epoch_sha256="2"*64)
+                                running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
                     else:
                         _write_bound_managed_file_locked(store, prepared, receipt, **opts,
-                            running_sha256="1"*64, learning_epoch_sha256="2"*64)
+                            running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
                 pending = store.read()
                 self.assertEqual(seen, [True])
                 self.assertEqual(target.read_bytes(), after)
@@ -811,12 +861,15 @@ class OriginalFd9SourceGate(unittest.TestCase):
                        side_effect=OSError("S14 injected after intent")):
                 with self.assertRaisesRegex(OSError, "S14 injected after intent"):
                     _write_bound_managed_file_locked(store, prepared, receipt, **opts,
-                        running_sha256="1"*64, learning_epoch_sha256="2"*64)
+                        running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
             pending = store.read()
             self.assertNotIn("ready", pending["managed"])
             from shared_apply_operation import _validate_record
             for key, value in (("schema", 2),
                                ("candidate_identity", pending["managed"]["before_identity"]),
+                               ("ack_sequence", True), ("ack_sequence", 513),
+                               ("ack_sequence", 0), ("ack_sha256", "2"*64),
                                ("acked_postimages", list(reversed(pending["managed"]["learning"]["acked_postimages"])))):
                 bad = json.loads(json.dumps(pending))
                 bad["managed"]["learning"][key] = value
@@ -854,7 +907,15 @@ class OriginalFd9SourceGate(unittest.TestCase):
             effective=new_effective,requested_enabled=True)
         lock = parent / "native-target.lock"
         lock.touch(mode=0o600)
-        queue = Mock()
+        queue = Mock(uid=0,locked_fd=3)
+        queue.segments.return_value = []
+        receipts = Mock(uid=0)
+        plans = ({"live": {Path(path).name.removeprefix("hostlist-").removesuffix(".txt"): {
+            "path": str(live/path), "before": hashlib.sha256((old.release/path).read_bytes()).hexdigest(),
+            "after": digest} for path,digest in pins
+            if hashlib.sha256((old.release/path).read_bytes()).hexdigest() != digest}},)
+        tip = dict(root=old.work/"chain",cycle=0,sequence=1,slot=None,intent=None,
+            acked_plans=plans,epoch_sha256=epoch,previous_ack_sha256="8"*64)
         for fault in (False, True):
             store._persist_record(prepared)
             receipt = observe()
@@ -868,7 +929,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
                 stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
                 stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
-                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,None)))
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                chain = stack.enter_context(patch("auto_detect_cursor_chain.CursorChain"))
+                chain.return_value.learning_tip.return_value = tip
                 stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",return_value=nullcontext()))
                 stack.enter_context(patch("auto_detect_owned_sources.read_owned",return_value={k:v.decode() for k,v in owned.items()}))
                 stack.enter_context(patch("auto_detect_owner.attest_prepared_ordinary_learning_predecessor",return_value=(proof,epoch)))
@@ -891,6 +954,8 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         result=write()
                         self.assertEqual(result,store.read())
                         self.assertIn("installed",result["managed"])
+                        self.assertEqual(result["managed"]["learning"]["ack_sequence"],1)
+                        self.assertEqual(result["managed"]["learning"]["ack_sha256"],"8"*64)
                         self.assertFalse(_managed_config_ready(result))
                         self.assertEqual(target.read_bytes(),after)
                         # Fresh original Config-held evidence after CAS, before any save.
@@ -902,6 +967,11 @@ class OriginalFd9SourceGate(unittest.TestCase):
                             with patch.object(gate.sys, "platform", "freebsd"):
                                 return gate.native_attest_managed_learning_config_fd9(**dict(args, **changes))
                         self.assertEqual(pre_save(), result)
+                        # Identical installed bytes do not prove the same ACK prefix.
+                        chain.return_value.learning_tip.return_value = {**tip,"previous_ack_sha256":"9"*64}
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            pre_save()
+                        chain.return_value.learning_tip.return_value = tip
                         for bad in (dict(witness_sha256="0"*64), dict(queue_fd=4),
                                     dict(queue_fd=9), dict(queue_fd=None),
                                     dict(operation=prior["id"])):

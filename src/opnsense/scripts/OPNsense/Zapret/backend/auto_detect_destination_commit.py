@@ -1859,7 +1859,8 @@ def _write_bound_managed_batch_locked(store, record, preimages, *, parent, activ
 def _write_bound_managed_file_locked(store, record: dict, preimage, *,
                                      parent: Path, active: Path, attest,
                                      running_sha256: str | None = None, batch_index=None,
-                                     learning_owned=None, learning_epoch_sha256=None) -> dict:
+                                     learning_owned=None, learning_epoch_sha256=None,
+                                     learning_ack_anchor=None) -> dict:
     """One original FD9/Config/P2 replacement. Keep the Config save fenced."""
     from shared_apply_seal import _release_hash, _stat
     from managed_inode_barrier import (ManagedBarrierRefused, seed as barrier_seed,
@@ -1875,11 +1876,12 @@ def _write_bound_managed_file_locked(store, record: dict, preimage, *,
             record.get("previous_manifest", {}).get("schema") != schema or
             record["detail"]["page"] != "strategies" or
             (learning and (batch_index is not None or not callable(learning_owned))) or
-            (not learning and (learning_owned is not None or learning_epoch_sha256 is not None))):
+            (not learning and (learning_owned is not None or learning_epoch_sha256 is not None or
+                               learning_ack_anchor is not None))):
         raise DestinationRefused("original_managed_prepared_required")
     if learning:
         row = _managed_learning_intent(record, preimage, running_sha256=running_sha256,
-                                       epoch_sha256=learning_epoch_sha256)
+                                       epoch_sha256=learning_epoch_sha256, ack_anchor=learning_ack_anchor)
         name, old_sha, new_sha = preimage.name, preimage.before_sha256, preimage.after_sha256
         new_identity, live_identity = preimage.candidate_identity, preimage.live_identity
         images = _managed_write_images(store, record, name, parent,

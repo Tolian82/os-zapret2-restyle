@@ -311,7 +311,7 @@ def _validate_managed_write(record: dict) -> None:
 
 
 def _managed_learning_intent(record: dict, receipt, *, running_sha256: str,
-                             epoch_sha256: str) -> dict:
+                             epoch_sha256: str, ack_anchor: tuple) -> dict:
     """Encode a qualified same-epoch preimage in the existing managed WAL.
 
     The native caller must still independently attest FD9, FD4, P2a, P1,
@@ -329,10 +329,13 @@ def _managed_learning_intent(record: dict, receipt, *, running_sha256: str,
              receipt.logical_seal_sha256) != (record["detail"]["id"],
                 record["detail"]["candidate"], record["manifest"]["seal_sha256"])):
         raise SharedOperationError("managed learning preimage identity changed")
+    if type(ack_anchor) is not tuple or len(ack_anchor) != 2:
+        raise SharedOperationError("managed learning ACK anchor required")
     row = {"name": receipt.name, "before_sha256": receipt.before_sha256,
            "after_sha256": receipt.after_sha256, "before_identity": list(receipt.live_identity),
            "running_sha256": running_sha256, "learning": {
                "schema": 1, "epoch_sha256": epoch_sha256,
+               "ack_sequence": ack_anchor[0], "ack_sha256": ack_anchor[1],
                "before_tree_sha256": receipt.before_tree_sha256,
                "after_tree_sha256": receipt.after_tree_sha256,
                "acked_postimages": [list(item) for item in receipt.acked_postimages],
@@ -367,6 +370,7 @@ def _validate_managed_identity(identity: object) -> None:
 
 
 def _validate_managed_learning(record: dict, row: dict) -> None:
+    from auto_detect_cursor_chain import MAX_STEPS
     pins = row["learning"]
     names = ("user", "youtube")
     paths = tuple("managed/hostlist-" + name + ".txt" for name in ("youtube", "user"))
@@ -377,11 +381,14 @@ def _validate_managed_learning(record: dict, row: dict) -> None:
             not set(detail["changed_fields"]).issubset(fields) or
             row["name"] not in ("hostlist-youtube.txt", "hostlist-user.txt") or
             "running_sha256" not in row or type(pins) is not dict or set(pins) != {
-                "schema", "epoch_sha256", "before_tree_sha256", "after_tree_sha256",
+                "schema", "epoch_sha256", "ack_sequence", "ack_sha256",
+                "before_tree_sha256", "after_tree_sha256",
                 "acked_postimages", "owned_source_sha256", "candidate_identity"} or
             type(pins["schema"]) is not int or pins["schema"] != 1 or
             any(type(pins[k]) is not str or not DIGEST.fullmatch(pins[k]) for k in
-                ("epoch_sha256", "before_tree_sha256", "after_tree_sha256")) or
+                ("epoch_sha256", "ack_sha256", "before_tree_sha256", "after_tree_sha256")) or
+            type(pins["ack_sequence"]) is not int or not 0 <= pins["ack_sequence"] <= MAX_STEPS or
+            (pins["ack_sequence"] == 0) != (pins["ack_sha256"] == pins["epoch_sha256"]) or
             pins["before_tree_sha256"] == pins["after_tree_sha256"]):
         raise SharedOperationError("invalid managed learning intent")
     for key, expected in (("acked_postimages", paths), ("owned_source_sha256", names)):
