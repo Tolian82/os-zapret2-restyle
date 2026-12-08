@@ -510,7 +510,8 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  bound_staged_record: dict | None = None,
                  argv_reader=None,
                  learning_schema3: bool = False,
-                 managed_learning: bool = False) -> GenerationProof | LearningGenerationProof:
+                 managed_learning: bool = False,
+                 managed_terminal_record: dict | None = None) -> GenerationProof | LearningGenerationProof:
     if type(managed_learning) is not bool or (managed_learning and (
             pending_ordinary_record is None or pending_auto_retirement_record is not None)):
         raise GenerationRefused("invalid_managed_learning_owner_scope")
@@ -520,7 +521,20 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
             learning_schema3 and reviewed_operation is not None):
         raise GenerationRefused("unsupported_learning_reviewed_owner")
     record = SharedApplyOperation(journal, owner=owner_uid).read()
-    if pending_auto_retirement_record is not None:
+    if managed_terminal_record is not None:
+        # Private terminal observation only. The public ACK/Stop/Start
+        # callers remain fenced until they also prove Config and replay
+        # the same-epoch CAS boundary under the original locks.
+        from shared_apply_operation import _managed_learning_terminal_pair
+        from neutral_root_stage import verify_original_operation_pins
+        if (not learning_schema3 or managed_learning or
+                any(v is not None for v in (pending_found_record, pending_ordinary_record,
+                    pending_auto_retirement_record, bound_staged_record, reviewed_operation,
+                    epoch_finalizing_operation)) or record != managed_terminal_record):
+            raise GenerationRefused("unqualified_managed_learning_terminal_scope")
+        _, (owner, _), _, _ = _managed_learning_terminal_pair(record)
+        verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+    elif pending_auto_retirement_record is not None:
         # Private warm recovery only: the real WAL remains nonterminal.
         # Neither the public worker nor the ACK attesters pass this scope.
         from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
@@ -684,6 +698,10 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                 _secure_bytes(work / "release" / ORIGIN_FILE,
                               MAX_MAP, owner_uid) != source_bytes):
             raise GenerationRefused("learning_source_changed_during_owner_read")
+        if managed_terminal_record is not None:
+            verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+            if SharedApplyOperation(journal, owner=owner_uid).read() != record:
+                raise GenerationRefused("managed_learning_terminal_owner_changed")
         return LearningGenerationProof(
             token, owner["id"], owner["id"], owner["candidate"],
             hashlib.sha256(sealed_argv).hexdigest(),

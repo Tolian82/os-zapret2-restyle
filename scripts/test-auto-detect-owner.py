@@ -171,7 +171,7 @@ class OwnerGenerationTests(unittest.TestCase):
     def witness(self, *, epoch_finalizing_operation=None,
                 reviewed_operation=None, learning_schema3=False,
                 pending_found_record=None, pending_ordinary_record=None,
-                bound_staged_record=None, managed_learning=False):
+                bound_staged_record=None, managed_learning=False, managed_terminal_record=None):
         return owner_mod._attest_core(
             journal=self.journal, work_root=self.work_root, active=self.active,
             child_pidfile=self.child, monitor_pidfile=self.monitor,
@@ -182,6 +182,7 @@ class OwnerGenerationTests(unittest.TestCase):
             pending_ordinary_record=pending_ordinary_record,
             bound_staged_record=bound_staged_record,
             learning_schema3=learning_schema3, managed_learning=managed_learning,
+            **({} if managed_terminal_record is None else {"managed_terminal_record": managed_terminal_record}),
             argv_reader=lambda pid: [EXE, *self.ps.args.split(),
                                      "--sockarg=0x200", "--user=nobody"],
         )
@@ -383,6 +384,88 @@ class OwnerGenerationTests(unittest.TestCase):
                 self.witness(
                     reviewed_operation=OP_ID, learning_schema3=True)
 
+    def test_managed_learning_terminal_physical_owner_is_not_logical_config(self):
+        import stat
+        from auto_detect_origin_map import ORIGIN_FILE
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import _managed_learning_intent
+        source = '{"schema":1,"evidence":"source-only"}\n'
+        original = "--port=989\n--filter-tcp=443\n"
+        for path in (self.release,self.active):
+            self._write(path/"dvtws.original.args",original)
+            self._write(path/ORIGIN_FILE,source)
+        self.map = dict(schema=3,generation=OP_ID,activation_authorized=True,
+                        evidence=owner_mod.LEARNING_ACTIVE)
+        self.refresh()
+        prior = self.record["detail"]
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],
+                      candidate="e"*64,changed_fields=["hostlist.youtubedomains"])
+        successor = self.work_root/detail["id"]
+        shutil.copytree(self.work,successor)
+        (successor/"bundle-seal.json").unlink()
+        self._write(successor/"candidate.xml","<root>new logical config</root>\n")
+        self._write(successor/"plan.json",json.dumps(dict(page="strategies",dependencies=detail["base"],
+                                             changed_fields=detail["changed_fields"])))
+        self._write(successor/"release"/owner_mod.MAP_NAME,json.dumps(dict(self.map,generation=detail["id"])))
+        create_seal(successor,owner=UID)
+        def manifest(owner):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=hashlib.sha256(
+                            (self.work_root/owner["id"]/"bundle-seal.json").read_bytes()).hexdigest())
+        prepared=dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                      manifest=manifest(detail),previous_manifest=manifest(prior))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,UID,os.getegid(),links]
+        edit=LearningSingleEditPreimage(OP_ID,prior["candidate"],prepared["previous_manifest"]["seal_sha256"],
+            detail["id"],detail["candidate"],prepared["manifest"]["seal_sha256"],"1"*64,"2"*64,
+            (("managed/hostlist-youtube.txt","3"*64),("managed/hostlist-user.txt","4"*64)),
+            (("user","5"*64),("youtube","6"*64)),"hostlist-youtube.txt","3"*64,"7"*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row=_managed_learning_intent(prepared,edit,running_sha256="8"*64,
+                                    epoch_sha256="9"*64,ack_anchor=(1,"0"*64))
+        token=".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        terminal=dict(prepared,phase="committed",managed_learning_terminal=row)
+        learning=((2,"youtube","/var/db/zapret2-restyle/auto-detect/learning-"+OP_ID+"-2.txt"),)
+        def verify_pins(*,record,parent,owner_uid):
+            self.assertEqual(parent,self.work_root)
+            self.assertEqual(owner_uid,UID)
+            for k,owner in (("manifest","detail"),("previous_manifest","previous")):
+                work=parent/record[owner]["id"]
+                owner_mod.verify_seal(work,owner=UID)
+                if hashlib.sha256((work/"bundle-seal.json").read_bytes()).hexdigest()!=record[k]["seal_sha256"]:
+                    raise owner_mod.GenerationRefused("fixture root pin changed")
+        with patch.object(owner_mod,"_valid_learning_active",return_value=learning) as mapping, \
+             patch("neutral_root_stage.verify_original_operation_pins",side_effect=verify_pins) as pins:
+            before=self.witness(learning_schema3=True)
+            self._write(self.journal/"operation.json",json.dumps(terminal))
+            def run(record=terminal,**kw):
+                return self.witness(learning_schema3=True,managed_terminal_record=record,**kw)
+            self.assertEqual(run(),before)
+            self.assertEqual(pins.call_count,2)
+            self.assertEqual(mapping.call_args.args[1],prior)
+            with self.assertRaises((owner_mod.GenerationRefused,SharedOperationError)):
+                self.witness(learning_schema3=True)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(self.record)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(reviewed_operation=OP_ID)
+            self.ps.birth="Sat Nov 14 07:00:00 2026"
+            self.ps.args += " --foreign"
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run()
+            self.ps.birth=START
+            self.ps.args=" ".join(self.argv.split())
+            self._write(successor/"candidate.xml","<root>foreign</root>\n")
+            with self.assertRaises(SharedBundleError):
+                run()
+            self._write(successor/"candidate.xml","<root>new logical config</root>\n")
+            self.assertEqual(run(),before)
+
     def test_schema3_committed_original_fd9_running_owner_gate(self):
         """Running P2c uses original terminal owner; never epoch-finalizing.
 
@@ -475,6 +558,7 @@ class OwnerGenerationTests(unittest.TestCase):
                     "after_sha256":"2"*64,"running_sha256":"3"*64,
                     "before_identity":[1,2,3,4,5,0o100600,UID,0,1],
                     "learning":{"schema":1,"epoch_sha256":"4"*64,
+                        "ack_sequence":0,"ack_sha256":"4"*64,
                         "before_tree_sha256":"5"*64,"after_tree_sha256":"6"*64,
                         "acked_postimages":[["managed/hostlist-youtube.txt","1"*64],
                             ["managed/hostlist-user.txt","7"*64]],

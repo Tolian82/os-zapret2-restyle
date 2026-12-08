@@ -376,7 +376,10 @@ def _validate_managed_learning(record: dict, row: dict) -> None:
     paths = tuple("managed/hostlist-" + name + ".txt" for name in ("youtube", "user"))
     fields = {"hostlist." + name + "domains" for name in names}
     detail = record["detail"]
-    if (record["phase"] != MANAGED_WRITING or record["previous"]["page"] != "strategies" or
+    if (record["phase"] not in (MANAGED_WRITING, MANAGED_CONFIG_SAVING) or
+            (record["phase"] == MANAGED_CONFIG_SAVING and
+             (not {"ready", "barrier", "installed"} <= row.keys() or "restore" in row)) or
+            record["previous"]["page"] != "strategies" or
             detail["base"] == detail["candidate"] or not detail["changed_fields"] or
             not set(detail["changed_fields"]).issubset(fields) or
             row["name"] not in ("hostlist-youtube.txt", "hostlist-user.txt") or
@@ -468,6 +471,38 @@ def _validate_managed_single(record: dict) -> None:
                 [ready[k] for k in ("device", "inode", "mtime_ns", "size")] or
                 installed[5:] != row["before_identity"][5:]):
             raise SharedOperationError("managed installed inode differs from ready")
+
+
+def _managed_learning_terminal_pending(record: dict) -> dict:
+    """Recover the exact installed intent from a bounded terminal record.
+
+    This is a data projection only: it never changes the phase on disk and
+    must not be used as permission to resume a pending write or ACK.
+    """
+    if (type(record) is not dict or set(record) != {"schema", "phase", "detail",
+            "previous", "manifest", "previous_manifest", "managed_learning_terminal"} or
+            record["phase"] != "committed" or
+            type(record["managed_learning_terminal"]) is not dict or
+            "learning" not in record["managed_learning_terminal"]):
+        raise SharedOperationError("invalid original managed learning terminal scope")
+    pending = {**record, "phase": MANAGED_CONFIG_SAVING}
+    pending["managed"] = pending.pop("managed_learning_terminal")
+    _validate_record(pending)
+    return pending
+
+
+def _managed_learning_terminal_pair(record: dict) -> tuple:
+    """Read logical/physical pins and the exact single CAS boundary together.
+
+    Callers still need native Config, process, epoch and ACK projection
+    evidence. No unqualified consumer may pick one ID as both owners.
+    """
+    pending = _managed_learning_terminal_pending(record)
+    pins = pending["managed"]["learning"]
+    return ((pending["detail"], pending["manifest"]),
+            (pending["previous"], pending["previous_manifest"]),
+            _managed_learning_receipt(pending),
+            (pins["ack_sequence"], pins["ack_sha256"]))
 
 
 def _validate_found_post(post: object) -> dict:
@@ -1598,7 +1633,7 @@ def _validate_record(record: object) -> dict:
     if (type(record) is not dict or
             (keys - {"failure", "saved_start_failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
-                     "running_predecessor", "stopped_predecessor", "linked_learning",
+                     "managed_learning_terminal", "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
                      "auto_remove_restore", "auto_remove_recovery",
                      "auto_remove_cold_successor", "auto_remove_cold_activation", "auto_remove_cold_staged"}) not in allowed or
@@ -1682,6 +1717,8 @@ def _validate_record(record: object) -> dict:
         raise SharedOperationError("managed write phase lacks original intent")
     if "managed" in record:
         _validate_managed_write(record)
+    if "managed_learning_terminal" in record:
+        _managed_learning_terminal_pending(record)
     _validate_first_running_pin(record)
     if "running_predecessor" in record:
         _validate_running_predecessor(record)
@@ -1744,6 +1781,10 @@ def committed_owner(record: dict | None) -> dict | None:
     if record is None:
         return None
     _validate_record(record)
+    if "managed_learning_terminal" in record:
+        # Until each native caller explicitly understands the pair, never
+        # publish either the old generation or the new Config as both.
+        raise SharedOperationError("managed learning terminal owner pair required")
     if record["phase"] == "committed":
         return record["detail"]
     if record["phase"] == "restored":
@@ -2301,16 +2342,32 @@ class SharedApplyOperation:
                                                 shared_work_parent=shared_work_parent)
 
     def _checkpoint_managed_config(self, expected: dict, *, saved: bool, attest,
-                                   shared_work_parent: Path) -> dict:
-        """Begin the uncertain Config window or publish the verified new owner."""
+                                   shared_work_parent: Path, managed_learning: bool = False) -> dict:
+        """Begin the uncertain Config window or publish the verified new owner.
+
+        The private learning scope requires an original native caller with
+        FD9/P2a/FD4/target locks and phase-specific physical AND Config
+        evidence. No current PHP/CLI entry grants that scope. Retain the
+        installed CAS boundary rather than publish a fictitious fresh epoch.
+        """
+        if type(saved) is not bool or type(managed_learning) is not bool or not callable(attest):
+            raise SharedOperationError("invalid managed Config checkpoint scope")
         phase = MANAGED_CONFIG_SAVING if saved else MANAGED_WRITING
         if self.read() != expected or expected["phase"] != phase:
             raise SharedOperationError("managed Config checkpoint owner changed")
-        if not _managed_config_ready(expected):
+        _validate_record(expected)
+        row = expected["managed"]
+        if managed_learning:
+            if ("learning" not in row or not {"ready", "barrier", "installed"} <= row.keys()
+                    or "restore" in row):
+                raise SharedOperationError("managed learning Config checkpoint lacks installed owner")
+        elif not _managed_config_ready(expected):
             raise SharedOperationError("managed Config checkpoint lacks installed owner")
         next_record = {**expected, "phase": "committed" if saved else MANAGED_CONFIG_SAVING}
         if saved:
             next_record.pop("managed")
+            if managed_learning:
+                next_record["managed_learning_terminal"] = row
         return self._persist_managed_checkpoint(expected, next_record, attest,
                                                 shared_work_parent=shared_work_parent)
 
@@ -3870,6 +3927,9 @@ class SharedApplyOperation:
 
     def advisory(self) -> dict:
         record = self.read()
+        if record is not None and "managed_learning_terminal" in record:
+            return {"state": "blocked", "reason": "managed-learning-owner-pair-required",
+                    "phase": record["phase"], "safe_to_mutate": False}
         if record is None or record["phase"] in TERMINAL:
             return {"state": "clear", "safe_to_mutate": True}
         return {
@@ -9605,6 +9665,9 @@ def native_lifecycle_gate(action: str | None = None, *,
     if action is not None and action not in exceptions:
         raise SharedOperationError("invalid native lifecycle gate action")
     record = SharedApplyOperation(root).read()
+    if record is not None and "managed_learning_terminal" in record:
+        return {"state": "blocked", "reason": "managed-learning-owner-pair-required",
+                "phase": record["phase"], "safe_to_mutate": False}
     if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
         return {"state": "blocked",
                 "reason": ("original-stop-force-incomplete" if "stop_force" in record
