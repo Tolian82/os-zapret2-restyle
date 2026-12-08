@@ -2912,9 +2912,15 @@ def _managed_handoff_digest(value) -> str:
     return hashlib.sha256(_managed_handoff_json(asdict(value))).hexdigest()
 
 
-def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> dict:
+def _managed_handoff_scope(record, operation: str, *, running: bool = False,
+                           learning: bool = False) -> dict:
     from shared_apply_operation import _running_bound_page_scope
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
 
+    if learning:
+        if running or not _prepared_preview_scope(record) or record["detail"]["id"] != operation:
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SCOPE_REQUIRED")
+        return record["detail"]
     if (type(record) is not dict or record.get("phase") != "prepared" or
             "found" in record or record.get("manifest", {}).get("schema") != 1 or
             record.get("previous_manifest", {}).get("schema") != 1 or
@@ -2931,13 +2937,18 @@ def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> 
 
 def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
                           raw_pipe: bytes, *, running: bool = False,
-                          unchanged_restart: bool = False, idle_pin: str | None = None) -> bytes:
+                          unchanged_restart: bool = False, idle_pin: str | None = None,
+                          learning: bool = False) -> bytes:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage
 
     if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or
             type(semantic.previous_physical) is not CompletePriorPreimage or
-            type(running) is not bool or
+            type(running) is not bool or type(learning) is not bool or
+            (learning and (running or source.mode != "auto" or
+                semantic.lifecycle_proposal != "RELOAD" or
+                _managed_names(semantic.decision, semantic.lifecycle_proposal) not in
+                (("hostlist-youtube.txt",), ("hostlist-user.txt",)))) or
             (idle_pin is not None and (not running or type(idle_pin) is not str or
                 re.fullmatch(r"[a-f0-9]{64}", idle_pin) is None)) or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
@@ -2955,6 +2966,8 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
         "physical": asdict(semantic.previous_physical)}
     if idle_pin is not None:
         fields["idle_producer_sha256"] = idle_pin
+    if learning:
+        fields["learning"] = True
     header = _managed_handoff_json(fields)
     if len(header) > 8192:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_HEADER_TOO_LARGE")
@@ -2970,8 +2983,9 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     the complete existing locked physical/CAS writer. No nested PHP call.
     """
     from dataclasses import asdict
-    from neutral_schema3_previous_physical import CompletePriorPreimage
-    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_previous_physical import CompletePriorPreimage, COMMON_ACTIVE
+    from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
+        prepared_learning_observation_locked)
     from shared_apply_operation import SharedApplyOperation, _config_save_witness
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -2984,7 +2998,10 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    detail = _managed_handoff_scope(before, operation, running=running)
+    learning = queue_fd is not None and not running
+    if learning and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_LOCK_REQUIRED")
+    detail = _managed_handoff_scope(before, operation, running=running, learning=learning)
     if witness != _config_save_witness(detail, verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_CONFIG_CHANGED")
     line = stream.readline(8194)
@@ -2994,8 +3011,10 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     keys = {"source", "semantic", "physical"}
     if running and queue_fd is not None:
         keys.add("idle_producer_sha256")
+    if learning:
+        keys.add("learning")
     if (type(header) is not dict or set(header) != keys or
-            (queue_fd is not None and not running) or
+            (learning and header["learning"] is not True) or
             ("idle_producer_sha256" in header and (
                 type(header["idle_producer_sha256"]) is not str or
                 re.fullmatch(r"[a-f0-9]{64}", header["idle_producer_sha256"]) is None)) or
@@ -3016,9 +3035,11 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                 not (running and k == "resolved_wan_device" and data[k] is None))):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PHYSICAL_INVALID")
     raw = stream.read(MAX_PIPE + 1)
-    if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (b"all", b"list"):
+    if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (
+            (b"auto",) if learning else (b"all", b"list")):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_INVALID")
-    source = native_original_bound_effective_fd9(operation, raw, bound_record=before)
+    source = native_original_bound_effective_fd9(operation, raw,
+        **({"candidate_sha256": detail["candidate"]} if learning else {}), bound_record=before)
     if _managed_handoff_digest(source) != header["source"]:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_CHANGED")
     pin, old_pin = before["manifest"], before["previous_manifest"]
@@ -3027,7 +3048,28 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                 engine_version=engine["engine_version"])
     old = _read_pinned_effective(detail=before["previous"], binding=old_pin, **read)
     candidate = _read_pinned_effective(detail=detail, binding=pin, **read)
-    decision = _ordinary_effective_decision(old, candidate)
+    if learning:
+        if (source.mode != "auto" or source.requested_enabled is not True or
+                candidate != (source.effective, True) or old[1] is not True):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SOURCE_CHANGED")
+        # Reconstruct the proposal from current ACK-qualified P1/CAS bytes,
+        # not from a decision or write permit supplied in the wire. The
+        # existing writer independently reattests this again before mutation.
+        with prepared_learning_observation_locked(before, queue_fd=queue_fd,
+                                                  config_fd=config_fd) as (tree, owned):
+            if tree != physical.active_release_sha256:
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_ACK_CHANGED")
+            edit = _observe_learning_single_edit(previous=WORK / before["previous"]["id"],
+                successor=WORK / operation, active=COMMON_ACTIVE,
+                previous_digest=detail["base"], candidate_digest=detail["candidate"],
+                ack_tree_sha256=tree, owned_known=owned, old=old[0], candidate=candidate[0],
+                owner_uid=0)
+            if (edit.physical_seal_sha256 != old_pin["seal_sha256"] or
+                    edit.logical_seal_sha256 != pin["seal_sha256"]):
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SEAL_CHANGED")
+            decision = EffectiveDecision("RELOAD_SAFE_CANDIDATE", (edit.name,), ())
+    else:
+        decision = _ordinary_effective_decision(old, candidate)
     semantic = OriginalSemanticReceipt(operation, before["previous"]["id"],
         pin["root_sha256"], old_pin["root_sha256"], decision, physical,
         lifecycle_proposal=(_running_transaction_proposal(detail, source.requested_enabled, decision)
@@ -3039,7 +3081,7 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     wire = (_managed_handoff_wire(source, semantic, raw, running=True,
                 unchanged_restart=_unchanged_running_restart(detail),
                 **({} if idle_pin is None else {"idle_pin": idle_pin})) if running else
-            _managed_handoff_wire(source, semantic, raw))
+            _managed_handoff_wire(source, semantic, raw, learning=learning))
     if (_managed_handoff_digest(semantic) != header["semantic"] or
             wire != line + raw or store.read() != before):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SEMANTIC_CHANGED")
@@ -3055,7 +3097,7 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
             raise OriginalSourceGateRefused("S13_RUNNING_PRE_SAVE_READBACK_REQUIRED")
         return verified
     return native_write_running_managed_file_fd9(operation, raw, source=source,
-        semantic=semantic, config_fd=config_fd, config_digest=detail["base"])
+        semantic=semantic, config_fd=config_fd, config_digest=detail["base"], **queue_args)
 
 
 def native_run_managed_apply_fd9(operation: str, raw_pipe: bytes, *,

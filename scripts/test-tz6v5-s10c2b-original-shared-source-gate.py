@@ -580,6 +580,33 @@ class OriginalFd9SourceGate(unittest.TestCase):
             with self.assertRaises(gate.OriginalSourceGateRefused):
                 recheck(queue_fd=3)
             held["tree"]=retired
+            # Reconstruct the proposal under the original FD4/P2a lock.
+            import io
+            from shared_apply_operation import _config_save_witness
+            wire = gate._managed_handoff_wire(source, proposal, b"original", learning=True)
+            witness = _config_save_witness(record["detail"], new_seal["sha256"]["plan.json"])
+            writer = stack.enter_context(patch.object(gate, "native_write_running_managed_file_fd9",
+                return_value={**record, "phase": "managed-writing"}))
+            def handoff(data=wire, fd=3):
+                return gate.native_write_managed_handoff_locked(op, witness, io.BytesIO(data),
+                    config_fd=4, queue_fd=fd)
+            self.assertEqual(handoff()["phase"], "managed-writing")
+            writer.assert_called_once_with(op, b"original", source=source, semantic=proposal,
+                config_fd=4, config_digest=base, queue_fd=3)
+            writer.reset_mock()
+            for fd in (None, 4, 9):
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    handoff(fd=fd)
+            held["tree"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                handoff()
+            held["tree"]=retired
+            header, raw = wire.split(b"\n", 1)
+            altered = json.loads(header)
+            altered["semantic"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                handoff(gate._managed_handoff_json(altered)+b"\n"+raw)
+            writer.assert_not_called()
             legacy.assert_not_called()
             store._persist_record.assert_not_called()
         # Existing writer must refuse a detached observation of live drift.
