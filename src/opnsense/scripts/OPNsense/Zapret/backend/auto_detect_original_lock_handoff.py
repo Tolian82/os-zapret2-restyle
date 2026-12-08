@@ -459,7 +459,7 @@ def _running_preview_owner(operation: str, *, detached: bool):
     """Exact terminal learning owner; detached observation has no FD9 grant."""
     from auto_detect_owner import (_attest_core, attest_learning_running_generation,
                                    LearningGenerationProof)
-    from shared_apply_operation import DEFAULT_ROOT, SharedApplyOperation
+    from shared_apply_operation import DEFAULT_ROOT, SharedApplyOperation, _managed_learning_terminal_pair
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_seal import WORK
     from voice_live_inspect import COMMON_ACTIVE, CHILD_PID, MONITOR_PID
@@ -475,17 +475,26 @@ def _running_preview_owner(operation: str, *, detached: bool):
     record = store.read()
     if (type(record) is not dict or record.get("phase") != "committed" or
             record.get("manifest", {}).get("schema") != 2 or
-            record.get("detail", {}).get("id") != operation or
             {"found", "failure", "stop_force", "stop_cleanup"} & record.keys()):
+        raise OriginalLockRefused("original_running_preview_owner_required")
+    managed = "managed_learning_terminal" in record
+    if managed:
+        if detached:
+            raise OriginalLockRefused("original_managed_terminal_preview_fd9_required")
+        _, (physical, _), _, _ = _managed_learning_terminal_pair(record)
+    else:
+        physical = record["detail"]
+    if physical["id"] != operation:
         raise OriginalLockRefused("original_running_preview_owner_required")
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
     proof = (_attest_core(journal=DEFAULT_ROOT, work_root=WORK, active=COMMON_ACTIVE,
                           child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
-                          runner=subprocess.run, owner_uid=0, learning_schema3=True)
-             if detached else attest_learning_running_generation())
+                          runner=subprocess.run, owner_uid=0, learning_schema3=True,
+                          **({"managed_terminal_record": record} if managed else {}))
+             if detached or managed else attest_learning_running_generation())
     if (type(proof) is not LearningGenerationProof or
             (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
-            (operation, operation, record["detail"]["candidate"]) or
+            (operation, operation, physical["candidate"]) or
             store.read() != record):
         raise OriginalLockRefused("original_running_preview_owner_changed")
     verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
@@ -723,25 +732,37 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                 from auto_detect_original_v2_model import (
                     preview_original_acked_learning_tree_locked,
                     observe_original_acked_learning_tree_locked)
-                from shared_apply_operation import SharedApplyOperation
+                from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
                 record = SharedApplyOperation(owner=0).read()
                 detached = running_preview == "detached"
+                managed = type(record) is dict and "managed_learning_terminal" in record
+                if managed:
+                    if running_preview != "locked":
+                        raise OriginalLockRefused("original_managed_terminal_preview_fd9_required")
+                    from auto_detect_owner import attest_managed_learning_terminal
+                    (logical, _), (physical, _), _, _ = _managed_learning_terminal_pair(record)
+                    if physical["id"] != pending_name:
+                        raise OriginalLockRefused("original_running_preview_owner_changed")
                 def attest():
                     if SharedApplyOperation(owner=0).read() != record:
                         raise OriginalLockRefused("original_running_preview_owner_changed")
                     if running_preview == "prepared":
                         return _prepared_preview_owner(record, config_fd=4)
+                    if managed:
+                        proof, _ = attest_managed_learning_terminal(record, 4)
+                        return proof
                     return _running_preview_owner(pending_name, detached=detached)
                 proof = attest()
                 if proof.generation != pending_name:
                     raise OriginalLockRefused("original_running_preview_owner_changed")
-                if payload["config_snapshot_sha256"] != proof.owner_candidate_sha256:
+                if payload["config_snapshot_sha256"] != (logical["candidate"] if managed else proof.owner_candidate_sha256):
                     raise OriginalLockRefused("original_running_preview_config_changed")
                 project = (observe_original_acked_learning_tree_locked if detached else
                            preview_original_acked_learning_tree_locked)
                 with writer.exclusive_targets(existing_only=True):
                     tree = project(writer, proof, WORK / proof.operation_id,
-                                   config_fd=4, config_path=CONFIG_PATH, attest=attest)
+                                   config_fd=4, config_path=CONFIG_PATH, attest=attest,
+                                   **({"managed_terminal_record": record} if managed else {}))
                     if attest() != proof:
                         raise OriginalLockRefused("original_running_preview_owner_changed")
                 return dict(kind=("original-learning-prepared-preview" if running_preview == "prepared" else

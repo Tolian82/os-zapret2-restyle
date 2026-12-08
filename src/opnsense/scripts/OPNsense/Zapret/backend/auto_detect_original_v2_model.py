@@ -4600,7 +4600,8 @@ def _complete_original_learning_cycle_locked(
 
 
 def preview_original_acked_learning_tree_locked(
-        writer, proof, workspace, *, config_fd, config_path, attest):
+        writer, proof, workspace, *, config_fd, config_path, attest,
+        managed_terminal_record=None):
     """Read-only full cycle-zero P1 proof under existing FD9/P2a/Config/GUI.
 
     No Start, ACK, P1 completion, rollover recovery, or new lock is authorized.
@@ -4608,7 +4609,7 @@ def preview_original_acked_learning_tree_locked(
     """
     return _preview_original_acked_learning_tree(
         writer, proof, workspace, config_fd=config_fd, config_path=config_path,
-        attest=attest, detached=False)
+        attest=attest, detached=False, managed_terminal_record=managed_terminal_record)
 
 
 def observe_original_acked_learning_tree_locked(
@@ -4625,9 +4626,30 @@ def observe_original_acked_learning_tree_locked(
 
 
 def _preview_original_acked_learning_tree(
-        writer, proof, workspace, *, config_fd, config_path, attest, detached):
+        writer, proof, workspace, *, config_fd, config_path, attest, detached,
+        managed_terminal_record=None):
     from auto_detect_original_history import _held
-    from shared_apply_seal import _project_acked_learning_tree, _project_learning_tree
+    from shared_apply_seal import (_project_acked_learning_tree, _project_learning_tree,
+                                   _project_managed_learning_tree)
+
+    if managed_terminal_record is not None:
+        from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
+        from auto_detect_owner import attest_managed_learning_terminal
+        if detached:
+            raise V2OriginalConfigRefused("managed_terminal_projection_fd9_required")
+        _, (physical, _), edit, anchor = _managed_learning_terminal_pair(managed_terminal_record)
+        epoch = managed_terminal_record["managed_learning_terminal"]["learning"]["epoch_sha256"]
+        if (proof.generation, proof.operation_id, proof.owner_candidate_sha256) != (
+                physical["id"], physical["id"], physical["candidate"]):
+            raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
+        store = SharedApplyOperation(owner=0)
+        def paired():
+            if (store.read() != managed_terminal_record or
+                    attest_managed_learning_terminal(managed_terminal_record, config_fd) != (proof, epoch)):
+                raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
+            return proof
+        # Do not let an arbitrary callback substitute for the paired owner.
+        attest = paired
 
     def snapshot():
         if not detached and sys.platform.startswith("freebsd"):
@@ -4651,7 +4673,10 @@ def _preview_original_acked_learning_tree(
         return tip
 
     first = snapshot()
-    if detached:
+    if managed_terminal_record is not None:
+        digest = _project_managed_learning_tree(workspace, COMMON_ACTIVE, first,
+            owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor)
+    elif detached:
         # The integrity primitive is not an FD9/physical transition grant.
         # Keep the original FD9-only ACK projection entrypoint unchanged.
         digest, _, _ = _project_learning_tree(

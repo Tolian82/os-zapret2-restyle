@@ -832,6 +832,89 @@ def attest_prepared_ordinary_learning_predecessor(record: dict, config_fd: int) 
     return _attest_prepared_learning_predecessor(record, config_fd, ordinary=True)
 
 
+def _observe_managed_config_image(detail: dict, binding: dict, config_fd: int) -> tuple:
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    # The PHP plan witness alone does not attest bytes in its held
+    # Config descriptor. Reuse the canonical XML model projection
+    # and phase-selected immutable seal; never open a second Config.
+    from config_projection_opnsense import xml_snapshot
+    from shared_apply_seal import FILES, SEAL
+    image = WORK / detail["id"]
+    seal = _secure_bytes(image / SEAL, 1024, 0)
+    if hashlib.sha256(seal).hexdigest() != binding["seal_sha256"]:
+        raise GenerationRefused("managed_learning_config_seal_changed")
+    expected = _secure_bytes(image / "candidate.xml", FILES["candidate.xml"], 0)
+    if hashlib.sha256(expected).hexdigest() != json.loads(seal)["sha256"]["candidate.xml"]:
+        raise GenerationRefused("managed_learning_config_sealed_image_changed")
+    info = os.fstat(config_fd)
+    if not 0 < info.st_size <= FILES["candidate.xml"]:
+        raise GenerationRefused("managed_learning_config_size_refused")
+    def pin(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    raw = os.pread(config_fd, info.st_size + 1, 0)
+    if (len(raw) != info.st_size or pin(os.fstat(config_fd)) != pin(info) or
+            xml_snapshot(raw) != xml_snapshot(expected)):
+        raise GenerationRefused("managed_learning_config_image_changed")
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    return pin(info), hashlib.sha256(raw).hexdigest()
+
+
+def attest_managed_learning_terminal(record: dict, config_fd: int) -> tuple[LearningGenerationProof, str]:
+    """Original held Config and physical RUNNING epoch, observation only.
+
+    Callers still need their own complete P2a/P1/ACK and active-tree proof.
+    No public worker, recovery, signal or Config mutation is authorized.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_epoch_receipts import EpochReceipts, ReceiptRefused, _canonical
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_operation import DEFAULT_ROOT, _managed_learning_terminal_pair
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9):
+        raise GenerationRefused("managed_learning_terminal_fd9_fd4_required")
+    try:
+        logical, physical, _, _ = _managed_learning_terminal_pair(record)
+        store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+        epoch_sha = record["managed_learning_terminal"]["learning"]["epoch_sha256"]
+        receipts = EpochReceipts(owner_uid=0)
+        def observe():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise GenerationRefused("managed_learning_terminal_journal_changed")
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            config = _observe_managed_config_image(*logical, config_fd)
+            proof = _attest_core(journal=DEFAULT_ROOT, work_root=WORK, active=COMMON_ACTIVE,
+                child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID, runner=subprocess.run,
+                owner_uid=0, learning_schema3=True, managed_terminal_record=record)
+            if (type(proof) is not LearningGenerationProof or
+                    (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+                    (physical[0]["id"], physical[0]["id"], physical[0]["candidate"])):
+                raise GenerationRefused("managed_learning_terminal_physical_owner_changed")
+            epoch = receipts.verify_learning_stopped_epoch(proof, workspace=WORK / proof.operation_id)
+            if hashlib.sha256(_canonical(epoch)).hexdigest() != epoch_sha:
+                raise GenerationRefused("managed_learning_terminal_epoch_changed")
+            if (_observe_managed_config_image(*logical, config_fd) != config or
+                    store.read() != record):
+                raise GenerationRefused("managed_learning_terminal_observation_changed")
+            return proof, epoch, config
+        first = observe()
+        if observe() != first:
+            raise GenerationRefused("managed_learning_terminal_observation_changed")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        if store.read() != record or _observe_managed_config_image(*logical, config_fd) != first[2]:
+            raise GenerationRefused("managed_learning_terminal_observation_changed")
+        return first[0], epoch_sha
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError,
+            subprocess.SubprocessError, ReceiptRefused) as exc:
+        raise GenerationRefused("managed_learning_terminal_not_attested") from exc
+
+
 def attest_managed_learning_predecessor(record: dict, config_fd: int, *,
                                         saved: bool = False, recover_base: bool = False) -> tuple[LearningGenerationProof, str]:
     """Private in-flight CAS predecessor, including the saved Config image.
@@ -892,32 +975,9 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
         config_image = None
 
         def observe_managed_config():
-            # The PHP plan witness alone does not attest bytes in its held
-            # Config descriptor. Reuse the canonical XML model projection
-            # and phase-selected immutable seal; never open a second Config.
-            from config_projection_opnsense import xml_snapshot
-            from shared_apply_seal import FILES, SEAL
             owner_key, pin_key = (("detail", "manifest") if managed_learning_saved else
                                   ("previous", "previous_manifest"))
-            image = WORK / record[owner_key]["id"]
-            seal = _secure_bytes(image / SEAL, 1024, 0)
-            if hashlib.sha256(seal).hexdigest() != record[pin_key]["seal_sha256"]:
-                raise GenerationRefused("managed_learning_config_seal_changed")
-            expected = _secure_bytes(image / "candidate.xml", FILES["candidate.xml"], 0)
-            if hashlib.sha256(expected).hexdigest() != json.loads(seal)["sha256"]["candidate.xml"]:
-                raise GenerationRefused("managed_learning_config_sealed_image_changed")
-            info = os.fstat(config_fd)
-            if not 0 < info.st_size <= FILES["candidate.xml"]:
-                raise GenerationRefused("managed_learning_config_size_refused")
-            def pin(st):
-                return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
-                        st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            raw = os.pread(config_fd, info.st_size + 1, 0)
-            if (len(raw) != info.st_size or pin(os.fstat(config_fd)) != pin(info) or
-                    xml_snapshot(raw) != xml_snapshot(expected)):
-                raise GenerationRefused("managed_learning_config_image_changed")
-            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-            return pin(info), hashlib.sha256(raw).hexdigest()
+            return _observe_managed_config_image(record[owner_key], record[pin_key], config_fd)
 
         def attest():
             nonlocal config_image

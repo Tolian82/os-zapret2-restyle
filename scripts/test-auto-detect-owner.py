@@ -850,6 +850,28 @@ class OwnerGenerationTests(unittest.TestCase):
             self.assertEqual(terminal['managed_learning_terminal'],row)
             self.assertEqual(store.read(),terminal)
             self.assertEqual(live.read_text(),saved_xml)
+            # The existing held Config is the new logical image, but the
+            # immutable producer epoch and process remain the predecessor.
+            observe = owner_mod.attest_managed_learning_terminal
+            self.assertEqual(observe(terminal,fd),before)
+            self._write(live,base_xml)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            self._write(live,saved_xml)
+            verify.return_value = dict(epoch, generation='f'*32)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            verify.return_value = epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                observe(terminal,fd)
+            verify.side_effect = None
+            self._write(live,saved_xml)
+            for wrong in (9,True,2):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    observe(terminal,wrong)
+            self.assertEqual(observe(terminal,fd),before)
+            self.assertEqual(store.read(),terminal)
             with live.open('rb') as other:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)

@@ -786,6 +786,11 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "acked-projection"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_s14_managed_terminal_projection_after_original_ack(self):
+        """Real original ACK chain on both sides of one managed-file edit."""
+        self.native_cycle_case = "managed-terminal-projection"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_partial_projection(self):
         self.native_cycle_case = "partial-projection"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -864,7 +869,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "partial-projection",
+        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "managed-terminal-projection", "partial-projection",
                                                         "stopped-cas", "stopped-cas-drift",
                                                         "stopped-virgin-first",
                                                         "checkpoint-projection", "finished-progress-projection",
@@ -1636,6 +1641,104 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             config_path=config, attest=lambda: proof)
                     self.assertEqual(final, evidence["tree_sha256"])
                     self.assertFalse(run(stopped=True))
+                    return
+                if case == "managed-terminal-projection":
+                    from auto_detect_cursor_chain import CursorChain, CursorChainRefused
+                    from auto_detect_destination_commit import _target_identity
+                    from managed_inode_barrier import seed
+                    from neutral_shared_apply_source_gate import (LearningSingleEditPreimage,
+                        _learning_owned_source_pins)
+                    from shared_apply_operation import SharedApplyOperation, _managed_learning_intent
+                    from shared_apply_seal import _release_hash
+                    from copy import deepcopy
+                    uid = os.geteuid()
+                    sha = lambda data: hashlib.sha256(data).hexdigest()
+                    with writer.exclusive_targets(existing_only=True):
+                        tip = CursorChain(writer.receipts,queue).learning_tip(proof,self.work,
+                            reclaim_unsealed=False,_projection_targets=writer.targets)
+                    self.assertEqual(tip["sequence"],1)
+                    self.assertTrue((root/"00000000"/"ack.json").is_file())
+                    target = managed/"hostlist-youtube.txt"
+                    old = target.read_bytes()
+                    old_identity = _target_identity(target.stat())
+                    before = _release_hash(active,uid)
+                    pins = tuple(("managed/hostlist-"+name+".txt",sha(
+                        (managed/("hostlist-"+name+".txt")).read_bytes())) for name in ("youtube","user"))
+                    owned_pins = _learning_owned_source_pins({n:v.encode() for n,v in
+                        read_owned(owned_dir,owner_uid=uid).items()})
+                    prior = dict(id=proof.generation,page="strategies",base="a"*64,
+                                 candidate=proof.owner_candidate_sha256,changed_fields=[])
+                    detail = dict(id="e"*32,page="strategies",base=prior["candidate"],
+                                  candidate="f"*64,changed_fields=["hostlist.youtubedomains"])
+                    successor = self.work.with_name(detail["id"])
+                    shutil.copytree(self.work,successor)
+                    (successor/"bundle-seal.json").unlink()
+                    changed = old+b"manual.example.org\n"
+                    image = successor/"release/managed/hostlist-youtube.txt"
+                    image.write_bytes(changed)
+                    create_seal(successor,owner=uid)
+                    def manifest(item):
+                        return dict(schema=2,generation=item["id"],candidate_sha256=item["candidate"],
+                            root_sha256="1"*64,seal_sha256=sha((self.work.with_name(item["id"])/"bundle-seal.json").read_bytes()))
+                    prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail),previous_manifest=manifest(prior))
+                    # Fixture for the already completed managed CAS. The
+                    # production recovery/writer is covered separately.
+                    temp = target.with_name(".auto-detect-"+"a"*32+".tmp")
+                    temp.write_bytes(changed); temp.chmod(0o600)
+                    scratch = self.root/"scratch"; scratch.mkdir(mode=0o700)
+                    barrier = seed(scratch,target.parent,temp.name,uid)
+                    ready = dict(device=temp.stat().st_dev,inode=temp.stat().st_ino,
+                        mtime_ns=temp.stat().st_mtime_ns,size=temp.stat().st_size,sha256=sha(changed),temp=temp.name)
+                    temp.replace(target)
+                    edit = LearningSingleEditPreimage(prior["id"],prior["candidate"],
+                        prepared["previous_manifest"]["seal_sha256"],detail["id"],detail["candidate"],
+                        prepared["manifest"]["seal_sha256"],before,_release_hash(active,uid),pins,owned_pins,
+                        target.name,sha(old),sha(changed),old_identity,_target_identity(image.stat()))
+                    row = _managed_learning_intent(prepared,edit,running_sha256="2"*64,
+                        epoch_sha256=tip["epoch_sha256"],ack_anchor=(tip["sequence"],tip["previous_ack_sha256"]))
+                    row.update(ready=ready,barrier=barrier,installed=list(_target_identity(target.stat())))
+                    terminal = dict(prepared,phase="committed",managed_learning_terminal=row)
+                    store = SharedApplyOperation(self.root/"managed-terminal-journal",owner=uid)
+                    store._persist_record(terminal)
+                    def project(record=terminal):
+                        with writer.exclusive_targets(existing_only=True):
+                            return model.preview_original_acked_learning_tree_locked(writer,proof,self.work,
+                                config_fd=config_fd,config_path=config,attest=lambda:proof,managed_terminal_record=record)
+                    with patch("shared_apply_operation.SharedApplyOperation",return_value=store), patch(
+                            "auto_detect_owner.attest_managed_learning_terminal",return_value=(proof,tip["epoch_sha256"])):
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        # A subsequent genuine P1 cycle uses the new manual
+                        # input and appends its ACK to the old physical epoch.
+                        manual["youtube"] += "manual.example.org\n"
+                        user.write_bytes(b"mail.example.net\n")
+                        with debug.open("ab") as out:
+                            out.write(native_debug(proof.learning[1][0],"mail.example.net",str(user)))
+                        self.assertTrue(run())
+                        self.assertTrue((root/"00000001"/"ack.json").is_file())
+                        def inventory():
+                            return {str(p):(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
+                                for base in (active,self.work,successor,root,store.root) for p in base.rglob("*") if p.is_file()}
+                        snapshot = inventory()
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        self.assertEqual(snapshot,inventory())
+                        bad = deepcopy(terminal)
+                        bad["managed_learning_terminal"]["learning"]["ack_sha256"] = "9"*64
+                        store._persist_record(bad)
+                        with self.assertRaises((SharedBundleError,V2OriginalConfigRefused)):
+                            project(bad)
+                        store._persist_record(terminal)
+                        with patch("auto_detect_owner.attest_managed_learning_terminal",return_value=(proof,"8"*64)):
+                            with self.assertRaises(V2OriginalConfigRefused):
+                                project()
+                        ack = root/"00000001"/"ack.json"
+                        original = ack.read_bytes(); ack.write_bytes(b"{}\n")
+                        try:
+                            with self.assertRaises((CursorChainRefused,SharedBundleError,V2OriginalConfigRefused)):
+                                project()
+                        finally:
+                            ack.write_bytes(original)
+                        self.assertEqual(project(),_release_hash(active,uid))
                     return
                 if case == "acked-projection":
                     from auto_detect_cursor_chain import CursorChainRefused, NEXT, OLD

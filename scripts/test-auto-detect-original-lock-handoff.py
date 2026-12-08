@@ -540,6 +540,57 @@ class OriginalLockHandoffTests(unittest.TestCase):
                                              learning=True, running_preview=mode)
                 called.assert_not_called(); mutate.assert_not_called()
 
+    def test_running_managed_terminal_preview_consumes_logical_config_physical_epoch(self):
+        import contextlib
+        from types import SimpleNamespace
+        from unittest.mock import patch, MagicMock
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_original_v2_model as model
+        import auto_detect_owner as owner
+        import shared_apply_operation as operation
+        generation, logical = "a"*32, "d"*32
+        physical_candidate, logical_candidate, epoch = "b"*64, "e"*64, "f"*64
+        proof = owner.LearningGenerationProof(owner.OwnerToken(1234,"birth",owner.CHILD_EXEC),
+            generation,generation,physical_candidate,"1"*64,"2"*64,())
+        prior = dict(id=generation,candidate=physical_candidate)
+        detail = dict(id=logical,candidate=logical_candidate)
+        record = dict(phase="committed",detail=detail,previous=prior,manifest={"schema":2},
+                      previous_manifest={"schema":2},managed_learning_terminal={"learning":{"epoch_sha256":epoch}})
+        pair = ((detail,record["manifest"]),(prior,record["previous_manifest"]),object(),(0,epoch))
+        payload = {"manual_hostlists":{"youtube":"","user":""},"global_exclude":"",
+                   "config_snapshot_sha256":logical_candidate}
+        writer = MagicMock()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("sys.platform","freebsd15"))
+            stack.enter_context(patch("os.geteuid",return_value=0))
+            stack.enter_context(patch("pwd.getpwnam",return_value=SimpleNamespace(pw_gid=1)))
+            stack.enter_context(patch.object(handoff,"inherited_original_locks",return_value=contextlib.nullcontext()))
+            stack.enter_context(patch.object(handoff,"DestinationCommit",return_value=writer))
+            store = MagicMock(read=MagicMock(return_value=record))
+            stack.enter_context(patch.object(operation,"SharedApplyOperation",return_value=store))
+            stack.enter_context(patch.object(operation,"_managed_learning_terminal_pair",return_value=pair))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch.object(owner,"_attest_core",return_value=proof))
+            observe = stack.enter_context(patch.object(owner,"attest_managed_learning_terminal",return_value=(proof,epoch)))
+            project = stack.enter_context(patch.object(model,"preview_original_acked_learning_tree_locked",return_value="c"*64))
+            mutate = stack.enter_context(patch.object(model,"process_original_learning_cycle",side_effect=AssertionError("P1 writer")))
+            self.assertEqual(handoff._running_preview_owner(generation,detached=False),proof)
+            observe.assert_not_called()
+            self.assertEqual(handoff._native_fd_child(generation,payload,learning=True,running_preview="locked"),
+                dict(kind="original-learning-running-preview",generation=generation,tree_sha256="c"*64,ack_authorized=False))
+            project.assert_called_once()
+            self.assertIs(project.call_args.kwargs["managed_terminal_record"],record)
+            self.assertTrue(all(call.args==(record,4) for call in observe.call_args_list))
+            project.reset_mock()
+            for name,data,mode in ((logical,payload,"locked"),
+                    (generation,{**payload,"config_snapshot_sha256":physical_candidate},"locked"),
+                    (generation,payload,"detached")):
+                with self.assertRaises(OriginalLockRefused):
+                    handoff._native_fd_child(name,data,learning=True,running_preview=mode)
+            project.assert_not_called()
+            mutate.assert_not_called()
+
     def test_stopped_learning_config_child_timeout_and_return_code_are_bounded(self):
         from unittest.mock import patch
         generation = "a" * 32
