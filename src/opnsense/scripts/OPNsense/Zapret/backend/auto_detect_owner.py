@@ -512,9 +512,12 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  learning_schema3: bool = False,
                  managed_learning: bool = False,
                  managed_terminal_record: dict | None = None,
-                 managed_learning_saved: bool = False) -> GenerationProof | LearningGenerationProof:
+                 managed_learning_saved: bool = False,
+                 managed_learning_recover_base: bool = False) -> GenerationProof | LearningGenerationProof:
     if (type(managed_learning_saved) is not bool or
-            (managed_learning_saved and not managed_learning) or
+            type(managed_learning_recover_base) is not bool or
+            (managed_learning_saved and managed_learning_recover_base) or
+            ((managed_learning_saved or managed_learning_recover_base) and not managed_learning) or
             type(managed_learning) is not bool or (managed_learning and (
             pending_ordinary_record is None or pending_auto_retirement_record is not None))):
         raise GenerationRefused("invalid_managed_learning_owner_scope")
@@ -555,7 +558,8 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                 reviewed_operation is not None or epoch_finalizing_operation is not None or
                 not learning_schema3 or type(pending_ordinary_record) is not dict or
                 record != pending_ordinary_record or
-                record["phase"] != ("managed-config-saving" if managed_learning_saved else
+                record["phase"] != ("managed-config-saving" if
+                    managed_learning_saved or managed_learning_recover_base else
                     "managed-writing" if managed_learning else "prepared") or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema") != 2 or
@@ -569,7 +573,8 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
             _validate_record(record)
             if (not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
                                              "phase": "prepared"}) or
-                    "learning" not in record["managed"]):
+                    "learning" not in record["managed"] or
+                    (managed_learning_saved and "restore" in record["managed"])):
                 raise GenerationRefused("unqualified_managed_learning_predecessor")
         owner = record["previous"]
     elif bound_staged_record is not None:
@@ -828,24 +833,28 @@ def attest_prepared_ordinary_learning_predecessor(record: dict, config_fd: int) 
 
 
 def attest_managed_learning_predecessor(record: dict, config_fd: int, *,
-                                        saved: bool = False) -> tuple[LearningGenerationProof, str]:
+                                        saved: bool = False, recover_base: bool = False) -> tuple[LearningGenerationProof, str]:
     """Private in-flight CAS predecessor, including the saved Config image.
 
-    The phase selects the logical XML image, never the physical owner.
+    The explicit scope selects the logical XML image, never the physical owner.
+    Recovering a saved base requires the real Config-saving WAL, not a phase rewrite.
     Observation alone grants neither Config save nor public ACK authority.
     """
     from shared_apply_operation import _validate_record
     from auto_detect_original_lock_handoff import _prepared_preview_scope
     _validate_record(record)
-    if (type(saved) is not bool or
-            record.get("phase") != ("managed-config-saving" if saved else "managed-writing") or
+    if (type(saved) is not bool or type(recover_base) is not bool or
+            (saved and recover_base) or
+            record.get("phase") != ("managed-config-saving" if saved or recover_base else "managed-writing") or
             "learning" not in record.get("managed", {}) or
+            (saved and "restore" in record["managed"]) or
             not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
                                          "phase": "prepared"})):
         raise GenerationRefused("unqualified_managed_learning_predecessor")
     proof, epoch = _attest_prepared_learning_predecessor(record, config_fd,
         ordinary=True, managed_learning=True,
-        **({"managed_learning_saved": True} if saved else {}))
+        **({"managed_learning_saved": True} if saved else
+           {"managed_learning_recover_base": True} if recover_base else {}))
     if epoch != record["managed"]["learning"]["epoch_sha256"]:
         raise GenerationRefused("managed_learning_epoch_changed")
     return proof, epoch
@@ -853,7 +862,8 @@ def attest_managed_learning_predecessor(record: dict, config_fd: int, *,
 
 def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
                                           ordinary: bool, managed_learning: bool = False,
-                                          managed_learning_saved: bool = False) -> tuple[LearningGenerationProof, str]:
+                                          managed_learning_saved: bool = False,
+                                          managed_learning_recover_base: bool = False) -> tuple[LearningGenerationProof, str]:
     """Read original PREPARED's running learning predecessor and immutable epoch.
 
     The caller has native FD9 and inherited Config FD4; no P2a queue lock,
@@ -870,9 +880,11 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
             type(record) is not dict or type(config_fd) is not int or config_fd < 3 or
             config_fd == 9 or type(ordinary) is not bool or
             type(managed_learning_saved) is not bool or type(managed_learning) is not bool or
-            (managed_learning_saved and (not managed_learning or not ordinary)) or
+            type(managed_learning_recover_base) is not bool or
+            (managed_learning_saved and managed_learning_recover_base) or
+            ((managed_learning_saved or managed_learning_recover_base) and (not managed_learning or not ordinary)) or
             (managed_learning and record.get("phase") !=
-                ("managed-config-saving" if managed_learning_saved else "managed-writing")) or
+                ("managed-config-saving" if managed_learning_saved or managed_learning_recover_base else "managed-writing")) or
             ordinary == ("found" in record)):
         raise GenerationRefused("native_prepared_ordinary_fd9_fd4_required" if ordinary else
                                 "native_prepared_found_fd9_fd4_required")
@@ -923,6 +935,8 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
                 scope["managed_learning"] = True
                 if managed_learning_saved:
                     scope["managed_learning_saved"] = True
+                if managed_learning_recover_base:
+                    scope["managed_learning_recover_base"] = True
             return _attest_core(
                 journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
                 active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
