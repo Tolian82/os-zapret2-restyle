@@ -791,6 +791,11 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "managed-terminal-projection"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_s14_managed_terminal_original_cleanup_recovery(self):
+        """Resume the original physical cleanup without replaying P1."""
+        self.native_cycle_case = "managed-terminal-cleanup"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_partial_projection(self):
         self.native_cycle_case = "partial-projection"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -869,7 +874,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "managed-terminal-projection", "partial-projection",
+        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "managed-terminal-projection", "managed-terminal-cleanup", "partial-projection",
                                                         "stopped-cas", "stopped-cas-drift",
                                                         "stopped-virgin-first",
                                                         "checkpoint-projection", "finished-progress-projection",
@@ -1642,7 +1647,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     self.assertEqual(final, evidence["tree_sha256"])
                     self.assertFalse(run(stopped=True))
                     return
-                if case == "managed-terminal-projection":
+                if case in ("managed-terminal-projection", "managed-terminal-cleanup"):
                     from auto_detect_cursor_chain import CursorChain, CursorChainRefused
                     from auto_detect_destination_commit import _target_identity, _replace, DestinationRefused
                     from managed_inode_barrier import seed
@@ -1720,6 +1725,96 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             return {str(p):(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
                                 for base in (active,self.work,successor,root,store.root,owned_dir,queue.root)
                                 for p in base.rglob("*") if p.is_file()}
+                        if case == "managed-terminal-cleanup":
+                            import auto_detect_epoch_receipts as receipts_module
+                            import auto_detect_cursor_chain as cursors
+                            first_n = proof.learning[0][0]
+                            chain = CursorChain(writer.receipts, queue)
+                            original_once = receipts_module._write_once
+                            original_replace = os.replace
+                            original_rotate = queue._rotate_original_source
+                            original_acknowledge = queue.acknowledge
+                            for stage in ("action", "link", "swap", "delete", "unlink", "partial", "finished"):
+                                current = chain.learning_tip(proof, self.work)
+                                slot = root / f'{current["sequence"]:08d}'
+                                host = "fresh.cleanup-" + stage + ".net"
+                                youtube.write_bytes((host+"\n").encode())
+                                with debug.open("ab") as out:
+                                    out.write(native_debug(first_n, host, str(youtube)))
+                                action_file = slot / f"rebind-{first_n:03d}.json"
+                                def interrupt_once(folder, name, *args):
+                                    if stage == "finished" and folder == slot and name == "ack.json":
+                                        raise OSError("injected_cleanup_finished")
+                                    result = original_once(folder, name, *args)
+                                    if ((stage == "action" and folder == slot and name == action_file.name) or
+                                        (stage == "delete" and folder == slot and name == f"delete-{first_n:03d}.json") or
+                                        (stage == "partial" and folder == slot / "progress" and name == f"{first_n:03d}.json")):
+                                        raise OSError("injected_cleanup_" + stage)
+                                    return result
+                                def interrupt_replace(src, dest):
+                                    if Path(dest) == youtube and Path(src).name.startswith(".new-inbox-"):
+                                        raise OSError("injected_cleanup_link")
+                                    return original_replace(src, dest)
+                                def interrupt_rotate(*args, **kwargs):
+                                    original_rotate(*args, **kwargs)
+                                    raise OSError("injected_cleanup_swap")
+                                def interrupt_ack(*args, **kwargs):
+                                    result = original_acknowledge(*args, **kwargs)
+                                    if result is True:
+                                        raise OSError("injected_cleanup_unlink")
+                                    return result
+                                if stage == "link":
+                                    fault = patch("auto_detect_queue.os.replace", interrupt_replace)
+                                elif stage == "swap":
+                                    fault = patch.object(queue, "_rotate_original_source", interrupt_rotate)
+                                elif stage == "unlink":
+                                    fault = patch.object(queue, "acknowledge", interrupt_ack)
+                                else:
+                                    fault = patch.object(receipts_module, "_write_once", interrupt_once)
+                                with fault, self.assertRaisesRegex(OSError, "injected_cleanup_" + stage):
+                                    run(_managed_terminal_record=terminal)
+                                self.assertTrue(action_file.is_file())
+                                self.assertFalse((slot / "ack.json").exists())
+                                durable = {p: p.read_bytes() for p in (slot / "intent.json", slot / "destination/plan.json", slot / "destination/checkpoint.json")}
+                                def refused_without_write():
+                                    before = inventory()
+                                    with self.assertRaises((V2OriginalConfigRefused, CursorChainRefused, DestinationRefused, SharedBundleError)):
+                                        run(_managed_terminal_record=terminal)
+                                    self.assertEqual(inventory(), before)
+                                corrupt = [action_file]
+                                if stage == "unlink":
+                                    corrupt.append(slot / f"delete-{first_n:03d}.json")
+                                if stage in ("partial", "finished"):
+                                    corrupt.append(slot / "progress" / f"{first_n:03d}.json")
+                                for path in corrupt:
+                                    original = path.read_bytes()
+                                    try:
+                                        path.write_bytes(b"{}\n")
+                                        refused_without_write()
+                                    finally:
+                                        path.write_bytes(original)
+                                if stage == "swap":
+                                    extra = queue.pending / "foreign.txt"
+                                    extra.write_bytes(b"foreign.example.net\n")
+                                    extra.chmod(0o660)
+                                    os.chown(extra, uid, queue.writer_gid)
+                                    try:
+                                        refused_without_write()
+                                    finally:
+                                        extra.unlink()
+                                with patch.object(writer, "_locked_commit", side_effect=AssertionError("cleanup replayed P1")):
+                                    self.assertTrue(run(_managed_terminal_record=terminal))
+                                self.assertTrue((slot / "ack.json").is_file())
+                                for path, data in durable.items():
+                                    self.assertEqual(path.read_bytes(), data)
+                                self.assertFalse(queue.segments())
+                                self.assertEqual(project(), _release_hash(active, uid))
+                                if stage == "action":
+                                    with writer.exclusive_targets(), patch.object(cursors, "MAX_STEPS", 2):
+                                        chain.ensure_capacity(proof, workspace=self.work, attest=lambda:proof,
+                                            _managed_context=(writer,terminal,config_fd,config))
+                                    self.assertEqual(chain.learning_tip(proof,self.work)["cycle"],1)
+                            return
                         def crash_at(target):
                             def interrupt(path, *args, **kwargs):
                                 _replace(path, *args, **kwargs)
