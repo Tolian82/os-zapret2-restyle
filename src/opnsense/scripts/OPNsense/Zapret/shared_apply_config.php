@@ -617,7 +617,8 @@ final class SharedApplyConfigWorker
                         $baseDigest === null || !preg_match('/^[a-f0-9]{64}$/D', $baseDigest))
                     : ($runtimeMode !== null || $whileP2Held !== null || $baseDigest !== null)) ||
             ($queueStream !== null && (!is_resource($queueStream) ||
-                !in_array($mode, ['begin-bound-found-save-locked',
+                !in_array($mode, ['write-managed-handoff-locked', 'begin-managed-config-save-locked',
+                    'confirm-managed-config-save-locked', 'begin-bound-found-save-locked',
                     'finish-bound-found-locked', 'recover-bound-found-locked', 'recover-found-locked',
                     'confirm-found-save-locked',
                     'finish-ordinary-restore-locked', 'recover-managed-config-locked',
@@ -1169,6 +1170,56 @@ final class SharedApplyConfigWorker
         return hash('sha256', implode("\0", [
             $plan['page'], $base, $candidate, $planSha, implode(',', $plan['changed_fields']),
         ]));
+    }
+
+    /** Reuse the sole original Config writer for managed Apply.
+     * A future qualified learning caller must retain its borrowed P2a
+     * stream across write, begin, native save and fresh-lock confirm.
+     * This adapter is not admission: the current native argv route does
+     * not accept a queue for managed-apply, and the original child must
+     * independently authorize every physical checkpoint.
+     */
+    private static function persistManagedApply(array $plan, string $planSha,
+        string $id, object $config, callable $factory, callable $joined, $queueStream = null): array
+    {
+        $modelPlan = self::managedModelPlan($plan);
+        if ($queueStream !== null) {
+            $fields = $modelPlan['changed_fields'] ?? null;
+            $candidate = $modelPlan['candidate'] ?? null;
+            if (!is_resource($queueStream) || ($modelPlan['result'] ?? null) !== 'prepared' ||
+                ($modelPlan['page'] ?? null) !== 'strategies' || !is_array($candidate) ||
+                ($candidate['general']['enabled'] ?? null) !== '1' ||
+                VoiceModelValues::text($candidate['hostlist']['mode'] ?? '') !== 'auto' ||
+                !is_array($fields) || !array_is_list($fields) || $fields === [] || count($fields) > 2 ||
+                !is_string($modelPlan['dependencies'] ?? null) ||
+                !preg_match('/^[a-f0-9]{64}$/D', $modelPlan['dependencies']) ||
+                hash_equals($modelPlan['dependencies'], VoiceSettingsSnapshot::digest($candidate))) {
+                throw new \RuntimeException('Unqualified managed learning Config plan');
+            }
+            $seen = [];
+            foreach ($fields as $field) {
+                if (!in_array($field, ['hostlist.youtubedomains', 'hostlist.userdomains'], true) ||
+                    isset($seen[$field])) {
+                    throw new \RuntimeException('Unqualified managed learning Config field');
+                }
+                $seen[$field] = true;
+            }
+        }
+        return SharedConfigCommit::persist($modelPlan, $plan['page'], $config, $factory,
+            static function (string $base, string $candidate) use ($plan, $planSha, $id, $joined, $queueStream): bool {
+                $witness = self::configSaveWitness($plan, $planSha, $base, $candidate);
+                if ($joined('write-managed-handoff-locked', $witness, $queueStream)
+                    !== ['result'=>'managed-writing', 'id'=>$id]) {
+                    throw new \RuntimeException('Original managed write outcome uncertain');
+                }
+                return $joined('begin-managed-config-save-locked', $witness, $queueStream)
+                    === ['result'=>'managed-config-saving', 'id'=>$id];
+            },
+            static function (string $snapshot) use ($plan, $planSha, $id, $joined, $queueStream): bool {
+                $witness = self::configSaveWitness($plan, $planSha, $plan['dependencies'], $snapshot);
+                return $joined('confirm-managed-config-save-locked', $witness, $queueStream)
+                    === ['result'=>'committed', 'id'=>$id];
+            });
     }
 
     /** Original Config lock across one unchanged STOPPED Remove trial.
@@ -1897,7 +1948,7 @@ final class SharedApplyConfigWorker
             $firstDisabled = $action === 'first-disabled-apply';
             $firstEnabled = $action === 'first-enabled-apply';
             $attest = static function (string $mode, string $base, string $candidate, string $phase)
-                use ($config, $id, $plan, $planSha, $managedApply, $firstDisabled, $firstEnabled, $runningBound, $stoppedBound, $queueStream): bool {
+                use ($config, $id, $plan, $planSha, $firstDisabled, $firstEnabled, $runningBound, $stoppedBound, $queueStream): bool {
                 // Hash the same parsed plan bytes and native Model snapshots on both sides of FD4.
                 if ($mode === 'confirm-managed-config-save-locked') {
                     self::requireReadableConfig();
@@ -1938,11 +1989,6 @@ final class SharedApplyConfigWorker
                         $config, $id, 'recover-first-config-locked',
                         hash('sha256', $digest . "\0" . $candidate), null, null, $queueStream)
                         === ['result'=>'original-first-config-committed', 'id'=>$id];
-                }
-                if ($managedApply && $mode === 'begin-managed-config-save-locked' &&
-                    self::originalLockedFileEvidence($config, $id, 'write-managed-handoff-locked', $digest)
-                        !== ['result'=>'managed-writing', 'id'=>$id]) {
-                    throw new \RuntimeException('Original managed write outcome uncertain');
                 }
                 return self::originalLockedFileEvidence($config, $id, $mode, $digest) ===
                     ['result'=>$phase, 'id'=>$id];
@@ -1999,12 +2045,18 @@ final class SharedApplyConfigWorker
                 }
                 return 0;
             }
-            $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
+            $managed = $action === 'managed-save' || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
             if ($firstEnabled) { @fwrite(STDERR, "S10_FIRST_TRACE=D00\n"); }
             if ($stoppedBound) { @fwrite(STDERR, "S13_STOPPED_TRACE=PH00\n"); }
             $modelPlan = $runningBound ? self::runningBoundModelPlan($plan)
-                : (($managedApply || $stoppedBound) ? self::managedModelPlan($plan) : $plan);
-            $result = SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
+                : ($stoppedBound ? self::managedModelPlan($plan) : $plan);
+            $result = $managedApply ? self::persistManagedApply($plan, $planSha, $id, $config, $factory,
+                static function (string $mode, string $witness, $borrowed) use ($config, $id): array {
+                    if ($mode === 'confirm-managed-config-save-locked') {
+                        self::requireReadableConfig();
+                    }
+                    return self::originalLockedFileEvidence($config, $id, $mode, $witness, null, null, $borrowed);
+                }, $queueStream) : SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
                 $managed
                     ? static fn(string $base, string $candidate): bool => $attest(
                         'begin-managed-config-save-locked', $base, $candidate, 'managed-config-saving')

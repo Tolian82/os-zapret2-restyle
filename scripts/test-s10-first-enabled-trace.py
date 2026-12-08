@@ -269,10 +269,16 @@ def installed_proof_trace_test(source):
         original = identity(target.stat())
         seal._release_hash = lambda path, owner: sha(target.read_bytes())
         store = SimpleNamespace(owner=target.stat().st_uid)
+        def ordinary_images(*args, learning_owned=None):
+            # This diagnostic fixture is the legacy Schema1 proof, not an
+            # Auto learning observation. Accept the current call signature
+            # while retaining the refusal of an unexpected learning scope.
+            assert learning_owned is None
+            return old, None, new, None, None, sha(new)
         scope = {"Path": Path, "DestinationRefused": Refused, "_sha": sha,
                  "_target": lambda path, owner: (path.read_bytes(), path.stat()),
                  "_target_identity": identity,
-                 "_managed_write_images": lambda *args: (old, None, new, None, None, sha(new))}
+                 "_managed_write_images": ordinary_images}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "<installed-proof>", "exec"), scope)
         attest = scope[node.name]
         row = {"name": target.name, "before_sha256": sha(old), "after_sha256": sha(new),
