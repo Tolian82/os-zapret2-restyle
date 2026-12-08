@@ -801,6 +801,18 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "managed-terminal-late"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_s14_retained_partial_progress(self):
+        self.retained_progress_boundary = "partial"
+        self.test_s14_managed_terminal_late_old_append()
+
+    def test_s14_retained_complete_progress(self):
+        self.retained_progress_boundary = "complete"
+        self.test_s14_managed_terminal_late_old_append()
+
+    def test_s14_retained_mixed_progress(self):
+        self.retained_progress_boundary = "mixed"
+        self.test_s14_managed_terminal_late_old_append()
+
     def test_s14_managed_terminal_mixed_progress(self):
         """A finished first N and an interrupted next-N rebind share one ACK."""
         self.native_cycle_case = "managed-terminal-mixed"
@@ -1749,18 +1761,44 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                                 original_rotate = queue._rotate_original_source
                                 def append_after_cut(*args, **kwargs):
                                     result = original_rotate(*args, **kwargs)
+                                    if Path(args[0]) != youtube:
+                                        return result
                                     os.write(old_fd, (late_host+"\n").encode())
                                     with debug.open("ab") as out:
                                         out.write(native_debug(first_n, late_host, str(youtube)))
-                                    raise OSError("injected_late_old_append")
+                                    if boundary == "cut":
+                                        raise OSError("injected_late_old_append")
+                                    return result
+                                boundary = getattr(self, "retained_progress_boundary", "cut")
+                                original_once = receipts_module._write_once
+                                def interrupt_progress(folder, name, *args):
+                                    result = original_once(folder, name, *args)
+                                    if boundary == "partial" and folder == slot / "progress" and name == f"{first_n:03d}.json":
+                                        raise OSError("injected_late_old_append")
+                                    if boundary == "complete" and folder == slot / "progress" and set(os.listdir(folder)) == set(os.listdir(slot / "native")):
+                                        raise OSError("injected_late_old_append")
+                                    if boundary == "mixed" and folder == slot and name == f"rebind-{second_n:03d}.json":
+                                        raise OSError("injected_late_old_append")
+                                    return result
                                 try:
-                                    with patch.object(queue, "_rotate_original_source", append_after_cut):
+                                    with patch.object(queue, "_rotate_original_source", append_after_cut), patch.object(receipts_module,"_write_once",interrupt_progress):
                                         with self.assertRaisesRegex(OSError, "injected_late_old_append"):
                                             run(_managed_terminal_record=terminal)
                                 finally:
                                     os.close(old_fd)
                                 pending = queue.segments()[0]
                                 self.assertIn((late_host+"\n").encode(), pending.read_bytes())
+                                if boundary != "cut":
+                                    progress_path = slot / "progress" / f"{first_n:03d}.json"
+                                    state = json.loads(progress_path.read_bytes())
+                                    self.assertEqual(len(state["streams"]), 2)
+                                    self.assertEqual(state["streams"][1]["path"], str(pending))
+                                    if boundary == "complete":
+                                        self.assertEqual(set(os.listdir(slot / "progress")), set(os.listdir(slot / "native")))
+                                    else:
+                                        self.assertNotEqual(set(os.listdir(slot / "progress")), set(os.listdir(slot / "native")))
+                                    if boundary == "mixed":
+                                        self.assertTrue((slot / f"rebind-{second_n:03d}.json").is_file())
                             else:
                                 original_once = receipts_module._write_once
                                 def interrupt_next(folder, name, *args):
@@ -1787,6 +1825,10 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                                 corrupt.append(slot / "progress" / f"{first_n:03d}.json")
                             else:
                                 corrupt.append(pending)
+                                if boundary != "cut":
+                                    corrupt.append(slot / "progress" / f"{first_n:03d}.json")
+                                if boundary == "mixed":
+                                    corrupt.append(slot / f"rebind-{second_n:03d}.json")
                             for path in corrupt:
                                 original = path.read_bytes()
                                 try:

@@ -5243,7 +5243,8 @@ def preview_original_finished_learning_cleanup_locked(
                 tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
                 len(tip["acked_plans"]) != tip["sequence"] or
-                set(queue.segments()) != inflight_pending):
+                (managed_terminal_record is None and
+                 set(queue.segments()) != inflight_pending)):
             raise V2OriginalConfigRefused("learning_progress_open_history_required")
         slot, intent = tip["slot"], tip["intent"]
         uid = writer.receipts.uid
@@ -5288,19 +5289,25 @@ def preview_original_finished_learning_cleanup_locked(
         source_hash = hashlib.sha256(_canonical(intent)).hexdigest()
         checkpoint_hash = hashlib.sha256(cp_raw).hexdigest()
         expected_entries = {"intent.json", "native", "destination", "progress"}
+        expected_pending = set(inflight_pending)
         finished = []
         unprocessed = []
         physical = []
         for n, row in source.items():
             state = progress.get(n)
             baseline = {key: val for key, val in row.items() if key != "streams"}
+            retained = (managed_terminal_record is not None and
+                        type(state) is dict and
+                        type(state.get("streams")) is list and
+                        len(state["streams"]) == 2)
             if (len(row["streams"]) != 1 or "retained_prefix" in row or
                     (state is not None and (
                         type(state) is not dict or
-                        set(state) != set(baseline) | {"streams"} or
+                        set(state) != set(baseline) | {"streams"} |
+                        ({"retained_prefix"} if retained else set()) or
                         any(state[key] != val for key, val in baseline.items()) or
                         type(state["streams"]) is not list or
-                        len(state["streams"]) != 1 or
+                        len(state["streams"]) != (2 if retained else 1) or
                         state["path"] != row["path"]))):
                 raise V2OriginalConfigRefused("learning_progress_unhandled_old_stream")
             end = row["streams"][0]["end"]
@@ -5335,7 +5342,9 @@ def preview_original_finished_learning_cleanup_locked(
                                  hashlib.sha256(data).hexdigest()))
                 continue
             if action_file.exists() or action_file.is_symlink():
-                expected_entries.update((action_file.name, deletion_file.name))
+                expected_entries.add(action_file.name)
+                if not retained:
+                    expected_entries.add(deletion_file.name)
                 action, action_raw = _load(action_file, uid)
                 identity = hashlib.sha256(_canonical(dict(
                     source=source_hash, native=n,
@@ -5371,14 +5380,34 @@ def preview_original_finished_learning_cleanup_locked(
                 old = dict(path=str(queue.pending / action["pending_name"]),
                            device=action["device"], inode=action["inode"],
                            offset=action["size"], prefix_sha256=action["sha256"])
-                deletion, deletion_raw = _load(deletion_file, uid)
-                expected_del = dict(schema=3, source_intent_sha256=source_hash,
-                                    checkpoint_sha256=checkpoint_hash, cursor=old)
-                if (deletion != expected_del or
-                        deletion_raw != _canonical(expected_del) or
-                        (queue.pending / action["pending_name"]).exists() or
-                        (queue.pending / action["pending_name"]).is_symlink()):
-                    raise V2OriginalConfigRefused("learning_progress_unretired_old_inode")
+                old_path = queue.pending / action["pending_name"]
+                if retained:
+                    if (deletion_file.exists() or deletion_file.is_symlink() or
+                            state["retained_prefix"] != dict(size=action["size"], sha256=action["sha256"]) or
+                            state["streams"][1] != old or old_path in expected_pending):
+                        raise V2OriginalConfigRefused("learning_progress_retained_receipt_changed")
+                    old_st, old_data, _ = _native_rebind_stable_snapshot(
+                        old_path, uid, queue.writer_gid, allowed_links=(1,))
+                    _learning_prefix(old, old_st, old_data)
+                    old_image = old_data[:action["size"]]
+                    replacement = b"".join(line for line in old_image.splitlines(keepends=True)
+                        if line[:-1].decode("ascii") not in set(remove))
+                    if ((len(replacement), hashlib.sha256(replacement).hexdigest()) !=
+                            (action["replacement_size"], action["replacement_sha256"]) or
+                            inspect(old_path, old_st.st_dev, old_st.st_ino,
+                                    owner=proof.owner, writer_gid=queue.writer_gid) is not FDState.DRAINED):
+                        raise V2OriginalConfigRefused("learning_progress_retained_source_changed")
+                    expected_pending.add(old_path)
+                    physical.append((str(old_path), old_st.st_dev, old_st.st_ino,
+                                     _file_identity(old_st), hashlib.sha256(old_data).hexdigest()))
+                else:
+                    deletion, deletion_raw = _load(deletion_file, uid)
+                    expected_del = dict(schema=3, source_intent_sha256=source_hash,
+                                        checkpoint_sha256=checkpoint_hash, cursor=old)
+                    if (deletion != expected_del or
+                            deletion_raw != _canonical(expected_del) or
+                            old_path.exists() or old_path.is_symlink()):
+                        raise V2OriginalConfigRefused("learning_progress_unretired_old_inode")
                 expected_live = dict(path=str(path), device=st.st_dev,
                                      inode=st.st_ino,
                                      offset=action["replacement_size"],
@@ -5386,11 +5415,12 @@ def preview_original_finished_learning_cleanup_locked(
                 if ((st.st_dev, st.st_ino) == (action["device"], action["inode"]) or
                         len(data) != action["replacement_size"] or
                         hashlib.sha256(data).hexdigest() != action["replacement_sha256"] or
-                        state["streams"] != [expected_live]):
+                        state["streams"] != ([expected_live, old] if retained else [expected_live])):
                     raise V2OriginalConfigRefused("learning_progress_replacement_changed")
-                finished.append(n)
+                if not retained:
+                    finished.append(n)
             else:
-                if deletion_file.exists() or deletion_file.is_symlink():
+                if retained or deletion_file.exists() or deletion_file.is_symlink():
                     raise V2OriginalConfigRefused("learning_progress_orphan_delete")
                 _learning_prefix(end, st, data)
                 if state["streams"] != [end]:
@@ -5432,7 +5462,7 @@ def preview_original_finished_learning_cleanup_locked(
             pins.append((str(path), _file_identity(stat_result),
                          hashlib.sha256(content).hexdigest()))
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if queue.locked_fd != original_fd or set(queue.segments()) != inflight_pending:
+        if queue.locked_fd != original_fd or set(queue.segments()) != expected_pending:
             raise V2OriginalConfigRefused("learning_progress_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
@@ -5605,8 +5635,13 @@ def preview_original_inflight_learning_rebind_locked(
             raise V2OriginalConfigRefused("learning_inflight_pending_not_bound")
         pending_path = queue.pending / action["pending_name"]
         pending_exists = pending_path.exists() or pending_path.is_symlink()
-        selected = queue.segments()
-        if set(selected) != ({pending_path} if pending_exists else set()):
+        selected = set(queue.segments())
+        expected_inflight = {pending_path} if pending_exists else set()
+        # Completed managed N may retain an old stream. The composed
+        # progress witness below proves the entire pending set, including
+        # this next-N action. Ordinary first-N scope remains exact here.
+        if (not expected_inflight <= selected or
+                (not completed and selected != expected_inflight)):
             raise V2OriginalConfigRefused("learning_inflight_foreign_pending")
         path = Path(source[first_n]["path"])
         live_st, live_data, live_pin = _native_rebind_stable_snapshot(
@@ -5764,8 +5799,7 @@ def preview_original_inflight_learning_rebind_locked(
             target_pins.append((str(target), _file_identity(target_st),
                                 hashlib.sha256(content).hexdigest()))
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if queue.locked_fd != fd or set(queue.segments()) != (
-                {pending_path} if pending_exists else set()):
+        if queue.locked_fd != fd or set(queue.segments()) != selected:
             raise V2OriginalConfigRefused("learning_inflight_queue_raced")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
