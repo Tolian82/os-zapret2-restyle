@@ -404,13 +404,19 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
     return digest
 
 
+def _managed_learning_boundary_digest(edit, epoch, anchor):
+    from dataclasses import asdict
+    return hashlib.sha256(json.dumps(dict(edit=asdict(edit), epoch=epoch, anchor=anchor),
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
 def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
                                    owner: int, edit, epoch: str, anchor: tuple) -> str:
-    """Project one original managed CAS between qualified cycle-zero ACKs.
+    """Project one original managed CAS across qualified ACKs and cursor anchors.
 
-    This is read-only integrity, not an ACK validator or a save/owner grant.
-    Caller supplies the original CursorChain projection under original locks
-    and a separately qualified immutable WAL edit, never GUI input.
+    A rolled-over anchor is produced only by the original locked cursor swap
+    after full readback. It carries two managed hashes, not a second journal.
+    Caller authenticates the original cursor anchor and immutable WAL pair.
     """
     from neutral_shared_apply_source_gate import LearningSingleEditPreimage
 
@@ -421,17 +427,33 @@ def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
             edit.physical_transition_allowed is not False or work.name != edit.physical_generation or
             not ID.fullmatch(edit.logical_generation) or edit.logical_generation == work.name or
             not digest(epoch) or type(anchor) is not tuple or len(anchor) != 2 or
-            type(anchor[0]) is not int or not digest(anchor[1]) or type(tip) is not dict or
-            tip.get("cycle") != 0 or tip.get("slot") is not None or tip.get("intent") is not None or
+            type(anchor[0]) is not int or not 0 <= anchor[0] <= 512 or not digest(anchor[1]) or
+            type(tip) is not dict or type(tip.get("cycle")) is not int or tip["cycle"] < 0 or
+            tip.get("slot") is not None or tip.get("intent") is not None or
             tip.get("debug_cut_pending") is not None or tip.get("epoch_sha256") != epoch or
-            type(tip.get("sequence")) is not int or not 0 <= anchor[0] <= tip["sequence"] <= 512 or
+            type(tip.get("sequence")) is not int or not 0 <= tip["sequence"] <= 512 or
             type(tip.get("acked_plans")) is not tuple or type(tip.get("acked_sha256")) is not tuple or
             len(tip["acked_plans"]) != tip["sequence"] or len(tip["acked_sha256"]) != tip["sequence"] or
-            not all(digest(value) for value in tip["acked_sha256"]) or
-            (epoch, *tip["acked_sha256"])[anchor[0]] != anchor[1] or
-            (epoch, *tip["acked_sha256"])[-1] != tip.get("previous_ack_sha256") or
-            len(set((epoch, *tip["acked_sha256"]))) != tip["sequence"] + 1):
+            not all(digest(value) for value in tip["acked_sha256"])):
         raise SharedBundleError("invalid managed learning ACK boundary")
+    base = tip.get("managed_projection")
+    if tip["cycle"] == 0:
+        if (base is not None or anchor[0] > tip["sequence"] or
+                (epoch, *tip["acked_sha256"])[anchor[0]] != anchor[1]):
+            raise SharedBundleError("invalid managed learning ACK boundary")
+        first_ack = epoch
+        kwargs = dict(_managed_boundary=(anchor[0], edit))
+    else:
+        if (type(base) is not dict or set(base) != {"boundary_sha256", "tree_sha256", "postimages", "ack_sha256"} or
+                base["ack_sha256"] != tip.get("projection_anchor_ack_sha256") or
+                base["boundary_sha256"] != _managed_learning_boundary_digest(edit, epoch, anchor) or
+                not digest(base["tree_sha256"]) or not digest(tip.get("projection_anchor_ack_sha256"))):
+            raise SharedBundleError("invalid managed learning rollover boundary")
+        first_ack = tip["projection_anchor_ack_sha256"]
+        kwargs = dict(_managed_projection_base=base)
+    if ((first_ack, *tip["acked_sha256"])[-1] != tip.get("previous_ack_sha256") or
+            len(set((first_ack, *tip["acked_sha256"]))) != tip["sequence"] + 1):
+        raise SharedBundleError("invalid managed learning ACK continuation")
     successor = work.with_name(edit.logical_generation)
     def sealed():
         prior, logical = verify_seal(work, owner=owner), verify_seal(successor, owner=owner)
@@ -442,11 +464,24 @@ def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
             raise SharedBundleError("managed learning sealed boundary changed")
         return prior, logical
     pins = sealed()
-    result, _, _ = _project_learning_tree(work, active, tip["acked_plans"], owner=owner,
-        _managed_boundary=(anchor[0], edit))
+    result, _, _ = _project_learning_tree(work, active, tip["acked_plans"], owner=owner, **kwargs)
     if sealed() != pins:
         raise SharedBundleError("managed learning boundary seals raced")
     return result
+
+
+def _fold_managed_learning_tree(work, active, tip, *, owner, edit, epoch, anchor):
+    """Compact the already validated history in the existing next cursor anchor."""
+    tree = _project_managed_learning_tree(work, active, tip, owner=owner,
+        edit=edit, epoch=epoch, anchor=anchor)
+    postimages = {name: _hash_file(active / ("managed/hostlist-" + name + ".txt"), owner, MAX_BYTES)
+                  for name in ("youtube", "user")}
+    base = dict(boundary_sha256=_managed_learning_boundary_digest(edit, epoch, anchor),
+                tree_sha256=tree, postimages=postimages, ack_sha256=tip["previous_ack_sha256"])
+    # Verify the compact form itself against the exact sealed and active tree.
+    if _project_learning_tree(work, active, (), owner=owner, _managed_projection_base=base)[0] != tree:
+        raise SharedBundleError("managed learning rollover tree changed")
+    return base
 
 
 def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
@@ -473,7 +508,8 @@ def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
 def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int,
                            pending: dict | None = None, checkpointed: bool = False,
                            _retired_logical_active: Path | None = None,
-                           _managed_boundary: tuple | None = None):
+                           _managed_boundary: tuple | None = None,
+                           _managed_projection_base: dict | None = None):
     # Historical Remove compares the archived physical trial against plans
     # which still name the ORIGINAL live paths. No pending plan may use it.
     if _retired_logical_active is not None and (
@@ -513,6 +549,20 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
         current[path] = edit.after_sha256
         if projected() != edit.after_tree_sha256:
             raise SharedBundleError("managed learning after-tree changed")
+
+    if _managed_projection_base is not None:
+        base = _managed_projection_base
+        images = base.get("postimages") if type(base) is dict else None
+        if (_managed_boundary is not None or pending is not None or _retired_logical_active is not None or
+                type(images) is not dict or set(images) != set(allowed) or
+                any(type(v) is not str or re.fullmatch(r"[0-9a-f]{64}", v) is None for v in images.values())):
+            raise SharedBundleError("invalid managed learning rollover postimages")
+        for name, path in allowed.items():
+            originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+            current[path] = images[name]
+        if _release_hash(release, owner, replacements=tuple(
+                (path, originals[path], current[path]) for path in sorted(originals))) != base.get("tree_sha256"):
+            raise SharedBundleError("managed learning rollover base tree changed")
 
     if _managed_boundary is not None and (pending is not None or _retired_logical_active is not None):
         raise SharedBundleError("invalid managed learning boundary projection scope")

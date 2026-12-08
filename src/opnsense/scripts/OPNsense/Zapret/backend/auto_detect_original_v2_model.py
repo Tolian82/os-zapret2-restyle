@@ -4599,6 +4599,58 @@ def _complete_original_learning_cycle_locked(
     return ack
 
 
+def _managed_terminal_attester(record, proof, config_fd):
+    """Select the exact pair, never let a caller substitute a proof callback."""
+    from auto_detect_owner import attest_managed_learning_terminal
+    from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
+    _, (physical, _), edit, anchor = _managed_learning_terminal_pair(record)
+    epoch = record["managed_learning_terminal"]["learning"]["epoch_sha256"]
+    store = SharedApplyOperation(owner=0)
+    def attest():
+        if (store.read() != record or
+                attest_managed_learning_terminal(record, config_fd) != (proof, epoch) or
+                (proof.generation, proof.operation_id, proof.owner_candidate_sha256) !=
+                (physical["id"], physical["id"], physical["candidate"])):
+            raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
+        return proof
+    return attest, edit, epoch, anchor
+
+
+def _managed_rollover_scope(chain, proof, workspace, context):
+    from auto_detect_original_history import _held
+    if type(context) is not tuple or len(context) != 4:
+        raise V2OriginalConfigRefused("managed_rollover_context_required")
+    writer, record, config_fd, config_path = context
+    if not isinstance(writer, DestinationCommit) or chain.queue is not writer.queue or chain.receipts is not writer.receipts:
+        raise V2OriginalConfigRefused("managed_rollover_original_writer_required")
+    attest, edit, epoch, anchor = _managed_terminal_attester(record, proof, config_fd)
+    _held(writer, proof, workspace, config_fd, config_path, attest)
+    return attest, edit, epoch, anchor
+
+
+def _fold_original_managed_learning_locked(chain, proof, workspace, context):
+    """Original rollover only: carry the verified CAS/ACK projection in its anchor.
+
+    This is not a new P1 writer or an admission for any public worker. The
+    existing Config, queue and destination locks must already be held.
+    """
+    from auto_detect_original_history import _held
+    from shared_apply_seal import _fold_managed_learning_tree
+    attest, edit, epoch, anchor = _managed_rollover_scope(chain, proof, workspace, context)
+    writer, _, config_fd, config_path = context
+    def snapshot():
+        _held(writer, proof, workspace, config_fd, config_path, attest)
+        writer.queue._verify()
+        return chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+            _projection_targets=writer.targets, _managed_projection=True, _rollover_readback=True)
+    first = snapshot()
+    result = _fold_managed_learning_tree(workspace, COMMON_ACTIVE, first,
+        owner=writer.receipts.uid, edit=edit, epoch=epoch, anchor=anchor)
+    if snapshot() != first:
+        raise V2OriginalConfigRefused("managed_rollover_history_changed")
+    return result
+
+
 def preview_original_acked_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, attest,
         managed_terminal_record=None):
@@ -4633,23 +4685,9 @@ def _preview_original_acked_learning_tree(
                                    _project_managed_learning_tree)
 
     if managed_terminal_record is not None:
-        from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
-        from auto_detect_owner import attest_managed_learning_terminal
         if detached:
             raise V2OriginalConfigRefused("managed_terminal_projection_fd9_required")
-        _, (physical, _), edit, anchor = _managed_learning_terminal_pair(managed_terminal_record)
-        epoch = managed_terminal_record["managed_learning_terminal"]["learning"]["epoch_sha256"]
-        if (proof.generation, proof.operation_id, proof.owner_candidate_sha256) != (
-                physical["id"], physical["id"], physical["candidate"]):
-            raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
-        store = SharedApplyOperation(owner=0)
-        def paired():
-            if (store.read() != managed_terminal_record or
-                    attest_managed_learning_terminal(managed_terminal_record, config_fd) != (proof, epoch)):
-                raise V2OriginalConfigRefused("managed_terminal_projection_owner_changed")
-            return proof
-        # Do not let an arbitrary callback substitute for the paired owner.
-        attest = paired
+        attest, edit, epoch, anchor = _managed_terminal_attester(managed_terminal_record, proof, config_fd)
 
     def snapshot():
         if not detached and sys.platform.startswith("freebsd"):
@@ -4661,8 +4699,9 @@ def _preview_original_acked_learning_tree(
         fd = queue.locked_fd
         chain = CursorChain(writer.receipts, queue)
         tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
-                                 _projection_targets=writer.targets)
-        if (tip["cycle"] != 0 or tip["slot"] is not None or
+                                 _projection_targets=writer.targets,
+                                 _managed_projection=managed_terminal_record is not None)
+        if ((tip["cycle"] != 0 and managed_terminal_record is None) or tip["slot"] is not None or
                 tip["intent"] is not None or tip.get("debug_cut_pending") is not None or
                 len(tip["acked_plans"]) != tip["sequence"] or queue.segments() or
                 queue.locked_fd != fd):
@@ -5743,7 +5782,7 @@ def _preflight_original_stopped_learning_resume_locked(
 def process_original_learning_cycle(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
-        psl=None, stopped=False):
+        psl=None, stopped=False, _managed_terminal_record=None):
     """One original Config/FD9/P2a minute, independent native N streams.
 
     The shared original P1/DestinationCommit handles every destination and
@@ -5752,8 +5791,12 @@ def process_original_learning_cycle(
     changes process state or manipulates firewall rules.
     """
     from auto_detect_original_history import _held
-    if type(stopped) is not bool:
+    if type(stopped) is not bool or (stopped and _managed_terminal_record is not None):
         raise V2OriginalConfigRefused("learning_cycle_invalid_owner_lifecycle")
+    context = None
+    if _managed_terminal_record is not None:
+        attest, _, _, _ = _managed_terminal_attester(_managed_terminal_record, proof, config_fd)
+        context = (writer, _managed_terminal_record, config_fd, config_path)
     chain = CursorChain(writer.receipts, writer.queue)
     with writer.exclusive_targets():
         _held(writer, proof, workspace, config_fd, config_path, attest)
@@ -5772,10 +5815,18 @@ def process_original_learning_cycle(
         # finish its remaining native/Config/P1 WAL without inventing a
         # new live log or treating a stopped PID as a running collector.
         rotated = False
+        if context is not None:
+            # Private closed-history path only. Recover an interrupted
+            # anchor swap before debug/source work; an open P1 requires its
+            # own exact managed partial-history proof before public admission.
+            chain.ensure_capacity(proof, workspace=workspace, attest=attest,
+                                  _managed_context=context)
+            _fold_original_managed_learning_locked(chain, proof, workspace, context)
         if not stopped:
             rotated = chain.rotate_learning_debug_once(
                 proof, workspace, attest=attest, inspect=inspect)
-        chain.ensure_capacity(proof, workspace=workspace, attest=attest)
+        if context is None:
+            chain.ensure_capacity(proof, workspace=workspace, attest=attest)
         prepared = chain.prepare_learning_cycle(
             proof, workspace, attest=attest, inspect=inspect)
     if prepared is None:

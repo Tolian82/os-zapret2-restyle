@@ -1714,7 +1714,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                         user.write_bytes(b"mail.example.net\n")
                         with debug.open("ab") as out:
                             out.write(native_debug(proof.learning[1][0],"mail.example.net",str(user)))
-                        self.assertTrue(run())
+                        self.assertTrue(run(_managed_terminal_record=terminal))
                         self.assertTrue((root/"00000001"/"ack.json").is_file())
                         def inventory():
                             return {str(p):(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
@@ -1738,6 +1738,88 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                                 project()
                         finally:
                             ack.write_bytes(original)
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        # Reclaim only after the same atomic anchor preserves the exact CAS.
+                        import auto_detect_cursor_chain as cursors
+                        chain = CursorChain(writer.receipts, queue)
+                        def rotate():
+                            with writer.exclusive_targets(existing_only=True), patch.object(cursors,"MAX_STEPS",2):
+                                chain.ensure_capacity(proof, workspace=self.work, attest=lambda:proof,
+                                    _managed_context=(writer,terminal,config_fd,config))
+                        rename = Path.rename
+                        def interrupted_swap(path,target):
+                            result = rename(path,target)
+                            if path == root and Path(target).name == cursors.OLD:
+                                raise OSError("after_predecessor_rename")
+                            return result
+                        with patch.object(Path,"rename",interrupted_swap):
+                            with self.assertRaisesRegex(OSError,"after_predecessor_rename"):
+                                rotate()
+                        self.assertFalse(root.exists())
+                        self.assertTrue((root.with_name(cursors.OLD)/"00000000"/"ack.json").exists())
+                        with self.assertRaises(CursorChainRefused):
+                            project()
+                        rotate()
+                        self.assertFalse((root/"00000000").exists())
+                        self.assertFalse(root.with_name(cursors.OLD).exists())
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        # A real successor P1/ACK starts from the original anchor.
+                        youtube.write_bytes(b"new-rollover.example.org\n")
+                        with debug.open("ab") as out:
+                            out.write(native_debug(proof.learning[0][0],"new-rollover.example.org",str(youtube)))
+                        self.assertTrue(run(_managed_terminal_record=terminal))
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        self.assertEqual(chain.learning_tip(proof,self.work)["cycle"],1)
+                        # Foreign folded boundary and tampered postimage cannot authorize a tree.
+                        anchor_file = root / cursors.ANCHOR
+                        raw = anchor_file.read_bytes()
+                        value = json.loads(raw)
+                        for key in ("boundary_sha256", "tree_sha256"):
+                            altered = deepcopy(value)
+                            altered["managed_projection"][key] = "0"*64
+                            anchor_file.write_bytes(cursors._canonical(altered))
+                            with self.assertRaises((SharedBundleError, V2OriginalConfigRefused)):
+                                project()
+                        anchor_file.write_bytes(raw)
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        # Foreign anchor must refuse before any P1/ACK writes.
+                        altered = deepcopy(value)
+                        altered["managed_projection"]["postimages"]["user"] = "0"*64
+                        anchor_file.write_bytes(cursors._canonical(altered))
+                        snapshot = inventory()
+                        with self.assertRaises((SharedBundleError, V2OriginalConfigRefused)):
+                            run(_managed_terminal_record=terminal)
+                        self.assertEqual(inventory(), snapshot)
+                        anchor_file.write_bytes(raw)
+                        user.write_bytes(b"new-second-rollover.example.net\n")
+                        with debug.open("ab") as out:
+                            out.write(native_debug(proof.learning[1][0],"new-second-rollover.example.net",str(user)))
+                        self.assertTrue(run(_managed_terminal_record=terminal))
+                        self.assertEqual(project(),_release_hash(active,uid))
+                        # A crash after installing the successor anchor retains the old chain.
+                        def interrupted_successor(path,target):
+                            result = rename(path,target)
+                            if path.name == cursors.NEXT and Path(target) == root:
+                                raise OSError("after_successor_rename")
+                            return result
+                        with patch.object(Path,"rename",interrupted_successor):
+                            with self.assertRaisesRegex(OSError,"after_successor_rename"):
+                                rotate()
+                        self.assertTrue(root.exists())
+                        self.assertTrue((root.with_name(cursors.OLD)/"00000000"/"ack.json").exists())
+                        with self.assertRaises(CursorChainRefused):
+                            project()
+                        raw = anchor_file.read_bytes()
+                        altered = json.loads(raw)
+                        altered["previous_ack_sha256"] = "0"*64
+                        anchor_file.write_bytes(cursors._canonical(altered))
+                        with self.assertRaises(CursorChainRefused):
+                            rotate()
+                        self.assertTrue(root.with_name(cursors.OLD).exists())
+                        anchor_file.write_bytes(raw)
+                        rotate()
+                        self.assertFalse(root.with_name(cursors.OLD).exists())
+                        self.assertEqual(chain.learning_tip(proof,self.work)["cycle"],2)
                         self.assertEqual(project(),_release_hash(active,uid))
                     return
                 if case == "acked-projection":
