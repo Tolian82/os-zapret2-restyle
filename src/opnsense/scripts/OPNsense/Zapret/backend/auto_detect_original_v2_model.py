@@ -4739,6 +4739,14 @@ def _preview_original_acked_learning_tree(
     return digest
 
 
+def _original_learning_pending_from_tip(tip, managed_terminal_record):
+    """Use only old cursor names already pinned by the original ACK chain."""
+    if managed_terminal_record is None:
+        return set()
+    return {Path(cursor["path"]) for row in tip["state"].values()
+            for cursor in row["streams"][1:]}
+
+
 def preview_original_partial_learning_tree_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
         manual_hostlists, global_exclude, attest, inspect=probe_pending_fd,
@@ -4774,7 +4782,9 @@ def preview_original_partial_learning_tree_locked(
         if ((tip["cycle"] != 0 and managed_terminal_record is None) or
                 tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
-                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+                len(tip["acked_plans"]) != tip["sequence"] or
+                set(queue.segments()) != _original_learning_pending_from_tip(
+                    tip, managed_terminal_record)):
             raise V2OriginalConfigRefused("learning_partial_open_history_required")
         slot, intent = tip["slot"], tip["intent"]
         if (intent.get("generation") != proof.generation or
@@ -4810,7 +4820,8 @@ def preview_original_partial_learning_tree_locked(
             data, st = _target(path, writer.receipts.uid)
             pins[str(path)] = (_file_identity(st), hashlib.sha256(data).hexdigest())
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if queue.locked_fd != fd or queue.segments():
+        if (queue.locked_fd != fd or set(queue.segments()) !=
+                _original_learning_pending_from_tip(tip, managed_terminal_record)):
             raise V2OriginalConfigRefused("learning_partial_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
@@ -5044,7 +5055,9 @@ def preview_original_checkpointed_learning_tree_locked(
         if ((tip["cycle"] != 0 and managed_terminal_record is None) or
                 tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
-                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+                len(tip["acked_plans"]) != tip["sequence"] or
+                set(queue.segments()) != _original_learning_pending_from_tip(
+                    tip, managed_terminal_record)):
             raise V2OriginalConfigRefused("learning_checkpoint_open_history_required")
         slot, intent = tip["slot"], tip["intent"]
         entries = set(os.listdir(slot))
@@ -5111,7 +5124,8 @@ def preview_original_checkpointed_learning_tree_locked(
             s13_atime_pins.append(tuple(atimes))
         s13_phase("pins")
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if queue.locked_fd != held_fd or queue.segments():
+        if (queue.locked_fd != held_fd or set(queue.segments()) !=
+                _original_learning_pending_from_tip(tip, managed_terminal_record)):
             raise V2OriginalConfigRefused("learning_checkpoint_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
@@ -5161,13 +5175,15 @@ def preview_original_checkpointed_learning_tree_locked(
 
 def preview_original_finished_learning_cleanup_locked(
         writer, proof, workspace, *, config_fd, config_path, owned_root,
-        attest, inspect=probe_pending_fd, _partial=False, managed_terminal_record=None):
+        attest, inspect=probe_pending_fd, _partial=False, managed_terminal_record=None,
+        _inflight=None):
     """Prove a complete original N progress batch before its missing ACK.
 
     Source-only: no P1 replay, producer unlink, new progress, ACK or Start.
-    Partial progress requires the explicit prefix witness. Unretired pending
-    and ambiguous rebind remain outside this proof. A rolled history is
-    admitted only under the exact managed terminal projection.
+    Partial progress requires the explicit prefix witness. A managed running
+    caller can compose this with the separately attested next-N action;
+    STOPPED and unqualified rebind remain outside that scope. A rolled history
+    is admitted only under the exact managed terminal projection.
     """
     import os
     from auto_detect_original_history import _held
@@ -5184,6 +5200,24 @@ def preview_original_finished_learning_cleanup_locked(
 
     if type(_partial) is not bool:
         raise V2OriginalConfigRefused("learning_progress_partial_mode_invalid")
+    # The managed in-flight witness may compose with this exact completed
+    # prefix. Its own snapshot validates the skipped next-N physical action.
+    # Standalone STOPPED and complete progress retain the original fence.
+    inflight_pending = set()
+    if _inflight is not None:
+        if (managed_terminal_record is None or not _partial or
+                type(_inflight) is not tuple or len(_inflight) != 4):
+            raise V2OriginalConfigRefused("learning_progress_inflight_scope_required")
+        inflight_n, inflight_action, pending_exists, has_deletion = _inflight
+        if (type(inflight_n) is not int or type(inflight_action) is not dict or
+                inflight_action.get("native_number") != inflight_n or
+                type(pending_exists) is not bool or type(has_deletion) is not bool or
+                type(inflight_action.get("pending_name")) is not str or not re.fullmatch(
+                    rf"native-{proof.generation}-{inflight_n}-[0-9a-f]{{32}}\.txt",
+                    inflight_action["pending_name"])):
+            raise V2OriginalConfigRefused("learning_progress_inflight_not_bound")
+        if pending_exists:
+            inflight_pending = {writer.queue.pending / inflight_action["pending_name"]}
     if (not isinstance(owned_root, Path) or not owned_root.is_absolute() or
             set(writer.targets) != {"auto", *KNOWN_HOSTLISTS} or
             any(writer.targets[name] != owned_root / (name + ".txt")
@@ -5208,7 +5242,8 @@ def preview_original_finished_learning_cleanup_locked(
         if ((tip["cycle"] != 0 and managed_terminal_record is None) or
                 tip["slot"] is None or tip["intent"] is None or
                 tip.get("debug_cut_pending") is not None or
-                len(tip["acked_plans"]) != tip["sequence"] or queue.segments()):
+                len(tip["acked_plans"]) != tip["sequence"] or
+                set(queue.segments()) != inflight_pending):
             raise V2OriginalConfigRefused("learning_progress_open_history_required")
         slot, intent = tip["slot"], tip["intent"]
         uid = writer.receipts.uid
@@ -5234,6 +5269,12 @@ def preview_original_finished_learning_cleanup_locked(
             if (not names or names == expected or names - expected or
                     names != set(ordered[:len(names)])):
                 raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
+            if _inflight is not None:
+                if ordered[len(names)] != f"{inflight_n:03d}.json":
+                    raise V2OriginalConfigRefused("learning_progress_inflight_not_next")
+                observed, raw = _load(slot / f"rebind-{inflight_n:03d}.json", uid)
+                if observed != inflight_action or raw != _canonical(inflight_action):
+                    raise V2OriginalConfigRefused("learning_progress_inflight_action_changed")
             progress = {}
             for n in source:
                 if f"{n:03d}.json" in names:
@@ -5265,6 +5306,14 @@ def preview_original_finished_learning_cleanup_locked(
             end = row["streams"][0]["end"]
             original_stream = row["streams"][0]
             path = Path(row["path"])
+            if _inflight is not None and n == inflight_n:
+                if state is not None:
+                    raise V2OriginalConfigRefused("learning_progress_inflight_already_done")
+                expected_entries.add(f"rebind-{n:03d}.json")
+                if has_deletion:
+                    expected_entries.add(f"delete-{n:03d}.json")
+                unprocessed.append(n)
+                continue
             st, data, _ = _native_rebind_stable_snapshot(
                 path, uid, queue.writer_gid, allowed_links=(1,))
             if inspect(path, st.st_dev, st.st_ino, owner=proof.owner,
@@ -5383,7 +5432,7 @@ def preview_original_finished_learning_cleanup_locked(
             pins.append((str(path), _file_identity(stat_result),
                          hashlib.sha256(content).hexdigest()))
         _held(writer, proof, workspace, config_fd, config_path, attest)
-        if queue.locked_fd != original_fd or queue.segments():
+        if queue.locked_fd != original_fd or set(queue.segments()) != inflight_pending:
             raise V2OriginalConfigRefused("learning_progress_queue_changed")
         if sys.platform.startswith("freebsd"):
             require_lifecycle_lock()
@@ -5395,6 +5444,10 @@ def preview_original_finished_learning_cleanup_locked(
     first = snapshot()
     if snapshot() != first:
         raise V2OriginalConfigRefused("learning_progress_state_raced")
+    if _inflight is not None:
+        # Include all completed/untouched N and destination pins in the
+        # composed witness; compare these again in the outer snapshot.
+        return first
     tip, cp, cp_raw, progress, projected, _, _, finished, unprocessed = first
     return dict(tree_sha256=projected["tree_sha256"],
                 sequence=tip["sequence"],
@@ -5434,7 +5487,9 @@ def preview_original_inflight_learning_rebind_locked(
     delete intent is evidence only. Neither checkpoint nor this observation
     grants P1 reexecution, cleanup, physical ACK or Start. A deleted old
     inode without progress requires the explicit bound-delete witness.
-    Other N operations remain OPEN; rollover requires the managed projection.
+    The managed pair may qualify the next-N action after a separately
+    verified completed prefix; ordinary STOPPED remains first-N only.
+    Rollover requires the managed projection.
     """
     import os
     from auto_detect_original_history import _held
@@ -5496,7 +5551,17 @@ def preview_original_inflight_learning_rebind_locked(
         source = _learning_native_records(slot / "native", intent, uid)
         if not source:
             raise V2OriginalConfigRefused("learning_inflight_no_native_source")
-        first_n = next(iter(source))
+        from auto_detect_epoch_receipts import _directory
+        _directory(slot / "progress", uid)
+        progress_names = set(os.listdir(slot / "progress"))
+        completed = ()
+        if managed_terminal_record is not None and progress_names:
+            ordered = list(source)
+            completed = tuple(ordered[:len(progress_names)])
+            if (len(completed) >= len(ordered) or
+                    progress_names != {f"{n:03d}.json" for n in completed}):
+                raise V2OriginalConfigRefused("learning_inflight_progress_not_prefix")
+        first_n = list(source)[len(completed)]
         action_file = slot / f"rebind-{first_n:03d}.json"
         action, action_raw = _load(action_file, uid)
         if (action_raw != _canonical(action) or type(action) is not dict):
@@ -5558,19 +5623,25 @@ def preview_original_inflight_learning_rebind_locked(
             old_st, old_data, old_pin = _native_rebind_stable_snapshot(
                 pending_path, uid, queue.writer_gid, allowed_links=(1, 2))
         if not old_retired:
+            # A RUNNING producer can append to the detached original inode.
+            # The sealed prefix is unchanged; the original completer retains
+            # the suffix rather than treating it as consumed by this ACK.
+            retained_append = (managed_terminal_record is not None and pending_exists and
+                (live_st.st_dev, live_st.st_ino) != (action["device"], action["inode"]))
+            old_image = old_data[:action["size"]] if retained_append else old_data
             if ((old_st.st_dev, old_st.st_ino) !=
                     (action["device"], action["inode"]) or
-                    len(old_data) != action["size"] or
-                    hashlib.sha256(old_data).hexdigest() != action["sha256"]):
+                    len(old_image) != action["size"] or
+                    hashlib.sha256(old_image).hexdigest() != action["sha256"]):
                 raise V2OriginalConfigRefused("learning_inflight_old_preimage_changed")
             _learning_prefix(end, old_st, old_data)
             eligible = _learning_safe_native_hosts(
-                writer, proof, source[first_n], old_data, owned_root=owned_root,
+                writer, proof, source[first_n], old_image, owned_root=owned_root,
                 manual_hostlists=manual_hostlists, global_exclude=global_exclude,
                 psl=psl)
             if removal != sorted(eligible)[:32]:
                 raise V2OriginalConfigRefused("learning_inflight_p1_cleanup_changed")
-            replacement = b"".join(line for line in old_data.splitlines(keepends=True)
+            replacement = b"".join(line for line in old_image.splitlines(keepends=True)
                                    if line[:-1].decode("ascii") not in set(removal))
             if (len(replacement) != action["replacement_size"] or
                     hashlib.sha256(replacement).hexdigest() !=
@@ -5625,16 +5696,21 @@ def preview_original_inflight_learning_rebind_locked(
             if deletion != expected or raw != _canonical(expected):
                 raise V2OriginalConfigRefused("learning_inflight_delete_not_original")
             expected_entries.add(deletion_file.name)
-        from auto_detect_epoch_receipts import _directory
-        _directory(slot / "progress", uid)
-        if os.listdir(slot / "progress") or set(os.listdir(slot)) != expected_entries:
+        mixed_progress = None
+        if completed:
+            mixed_progress = preview_original_finished_learning_cleanup_locked(
+                writer, proof, workspace, config_fd=config_fd, config_path=config_path,
+                owned_root=owned_root, attest=attest, inspect=inspect, _partial=True,
+                managed_terminal_record=managed_terminal_record,
+                _inflight=(first_n, action, pending_exists, has_deletion))
+        elif os.listdir(slot / "progress") or set(os.listdir(slot)) != expected_entries:
             raise V2OriginalConfigRefused("learning_inflight_progress_or_foreign_receipt")
         native_pins = [(str(path), live_pin, hashlib.sha256(live_data).hexdigest())]
         if pending_exists:
             native_pins.append((str(pending_path), old_pin,
                                 hashlib.sha256(old_data).hexdigest()))
         for n, row in source.items():
-            if n == first_n:
+            if n == first_n or n in completed:
                 continue
             if (len(row["streams"]) != 1 or
                     "retained_prefix" in row):
@@ -5696,12 +5772,12 @@ def preview_original_inflight_learning_rebind_locked(
             if managed_terminal_record is None and attest_original_stopped_learning_for_scope(attest) != proof:
                 raise V2OriginalConfigRefused("learning_inflight_stopped_owner_raced")
         return (tip, cp, cp_raw, action, phase, projected,
-                tuple(native_pins), tuple(target_pins))
+                tuple(native_pins), tuple(target_pins), mixed_progress)
 
     first = snapshot()
     if snapshot() != first:
         raise V2OriginalConfigRefused("learning_inflight_physical_race")
-    tip, cp, cp_raw, action, phase, projected, _, _ = first
+    tip, cp, cp_raw, action, phase, projected, _, _, _ = first
     return dict(tree_sha256=projected["tree_sha256"],
                 sequence=tip["sequence"],
                 previous_ack_sha256=tip["previous_ack_sha256"],
@@ -5806,21 +5882,31 @@ def _preflight_original_checkpoint_cleanup_locked(
     if progress_dir.exists() or progress_dir.is_symlink():
         _directory(progress_dir, writer.receipts.uid)
         progress_names = set(os.listdir(progress_dir))
+        native_numbers = tip["intent"]["native_numbers"]
+        first_n = native_numbers[0]
         if progress_names:
-            native = {f"{n:03d}.json" for n in tip["intent"]["native_numbers"]}
+            native = {f"{n:03d}.json" for n in native_numbers}
             if not progress_names <= native:
                 raise V2OriginalConfigRefused("learning_stopped_preflight_foreign_progress")
-            checker = (preview_original_finished_learning_cleanup_locked
-                       if progress_names == native else
-                       preview_original_partial_learning_cleanup_locked)
-            checker(writer, proof, workspace, config_fd=config_fd,
-                    config_path=config_path, owned_root=owned_root,
-                    attest=attest, inspect=inspect,
-                    managed_terminal_record=managed_terminal_record)
-            return "progress"
-        # Empty progress is only expected once the original physical
-        # completer has started; its first-N in-flight action MUST exist.
-        first_n = tip["intent"]["native_numbers"][0]
+            mixed = False
+            if managed_terminal_record is not None and progress_names != native:
+                count = len(progress_names)
+                if progress_names != {f"{n:03d}.json" for n in native_numbers[:count]}:
+                    raise V2OriginalConfigRefused("learning_progress_partial_set_invalid")
+                first_n = native_numbers[count]
+                next_action = slot / f"rebind-{first_n:03d}.json"
+                mixed = next_action.exists() or next_action.is_symlink()
+            if not mixed:
+                checker = (preview_original_finished_learning_cleanup_locked
+                           if progress_names == native else
+                           preview_original_partial_learning_cleanup_locked)
+                checker(writer, proof, workspace, config_fd=config_fd,
+                        config_path=config_path, owned_root=owned_root,
+                        attest=attest, inspect=inspect,
+                        managed_terminal_record=managed_terminal_record)
+                return "progress"
+        # First or next in-flight action: the composed managed witness
+        # verifies the completed prefix and all remaining untouched N.
         action = slot / f"rebind-{first_n:03d}.json"
         if not action.exists() and not action.is_symlink():
             preview_original_checkpointed_learning_tree_locked(
@@ -5909,7 +5995,8 @@ def _preflight_original_managed_learning_open_locked(
             global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
             managed_terminal_record=managed_terminal_record)
     elif plan.exists() or plan.is_symlink():
-        if writer.queue.segments():
+        if set(writer.queue.segments()) != _original_learning_pending_from_tip(
+                tip, managed_terminal_record):
             raise V2OriginalConfigRefused("managed_learning_open_foreign_pending")
         preview_original_partial_learning_tree_locked(
             writer, proof, workspace, config_fd=config_fd, config_path=config_path,
@@ -5917,7 +6004,9 @@ def _preflight_original_managed_learning_open_locked(
             global_exclude=global_exclude, attest=attest, inspect=inspect, psl=psl,
             managed_terminal_record=managed_terminal_record)
     else:
-        if writer.queue.segments() or set(os.listdir(slot)) != {"intent.json", "native"}:
+        if (set(writer.queue.segments()) != _original_learning_pending_from_tip(
+                tip, managed_terminal_record) or
+                set(os.listdir(slot)) != {"intent.json", "native"}):
             raise V2OriginalConfigRefused("managed_learning_prepared_has_effects")
         prefix = chain.attest_learning_cycle_prefix(
             proof, workspace, slot, intent, attest=attest, inspect=inspect)

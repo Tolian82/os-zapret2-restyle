@@ -796,6 +796,16 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         self.native_cycle_case = "managed-terminal-cleanup"
         self.test_tz6v4_independent_native_minute_cycles()
 
+    def test_s14_managed_terminal_late_old_append(self):
+        """An append through the old FD must survive a crash and the next P1."""
+        self.native_cycle_case = "managed-terminal-late"
+        self.test_tz6v4_independent_native_minute_cycles()
+
+    def test_s14_managed_terminal_mixed_progress(self):
+        """A finished first N and an interrupted next-N rebind share one ACK."""
+        self.native_cycle_case = "managed-terminal-mixed"
+        self.test_tz6v4_independent_native_minute_cycles()
+
     def test_tz6v4_partial_projection(self):
         self.native_cycle_case = "partial-projection"
         self.test_tz6v4_independent_native_minute_cycles()
@@ -874,7 +884,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
         from auto_detect_owned_sources import read_owned
         active = self.root / "independent-runtime"
         managed = active / "managed"
-        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "managed-terminal-projection", "managed-terminal-cleanup", "partial-projection",
+        if (getattr(self, "native_cycle_case", "") in ("acked-projection", "managed-terminal-projection", "managed-terminal-cleanup", "managed-terminal-late", "managed-terminal-mixed", "partial-projection",
                                                         "stopped-cas", "stopped-cas-drift",
                                                         "stopped-virgin-first",
                                                         "checkpoint-projection", "finished-progress-projection",
@@ -1647,7 +1657,7 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                     self.assertEqual(final, evidence["tree_sha256"])
                     self.assertFalse(run(stopped=True))
                     return
-                if case in ("managed-terminal-projection", "managed-terminal-cleanup"):
+                if case in ("managed-terminal-projection", "managed-terminal-cleanup", "managed-terminal-late", "managed-terminal-mixed"):
                     from auto_detect_cursor_chain import CursorChain, CursorChainRefused
                     from auto_detect_destination_commit import _target_identity, _replace, DestinationRefused
                     from managed_inode_barrier import seed
@@ -1725,6 +1735,140 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                             return {str(p):(p.stat().st_ino,p.stat().st_mtime_ns,p.read_bytes())
                                 for base in (active,self.work,successor,root,store.root,owned_dir,queue.root)
                                 for p in base.rglob("*") if p.is_file()}
+                        if case in ("managed-terminal-late", "managed-terminal-mixed"):
+                            import auto_detect_epoch_receipts as receipts_module
+                            first_n, second_n = (item[0] for item in proof.learning[:2])
+                            slot = root / "00000001"
+                            host = "fresh.boundary.net"
+                            late_host = "late.retained.org"
+                            youtube.write_bytes((host+"\n").encode())
+                            with debug.open("ab") as out:
+                                out.write(native_debug(first_n, host, str(youtube)))
+                            if case == "managed-terminal-late":
+                                old_fd = os.open(youtube, os.O_WRONLY | os.O_APPEND)
+                                original_rotate = queue._rotate_original_source
+                                def append_after_cut(*args, **kwargs):
+                                    result = original_rotate(*args, **kwargs)
+                                    os.write(old_fd, (late_host+"\n").encode())
+                                    with debug.open("ab") as out:
+                                        out.write(native_debug(first_n, late_host, str(youtube)))
+                                    raise OSError("injected_late_old_append")
+                                try:
+                                    with patch.object(queue, "_rotate_original_source", append_after_cut):
+                                        with self.assertRaisesRegex(OSError, "injected_late_old_append"):
+                                            run(_managed_terminal_record=terminal)
+                                finally:
+                                    os.close(old_fd)
+                                pending = queue.segments()[0]
+                                self.assertIn((late_host+"\n").encode(), pending.read_bytes())
+                            else:
+                                original_once = receipts_module._write_once
+                                def interrupt_next(folder, name, *args):
+                                    result = original_once(folder, name, *args)
+                                    if folder == slot and name == f"rebind-{second_n:03d}.json":
+                                        raise OSError("injected_mixed_progress")
+                                    return result
+                                with patch.object(receipts_module, "_write_once", interrupt_next):
+                                    with self.assertRaisesRegex(OSError, "injected_mixed_progress"):
+                                        run(_managed_terminal_record=terminal)
+                                self.assertTrue((slot / "progress" / f"{first_n:03d}.json").is_file())
+                                self.assertTrue((slot / f"rebind-{second_n:03d}.json").is_file())
+                            self.assertFalse((slot / "ack.json").exists())
+                            # Test refusals against the same actual checkpoint,
+                            # not a synthetic next-owner receipt.
+                            def refused_without_write():
+                                before = inventory()
+                                with self.assertRaises((V2OriginalConfigRefused, CursorChainRefused,
+                                                        DestinationRefused, SharedBundleError)):
+                                    run(_managed_terminal_record=terminal)
+                                self.assertEqual(inventory(), before)
+                            corrupt = [slot / f"rebind-{(first_n if case == 'managed-terminal-late' else second_n):03d}.json"]
+                            if case == "managed-terminal-mixed":
+                                corrupt.append(slot / "progress" / f"{first_n:03d}.json")
+                            else:
+                                corrupt.append(pending)
+                            for path in corrupt:
+                                original = path.read_bytes()
+                                try:
+                                    path.write_bytes(b"!" + original[1:])
+                                    refused_without_write()
+                                finally:
+                                    path.write_bytes(original)
+                            extra = queue.pending / "foreign.txt"
+                            extra.write_bytes(b"foreign.example.net\n")
+                            extra.chmod(0o660)
+                            os.chown(extra, uid, queue.writer_gid)
+                            try:
+                                refused_without_write()
+                            finally:
+                                extra.unlink()
+                            durable = {p: p.read_bytes() for p in (slot / "intent.json", slot / "destination/plan.json", slot / "destination/checkpoint.json")}
+                            with patch.object(writer, "_locked_commit", side_effect=AssertionError("cleanup replayed P1")):
+                                self.assertTrue(run(_managed_terminal_record=terminal))
+                            self.assertTrue((slot / "ack.json").is_file())
+                            for path, data in durable.items():
+                                self.assertEqual(path.read_bytes(), data)
+                            if case == "managed-terminal-late":
+                                self.assertIn((late_host+"\n").encode(), pending.read_bytes())
+                                self.assertNotIn(b"retained.org\n", writer.targets["youtube"].read_bytes())
+                                # Bound retained source is valid during the
+                                # next original partial Found/managed plan.
+                                def crash_after_found(path, *args, **kwargs):
+                                    _replace(path, *args, **kwargs)
+                                    if path == writer.targets["youtube"]:
+                                        raise DestinationRefused("injected_retained_partial_found")
+                                with patch("auto_detect_destination_commit._replace", crash_after_found):
+                                    with self.assertRaises((V2OriginalConfigRefused, DestinationRefused)):
+                                        run(_managed_terminal_record=terminal)
+                                self.assertFalse((root / "00000002" / "ack.json").exists())
+                                self.assertIn((late_host+"\n").encode(), pending.read_bytes())
+                                self.assertTrue(run(_managed_terminal_record=terminal))
+                                self.assertIn(b"retained.org\n", writer.targets["youtube"].read_bytes())
+                            self.assertFalse(queue.segments())
+                            self.assertEqual(project(), _release_hash(active, uid))
+                            if case == "managed-terminal-mixed":
+                                chain = CursorChain(writer.receipts, queue)
+                                original_rotate = queue._rotate_original_source
+                                original_acknowledge = queue.acknowledge
+                                # The composed witness also has to account for
+                                # next-N pending and bound post-unlink states.
+                                for stage in ("swap", "unlink"):
+                                    current = chain.learning_tip(proof, self.work)
+                                    slot = root / f'{current["sequence"]:08d}'
+                                    for n, path, domain in ((first_n, youtube, "first"),
+                                                            (second_n, user, "second")):
+                                        host = f"fresh.{domain}-{stage}.net"
+                                        path.write_bytes((host+"\n").encode())
+                                        with debug.open("ab") as out:
+                                            out.write(native_debug(n, host, str(path)))
+                                    def interrupt_rotate(path, *args, **kwargs):
+                                        result = original_rotate(path, *args, **kwargs)
+                                        if path == user:
+                                            raise OSError("injected_mixed_swap")
+                                        return result
+                                    def interrupt_ack(path, *args, **kwargs):
+                                        result = original_acknowledge(path, *args, **kwargs)
+                                        if result is True and path.name.startswith(f"native-{proof.generation}-{second_n}-"):
+                                            raise OSError("injected_mixed_unlink")
+                                        return result
+                                    fault = (patch.object(queue, "_rotate_original_source", interrupt_rotate)
+                                             if stage == "swap" else
+                                             patch.object(queue, "acknowledge", interrupt_ack))
+                                    with fault, self.assertRaisesRegex(OSError, "injected_mixed_" + stage):
+                                        run(_managed_terminal_record=terminal)
+                                    self.assertTrue((slot / "progress" / f"{first_n:03d}.json").is_file())
+                                    self.assertFalse((slot / "progress" / f"{second_n:03d}.json").exists())
+                                    self.assertFalse((slot / "ack.json").exists())
+                                    self.assertEqual(len(queue.segments()), 1 if stage == "swap" else 0)
+                                    durable = {p: p.read_bytes() for p in (slot / "intent.json", slot / "destination/plan.json", slot / "destination/checkpoint.json")}
+                                    with patch.object(writer, "_locked_commit", side_effect=AssertionError("mixed cleanup replayed P1")):
+                                        self.assertTrue(run(_managed_terminal_record=terminal))
+                                    self.assertTrue((slot / "ack.json").is_file())
+                                    self.assertFalse(queue.segments())
+                                    for path, data in durable.items():
+                                        self.assertEqual(path.read_bytes(), data)
+                                    self.assertEqual(project(), _release_hash(active, uid))
+                            return
                         if case == "managed-terminal-cleanup":
                             import auto_detect_epoch_receipts as receipts_module
                             import auto_detect_cursor_chain as cursors
