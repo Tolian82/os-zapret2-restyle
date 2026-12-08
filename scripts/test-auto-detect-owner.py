@@ -726,6 +726,134 @@ class OwnerGenerationTests(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_managed_learning_saved_config_keeps_physical_owner(self):
+        import fcntl
+        import stat
+        from contextlib import ExitStack
+        from auto_detect_epoch_receipts import _canonical
+        from auto_detect_origin_map import ORIGIN_FILE
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import SharedApplyOperation, _managed_learning_intent
+        base_xml = ('<opnsense><OPNsense><Zapret><general><enabled>1</enabled></general>'
+                    '<hostlist><mode>auto</mode><youtubedomains>old.example</youtubedomains>'
+                    '</hostlist></Zapret></OPNsense></opnsense>')
+        saved_xml = base_xml.replace('old.example', 'new.example')
+        self._write(self.work/'candidate.xml',base_xml)
+        for path in (self.release,self.active):
+            self._write(path/'dvtws.original.args','--port=989\n')
+            self._write(path/ORIGIN_FILE,'{"schema":1}\n')
+        self.map = dict(schema=3,generation=OP_ID,activation_authorized=True,
+                        evidence=owner_mod.LEARNING_ACTIVE)
+        self.refresh()
+        prior = self.record['detail']
+        detail = dict(id='d'*32,page='strategies',base=prior['candidate'],candidate='e'*64,
+                      changed_fields=['hostlist.youtubedomains'])
+        successor = self.work_root/detail['id']
+        shutil.copytree(self.work,successor)
+        (successor/'bundle-seal.json').unlink()
+        self._write(successor/'candidate.xml',saved_xml)
+        self._write(successor/'plan.json',json.dumps(dict(page='strategies',dependencies=detail['base'],
+                                                        changed_fields=detail['changed_fields'])))
+        create_seal(successor,owner=UID)
+        def manifest(owner):
+            return dict(schema=2,generation=owner['id'],candidate_sha256=owner['candidate'],
+                        root_sha256='f'*64,seal_sha256=hashlib.sha256(
+                            (self.work_root/owner['id']/'bundle-seal.json').read_bytes()).hexdigest())
+        prepared = dict(schema=1,phase='prepared',detail=detail,previous=prior,
+                        manifest=manifest(detail),previous_manifest=manifest(prior))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,UID,os.getegid(),links]
+        epoch = dict(generation=OP_ID,files=[])
+        epoch_sha = hashlib.sha256(_canonical(epoch)).hexdigest()
+        edit = LearningSingleEditPreimage(OP_ID,prior['candidate'],prepared['previous_manifest']['seal_sha256'],
+            detail['id'],detail['candidate'],prepared['manifest']['seal_sha256'],'1'*64,'2'*64,
+            (('managed/hostlist-youtube.txt','3'*64),('managed/hostlist-user.txt','4'*64)),
+            (('user','5'*64),('youtube','6'*64)),'hostlist-youtube.txt','3'*64,'7'*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row = _managed_learning_intent(prepared,edit,running_sha256='8'*64,
+                                      epoch_sha256=epoch_sha,ack_anchor=(0,epoch_sha))
+        token = '.auto-detect-'+'a'*32+'.tmp'
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        writing = dict(prepared,phase='managed-writing',managed=row)
+        saving = dict(writing,phase='managed-config-saving')
+        live = self.journal.parent/'config.xml'
+        self._write(live,base_xml)
+        store = SharedApplyOperation(self.journal,owner=UID)
+        store._persist_record(writing)
+        core = owner_mod._attest_core
+        with ExitStack() as stack:
+            fd = stack.enter_context(live.open('r+b')).fileno()
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            stack.enter_context(patch.object(owner_mod.sys,'platform','freebsd15'))
+            stack.enter_context(patch.object(owner_mod.os,'geteuid',return_value=0))
+            stack.enter_context(patch.object(owner_mod,'WORK',self.work_root))
+            secure = owner_mod._secure_bytes
+            stack.enter_context(patch.object(owner_mod,'_secure_bytes',
+                side_effect=lambda path,limit,uid:secure(path,limit,UID)))
+            stack.enter_context(patch('voice_ipfw_adapter.require_lifecycle_lock'))
+            stack.enter_context(patch('auto_detect_original_lock_handoff.assert_inherited_config_fd',
+                side_effect=lambda n,p,**kw:assert_inherited_config_fd(n,live,owner_uid=UID)))
+            stack.enter_context(patch('neutral_root_stage.verify_original_operation_pins'))
+            stack.enter_context(patch.object(owner_mod,'SharedApplyOperation',return_value=store))
+            stack.enter_context(patch.object(owner_mod,'_valid_learning_active',return_value=()))
+            def physical(**kw):
+                return core(**dict(kw,journal=self.journal,work_root=self.work_root,active=self.active,
+                    child_pidfile=self.child,monitor_pidfile=self.monitor,runner=self.ps,owner_uid=UID,
+                    argv_reader=lambda pid:[EXE,*self.ps.args.split(),'--sockarg=0x200','--user=nobody']))
+            stack.enter_context(patch.object(owner_mod,'_attest_core',side_effect=physical))
+            verify = stack.enter_context(patch('auto_detect_epoch_receipts.EpochReceipts')).return_value.verify_learning_stopped_epoch
+            verify.return_value = epoch
+            run = owner_mod.attest_managed_learning_predecessor
+            before = run(writing,fd)
+            self.assertEqual(before[0].generation,OP_ID)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(writing,fd,saved=True)
+            self.assertEqual(store._checkpoint_managed_config(writing,saved=False,
+                attest=lambda:run(writing,fd)==before,shared_work_parent=self.work_root,
+                managed_learning=True),saving)
+            def confirm():
+                return store._checkpoint_managed_config(saving,saved=True,
+                    attest=lambda:run(saving,fd,saved=True)==before,
+                    shared_work_parent=self.work_root,managed_learning=True)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                confirm()  # base is not a saved candidate
+            self.assertEqual(store.read(),saving)
+            self._write(live,saved_xml)
+            self.assertEqual(run(saving,fd,saved=True),before)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd)
+            self._write(live,saved_xml.replace('new.example','foreign.example'))
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            self._write(live,saved_xml)
+            def race(*args,**kwargs):
+                self._write(live,base_xml)
+                return epoch
+            verify.side_effect = race
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            verify.side_effect = None
+            self._write(live,saved_xml)
+            self._write(successor/'candidate.xml',base_xml)
+            with self.assertRaises(owner_mod.GenerationRefused):
+                run(saving,fd,saved=True)
+            self._write(successor/'candidate.xml',saved_xml)
+            self.assertEqual(run(saving,fd,saved=True),before)
+            self.assertEqual(store.read(),saving)
+            terminal = confirm()
+            self.assertEqual(terminal['phase'],'committed')
+            self.assertEqual(terminal['managed_learning_terminal'],row)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(live.read_text(),saved_xml)
+            with live.open('rb') as other:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
     def test_freebsd_kernel_argv_above_ps_limit_and_malformed_refusal(self):
         long_argv = [EXE, "--port=989", "--lua-init=@" + "x" * 2200,
                      "--sockarg=0x200", "--user=nobody"]
