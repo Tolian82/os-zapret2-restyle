@@ -70,7 +70,22 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            # OPNsense 26.7.11 moved build dependencies to the signed aux repo.
+            # Enable it only in the existing disposable ACK Reload route,
+            # using the stock firmware repository generator (no OS upgrade).
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true) /usr/local/sbin/opnsense-update -sd -A "$(opnsense-version -x)" -E ;;
+            esac
             pkg update -f
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true)
+                if ! provider=$(pkg -o REPO_AUTOUPDATE=false rquery -r OPNsense-aux '%n|%o|%R' gmake) ||
+                   [ "$provider" != 'gmake|devel/gmake|OPNsense-aux' ]; then
+                  echo 'G07_INFRA_REFUSED:OPNSENSE_AUX_GMAKE_UNAVAILABLE' >&2
+                  exit 1
+                fi
+                echo 'G07_OPNSENSE_AUX_GMAKE_PROVIDER=PASS' ;;
+            esac
             pkg install -y git ca_root_nss jq gmake pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
