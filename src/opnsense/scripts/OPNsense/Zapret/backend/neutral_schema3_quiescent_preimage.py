@@ -4225,10 +4225,16 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
         record.get("phase") in ("activated", "epoch-finalizing") and
         "previous" not in record and "previous_manifest" not in record and "found" not in record and
         "first_running_sha256" in record and "first_pretraffic_sha256" in record)
+    managed_learning = (type(record) is dict and
+        record.get("phase") in (MANAGED_WRITING, MANAGED_CONFIG_SAVING) and
+        record.get("manifest", {}).get("schema") == 2 and
+        record.get("previous_manifest", {}).get("schema") == 2 and
+        type(record.get("managed")) is dict and "learning" in record["managed"] and
+        "previous" in record)
     if (type(record) is not dict or store.read() != record or
             (not first_learning and (
             record.get("phase") not in ("activating", "activated", "config-saved", MANAGED_WRITING, MANAGED_CONFIG_SAVING) or
-            "found" in record or record.get("manifest", {}).get("schema") != 1 or
+            "found" in record or (record.get("manifest", {}).get("schema") != 1 and not managed_learning) or
             (record["phase"] == "config-saved" and "previous" in record) or
             ("previous" in record and record["previous"]["candidate"] != record["detail"]["base"]) or
             ("previous" not in record and (record["phase"] not in ("activating", "activated", "config-saved") or
@@ -4275,6 +4281,10 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
         result = store.read()
         expected = {**record, "phase": phase}
         expected.pop("managed", None)
+        if managed_learning and phase == "committed":
+            if "restore" in record["managed"]:
+                raise QuiescentPreimageRefused("BOUND_MANAGED_RECOVERY_ROLLBACK_STARTED")
+            expected["managed_learning_terminal"] = record["managed"]
         if phase == "restored":
             from shared_apply_operation import _first_inert_pending_failure_scope
             if _first_inert_pending_failure_scope(record):
@@ -4283,15 +4293,25 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
             raise QuiescentPreimageRefused("BOUND_COLD_RESTORE_READBACK_REQUIRED")
         return result
 
-    if first_learning:
-        work, candidate, sources = _learning_release_sources(WORK / detail["id"] / "release")
-        if work != WORK / detail["id"] or candidate != detail["candidate"]:
+    if first_learning or managed_learning:
+        # A managed CAS retains the old physical generation. Borrow that
+        # generation's original P2a, never the new logical Config owner's.
+        source = record["previous"] if managed_learning else detail
+        if managed_learning:
+            from neutral_root_stage import verify_original_operation_pins
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        work, candidate, sources = _learning_release_sources(WORK / source["id"] / "release")
+        if work != WORK / source["id"] or candidate != source["candidate"]:
             raise QuiescentPreimageRefused("FIRST_LEARNING_SAVED_SOURCE_CHANGED")
-        _, names = _qualified_learning_sources(sources, PRODUCER_ROOT)
+        generation, names = _qualified_learning_sources(sources, PRODUCER_ROOT)
+        if managed_learning and generation != source["id"]:
+            raise QuiescentPreimageRefused("BOUND_MANAGED_RECOVERY_SOURCE_CHANGED")
         queue, receipts = _original_epoch_queue(names)
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise QuiescentPreimageRefused("FIRST_LEARNING_SAVED_QUEUE_CHANGED")
         with queue.exclusive(existing_only=True):
+            if managed_learning:
+                verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             return invoke(queue.locked_fd)
     retired = record.get("previous_manifest", {}).get("schema") == 2
     if "previous" not in record:

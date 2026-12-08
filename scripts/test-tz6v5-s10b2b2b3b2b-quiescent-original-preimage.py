@@ -3427,5 +3427,107 @@ class StagedQuiescentTests(unittest.TestCase):
                 saved(learning, queue_fd=3)
 
 
+class ManagedLearningRecoveryParentTests(unittest.TestCase):
+    """Original parent joins PHP with the *physical* generation's P2a lock."""
+
+    def run_case(self, phase, outcome, *, fault=None, restore=False):
+        import fcntl
+        import json
+        import subprocess
+        import tempfile
+        from contextlib import contextmanager
+        prior = dict(id="a"*32, page="strategies", candidate="b"*64)
+        detail = dict(id="c"*32, page="strategies", base=prior["candidate"], candidate="d"*64)
+        row = dict(learning=dict(ack_sequence=1, ack_sha256="e"*64))
+        if restore:
+            row["restore"] = {"test": "already-started"}
+        record = dict(schema=1, phase=phase, detail=detail, previous=prior,
+            manifest={"schema":2}, previous_manifest={"schema":2}, managed=row)
+        terminal = {**record, "phase":outcome}
+        terminal.pop("managed")
+        if outcome == "committed" and fault != "missing-terminal-pin":
+            terminal["managed_learning_terminal"] = row
+        store = Mock()
+        store.read.return_value = record
+        name = f"learning-{prior['id']}-1.txt"
+        sources = ((1,"youtube",str(gate.PRODUCER_ROOT/name)),)
+        workspace = gate.WORK/prior["id"]
+        source = (workspace, prior["candidate"], sources)
+        if fault == "logical-source":
+            source = (gate.WORK/detail["id"], detail["candidate"], sources)
+        if fault == "foreign-map":
+            source = (workspace, prior["candidate"], ((1,"youtube",str(gate.PRODUCER_ROOT/f"learning-{detail['id']}-1.txt")),))
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            path = Path(folder)/"queue.lock"
+            path.touch()
+            queue = Mock(root=gate.PRODUCER_ROOT, uid=0)
+            if fault == "foreign-queue":
+                queue.root = Path(folder)
+            receipts = Mock(root=gate.EPOCH_ROOT)
+            @contextmanager
+            def exclusive(*, existing_only):
+                self.assertTrue(existing_only)
+                with path.open("r+b") as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                    queue.locked_fd = lock.fileno()
+                    if fault == "journal-race":
+                        store.read.return_value = terminal
+                    yield
+            queue.exclusive.side_effect = exclusive
+            def invoke(argv, **kwargs):
+                action = "managed-save-recover" if phase == "managed-config-saving" else "ordinary-restore-finish"
+                self.assertEqual(argv[-4:], [action, detail["id"],"strategies",f"--queue-fd={queue.locked_fd}"])
+                self.assertEqual(kwargs["pass_fds"],(queue.locked_fd,9))
+                with path.open("rb") as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                if fault == "timeout":
+                    raise subprocess.TimeoutExpired("php",90)
+                if fault == "wrong-receipt":
+                    return Mock(returncode=0,stdout=b'{"result":"foreign"}\n')
+                store.read.return_value = terminal
+                result = ("original-managed-config-"+outcome if phase == "managed-config-saving"
+                          else "original-bound-cold-restored")
+                return Mock(returncode=0,stdout=(json.dumps(dict(result=result,id=detail["id"]))+"\n").encode())
+            stack.enter_context(patch.object(sys,"platform","freebsd15"))
+            stack.enter_context(patch.object(os,"geteuid",return_value=0))
+            stack.enter_context(patch.object(gate,"require_lifecycle_lock"))
+            stack.enter_context(patch.object(gate,"SharedApplyOperation",return_value=store))
+            pins = stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            selected = stack.enter_context(patch("auto_detect_post_drop._learning_release_sources",return_value=source))
+            borrowed = stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+            run = stack.enter_context(patch.object(gate,"_run_bound_restore_joined",side_effect=invoke))
+            if fault or (restore and outcome == "committed"):
+                with self.assertRaises(gate.QuiescentPreimageRefused):
+                    gate.native_finish_bound_cold_restore(record)
+            else:
+                self.assertEqual(gate.native_finish_bound_cold_restore(record),terminal)
+                self.assertEqual(store.read(),terminal)
+            selected.assert_called_once_with(workspace/"release")
+            if fault in ("logical-source","foreign-map"):
+                borrowed.assert_not_called()
+            else:
+                borrowed.assert_called_once_with((name,))
+            if fault in ("logical-source","foreign-map","foreign-queue","journal-race"):
+                run.assert_not_called()
+            else:
+                run.assert_called_once()
+                self.assertEqual(pins.call_count,2)
+            with path.open("rb") as other:
+                fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+
+    def test_parent_joins_original_physical_queue_and_keeps_terminal_pair(self):
+        for phase,outcome in (("managed-writing","restored"),("managed-config-saving","restored"),
+                              ("managed-config-saving","committed")):
+            with self.subTest(phase=phase,outcome=outcome):
+                self.run_case(phase,outcome)
+
+    def test_parent_refuses_foreign_scope_uncertainty_and_incomplete_terminal(self):
+        for fault in ("logical-source","foreign-map","foreign-queue","journal-race","timeout",
+                      "wrong-receipt","missing-terminal-pin"):
+            with self.subTest(fault=fault):
+                self.run_case("managed-config-saving","committed",fault=fault)
+        self.run_case("managed-config-saving","committed",restore=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
