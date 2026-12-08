@@ -563,8 +563,9 @@ class FinalBoundRuntimeReadOnly(unittest.TestCase):
         receipt = gate.FinalBoundRuntimeReceipt(generation, "c" * 64, digest,
             "d" * 64, None, None, "native-managed-kernel-empty")
 
-        def advance(phase, expected, attest):
+        def advance(phase, expected, attest, *, _running_auto_origin=None):
             self.assertEqual((phase, expected), ("committed", record))
+            self.assertIsNone(_running_auto_origin)  # legacy schema1 cannot carry Auto handoff
             calls.append("wal-witness")
             if not attest():
                 raise SharedOperationError("witness refused")
@@ -674,6 +675,43 @@ class LockedRunningPredecessorReadOnly(unittest.TestCase):
                 with self.assertRaises(gate.PreviousPhysicalRefused):
                     run()
                 mock.side_effect = None
+
+            # Live Auto drift is accepted only via the already-held original
+            # queue and Config descriptions, with the original ACK projector.
+            from contextlib import contextmanager
+            record.update(schema=1)
+            record["detail"].update(page="strategies", candidate="6" * 64,
+                                    changed_fields=["hostlist.youtubedomains"])
+            record["previous"]["page"] = "strategies"
+            record["manifest"]["schema"] = 2
+            evolved = replace(preimage, active_release_sha256="9" * 64)
+            observations = []
+            @contextmanager
+            def locked(record_arg, *, queue_fd, config_fd):
+                self.assertIs(record_arg, record)
+                self.assertEqual((queue_fd, config_fd), (3, 4))
+                observations.append("held")
+                yield ("9" * 64, {"youtube": b"", "user": b""})
+            with patch("auto_detect_original_lock_handoff.prepared_learning_observation_locked",
+                       side_effect=locked, create=True), \
+                 patch.object(gate, "_prepared_prior_tree", return_value=("f" * 64, "9" * 64)) as projection:
+                with self.assertRaises(gate.PreviousPhysicalRefused):
+                    run(preimage=evolved)
+                observed = run(preimage=evolved, queue_fd=3)
+                self.assertEqual(observed.release_sha256, "9" * 64)
+                self.assertEqual(observed.epoch_sha256, "2" * 64)
+                self.assertFalse(observed.physical_transition_allowed)
+                self.assertEqual(observations, ["held", "held"])
+                projection.return_value = ("8" * 64, "9" * 64)
+                with self.assertRaises(gate.PreviousPhysicalRefused):
+                    run(preimage=evolved, queue_fd=3)
+                projection.return_value = ("f" * 64, "8" * 64)
+                with self.assertRaises(gate.PreviousPhysicalRefused):
+                    run(preimage=evolved, queue_fd=3)
+                for fd in (4, 9, True, 2):
+                    with self.assertRaises(gate.PreviousPhysicalRefused):
+                        run(preimage=evolved, queue_fd=fd)
+            record["manifest"]["schema"] = 1
 
             # A running inert owner uses the same original physical witness,
             # but must not be confused with a learning epoch.

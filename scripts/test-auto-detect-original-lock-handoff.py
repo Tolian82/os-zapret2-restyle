@@ -368,6 +368,78 @@ class OriginalLockHandoffTests(unittest.TestCase):
                     handoff._native_fd_child(bad_id, bad_payload, learning=True, running_preview="prepared")
             locked.assert_not_called(); mutate.assert_not_called()
 
+    def test_prepared_locked_observation_borrows_original_fds(self):
+        import fcntl
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import auto_detect_original_lock_handoff as handoff
+        import auto_detect_original_v2_model as model
+        import auto_detect_post_drop as post_drop
+        import auto_detect_owned_sources as owned
+        prior, candidate = "a" * 32, "b" * 64
+        record = {"schema":1, "phase":"prepared",
+            "detail":{"id":"d" * 32,"base":candidate,"candidate":"e" * 64,
+                      "page":"strategies","changed_fields":["hostlist.youtubedomains"]},
+            "previous":{"id":prior,"candidate":candidate,"page":"strategies"},
+            "manifest":{"schema":2},"previous_manifest":{"schema":2}}
+        proof = SimpleNamespace(generation=prior,operation_id=prior,
+            learning=((1,"youtube","/owned/youtube.txt"),))
+        lock = self.base / "target.lock"
+        lock.touch(mode=0o600)
+        owned_root = self.base / "owned"
+        queue = DurableInbox(self.producer, owner_uid=os.geteuid())
+        data = {"youtube":"learned.example.org\n","user":""}
+        with ExitStack() as stack:
+            stack.enter_context(self.queue.exclusive())
+            config = stack.enter_context(self.config.open("rb"))
+            fcntl.flock(config.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd9 = stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch.object(handoff,"CONFIG_PATH",self.config))
+            # Portable real kernel locks; only native owner and ACK evidence
+            # are substituted. No nested PHP process is permitted.
+            stack.enter_context(patch.object(handoff,"_prepared_preview_owner",return_value=proof))
+            stack.enter_context(patch.object(handoff,"AUTO_LOCK",lock))
+            stack.enter_context(patch.object(handoff,"OWNED_ROOT",owned_root))
+            stack.enter_context(patch.object(post_drop,"_original_epoch_queue",
+                return_value=(queue,SimpleNamespace(uid=os.geteuid()))))
+            stack.enter_context(patch.object(handoff,"assert_inherited_config_fd",
+                side_effect=lambda fd,path,**kw: assert_inherited_config_fd(fd,path,owner_uid=os.geteuid())))
+            read = stack.enter_context(patch.object(owned,"read_owned",side_effect=lambda *a,**kw: dict(data)))
+            nested = stack.enter_context(patch.object(handoff.subprocess,"run",side_effect=AssertionError("nested PHP")))
+            def project(writer, actual, work, **kw):
+                self.assertIs(writer.queue,queue)
+                self.assertTrue(queue._held and writer._gui_held)
+                self.assertEqual(queue.locked_fd,self.queue.locked_fd)
+                self.assertEqual(kw["config_fd"],config.fileno())
+                with lock.open("rb") as foreign:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(foreign,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(kw["attest"](),proof)
+                return "c" * 64
+            ack = stack.enter_context(patch.object(model,"preview_original_acked_learning_tree_locked",side_effect=project))
+            args = dict(queue_fd=self.queue.locked_fd,config_fd=config.fileno())
+            with handoff.prepared_learning_observation_locked(record,**args) as (tree, sources):
+                self.assertEqual((tree,sources),("c" * 64,{k:v.encode() for k,v in data.items()}))
+                sources["youtube"] = b"different"
+            self.assertEqual(ack.call_count,2)
+            self.assertFalse(queue._held)
+            self.assertTrue(self.queue._held)
+            with self.assertRaises(OriginalLockRefused):
+                with handoff.prepared_learning_observation_locked(record,**args):
+                    data["user"] = "raced.example.org\n"
+            for fd in (9,config.fileno(),True,2):
+                with self.assertRaises(OriginalLockRefused):
+                    with handoff.prepared_learning_observation_locked(record,queue_fd=fd,config_fd=config.fileno()):
+                        self.fail("foreign scope")
+            with self.queue.lock.open("rb") as other:
+                with self.assertRaises(QueueSafetyError):
+                    with handoff.prepared_learning_observation_locked(record,queue_fd=other.fileno(),config_fd=config.fileno()):
+                        self.fail("foreign queue description")
+            nested.assert_not_called()
+            self.assertTrue(fd9.called)
+            self.assertTrue(read.called)
+
     def test_prepared_preview_owner_is_exact_and_private(self):
         import contextlib
         from dataclasses import replace

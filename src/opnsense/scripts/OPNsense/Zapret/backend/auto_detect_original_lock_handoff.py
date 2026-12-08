@@ -595,6 +595,61 @@ def preview_native_prepared_learning_tree(record: dict) -> str:
     return result["tree_sha256"]
 
 
+@contextmanager
+def prepared_learning_observation_locked(record: dict, *, queue_fd: int, config_fd: int):
+    """Re-use the original inherited P2a/Config and existing target lock.
+
+    This is the Config-held half of the same PREPARED read-side bridge.
+    No nested PHP, new queue lock, P1 write, ACK or lifecycle authorization.
+    The caller may compare compiled CAS bytes while these locks are held.
+    """
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_original_v2_model import preview_original_acked_learning_tree_locked
+    from auto_detect_owned_sources import KNOWN_HOSTLISTS, read_owned
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (type(queue_fd) is not int or type(config_fd) is not int or
+            min(queue_fd, config_fd) < 3 or queue_fd == config_fd or
+            9 in (queue_fd, config_fd) or not _prepared_preview_scope(record)):
+        raise OriginalLockRefused("original_prepared_locked_scope_required")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    proof = _prepared_preview_owner(record, config_fd=config_fd)
+    names = tuple(Path(path).name for _, _, path in proof.learning)
+    queue, receipts = _original_epoch_queue(names)
+    with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
+        writer = DestinationCommit(receipts, queue, {"auto": AUTO_HOSTLIST,
+            "youtube": OWNED_ROOT / "youtube.txt", "user": OWNED_ROOT / "user.txt"}, AUTO_LOCK)
+
+        def attest():
+            require_lifecycle_lock()
+            return _prepared_preview_owner(record, config_fd=config_fd)
+
+        def snapshot():
+            if attest() != proof:
+                raise OriginalLockRefused("original_prepared_locked_owner_changed")
+            tree = preview_original_acked_learning_tree_locked(writer, proof,
+                WORK / proof.operation_id, config_fd=config_fd, config_path=CONFIG_PATH,
+                attest=attest)
+            sources = read_owned(OWNED_ROOT, owner_uid=0)
+            if (type(tree) is not str or re.fullmatch(r"[a-f0-9]{64}", tree) is None or
+                    type(sources) is not dict or set(sources) != set(KNOWN_HOSTLISTS) or
+                    any(type(value) is not str for value in sources.values()) or attest() != proof):
+                raise OriginalLockRefused("original_prepared_locked_snapshot_changed")
+            return tree, {name: sources[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
+
+        with writer.exclusive_targets(existing_only=True):
+            before = snapshot()
+            # Never expose the mutable comparison baseline to the caller.
+            yield before[0], dict(before[1])
+            if snapshot() != before:
+                raise OriginalLockRefused("original_prepared_locked_snapshot_changed")
+    require_lifecycle_lock()
+    if _prepared_preview_owner(record, config_fd=config_fd) != proof:
+        raise OriginalLockRefused("original_prepared_locked_owner_changed")
+
+
 # The 4-MiB per-manual fields, preserved 1-MiB exclusions, JSON metadata and
 # escaping need a separate *finite* original PHP->Python FD payload budget.
 # This is NOT a configd argv, HTTP POST or mutable system/PHP memory limit.

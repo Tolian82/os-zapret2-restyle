@@ -171,7 +171,7 @@ class OwnerGenerationTests(unittest.TestCase):
     def witness(self, *, epoch_finalizing_operation=None,
                 reviewed_operation=None, learning_schema3=False,
                 pending_found_record=None, pending_ordinary_record=None,
-                bound_staged_record=None):
+                bound_staged_record=None, managed_learning=False):
         return owner_mod._attest_core(
             journal=self.journal, work_root=self.work_root, active=self.active,
             child_pidfile=self.child, monitor_pidfile=self.monitor,
@@ -181,7 +181,7 @@ class OwnerGenerationTests(unittest.TestCase):
             pending_found_record=pending_found_record,
             pending_ordinary_record=pending_ordinary_record,
             bound_staged_record=bound_staged_record,
-            learning_schema3=learning_schema3,
+            learning_schema3=learning_schema3, managed_learning=managed_learning,
             argv_reader=lambda pid: [EXE, *self.ps.args.split(),
                                      "--sockarg=0x200", "--user=nobody"],
         )
@@ -466,6 +466,40 @@ class OwnerGenerationTests(unittest.TestCase):
                 stale = {**current, "phase": "activated"}
                 with self.assertRaises(owner_mod.GenerationRefused):
                     self.witness(learning_schema3=True, pending_ordinary_record=stale)
+            # Private managed-writing scope retains the exact prior epoch;
+            # the public worker and ordinary PREPARED attester still refuse.
+            from shared_apply_operation import _validate_record
+            managed = {**ordinary, "phase":"managed-writing",
+                "detail":{**detail,"changed_fields":["hostlist.youtubedomains"]},
+                "managed":{"name":"hostlist-youtube.txt","before_sha256":"1"*64,
+                    "after_sha256":"2"*64,"running_sha256":"3"*64,
+                    "before_identity":[1,2,3,4,5,0o100600,UID,0,1],
+                    "learning":{"schema":1,"epoch_sha256":"4"*64,
+                        "before_tree_sha256":"5"*64,"after_tree_sha256":"6"*64,
+                        "acked_postimages":[["managed/hostlist-youtube.txt","1"*64],
+                            ["managed/hostlist-user.txt","7"*64]],
+                        "owned_source_sha256":[["user","8"*64],["youtube","9"*64]],
+                        "candidate_identity":[1,20,3,4,5,0o100600,UID,0,1]}}}
+            _validate_record(managed)
+            self._write(self.journal / "operation.json",json.dumps(managed))
+            self.assertEqual(self.witness(learning_schema3=True,
+                pending_ordinary_record=managed,managed_learning=True),confirmed)
+            for scope in ({}, {"pending_ordinary_record":managed},
+                          {"pending_ordinary_record":managed,"managed_learning":True,
+                           "pending_found_record":managed},
+                          {"pending_ordinary_record":ordinary,"managed_learning":True}):
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    self.witness(learning_schema3=True,**scope)
+            with patch.object(owner_mod,"_attest_prepared_learning_predecessor",
+                    return_value=(confirmed,"4"*64)) as wrapper:
+                self.assertEqual(owner_mod.attest_managed_learning_predecessor(managed,4),
+                                 (confirmed,"4"*64))
+                wrapper.assert_called_once_with(managed,4,ordinary=True,managed_learning=True)
+                wrapper.return_value=(confirmed,"0"*64)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    owner_mod.attest_managed_learning_predecessor(managed,4)
+                with self.assertRaises(owner_mod.GenerationRefused):
+                    owner_mod.attest_managed_learning_predecessor(ordinary,4)
             self._write(self.journal / "operation.json",
                         json.dumps(self.record) + "\n")
         with patch.object(owner_mod.sys, "platform", "linux"):

@@ -509,7 +509,11 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  pending_auto_retirement_record: dict | None = None,
                  bound_staged_record: dict | None = None,
                  argv_reader=None,
-                 learning_schema3: bool = False) -> GenerationProof | LearningGenerationProof:
+                 learning_schema3: bool = False,
+                 managed_learning: bool = False) -> GenerationProof | LearningGenerationProof:
+    if type(managed_learning) is not bool or (managed_learning and (
+            pending_ordinary_record is None or pending_auto_retirement_record is not None)):
+        raise GenerationRefused("invalid_managed_learning_owner_scope")
     if argv_reader is None:
         argv_reader = _freebsd_argv
     if type(learning_schema3) is not bool or (
@@ -533,13 +537,22 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
         if (pending_found_record is not None or bound_staged_record is not None or
                 reviewed_operation is not None or epoch_finalizing_operation is not None or
                 not learning_schema3 or type(pending_ordinary_record) is not dict or
-                record != pending_ordinary_record or record["phase"] != "prepared" or
+                record != pending_ordinary_record or
+                record["phase"] != ("managed-writing" if managed_learning else "prepared") or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema") != 2 or
                 type(record.get("previous")) is not dict or
                 record["previous"]["id"] == record["detail"]["id"] or
                 record["previous"]["candidate"] != record["detail"]["base"]):
             raise GenerationRefused("unqualified_prepared_ordinary_predecessor")
+        if managed_learning:
+            from shared_apply_operation import _validate_record
+            from auto_detect_original_lock_handoff import _prepared_preview_scope
+            _validate_record(record)
+            if (not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
+                                             "phase": "prepared"}) or
+                    "learning" not in record["managed"]):
+                raise GenerationRefused("unqualified_managed_learning_predecessor")
         owner = record["previous"]
     elif bound_staged_record is not None:
         # Private read-only candidate inspection, never a terminal/ACK owner.
@@ -792,8 +805,25 @@ def attest_prepared_ordinary_learning_predecessor(record: dict, config_fd: int) 
     return _attest_prepared_learning_predecessor(record, config_fd, ordinary=True)
 
 
+def attest_managed_learning_predecessor(record: dict, config_fd: int) -> tuple[LearningGenerationProof, str]:
+    """Private in-flight CAS predecessor; no Config save or public ACK authority."""
+    from shared_apply_operation import _validate_record
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
+    _validate_record(record)
+    if (record.get("phase") != "managed-writing" or
+            "learning" not in record.get("managed", {}) or
+            not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
+                                         "phase": "prepared"})):
+        raise GenerationRefused("unqualified_managed_learning_predecessor")
+    proof, epoch = _attest_prepared_learning_predecessor(record, config_fd,
+                                                        ordinary=True, managed_learning=True)
+    if epoch != record["managed"]["learning"]["epoch_sha256"]:
+        raise GenerationRefused("managed_learning_epoch_changed")
+    return proof, epoch
+
+
 def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
-                                          ordinary: bool) -> tuple[LearningGenerationProof, str]:
+                                          ordinary: bool, managed_learning: bool = False) -> tuple[LearningGenerationProof, str]:
     """Read original PREPARED's running learning predecessor and immutable epoch.
 
     The caller has native FD9 and inherited Config FD4; no P2a queue lock,
@@ -820,6 +850,8 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
                 from neutral_root_stage import verify_original_operation_pins
                 verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             scope = {"pending_ordinary_record" if ordinary else "pending_found_record": record}
+            if managed_learning:
+                scope["managed_learning"] = True
             return _attest_core(
                 journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
                 active=COMMON_ACTIVE, child_pidfile=CHILD_PID,

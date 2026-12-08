@@ -473,6 +473,115 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(decision.changed_active,(name,))
         self.assertEqual(decision.changed_inactive,())
         self.assertFalse(decision.physical_transition_allowed)
+        # Drive the actual native PREPARED semantic consumer with genuine
+        # old/new seals and evolved HOSTLIST bytes. Only FreeBSD owner/FD9
+        # observations and the already qualified pinned-source reads are mocked.
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from neutral_native_parity import NativeParity
+        from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        op, prior = new.work.name, old.work.name
+        root, old_root = "1" * 64, "2" * 64
+        source = gate.SourceGateReceipt("auto", "3" * 64, (),
+            status="ORIGINAL_SEALED_POSTPROMOTION_PARITY_ONLY",
+            generation=op, original_seal_sha256=hashlib.sha256(
+                (new.work/"bundle-seal.json").read_bytes()).hexdigest(),
+            effective=new_effective, requested_enabled=True,
+            native=NativeParity("auto", "4" * 64, "5" * 64,
+                "ORIGINAL_SOURCE_MAP", 0, 2, 2, (), (), "6" * 64, 19000, 19099))
+        record = {"schema":2, "phase":"prepared",
+            "detail":{"id":op,"base":base,"candidate":candidate,
+                      "page":"strategies","changed_fields":["hostlist.youtubedomains"]},
+            "previous":{"id":prior,"candidate":base,"page":"strategies"},
+            "manifest":{"schema":2,"root_sha256":root,"seal_sha256":source.original_seal_sha256},
+            "previous_manifest":{"schema":2,"root_sha256":old_root,
+                "seal_sha256":hashlib.sha256((old.work/"bundle-seal.json").read_bytes()).hexdigest()}}
+        physical = CompletePriorPreimage(op,root,prior,old_seal["sha256"]["release"],
+            retired,base,"tun0",5432,"birth",6543,"monitor-birth","7" * 64)
+        state = PreviousRuntimeReceipt(op,root,prior,base,"ready",5,2)
+        store = Mock(read=Mock(return_value=record))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+            stack.enter_context(patch("shared_apply_seal.WORK",old.work.parent))
+            stack.enter_context(patch("neutral_schema3_previous_physical.COMMON_ACTIVE",live))
+            stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",
+                return_value={"engine_version":"v1.0.7"}))
+            stack.enter_context(patch.object(gate,"_read_pinned_effective",
+                side_effect=lambda *,detail,**kw: (new_effective if detail["id"]==op else old_effective,True)))
+            stack.enter_context(patch("neutral_schema3_previous_preimage.attest_prepared_previous_under_fd9",
+                return_value=state))
+            physical_read=stack.enter_context(patch(
+                "neutral_schema3_previous_physical.attest_previous_physical_under_fd9",return_value=physical))
+            proposal=gate.native_plan_original_prepared_fd9(source)
+            self.assertEqual(proposal.decision,decision)
+            self.assertEqual(proposal.lifecycle_proposal,"RELOAD")
+            self.assertEqual(proposal.authorization,"NONE")
+            self.assertFalse(proposal.promotion_allowed)
+            self.assertFalse(proposal.physical_transition_allowed)
+            self.assertTrue(proposal.final_original_fd9_reattest_required)
+            # Wrong independently observed tree, old seal, or out-of-scope
+            # edit may never become a corrected semantic proposal.
+            for bad in (replace(physical,active_release_sha256="0" * 64),
+                        replace(physical,old_release_sha256="0" * 64)):
+                physical_read.return_value=bad
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    gate.native_plan_original_prepared_fd9(source)
+            physical_read.return_value=physical
+            record["detail"]["changed_fields"].append("general.autorestart")
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                gate.native_plan_original_prepared_fd9(source)
+            record["detail"]["changed_fields"].pop()
+            # The existing locked native consumer must use the exact same
+            # ACK-qualified decision and genuine compiler/CAS observation.
+            # Only native lock/owner readers are substituted in this fixture.
+            from contextlib import contextmanager
+            from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
+            running = PriorRunningToken(5432,"birth",6543,"monitor-birth","7" * 64)
+            locked = LockedRunningPredecessor(op,prior,old_root,base,retired,running,"8" * 64)
+            held = {"tree":retired,"owned":owned}
+            @contextmanager
+            def lock_observation(record_arg, *, queue_fd, config_fd):
+                self.assertIs(record_arg,record)
+                self.assertEqual((queue_fd,config_fd),(3,4))
+                yield held["tree"], held["owned"]
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.prepared_learning_observation_locked",
+                side_effect=lock_observation))
+            stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"auto"}))
+            stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+            stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",
+                return_value={"engine_version":"v1.0.7","engine_sha256":"9" * 64}))
+            attested = stack.enter_context(patch(
+                "neutral_schema3_previous_physical.attest_bound_running_predecessor_under_fd9",return_value=locked))
+            stack.enter_context(patch("neutral_schema3_previous_physical._running_executable_identity",
+                return_value=(1,2,"9" * 64)))
+            stack.enter_context(patch("neutral_schema3_previous_physical._running_native",return_value=running))
+            legacy = stack.enter_context(patch.object(gate,"_managed_change_preimages",
+                side_effect=AssertionError("legacy sealed preimage")))
+            def recheck(**kw):
+                return gate.native_recheck_running_prepared_fd9(op,b"original",source=source,
+                    semantic=proposal,config_fd=4,config_digest=base,**kw)
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                recheck()
+            exact = recheck(queue_fd=3)
+            self.assertEqual(exact.learning_single_edit.before_tree_sha256,retired)
+            self.assertEqual(exact.learning_single_edit.name,name)
+            self.assertEqual(exact.learning_single_edit.acked_postimages,pins)
+            self.assertEqual(exact.learning_single_edit.logical_candidate_sha256,candidate)
+            self.assertEqual(exact.running,running)
+            self.assertIsNone(exact.managed_preimages)
+            self.assertFalse(exact.physical_transition_allowed)
+            self.assertEqual(exact.authorization,"NONE")
+            attested.assert_called_with(record,preimage=physical,config_fd=4,config_digest=base,queue_fd=3)
+            held["tree"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                recheck(queue_fd=3)
+            held["tree"]=retired
+            legacy.assert_not_called()
+            store._persist_record.assert_not_called()
         # Existing writer must refuse a detached observation of live drift.
         with self.assertRaises(gate.OriginalSourceGateRefused):
             gate._managed_change_preimages(effective_live,new_effective,decision,
@@ -695,6 +804,73 @@ class OriginalFd9SourceGate(unittest.TestCase):
             residue.unlink()  # Test-owned fixture only, not production recovery.
             self.assertEqual(_restore_bound_managed_file_locked(store, pending, **opts)["phase"], "restored")
             self.assertEqual(_release_hash(live, uid), retired)
+
+        # Exercise the original native writer entry (not just its file primitive).
+        # Only native process/epoch/descriptor and P1 readers are substituted;
+        # the file lock, compiled files, CAS, WAL and rollback remain real.
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+        from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        running = PriorRunningToken(5432,"birth",6543,"monitor-birth","7"*64)
+        executable = (1,2,"9"*64)
+        epoch = "2"*64
+        proof = LearningGenerationProof(OwnerToken(5432,"birth","dvtws2"),
+            prior["id"],prior["id"],base,"3"*64,"4"*64,())
+        effective_live = replace(old_effective,linked=tuple(
+            (k,dict((Path(path).name,h) for path,h in pins).get(k,h)) for k,h in old_effective.linked),
+            unlinked=tuple((k,dict((Path(path).name,h) for path,h in pins).get(k,h)) for k,h in old_effective.unlinked))
+        decision = gate._ordinary_effective_decision((effective_live,True),(new_effective,True))
+        semantic = gate.OriginalSemanticReceipt(detail["id"],prior["id"],"a"*64,"a"*64,
+            decision,None,lifecycle_proposal="RELOAD")
+        source = gate.SourceGateReceipt("auto","3"*64,(),generation=detail["id"],
+            effective=new_effective,requested_enabled=True)
+        lock = parent / "native-target.lock"
+        lock.touch(mode=0o600)
+        queue = Mock()
+        for fault in (False, True):
+            store._persist_record(prepared)
+            receipt = observe()
+            physical = LockedRunningPredecessor(detail["id"],prior["id"],"a"*64,base,
+                retired,running,epoch,executable_identity=executable,learning_single_edit=receipt)
+            with ExitStack() as stack:
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("shared_apply_seal.WORK",parent))
+                stack.enter_context(patch("neutral_schema3_previous_physical.COMMON_ACTIVE",live))
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",lock))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,None)))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",return_value=nullcontext()))
+                stack.enter_context(patch("auto_detect_owned_sources.read_owned",return_value={k:v.decode() for k,v in owned.items()}))
+                stack.enter_context(patch("auto_detect_owner.attest_prepared_ordinary_learning_predecessor",return_value=(proof,epoch)))
+                pending_attest=stack.enter_context(patch("auto_detect_owner.attest_managed_learning_predecessor",return_value=(proof,epoch),create=True))
+                stack.enter_context(patch.object(gate,"native_recheck_running_prepared_fd9",return_value=physical))
+                stack.enter_context(patch.object(gate,"_native_managed_running_digest",return_value=gate._managed_running_digest(running,executable)))
+                write = lambda: gate.native_write_running_managed_file_fd9(detail["id"],b"original",
+                    source=source,semantic=semantic,config_fd=4,config_digest=base,queue_fd=3)
+                original_replace=os.replace
+                def replace_once(src,dst,**kwargs):
+                    out=original_replace(src,dst,**kwargs)
+                    if fault and Path(dst)==target and target.read_bytes()==after:
+                        raise OSError("S14 injected native writer after rename")
+                    return out
+                with patch("os.replace",side_effect=replace_once):
+                    if fault:
+                        with self.assertRaisesRegex(OSError,"S14 injected native writer after rename"):
+                            write()
+                    else:
+                        result=write()
+                        self.assertEqual(result,store.read())
+                        self.assertIn("installed",result["managed"])
+                        self.assertFalse(_managed_config_ready(result))
+                        self.assertEqual(target.read_bytes(),after)
+                        _restore_bound_managed_file_locked(store,result,**opts)
+                self.assertTrue(pending_attest.called)
+                self.assertEqual(store.read()["phase"],"restored")
+                self.assertEqual(target.read_bytes(),before)
+                self.assertEqual(_release_hash(live,uid),retired)
 
     def test_same_original_source_to_prepared_and_bound_root(self):
         for mode in ("all", "list", "auto"):
