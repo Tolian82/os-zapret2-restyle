@@ -759,6 +759,166 @@ class OriginalFd9SourceGate(unittest.TestCase):
             with self.assertRaises((ValueError,RuntimeError)):
                 run(expected_tree="c"*64)
 
+    def test_s14_managed_config_checkpoint_keeps_original_locks_and_epoch(self):
+        import fcntl
+        import stat
+        import tempfile
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from auto_detect_queue import DurableInbox, QueueSafetyError
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd, inherited_original_locks
+        from auto_detect_destination_commit import exclusive_destination_lock
+        from managed_inode_barrier import _payload
+        from shared_apply_operation import (_managed_learning_intent, _managed_learning_terminal_pair,
+            _config_save_witness, _managed_config_ready)
+        uid = os.geteuid()
+        prior = dict(id="a"*32,page="strategies",base="b"*64,candidate="c"*64,changed_fields=[])
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],candidate="e"*64,
+                      changed_fields=["hostlist.youtubedomains"])
+        def manifest(owner, seal):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=seal)
+        prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail,"1"*64),previous_manifest=manifest(prior,"2"*64))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,uid,os.getgid(),links]
+        owned = {"user":"one.example\n", "youtube":"two.example\n"}
+        edit = gate.LearningSingleEditPreimage(prior["id"],prior["candidate"],"2"*64,
+            detail["id"],detail["candidate"],"1"*64,"3"*64,"4"*64,
+            (("managed/hostlist-youtube.txt","5"*64),("managed/hostlist-user.txt","6"*64)),
+            gate._learning_owned_source_pins({k:v.encode() for k,v in owned.items()}),
+            "hostlist-youtube.txt","5"*64,"7"*64,tuple(identity(11)),tuple(identity(12)))
+        epoch, anchor, running = "8"*64, (1,"9"*64), "0"*64
+        row = _managed_learning_intent(prepared,edit,running_sha256=running,
+                                      epoch_sha256=epoch,ack_anchor=anchor)
+        token = ".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        writing = dict(prepared,phase="managed-writing",managed=row)
+        saving = dict(writing,phase="managed-config-saving")
+        proof = SimpleNamespace(operation_id=prior["id"],generation=prior["id"],
+                                owner_candidate_sha256=prior["candidate"],learning=())
+        plan = "a"*64
+        witness = _config_save_witness(detail,plan)
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            parent = Path(folder)
+            config, target = parent/"config.xml", parent/"target.lock"
+            base, candidate = b"<base/>", b"<candidate/>"
+            config.write_bytes(base)
+            target.touch(mode=0o600)
+            qroot = parent/"queue"
+            qroot.mkdir(mode=0o700)
+            (qroot/"pending").mkdir(mode=0o700)
+            (qroot/"inbox.txt").touch(mode=0o600)
+            owner = DurableInbox(qroot,owner_uid=uid)
+            borrowed = DurableInbox(qroot,owner_uid=uid)
+            stack.enter_context(owner.exclusive())
+            queue_fd = fcntl.fcntl(owner.locked_fd,fcntl.F_DUPFD,20)
+            stack.callback(os.close,queue_fd)
+            config_file = stack.enter_context(config.open("r+b"))
+            config_fd = fcntl.fcntl(config_file.fileno(),fcntl.F_DUPFD,20)
+            stack.callback(os.close,config_fd)
+            fcntl.flock(config_fd,fcntl.LOCK_EX)
+            store = SharedApplyOperation(parent/"journal",owner=uid)
+            store._persist_record(writing)
+            self.assertFalse(_managed_config_ready(writing))
+            def locks():
+                self.assertEqual(borrowed.locked_fd,queue_fd)
+                for path in (config,owner.lock,target):
+                    with path.open("rb") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            def physical(record, fd, *, saved=False):
+                self.assertEqual(store.read(),record)
+                self.assertEqual(fd,config_fd)
+                expected = candidate if saved else base
+                if os.pread(fd,1024,0)!=expected:
+                    raise OriginalSourceGateRefused("fixture wrong Config image")
+                return proof,epoch
+            def installed(*args, **kwargs):
+                locks()
+                self.assertEqual(kwargs["learning_owned"](),{k:v.encode() for k,v in owned.items()})
+            def history(*args, **kwargs):
+                locks()
+                return anchor
+            def sync(fd):
+                if fd==config_fd:
+                    locks()
+                    if fail_sync[0]:
+                        raise OSError("fixture Config fsync failure")
+                    syncs.append(fd)
+                real_sync(fd)
+            def persist(record):
+                locks()
+                if record["phase"]=="committed":
+                    self.assertTrue(syncs)
+                return real_persist(record)
+            real_sync, real_persist = os.fsync, store._persist_record
+            syncs, fail_sync = [], [False]
+            stack.enter_context(patch.object(gate.sys,"platform","freebsd"))
+            stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd",
+                side_effect=lambda fd,path,**kw:assert_inherited_config_fd(fd,config,owner_uid=uid)))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",
+                side_effect=lambda q,qfd,cfd,path,**kw:inherited_original_locks(q,qfd,cfd,config,owner_uid=uid)))
+            stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                side_effect=lambda path,owner_uid,**kw:exclusive_destination_lock(target,uid,**kw)))
+            stack.enter_context(patch("auto_detect_destination_commit._attest_bound_managed_installed_locked",
+                                     side_effect=installed))
+            stack.enter_context(patch("auto_detect_owner.attest_managed_learning_predecessor",side_effect=physical))
+            stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(borrowed,object())))
+            stack.enter_context(patch("auto_detect_owned_sources.read_owned",return_value=owned))
+            stack.enter_context(patch.object(gate,"verify_seal",return_value={"sha256":{"plan.json":plan}}))
+            history_mock = stack.enter_context(patch.object(gate,"_managed_learning_ack_anchor_locked",side_effect=history))
+            stack.enter_context(patch.object(gate,"_native_managed_running_digest",return_value=running))
+            stack.enter_context(patch.object(store,"_persist_record",side_effect=persist))
+            stack.enter_context(patch.object(gate.os,"fsync",side_effect=sync))
+            def run(saved, **changes):
+                args = dict(operation=detail["id"],witness_sha256=witness,config_fd=config_fd,queue_fd=queue_fd,saved=saved)
+                return gate._native_checkpoint_managed_learning_config_fd9(**dict(args,**changes))
+            self.assertEqual(gate.native_attest_managed_learning_config_fd9(detail["id"],witness,
+                              config_fd=config_fd,queue_fd=queue_fd),writing)
+            self.assertEqual(store.read(),writing)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(False,witness_sha256="b"*64)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),writing)
+            self.assertEqual(run(False),saving)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),saving)
+            self.assertEqual(syncs,[])
+            os.pwrite(config_fd,candidate,0)
+            os.ftruncate(config_fd,len(candidate))
+            history_mock.side_effect = lambda *a,**kw:(1,"b"*64)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),saving)
+            history_mock.side_effect = history
+            fail_sync[0] = True
+            with self.assertRaises(QueueSafetyError) as failed_sync:
+                run(True)
+            self.assertIsInstance(failed_sync.exception.__cause__,OSError)
+            self.assertEqual(store.read(),saving)
+            self.assertEqual(syncs,[])
+            fail_sync[0] = False
+            terminal = run(True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(terminal["phase"],"committed")
+            self.assertEqual(_managed_learning_terminal_pair(terminal),
+                             ((detail,prepared["manifest"]),(prior,prepared["previous_manifest"]),edit,anchor))
+            self.assertEqual(syncs,[config_fd])
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(os.pread(config_fd,1024,0),candidate)
+            self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+
     def test_s14_auto_single_list_original_wal_cas_rollback(self):
         from auto_detect_destination_commit import (
             _write_bound_managed_file_locked, _restore_bound_managed_file_locked,
