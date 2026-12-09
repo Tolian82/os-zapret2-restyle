@@ -5824,18 +5824,6 @@ class Coordinator(unittest.TestCase):
                     rc = cli.main(["reload_check_readonly.py", "--json"])
                 return rc, json.loads(out.getvalue())
             before = image()
-            # Diagnostic of an old fixture if its formerly accepted baseline
-            # no longer meets one of the source native-observation predicates.
-            # Do not log paths/Config/args; just a fixed refusal class.
-            import re
-            try:
-                sample = runtime.observe_native_running_pair()
-                cli.project_preflight(cli.collect(), sample)
-            except Exception as exc:
-                cause = re.search(r"\\bRELOAD_[A-Z0-9_]{2,64}\\b", str(exc))
-                print("S14_SOURCE_RELOAD_BASELINE_DIAG=" +
-                      type(exc).__name__ + ":" +
-                      (cause.group() if cause else "UNCLASSIFIED"), file=sys.stderr)
             rc, row = invoke()
             self.assertEqual((rc, row["decision"], row["lifecycle_result"]["active_generation"]),
                              (0, "RELOAD_SAFE", OLD))
@@ -5860,6 +5848,9 @@ class Coordinator(unittest.TestCase):
             with patch.object(owner, "_attest_core", return_value=epoch), \
                  patch.object(physical, "_full_prior_tree", side_effect=physical.PreviousPhysicalRefused(
                      "PREVIOUS_FULL_ACTIVE_TREE_CHANGED")), \
+                 patch.object(seal, "verify_seal", return_value={
+                     "schema": 1, "sha256": {"release": DIG}}), \
+                 patch.object(seal, "_release_hash", return_value=TREE), \
                  patch.object(locks, "preview_native_running_learning_tree", return_value=TREE) as ack:
                 before = image()
                 rc, row = invoke()
