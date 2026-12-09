@@ -418,7 +418,7 @@ jobs:
               # Same signed archive catalogue preflight used by accepted
               # S14 G07; no retry/fallback to the known-missing gmake mirror.
               export GITHUB_ACTIONS=true
-              archive_dir=$(mktemp -d /tmp/s14-wan-archive.XXXXXXXX)
+              archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
               trap 'rm -rf "$archive_dir"' 0
               archive_rc=0
               archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
