@@ -58,6 +58,20 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Fast host VM and archive prerequisites (diagnostic only)
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/')
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst >/dev/null
+          curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg >/dev/null
+          echo G07_ARCHIVE_HOST_PREFLIGHT=PASS
       - name: One G04-installed real package and original-FD9 lifecycle guest
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -70,22 +84,15 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            # OPNsense 26.7.11 moved build dependencies to the signed aux repo.
-            # Enable it only in the existing disposable ACK Reload route,
-            # using the stock firmware repository generator (no OS upgrade).
-            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
-              true) /usr/local/sbin/opnsense-update -sd -A "$(opnsense-version -x)" -E ;;
-            esac
-            pkg update -f
+            # Temporary diagnostic-only route: never reaches package installation
+            # or claims ACK Reload acceptance on this candidate.
             case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
               true)
-                if ! provider=$(pkg -o REPO_AUTOUPDATE=false rquery -r OPNsense-aux '%n|%o|%R' gmake) ||
-                   [ "$provider" != 'gmake|devel/gmake|OPNsense-aux' ]; then
-                  echo 'G07_INFRA_REFUSED:OPNSENSE_AUX_GMAKE_UNAVAILABLE' >&2
-                  exit 1
-                fi
-                echo 'G07_OPNSENSE_AUX_GMAKE_PROVIDER=PASS' ;;
+                export GITHUB_ACTIONS=true
+                /usr/local/bin/python3 scripts/g07-archive-preflight.py
+                exit 78 ;;
             esac
+            pkg update -f
             pkg install -y git ca_root_nss jq gmake pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
