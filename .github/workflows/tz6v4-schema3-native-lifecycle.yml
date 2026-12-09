@@ -65,7 +65,7 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**']
+    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**', 'ci/native/s14-crash/**']
     paths:
       - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - scripts/build-curl-impersonate.sh
@@ -136,10 +136,12 @@ concurrency:
 jobs:
   source:
     if: >-
-      ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') ||
+      ${{ !(startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') ||
+            startsWith(github.ref, 'refs/heads/ci/native/s14-crash/')) ||
       (github.event_name == 'push' && github.event.sender.id == 309637356 &&
        github.event.created && !github.event.deleted && !github.event.forced &&
-       github.ref == format('refs/heads/ci/native/s14-wan/{0}', github.sha)) }}
+       (github.ref == format('refs/heads/ci/native/s14-wan/{0}', github.sha) ||
+        github.ref == format('refs/heads/ci/native/s14-crash/{0}', github.sha))) }}
     name: Fail-closed canary syntax, source and non-FreeBSD refusal
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -150,24 +152,35 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Focused static IPv6 WAN preflight
-        if: startsWith(github.ref, 'refs/heads/ci/native/s14-wan/')
+      - name: Focused qualified S14 WAN/crash source preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}
         run: |
           set -eu
-          test "$GITHUB_REF" = "refs/heads/ci/native/s14-wan/$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-crash/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3.13 -m pip install idna
-          python3.13 scripts/test-nce-list-lifecycle-source.py & p1=$!
-          python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
-          python3.13 scripts/test-tz6v5-s05f1-reload-check.py & p3=$!
+          if [[ "$GITHUB_REF" == refs/heads/ci/native/s14-crash/* ]]; then
+            python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py -q & p1=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
+            python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py -q & p3=$!
+          else
+            python3.13 scripts/test-nce-list-lifecycle-source.py & p1=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
+            python3.13 scripts/test-tz6v5-s05f1-reload-check.py & p3=$!
+          fi
           rc=0
           for pid in "$p1" "$p2" "$p3"; do wait "$pid" || rc=1; done
           test "$rc" = 0
           rc=0
-          refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan 2>&1) || rc=$?
+          mode=--native-static-ipv6-wan
+          [[ "$GITHUB_REF" != refs/heads/ci/native/s14-crash/* ]] || mode=--native-crash
+          refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py "$mode" 2>&1) || rc=$?
           test "$rc" = 2
           test "$refusal" = 'TZ6V4_SCHEMA3_NATIVE=REFUSED:NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL'
-      - if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}
+      - if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}
         run: |
           set -eu
           sh -n scripts/build-curl-impersonate.sh
@@ -308,7 +321,7 @@ jobs:
           done
 
   native:
-    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -375,13 +388,16 @@ jobs:
         with:
           path: .ci-private-curl-cache
           key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
-      - name: S14 static IPv6 WAN archive and virtualization preflight
-        if: startsWith(github.ref, 'refs/heads/ci/native/s14-wan/')
+      - name: S14 qualified WAN/crash archive and virtualization preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}
         timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/ci/native/s14-wan/$GITHUB_SHA"
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-crash/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           sudo test -c /dev/kvm
           sudo test -r /dev/kvm
@@ -414,7 +430,7 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             /bin/df -T /conf /var/db /usr/local/etc
-            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}' = true ]; then
               # Same signed archive catalogue preflight used by accepted
               # S14 G07; no retry/fallback to the known-missing gmake mirror.
               export GITHUB_ACTIONS=true
@@ -454,6 +470,8 @@ jobs:
             # draft push qualifies the distinct first-ON durable transaction.
             if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan
+            elif [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-crash/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-crash
             elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-first-on-list
             else
