@@ -6063,6 +6063,16 @@ def native_bound_stop_cleanup(operation: str, action: str, *,
     if (type(before) is not dict or type(owner) is not dict or
             owner.get("detail", {}).get("id") != operation or
             ("stop_cleanup" in before) != (action != "begin")):
+        # Bounded refusal metadata only; preserve the original predicate and error.
+        record_ok = type(before) is dict
+        owner_ok = type(owner) is dict
+        detail = owner.get("detail") if owner_ok else None
+        id_match = type(detail) is dict and detail.get("id") == operation
+        checkpoint_present = "stop_cleanup" in before if record_ok else None
+        print("STOP_CHECKPOINT_DIAG action=" + action +
+              f" record_dict={record_ok} owner_dict={owner_ok} id_match={id_match}" +
+              f" checkpoint_present={checkpoint_present} expected={action != 'begin'}",
+              file=sys.stderr)
         raise SharedOperationError("original Stop cleanup checkpoint mismatch")
     scope = {"_pending_auto_retirement": before} if pending else {}
     proof = native_bound_auto_stop_gate(operation, finalization=True,
