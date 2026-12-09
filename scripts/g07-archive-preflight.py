@@ -20,6 +20,13 @@ DEPENDENCIES = ('git', 'ca_root_nss', 'jq', 'gmake', 'pkgconf', 'luajit')
 
 
 def command(args):
+    # Never allow affirmative mode for a real installation. Only the two
+    # fixed diagnostic dry-runs may use -y, with -n and -U mandatory.
+    if 'install' in args or '-y' in args:
+        if (len(args) < 11 or args[0] != '-R' or args[2:10] !=
+                ['-o', 'REPO_AUTOUPDATE=false', 'install', '-n', '-U', '-y', '-r', REPO]
+                or tuple(args[10:]) not in (('pkg',), DEPENDENCIES)):
+            raise RuntimeError('unsupported diagnostic package command')
     p = subprocess.run([PKG, *args], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, timeout=120, check=False,
@@ -30,6 +37,15 @@ def command(args):
     if p.returncode:
         raise RuntimeError(f'{args[0]} rc={p.returncode}: {p.stdout}')
     return p.stdout
+
+
+def dry_run(run, options, packages):
+    if tuple(packages) not in (('pkg',), DEPENDENCIES):
+        raise RuntimeError('unsupported diagnostic package plan')
+    # pkg 2.3.1 assigns rc=yes before the dry-run break and returns 1
+    # if yes is false. -n still exits before pkg_jobs_apply; -U disables
+    # repository refresh. No real install is admitted by command().
+    return run([*options, 'install', '-n', '-U', '-y', '-r', REPO, *packages])
 
 
 def inventory(run):
@@ -59,10 +75,10 @@ def inspect(run, directory):
                 raise RuntimeError(f'catalogue mismatch for {name}: {actual!r}')
         print('G07_ARCHIVE_CATALOGUE_VERSIONS=PASS')
         print('G07_ARCHIVE_BOOTSTRAP_PLAN_BEGIN')
-        print(run([*options, 'install', '-nU', '-r', REPO, 'pkg']), end='')
+        print(dry_run(run, options, ('pkg',)), end='')
         print('G07_ARCHIVE_BOOTSTRAP_PLAN_END')
         print('G07_ARCHIVE_OLD_PKG_DEPENDENCY_PLAN_BEGIN')
-        print(run([*options, 'install', '-nU', '-r', REPO, *DEPENDENCIES]), end='')
+        print(dry_run(run, options, DEPENDENCIES), end='')
         print('G07_ARCHIVE_OLD_PKG_DEPENDENCY_PLAN_END')
     finally:
         if inventory(run) != before:
