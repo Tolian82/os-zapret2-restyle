@@ -67,6 +67,7 @@ on:
   push:
     branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**']
     paths:
+      - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - scripts/build-curl-impersonate.sh
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
@@ -374,6 +375,32 @@ jobs:
         with:
           path: .ci-private-curl-cache
           key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+      - name: S14 static IPv6 WAN archive and virtualization preflight
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-wan/')
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-wan/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          probe_archive() {
+            local label="$1" target="$2" stats='' rc=0
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE_BEGIN\n' "$label"
+            stats=$(curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 \
+              --output /dev/null --write-out 'http=%{http_code} connect=%{time_connect} total=%{time_total}' "$target") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=REFUSED curl_rc=%s %s\n' "$label" "$rc" "$stats" >&2
+              return "$rc"
+            fi
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=PASS %s\n' "$label" "$stats"
+          }
+          probe_archive VM_IMAGE https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst
+          probe_archive PKG_CATALOGUE https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg
+          echo S14_WAN_ARCHIVE_HOST_PREFLIGHT=PASS
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -387,8 +414,31 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             /bin/df -T /conf /var/db /usr/local/etc
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
+              # Same signed archive catalogue preflight used by accepted
+              # S14 G07; no retry/fallback to the known-missing gmake mirror.
+              export GITHUB_ACTIONS=true
+              archive_dir=$(mktemp -d /tmp/s14-wan-archive.XXXXXXXX)
+              trap 'rm -rf "$archive_dir"' 0
+              archive_rc=0
+              archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+              printf '%s\n' "$archive_log"
+              archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+              if [ "$archive_rc" -ne 78 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+                 [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+                echo S14_WAN_ARCHIVE_HANDOFF_REFUSED >&2
+                exit 1
+              fi
+              export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+              unset archive_log archive_rc archive_marker
+              echo S14_WAN_ARCHIVE_HANDOFF=PASS
+            else
+              pkg update -f
+              pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            fi
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
