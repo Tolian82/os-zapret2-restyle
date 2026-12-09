@@ -145,6 +145,8 @@ def check_initial(before):
     for name, version in {'pkg': '2.3.1_1', 'ca_root_nss': '3.124', 'jq': EXPECTED['jq']}.items():
         if before.get(name, (None,))[0] != version:
             raise RuntimeError(f'unexpected initial version: {name}')
+    if before['pkg'][1] != 'ports-mgmt/pkg' or before['pkg'][3] != '0':
+        raise RuntimeError('unexpected initial pkg origin or automatic flag')
     if any(name in before for name in NEW):
         raise RuntimeError('expected fresh guest without build dependencies')
 
@@ -158,6 +160,14 @@ def check_delta(before, after, phase):
         row = after.get(name)
         if not row or row[0] != EXPECTED[name] or row[2] != REPO:
             raise RuntimeError(f'expected installed version/repository missing: {name}')
+        if phase == 'bootstrap' and name == 'pkg':
+            previous = before.get(name)
+            if (not previous or previous[0] != '2.3.1_1' or
+                    previous[1] != 'ports-mgmt/pkg' or previous[3] != '0' or
+                    row[1] != 'opnsense/pkg' or row[3] != '0'):
+                raise RuntimeError('unexpected pkg origin transition or automatic flag')
+            print('G07_ARCHIVE_PKG_ORIGIN_TRANSITION=PASS', flush=True)
+            continue
         if name in before and (row[1] != before[name][1] or row[3] != before[name][3]):
             previous = before[name]
             print(f'G07_ARCHIVE_METADATA_DRIFT package={name} '
