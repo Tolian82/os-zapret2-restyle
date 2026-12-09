@@ -753,6 +753,28 @@ def stderr_diagnostic(stderr):
     return ",".join(sorted(categories)) or "empty"
 
 
+def diagnose_reload_stderr_routes(g06):
+    """Failure-only read-only triage; publish bounded classes, not private output."""
+    root = g06.SERVICE.parent
+    runtime = str(root / "python_runtime.sh")
+    checker = str(root / "backend/reload_check_readonly.py")
+    probes = (
+        ("python_runtime_policy", (runtime, "--check")),
+        ("python_readonly_check", (runtime, checker, "--json")),
+        ("public_status_readonly", (str(g06.SERVICE), "status", "--json")),
+    )
+    receipts = []
+    for label, command in probes:
+        try:
+            observed = g06.run(*command, timeout=180)
+            receipts.append({"route": label, "rc": observed.returncode,
+                             "stderr_class": stderr_diagnostic(observed.stderr),
+                             "stderr_present": bool(observed.stderr.strip()),
+                             "stderr_size": min(len(observed.stderr), 65537)})
+        except (OSError, UnicodeError, TimeoutError) as error:
+            receipts.append({"route": label, "failure": type(error).__name__})
+    print("S14_ACK_RELOAD_STDERR_ROUTE=" + json.dumps(receipts, sort_keys=True), flush=True)
+
 def reload_result(response, generation, *, check, diagnostic=None):
     """Strict installed receipt contract; never equate a request with reread."""
     def refused(category):
@@ -947,6 +969,8 @@ def verify_auto_acked_reload(g06, web, head, before):
     result = g06.run(str(g06.SERVICE), "reload", "--check", "--json", timeout=180)
     diagnostic = []
     accepted = reload_result(result, generation, check=True, diagnostic=diagnostic)
+    if not accepted and diagnostic == ["stderr_nonempty"]:
+        diagnose_reload_stderr_routes(g06)
     need(accepted, "S14_ACK_RELOAD_CHECK_REFUSED:rc=" + str(result.returncode) +
          ":predicate=" + (diagnostic[0] if diagnostic else "none") +
          (":stderr_class=" + stderr_diagnostic(result.stderr)
