@@ -159,6 +159,10 @@ def check_delta(before, after, phase):
         if not row or row[0] != EXPECTED[name] or row[2] != REPO:
             raise RuntimeError(f'expected installed version/repository missing: {name}')
         if name in before and (row[1] != before[name][1] or row[3] != before[name][3]):
+            previous = before[name]
+            print(f'G07_ARCHIVE_METADATA_DRIFT package={name} '
+                  f'origin_before={previous[1]!r} origin_after={row[1]!r} '
+                  f'automatic_before={previous[3]!r} automatic_after={row[3]!r}', flush=True)
             raise RuntimeError(f'origin or automatic flag changed: {name}')
     print(f'G07_ARCHIVE_{phase.upper()}_INVENTORY=PASS', flush=True)
 
