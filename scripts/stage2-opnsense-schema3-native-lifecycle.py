@@ -808,6 +808,7 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     """
     require(len(learning) >= 2, "CANARY_CRASH_REQUIRES_MULTI_N_LEARNING")
     source, original_source, overlay = _only_disposable_crash_overlay(generation)
+    original_installed_source_path = source  # Keep the actual Path past source-plan iteration.
     try:
         fault_env = dict(os.environ)
         fault_env["ZAPRET2_TZ6V4_INJECT_RETIRE_CRASH"] = generation
@@ -912,7 +913,7 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
             "before": owner_shape(before_boot_journal),
             "after": owner_shape(after_boot_journal),
             "journal_same_bytes": before_boot_journal == after_boot_journal,
-            "original_backend_restored": source.read_bytes() == original_source,
+            "original_backend_restored": original_installed_source_path.read_bytes() == original_source,
             "engine_pidfile_absent": not PID.exists() and not PID.is_symlink(),
             "normal_ipfw_absent": not bool(g04_runtime.owned_rules()),
         }, sort_keys=True), flush=True)
