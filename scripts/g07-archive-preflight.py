@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Package-only qualification; no plugin build, install or runtime test."""
+import hashlib
+import json
 import os
 import pathlib
 import re
@@ -201,6 +203,42 @@ def qualify(run, apply, directory):
     check_delta(boot, inventory(run), 'dependencies')
 
 
+def catalogue_snapshot(options, *, refresh=False):
+    # Match the ordinary pkg executable used by downstream queries, not pkg-static.
+    args = ['pkg', *options, 'rquery', *([] if refresh else ['-U']),
+            '-r', REPO, '%n|%o|%v']
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=120, check=False, env=environment())
+    if p.returncode:
+        return {'rc': p.returncode}
+    rows = {}
+    for line in p.stdout.splitlines():
+        fields = line.strip().split('|')
+        if len(fields) != 3 or not all(fields) or fields[0] in rows:
+            raise RuntimeError('invalid catalogue snapshot')
+        rows[fields[0]] = '|'.join(fields)
+    if len(rows) < 700:
+        raise RuntimeError('incomplete catalogue snapshot')
+    canonical = '\n'.join(sorted(rows.values())) + '\n'
+    return {'rc': 0, 'count': len(rows),
+            'sha256': hashlib.sha256(canonical.encode()).hexdigest(),
+            'gmake': rows.get('gmake')}
+
+
+def compare_catalogues(archive, cached, ordinary):
+    if archive.get('rc') != 0 or archive.get('gmake') != 'gmake|devel/gmake|4.4.1':
+        raise RuntimeError('archive snapshot not qualified')
+    if cached.get('rc') or ordinary.get('rc'):
+        return 'QUERY_FAILED'
+    if ordinary['sha256'] == archive['sha256']:
+        return 'SAME_CATALOGUE'
+    if cached['sha256'] == archive['sha256'] and ordinary['gmake'] is None:
+        return 'ORDINARY_QUERY_CHANGED_CATALOGUE_MAKE_MISSING'
+    if ordinary['gmake'] is None:
+        return 'ORDINARY_CATALOGUE_DIFFERS_MAKE_MISSING'
+    return 'DIFFERENT_CATALOGUE_MAKE_PRESENT'
+
+
 def main():
     if not sys.platform.startswith('freebsd') or os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('disposable FreeBSD CI only')
@@ -208,7 +246,16 @@ def main():
         raise RuntimeError('stock OPNsense trusted fingerprint directory missing')
     with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
         qualify(command, transaction, directory)
-    print('G07_ARCHIVE_PACKAGE_ONLY_COMPLETE; ACK_RELOAD_NOT_RUN', flush=True)
+        installed = inventory(command)
+        archive = catalogue_snapshot(['-R', directory, '-o', 'REPO_AUTOUPDATE=false'])
+    cached = catalogue_snapshot([])
+    ordinary = catalogue_snapshot([], refresh=True)
+    if inventory(command) != installed:
+        raise RuntimeError('installed inventory changed during catalogue observation')
+    for label, snapshot in (('archive', archive), ('cached', cached), ('ordinary', ordinary)):
+        print('G07_CATALOGUE_SNAPSHOT ' + label + ' ' + json.dumps(snapshot, sort_keys=True), flush=True)
+    print('G07_CATALOGUE_COMPARISON=' + compare_catalogues(archive, cached, ordinary), flush=True)
+    print('G07_CATALOGUE_DIAGNOSTIC_COMPLETE; NO_PRODUCT_TEST', flush=True)
     return 78  # deliberate non-success: not a functional G07 acceptance
 
 
