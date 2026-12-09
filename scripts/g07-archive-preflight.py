@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import selectors
+import stat
 import subprocess
 import sys
 import tempfile
@@ -248,17 +249,40 @@ def verify_context(directory):
     print('G07_CATALOGUE_CONTEXT=PASS', flush=True)
 
 
+def qualify_context(directory):
+    qualify(command, transaction, directory)
+    installed = inventory(command)
+    verify_context(directory)
+    if inventory(command) != installed:
+        raise RuntimeError('installed inventory changed during catalogue observation')
+
+
+def checked_handoff_directory(value):
+    # The disposable guest shell owns this directory and its cleanup.
+    directory = pathlib.Path(value)
+    if (str(directory) != value or directory.parent != pathlib.Path('/tmp') or
+            not re.fullmatch(r'g07-archive\.[A-Za-z0-9]{8}', directory.name)):
+        raise RuntimeError('invalid handoff directory path')
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700 or
+            metadata.st_uid != os.geteuid() or any(directory.iterdir())):
+        raise RuntimeError('handoff directory must be private, owned and empty')
+    return str(directory)
+
+
 def main():
     if not sys.platform.startswith('freebsd') or os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('disposable FreeBSD CI only')
     if not (pathlib.Path(FINGERPRINTS) / 'trusted').is_dir():
         raise RuntimeError('stock OPNsense trusted fingerprint directory missing')
-    with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
-        qualify(command, transaction, directory)
-        installed = inventory(command)
-        verify_context(directory)
-        if inventory(command) != installed:
-            raise RuntimeError('installed inventory changed during catalogue observation')
+    args = sys.argv[1:]
+    if not args:
+        with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
+            qualify_context(directory)
+    elif len(args) == 2 and args[0] == '--handoff-dir':
+        qualify_context(checked_handoff_directory(args[1]))
+    else:
+        raise RuntimeError('unsupported qualification mode')
     print('G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST', flush=True)
     return 78  # deliberate non-success: not a functional G07 acceptance
 

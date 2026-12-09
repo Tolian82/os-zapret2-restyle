@@ -84,15 +84,31 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            # Observe catalogue handoff only; never enter product tests on this route.
+            # Keep the qualified repository private to this disposable guest run.
             case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
               true)
                 export GITHUB_ACTIONS=true
-                /usr/local/bin/python3 scripts/g07-archive-preflight.py
-                exit 78 ;;
+                archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+                trap 'rm -rf "$archive_dir"' 0
+                archive_rc=0
+                archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+                printf '%s\n' "$archive_log"
+                archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+                if [ "$archive_rc" -ne 78 ] ||
+                   [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+                   [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+                   [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+                   [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+                  echo G07_ARCHIVE_HANDOFF_REFUSED >&2
+                  exit 1
+                fi
+                export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+                unset archive_log archive_rc archive_marker
+                echo G07_ARCHIVE_HANDOFF=PASS ;;
+              *)
+                pkg update -f
+                pkg install -y git ca_root_nss jq gmake pkgconf luajit ;;
             esac
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
