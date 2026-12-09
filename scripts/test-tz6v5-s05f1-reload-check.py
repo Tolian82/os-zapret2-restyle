@@ -403,6 +403,66 @@ service_with_lifecycle_lock 1 reload
                 read()
             fd9.assert_not_called()
 
+    def test_original_fd9_reload_ack_tree_retains_original_locked_preview(self):
+        # Original FD9 preimage (not detached CLI) must never emit a known
+        # benign prior-seal diagnostic for a correctly acknowledged Auto tree.
+        # All other verbs still use the original full-tree attestor.
+        import io
+        import contextlib
+        from types import ModuleType
+        from unittest.mock import Mock
+        import shared_apply_operation as operation
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        work, active, generation = Path("/not-present/previous"), Path("/not-present/active"), "a" * 32
+        seal = {"schema": 1, "sha256": {"release": "old"}}
+        full = Mock(return_value="old")
+        verify = Mock(return_value=seal)
+        release_hash = Mock(return_value="new")
+        preview = Mock(return_value="new")
+        fake = {
+            "neutral_schema3_previous_physical": module(
+                "neutral_schema3_previous_physical", _full_prior_tree=full),
+            "shared_apply_seal": module("shared_apply_seal",
+                                       verify_seal=verify, _release_hash=release_hash),
+            "auto_detect_original_lock_handoff": module(
+                "auto_detect_original_lock_handoff",
+                preview_native_running_learning_tree=preview),
+        }
+        def read():
+            return operation._bound_reload_acked_tree(
+                generation, work, active, owner_uid=0)
+
+        with patch.dict(sys.modules, fake), patch.object(
+                ipfw, "require_lifecycle_lock", return_value=None) as fd9:
+            release_hash.return_value = "old"
+            self.assertEqual(read(), "old")
+            full.assert_called_once_with(work, active, 0)
+            preview.assert_not_called()
+            self.assertTrue(fd9.called)
+            full.reset_mock()
+            fd9.reset_mock()
+            release_hash.return_value = "new"
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(read(), "new")
+            self.assertEqual(stderr.getvalue(), "")
+            full.assert_not_called()
+            preview.assert_called_once_with(generation, detached=False)
+            self.assertEqual(fd9.call_count, 2)
+            preview.return_value = "foreign"
+            with self.assertRaises(operation.SharedOperationError):
+                read()
+            preview.return_value = "new"
+            release_hash.side_effect = ["new", "raced"]
+            with self.assertRaises(operation.SharedOperationError):
+                read()
+
     def test_no_independent_writer_in_reader(self):
         src = Path(cli.__file__).read_text()
         for forbidden in ("subprocess", "os.kill(", "flock(", "lockf ",

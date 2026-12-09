@@ -982,6 +982,19 @@ def verify_auto_acked_reload(g06, web, head, before):
         result = g06.run("/usr/bin/truss", "-f", "-o", str(trace), str(g06.SERVICE), "reload", timeout=300)
         diagnostic = []
         accepted = reload_result(result, generation, check=False, diagnostic=diagnostic)
+        if not accepted and diagnostic == ["stderr_nonempty"]:
+            # Failure-only finite evidence; never print native stderr or trace.
+            rows = result.stderr.splitlines()
+            safe = re.compile(r'PREVIOUS_TREE_DIAG \\{"added": [0-9]{1,5}, '
+                              r'"content_changed": [0-9]{1,5}, "removed": [0-9]{1,5}, '
+                              r'"type_changed": [0-9]{1,5}\\}')
+            known = sum(bool(safe.fullmatch(row)) for row in rows)
+            print("S14_ACK_RELOAD_REQUEST_STDERR_ROUTE=" + json.dumps(
+                {"stderr_size": min(len(result.stderr), 65537),
+                 "stderr_lines": min(len(rows), 128), "known_tree_diag_lines": known,
+                 "other_lines": min(len(rows) - known, 128),
+                 "stderr_class": stderr_diagnostic(result.stderr)}, sort_keys=True),
+                flush=True)
         need(accepted, "S14_ACK_RELOAD_REQUEST_REFUSED:rc=" + str(result.returncode) +
              ":predicate=" + (diagnostic[0] if diagnostic else "none"))
         need(trace.is_file() and not trace.is_symlink() and 0 < trace.stat().st_size <= 64 * 1024 * 1024,

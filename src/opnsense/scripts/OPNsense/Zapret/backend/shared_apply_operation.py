@@ -5227,6 +5227,37 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         return "running-auto-retirement-warm"
     return "retirement-only" if _retirement_only else before[0][0]
 
+def _bound_reload_acked_tree(operation: str, work, active, *, owner_uid: int) -> str:
+    """Original FD9-only read-only tree witness for explicit Reload Auto ACK.
+
+    Completed P1/ACK changes the active managed hostlists by design. Avoid
+    asking the generic prior-tree diagnostic to report that expected
+    difference. Preserve the same original P2a/FD4 preview with detached=False,
+    strict seal/active hash rechecks and existing FD9 ownership. Never use as
+    Start, Stop, Restart, Force, or noncommitted authorization.
+    """
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from shared_apply_seal import verify_seal, _release_hash
+    from auto_detect_original_lock_handoff import preview_native_running_learning_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    seal = verify_seal(work, owner=owner_uid)
+    if (type(seal) is not dict or seal.get('schema') != 1 or
+            type(seal.get('sha256')) is not dict or
+            type(seal['sha256'].get('release')) is not str):
+        raise SharedOperationError('RELOAD_ACK_SEAL_UNVERIFIED')
+    active_digest = _release_hash(active, owner_uid)
+    if active_digest == seal['sha256']['release']:
+        return _full_prior_tree(work, active, owner_uid)
+    projected = preview_native_running_learning_tree(operation, detached=False)
+    if (projected != active_digest or verify_seal(work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != active_digest):
+        raise SharedOperationError('RELOAD_ACK_TREE_UNVERIFIED')
+    require_lifecycle_lock()
+    return projected
+
+
 def _native_bound_start_preimage(operation: str, page: str, *, force: bool = False,
                                  _retirement_only: bool = False,
                                  _inert_stop_only: bool = False,
@@ -5248,7 +5279,6 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
     from neutral_schema3_previous_physical import (
         _full_prior_tree, _running_executable_identity, _running_native,
-        PreviousPhysicalRefused,
     )
     from neutral_schema3_quiescent_preimage import (
         CHILD_PID, MONITOR_PID, DAEMON_PID, PRODUCER_ROOT,
@@ -5363,16 +5393,12 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
                     raise SharedOperationError("inert Stop requires All/List owner")
             if not enabled and not _inert_stop_only:
                 raise SharedOperationError("sealed Start owner disabled")
-            try:
+            if _reload_only and learning and not restored:
+                # Exact same original FD9 and P2a/FD4 admission, but avoid
+                # emitting expected old-tree diagnostics on completed Auto ACK.
+                tree = _bound_reload_acked_tree(operation, work, COMMON_ACTIVE, owner_uid=0)
+            else:
                 tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
-            except PreviousPhysicalRefused as exc:
-                # Explicit Reload only: a complete original P1 ACK chain may
-                # explain the tree difference. Never authorize Start or Force.
-                if (not _reload_only or not learning or restored or
-                        str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
-                    raise
-                from auto_detect_original_lock_handoff import preview_native_running_learning_tree
-                tree = preview_native_running_learning_tree(operation, detached=False)
             capture = json.loads(_read(release / "voice-plan.json", 0, 1_048_576))["capture"]
             stage = "wan"
             if not _inert_stop_only and _native_wan() != capture["wan"]:
