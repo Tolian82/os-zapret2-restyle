@@ -217,19 +217,27 @@ def catalogue_snapshot(options, *, refresh=False):
         if len(fields) != 3 or not all(fields) or fields[0] in rows:
             raise RuntimeError('invalid catalogue snapshot')
         rows[fields[0]] = '|'.join(fields)
-    if len(rows) < 700:
-        raise RuntimeError('incomplete catalogue snapshot')
     canonical = '\n'.join(sorted(rows.values())) + '\n'
     return {'rc': 0, 'count': len(rows),
             'sha256': hashlib.sha256(canonical.encode()).hexdigest(),
             'gmake': rows.get('gmake')}
 
 
+def observe_catalogue(label, options, *, refresh=False):
+    print('G07_CATALOGUE_SNAPSHOT_BEGIN ' + label, flush=True)
+    snapshot = catalogue_snapshot(options, refresh=refresh)
+    print('G07_CATALOGUE_SNAPSHOT ' + label + ' ' + json.dumps(snapshot, sort_keys=True), flush=True)
+    return snapshot
+
+
 def compare_catalogues(archive, cached, ordinary):
-    if archive.get('rc') != 0 or archive.get('gmake') != 'gmake|devel/gmake|4.4.1':
+    if (archive.get('rc') != 0 or archive.get('count', 0) < 700 or
+            archive.get('gmake') != 'gmake|devel/gmake|4.4.1'):
         raise RuntimeError('archive snapshot not qualified')
     if cached.get('rc') or ordinary.get('rc'):
         return 'QUERY_FAILED'
+    if cached['count'] < 700 or ordinary['count'] < 700:
+        return 'ORDINARY_CATALOGUE_INCOMPLETE'
     if ordinary['sha256'] == archive['sha256']:
         return 'SAME_CATALOGUE'
     if cached['sha256'] == archive['sha256'] and ordinary['gmake'] is None:
@@ -247,13 +255,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
         qualify(command, transaction, directory)
         installed = inventory(command)
-        archive = catalogue_snapshot(['-R', directory, '-o', 'REPO_AUTOUPDATE=false'])
-    cached = catalogue_snapshot([])
-    ordinary = catalogue_snapshot([], refresh=True)
+        archive = observe_catalogue('archive', ['-R', directory, '-o', 'REPO_AUTOUPDATE=false'])
+    cached = observe_catalogue('cached', [])
+    ordinary = observe_catalogue('ordinary', [], refresh=True)
     if inventory(command) != installed:
         raise RuntimeError('installed inventory changed during catalogue observation')
-    for label, snapshot in (('archive', archive), ('cached', cached), ('ordinary', ordinary)):
-        print('G07_CATALOGUE_SNAPSHOT ' + label + ' ' + json.dumps(snapshot, sort_keys=True), flush=True)
     print('G07_CATALOGUE_COMPARISON=' + compare_catalogues(archive, cached, ordinary), flush=True)
     print('G07_CATALOGUE_DIAGNOSTIC_COMPLETE; NO_PRODUCT_TEST', flush=True)
     return 78  # deliberate non-success: not a functional G07 acceptance
