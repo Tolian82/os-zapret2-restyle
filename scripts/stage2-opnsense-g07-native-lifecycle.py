@@ -592,10 +592,17 @@ def self_test():
                          "semantic_diff_verified": not stopped,
                          "lifecycle_result": receipt} if check else receipt
                 return subprocess.CompletedProcess([], rc, json.dumps(value) + "\n", "")
-            need(reload_result(response(row), generation, check=check),
-                 "G07_FAST_RELOAD_RECEIPT_REJECTED")
-            need(not reload_result(response({**row, "verification": "uncertain"}), generation, check=check),
-                 "G07_FAST_FALSE_RELOAD_RECEIPT_ACCEPTED")
+            diagnostic = []
+            need(reload_result(response(row), generation, check=check, diagnostic=diagnostic)
+                 and not diagnostic, "G07_FAST_RELOAD_RECEIPT_REJECTED")
+            need(not reload_result(response({**row, "verification": "uncertain"}),
+                 generation, check=check, diagnostic=diagnostic)
+                 and diagnostic == ["verification"], "G07_FAST_FALSE_RELOAD_RECEIPT_ACCEPTED")
+            diagnostic = []
+            rejected = response(row)
+            rejected.stderr = "private test value"
+            need(not reload_result(rejected, generation, check=check, diagnostic=diagnostic)
+                 and diagnostic == ["stderr_nonempty"], "G07_FAST_RELOAD_DIAGNOSTIC_SCOPE")
     print("G07_NATIVE_LIFECYCLE_FAST=PASS")
 
 
@@ -707,39 +714,53 @@ def verify_stock_configd(web, g06, engine_sha, foreign, current):
     return final
 
 
-def reload_result(response, generation, *, check):
+def reload_result(response, generation, *, check, diagnostic=None):
     """Strict installed receipt contract; never equate a request with reread."""
-    stopped = generation is None
-    if response.returncode != (1 if stopped else 0) or response.stderr.strip():
+    def refused(category):
+        if diagnostic is not None:
+            diagnostic.append(category)
         return False
+
+    stopped = generation is None
+    if response.returncode != (1 if stopped else 0):
+        return refused("returncode")
+    if response.stderr.strip():
+        return refused("stderr_nonempty")
     try:
         row = json.loads(response.stdout)
     except (ValueError, TypeError):
-        return False
+        return refused("json_parse")
     if not isinstance(row, dict) or response.stdout.count("\n") != 1:
-        return False
+        return refused("json_framing")
     if check:
-        if (row.get("decision") != ("NOT_RUNNING" if stopped else "RELOAD_SAFE") or
-                row.get("authorization") != "NONE" or
-                row.get("physical_transition_allowed") is not False or
-                row.get("semantic_diff_verified") is not (not stopped)):
-            return False
+        if row.get("decision") != ("NOT_RUNNING" if stopped else "RELOAD_SAFE"):
+            return refused("decision")
+        if row.get("authorization") != "NONE":
+            return refused("authorization")
+        if row.get("physical_transition_allowed") is not False:
+            return refused("physical_transition_allowed")
+        if row.get("semantic_diff_verified") is not (not stopped):
+            return refused("semantic_diff_verified")
         row = row.get("lifecycle_result")
     if not isinstance(row, dict) or set(row) != {
             "schema", "action", "operation_id", "code", "stage", "exit_status",
             "runtime_before", "runtime_after", "active_generation", "verification",
             "stderr_excerpt", "log_ref"}:
-        return False
+        return refused("lifecycle_schema")
     state = "STOPPED" if stopped else "RUNNING"
     expected_code = "NOT_RUNNING" if stopped else "RELOAD_SAFE" if check else "RELOAD_REQUESTED"
-    return (row["schema"] == 1 and row["action"] == "reload" and
-            row["code"] == expected_code and row["exit_status"] == response.returncode and
-            row["stage"] == ("preflight" if check or stopped else "signal") and
-            row["verification"] == ("refused" if stopped else "verified" if check else "requested") and
-            row["runtime_before"] == state and row["runtime_after"] == state and
-            row["active_generation"] == generation and row["operation_id"] is None and
-            row["stderr_excerpt"] is None and row["log_ref"] is None)
-
+    for key, expected in (
+        ("schema", 1), ("action", "reload"), ("code", expected_code),
+        ("exit_status", response.returncode),
+        ("stage", "preflight" if check or stopped else "signal"),
+        ("verification", "refused" if stopped else "verified" if check else "requested"),
+        ("runtime_before", state), ("runtime_after", state),
+        ("active_generation", generation), ("operation_id", None),
+        ("stderr_excerpt", None), ("log_ref", None),
+    ):
+        if row[key] != expected:
+            return refused(key)
+    return True
 
 def verify_explicit_reload(g06, current):
     """Reuse actual G07 owner; no upstream traffic/reload experiment."""
@@ -885,13 +906,19 @@ def verify_auto_acked_reload(g06, web, head, before):
         return value
     prior = image()
     result = g06.run(str(g06.SERVICE), "reload", "--check", "--json", timeout=180)
-    need(reload_result(result, generation, check=True), "S14_ACK_RELOAD_CHECK_REFUSED:rc=" + str(result.returncode))
+    diagnostic = []
+    accepted = reload_result(result, generation, check=True, diagnostic=diagnostic)
+    need(accepted, "S14_ACK_RELOAD_CHECK_REFUSED:rc=" + str(result.returncode) +
+         ":predicate=" + (diagnostic[0] if diagnostic else "none"))
     need(image() == prior, "S14_ACK_RELOAD_CHECK_MUTATED")
     print("S14_NATIVE_ACK_RELOAD_CHECK=PASS", flush=True)
     with tempfile.TemporaryDirectory(prefix="s14-ack-reload-", dir="/root") as folder:
         trace = Path(folder) / "syscalls"
         result = g06.run("/usr/bin/truss", "-f", "-o", str(trace), str(g06.SERVICE), "reload", timeout=300)
-        need(reload_result(result, generation, check=False), "S14_ACK_RELOAD_REQUEST_REFUSED:rc=" + str(result.returncode))
+        diagnostic = []
+        accepted = reload_result(result, generation, check=False, diagnostic=diagnostic)
+        need(accepted, "S14_ACK_RELOAD_REQUEST_REFUSED:rc=" + str(result.returncode) +
+             ":predicate=" + (diagnostic[0] if diagnostic else "none"))
         need(trace.is_file() and not trace.is_symlink() and 0 < trace.stat().st_size <= 64 * 1024 * 1024,
              "S14_ACK_RELOAD_TRACE_UNAVAILABLE")
         need(exact_reload_signal(trace.read_text(errors="replace"), pid), "S14_ACK_RELOAD_SIGNAL_NOT_ATTESTED")
