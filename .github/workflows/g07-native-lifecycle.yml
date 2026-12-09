@@ -39,7 +39,7 @@ jobs:
             esac
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           fi
-          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py
+          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py scripts/stage5-native-protected-update.py
           python3.13 -m py_compile scripts/stage2-opnsense-g07-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-g07-native-lifecycle.py --self-test
           case "$GITHUB_REF" in
@@ -118,10 +118,13 @@ jobs:
             export ZAPRET2_G07_NATIVE_LIFECYCLE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            # G04 must see this *before* its actual installed upstream setup.
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true) export ZAPRET2_S14_ACK_RELOAD_DISPOSABLE=1 ;;
+            esac
             /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
             case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
               true)
-                export ZAPRET2_S14_ACK_RELOAD_DISPOSABLE=1
                 /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-ack-reload
                 exit 0 ;;
             esac

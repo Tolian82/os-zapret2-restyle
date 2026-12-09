@@ -57,14 +57,15 @@ def original_fixture(filename, module_name):
 
 
 def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
-                                                     prestart_lab=False, g06_shared=False, early_start=False):
+                                                     prestart_lab=False, g06_shared=False, early_start=False,
+                                                     g07_ack=False):
     """Reuse the already native-verified _85 public stable-release cache tactic.
 
     This is test-only setup metadata, never a runtime fallback. The installed
     setup worker still clones, verifies the exact upstream Git tag and compiles.
     """
-    need(all(type(flag) is bool for flag in (schema3_canary, prestart_lab, g06_shared, early_start)) and
-         sum((schema3_canary, prestart_lab, g06_shared, early_start)) <= 1,
+    need(all(type(flag) is bool for flag in (schema3_canary, prestart_lab, g06_shared, early_start, g07_ack)) and
+         sum((schema3_canary, prestart_lab, g06_shared, early_start, g07_ack)) <= 1,
          "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID")
     if early_start:
         scoped = all(os.environ.get(key) == "1" for key in (
@@ -76,6 +77,12 @@ def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
             "ZAPRET2_G06_SHARED_NATIVE", "ZAPRET2_G04_DISPOSABLE_NATIVE",
             "ZAPRET2_G04_RUNTIME_NATIVE", "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL",
             "ZAPRET2_NATIVE_BUILD_CI"))
+    elif g07_ack:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G07_NATIVE_LIFECYCLE", "ZAPRET2_S14_ACK_RELOAD_DISPOSABLE",
+            "ZAPRET2_G04_DISPOSABLE_NATIVE", "ZAPRET2_G04_RUNTIME_NATIVE",
+            "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+            "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "ZAPRET2_NATIVE_BUILD_CI"))
     elif prestart_lab:
         scoped = (os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
                   os.environ.get("ZAPRET2_G05_DISPOSABLE_NATIVE") == "1" and
