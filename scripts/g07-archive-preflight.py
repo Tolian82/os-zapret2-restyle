@@ -203,12 +203,15 @@ def qualify(run, apply, directory):
     check_delta(boot, inventory(run), 'dependencies')
 
 
-def catalogue_snapshot(options, *, refresh=False):
+def catalogue_snapshot(options, *, refresh=False, scoped_env=None):
     # Match the ordinary pkg executable used by downstream queries, not pkg-static.
     args = ['pkg', *options, 'rquery', *([] if refresh else ['-U']),
             '-r', REPO, '%n|%o|%v']
+    env = environment()
+    if scoped_env is not None:
+        env.update(scoped_env)
     p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                       text=True, timeout=120, check=False, env=environment())
+                       text=True, timeout=120, check=False, env=env)
     if p.returncode:
         return {'rc': p.returncode}
     rows = {}
@@ -223,28 +226,26 @@ def catalogue_snapshot(options, *, refresh=False):
             'gmake': rows.get('gmake')}
 
 
-def observe_catalogue(label, options, *, refresh=False):
+def observe_catalogue(label, options, *, refresh=False, scoped_env=None):
     print('G07_CATALOGUE_SNAPSHOT_BEGIN ' + label, flush=True)
-    snapshot = catalogue_snapshot(options, refresh=refresh)
+    snapshot = catalogue_snapshot(options, refresh=refresh, scoped_env=scoped_env)
     print('G07_CATALOGUE_SNAPSHOT ' + label + ' ' + json.dumps(snapshot, sort_keys=True), flush=True)
     return snapshot
 
 
-def compare_catalogues(archive, cached, ordinary):
-    if (archive.get('rc') != 0 or archive.get('count', 0) < 700 or
-            archive.get('gmake') != 'gmake|devel/gmake|4.4.1'):
-        raise RuntimeError('archive snapshot not qualified')
-    if cached.get('rc') or ordinary.get('rc'):
-        return 'QUERY_FAILED'
-    if cached['count'] < 700 or ordinary['count'] < 700:
-        return 'ORDINARY_CATALOGUE_INCOMPLETE'
-    if ordinary['sha256'] == archive['sha256']:
-        return 'SAME_CATALOGUE'
-    if cached['sha256'] == archive['sha256'] and ordinary['gmake'] is None:
-        return 'ORDINARY_QUERY_CHANGED_CATALOGUE_MAKE_MISSING'
-    if ordinary['gmake'] is None:
-        return 'ORDINARY_CATALOGUE_DIFFERS_MAKE_MISSING'
-    return 'DIFFERENT_CATALOGUE_MAKE_PRESENT'
+def verify_context(directory):
+    # Compare explicit and inherited settings only, within the temporary scope.
+    archive = observe_catalogue('archive', ['-R', directory, '-o', 'REPO_AUTOUPDATE=false'])
+    if (archive.get('rc') != 0 or archive.get('count') != 940 or
+            archive.get('gmake') != 'gmake|devel/gmake|4.4.1' or
+            archive.get('sha256') != '73682e34f3ad8a8c8538d9991db3743ea1b540c0d6a7b9d47e57cb5820f111c7'):
+        raise RuntimeError('qualified archive snapshot changed')
+    scoped_env = {'REPOS_DIR': directory, 'REPO_AUTOUPDATE': 'false'}
+    for label, refresh in (('inherited_cached', False), ('inherited_ordinary', True)):
+        observed = observe_catalogue(label, [], refresh=refresh, scoped_env=scoped_env)
+        if observed != archive:
+            raise RuntimeError('inherited repository context differs: ' + label)
+    print('G07_CATALOGUE_CONTEXT=PASS', flush=True)
 
 
 def main():
@@ -255,13 +256,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
         qualify(command, transaction, directory)
         installed = inventory(command)
-        archive = observe_catalogue('archive', ['-R', directory, '-o', 'REPO_AUTOUPDATE=false'])
-    cached = observe_catalogue('cached', [])
-    ordinary = observe_catalogue('ordinary', [], refresh=True)
-    if inventory(command) != installed:
-        raise RuntimeError('installed inventory changed during catalogue observation')
-    print('G07_CATALOGUE_COMPARISON=' + compare_catalogues(archive, cached, ordinary), flush=True)
-    print('G07_CATALOGUE_DIAGNOSTIC_COMPLETE; NO_PRODUCT_TEST', flush=True)
+        verify_context(directory)
+        if inventory(command) != installed:
+            raise RuntimeError('installed inventory changed during catalogue observation')
+    print('G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST', flush=True)
     return 78  # deliberate non-success: not a functional G07 acceptance
 
 
