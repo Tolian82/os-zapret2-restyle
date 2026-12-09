@@ -5227,14 +5227,14 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         return "running-auto-retirement-warm"
     return "retirement-only" if _retirement_only else before[0][0]
 
-def _bound_reload_acked_tree(operation: str, work, active, *, owner_uid: int) -> str:
-    """Original FD9-only read-only tree witness for explicit Reload Auto ACK.
+def _bound_fd9_running_acked_tree(operation: str, work, active, *, owner_uid: int) -> str:
+    """Original FD9 read-only tree proof for running committed Auto ACK.
 
-    Completed P1/ACK changes the active managed hostlists by design. Avoid
-    asking the generic prior-tree diagnostic to report that expected
-    difference. Preserve the same original P2a/FD4 preview with detached=False,
-    strict seal/active hash rechecks and existing FD9 ownership. Never use as
-    Start, Stop, Restart, Force, or noncommitted authorization.
+    Used only by explicit Reload and initial ordinary running-Auto Stop.
+    Completed P1/ACK legitimately changes the active managed hostlist.
+    Preserve original P2a/FD4 preview with detached=False and strict double
+    seal/hash attestations, not a second authority or a new lock. Never admit
+    Start/Restart/Force, interrupted Stop, finalization or cleanup here.
     """
     from neutral_schema3_previous_physical import _full_prior_tree
     from shared_apply_seal import verify_seal, _release_hash
@@ -5396,7 +5396,7 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
             if _reload_only and learning and not restored:
                 # Exact same original FD9 and P2a/FD4 admission, but avoid
                 # emitting expected old-tree diagnostics on completed Auto ACK.
-                tree = _bound_reload_acked_tree(operation, work, COMMON_ACTIVE, owner_uid=0)
+                tree = _bound_fd9_running_acked_tree(operation, work, COMMON_ACTIVE, owner_uid=0)
             else:
                 tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             capture = json.loads(_read(release / "voice-plan.json", 0, 1_048_576))["capture"]
@@ -5828,7 +5828,14 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         # This is the sole schema3 post-P1 Stop exception to raw full-tree
         # equality. It STILL proves the entire tree and original full ACK;
         # a forged, interrupted or foreign terminal always refuses.
-        if finalization and cleanup and _exists(terminal_ready):
+        if not (pending or continuation or finalization or cleanup or allow_force_intent):
+            # Ordinary committed RUNNING Auto only, under the original FD9.
+            # Genuine completed ACK changes hostlists; a foreign edit still
+            # fails the unchanged original P2a/FD4 tree proof and later IPFW,
+            # epoch, PID/birth and journal observations.
+            physical = _bound_fd9_running_acked_tree(
+                operation, old_work, COMMON_ACTIVE, owner_uid=0)
+        elif finalization and cleanup and _exists(terminal_ready):
             if pending:
                 # The pending retirement P1/ACK continuation is a separate
                 # unfinished integration. Never borrow the terminal route.

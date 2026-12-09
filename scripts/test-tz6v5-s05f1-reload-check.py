@@ -436,7 +436,7 @@ service_with_lifecycle_lock 1 reload
                 preview_native_running_learning_tree=preview),
         }
         def read():
-            return operation._bound_reload_acked_tree(
+            return operation._bound_fd9_running_acked_tree(
                 generation, work, active, owner_uid=0)
 
         with patch.dict(sys.modules, fake), patch.object(
@@ -462,6 +462,25 @@ service_with_lifecycle_lock 1 reload
             release_hash.side_effect = ["new", "raced"]
             with self.assertRaises(operation.SharedOperationError):
                 read()
+
+    def test_original_running_auto_stop_is_exact_fd9_ack_warm_scope(self):
+        # The source branch may only replace the initial warm Auto-Stop tree
+        # observation; no finalization, force, continuation, cleanup or
+        # pending owner can inherit its running preview proof.
+        import inspect
+        import shared_apply_operation as operation
+        source = inspect.getsource(operation.native_bound_auto_stop_gate)
+        self.assertIn(
+            "not (pending or continuation or finalization or cleanup or allow_force_intent)",
+            source)
+        self.assertIn(
+            "physical = _bound_fd9_running_acked_tree(",
+            source)
+        self.assertIn(
+            "elif finalization and cleanup and _exists(terminal_ready):",
+            source)
+        self.assertIn("physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)", source)
+        self.assertIn("require_lifecycle_lock()", source)
 
     def test_no_independent_writer_in_reader(self):
         src = Path(cli.__file__).read_text()
