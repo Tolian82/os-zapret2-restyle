@@ -5657,6 +5657,39 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                 }
                 print("S11_NATIVE_EARLY_EXIT_POSTMORTEM=" +
                       json.dumps(snapshot, sort_keys=True), flush=True)
+                # S14 test-only readback. The journal was already loaded; show
+                # only fixed-key equality booleans, never private content.
+                expected_restored = {**prepared, "phase": "restored"}
+                safe_keys = ("schema", "phase", "detail", "manifest",
+                             "previous", "previous_manifest", "failure",
+                             "stop_cleanup", "stop_force")
+                print("S14_NATIVE_EARLY_EXIT_JOURNAL_COMPARE=" + json.dumps({
+                    "expected_fields_equal": {
+                        key: (after_failure.get(key) == expected_restored.get(key))
+                        for key in safe_keys},
+                    "expected_fields_present": {
+                        key: key in expected_restored for key in safe_keys},
+                    "actual_fields_present": {
+                        key: key in after_failure for key in safe_keys},
+                    "extra_field_count": len(set(after_failure) - set(expected_restored)),
+                    "missing_field_count": len(set(expected_restored) - set(after_failure)),
+                    "record_exact": after_failure == expected_restored,
+                    "phase_restored": after_failure.get("phase") == "restored",
+                    "watcher_qualified": (
+                        not watcher.is_alive() and not watcher_errors
+                        and len(terminated_test_pid) == 1
+                        and terminated_test_pid[0] != first_pid),
+                    "exit_rc70": failed.returncode == 70,
+                    "config_bytes_same": CONFIG.is_file() and CONFIG.read_bytes() == config_image,
+                    "old_ready_same": old_ready.is_file() and old_ready.read_bytes() == old_ready_bytes,
+                    "idle_producer_inodes_same": {
+                        name: ((PRODUCERS / name).is_file()
+                               and (PRODUCERS / name).stat().st_ino == inode)
+                        for name, inode in idle_inodes.items()},
+                    "new_epoch_absent": not (EPOCHS / failed_generation).exists(),
+                    "owned_ipfw_same": g04_runtime.owned_rules() == stopped_rules,
+                    "foreign_ipfw_same": foreign_rules() == foreign_before,
+                }, sort_keys=True), flush=True)
             # This real early exit must report a genuine bounded D16 cause
             # only after independent RESTORED proof. No guessed dvtws2 rc.
             def canonical_start_result(operation, rc, code, stage):
