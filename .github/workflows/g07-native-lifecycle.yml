@@ -66,7 +66,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Fast host VM and archive prerequisites (diagnostic only)
-        if: startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/')
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') || startsWith(github.ref, 'refs/heads/ci/native/s14-default-policy/') || startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/')
         timeout-minutes: 3
         shell: bash
         run: |
@@ -102,8 +102,10 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            # Keep the qualified repository private to this disposable guest run.
-            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+            # Reuse the qualified signed archive context for all three
+            # independent disposable S14 profiles. The stock pkg path lacks
+            # gmake in this image; do not make a second mirror/fallback.
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') || startsWith(github.ref, 'refs/heads/ci/native/s14-default-policy/') || startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/') }}" in
               true)
                 export GITHUB_ACTIONS=true
                 archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
