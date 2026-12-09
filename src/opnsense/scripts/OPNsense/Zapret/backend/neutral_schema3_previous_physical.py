@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,7 +37,7 @@ from shared_apply_operation import (
     SharedApplyOperation, SharedOperationError, DEFAULT_ROOT,
 )
 from shared_apply_seal import (
-    WORK, SharedBundleError, verify_seal, _release_hash,
+    WORK, SharedBundleError, verify_seal, _release_hash, _release_difference_counts,
 )
 from voice_ipfw_adapter import require_lifecycle_lock
 from voice_live_inspect import (
@@ -101,6 +102,16 @@ def _full_prior_tree(previous_work: Path, active: Path,
     expected = seal["sha256"]["release"]
     active_digest = _release_hash(active, owner_uid)
     if active_digest != expected:
+        # Diagnostic only. Failure to collect metadata never changes the refusal.
+        try:
+            counts = _release_difference_counts(previous_work / "release", active,
+                                                owner_uid, expected, active_digest)
+            print("PREVIOUS_TREE_DIAG " + json.dumps(counts, sort_keys=True), file=sys.stderr)
+        except (OSError, ValueError, RuntimeError):
+            try:
+                print("PREVIOUS_TREE_DIAG unavailable", file=sys.stderr)
+            except OSError:
+                pass
         raise PreviousPhysicalRefused("PREVIOUS_FULL_ACTIVE_TREE_CHANGED")
     return active_digest
 

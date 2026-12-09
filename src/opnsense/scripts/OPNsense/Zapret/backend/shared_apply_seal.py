@@ -81,7 +81,8 @@ def _hash_file(path: Path, owner: int, maximum: int) -> str:
 
 
 def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str] | None = None,
-                  replacements: tuple[tuple[str, str, str], ...] = ()) -> str:
+                  replacements: tuple[tuple[str, str, str], ...] = (),
+                  _inventory: dict | None = None) -> str:
     _stat(release, owner, directory=True)
     if replacement is not None:
         if replacements:
@@ -104,6 +105,10 @@ def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str
             name = child.relative_to(release).as_posix()
             proof.update(("D\0" + name + "\n").encode())
             count += 1
+            if _inventory is not None:
+                if count > MAX_FILES:
+                    raise SharedBundleError("diagnostic inventory exceeds limit")
+                _inventory[name] = ("directory", None)
         for filename in files:
             child = path / filename
             info = _stat(child, owner)
@@ -119,11 +124,30 @@ def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str
                     raise SharedBundleError("release projection preimage changed")
                 sha = after
             proof.update(("F\0" + name + "\0" + sha + "\n").encode())
+            if _inventory is not None:
+                _inventory[name] = ("file", sha)
     if projected:
         raise SharedBundleError("release projection target missing")
     if count == 0:
         raise SharedBundleError("empty shared candidate release")
     return proof.hexdigest()
+
+
+def _release_difference_counts(sealed: Path, active: Path, owner: int,
+                               expected: str, observed: str) -> dict:
+    """Diagnostic aggregate only; never returns authorization or private names."""
+    old, new = {}, {}
+    if (_release_hash(sealed, owner, _inventory=old) != expected or
+            _release_hash(active, owner, _inventory=new) != observed):
+        raise SharedBundleError("diagnostic snapshot changed")
+    common = old.keys() & new.keys()
+    return {
+        "added": len(new.keys() - old.keys()),
+        "removed": len(old.keys() - new.keys()),
+        "type_changed": sum(old[name][0] != new[name][0] for name in common),
+        "content_changed": sum(old[name][0] == new[name][0] == "file" and
+                               old[name][1] != new[name][1] for name in common),
+    }
 
 
 def fingerprint(work: Path, *, owner: int | None = None) -> dict:
