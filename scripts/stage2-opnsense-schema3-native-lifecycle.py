@@ -5617,7 +5617,27 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                 stop_watcher.set()
                 watcher.join(timeout=8)
             after_failure = json.loads(JOURNAL.read_bytes())
-            if after_failure != {**prepared, "phase": "restored"}:
+            # Current original FD9 restored Start now saves a typed bounded
+            # failure event in this SAME journal. Validate the product's own
+            # canonical event rather than requiring it to have disappeared.
+            import shared_apply_operation as original_saved_start
+            valid_saved_failure = False
+            if type(after_failure.get("saved_start_failure")) is dict:
+                try:
+                    original_saved_start._validate_saved_start_failure(after_failure)
+                except original_saved_start.SharedOperationError:
+                    pass
+                else:
+                    event = after_failure["saved_start_failure"]
+                    valid_saved_failure = (
+                        event["code"] == "ENGINE_START_UNVERIFIED"
+                        and event["cause"] in ("no-live-pid", "stability-unverified")
+                        and event["operation_id"] == failed_generation)
+            expected_restored = {**prepared, "phase": "restored"}
+            saved_restored_exact = valid_saved_failure and {
+                key: value for key, value in after_failure.items()
+                if key != "saved_start_failure"} == expected_restored
+            if not saved_restored_exact:
                 # Disposable-VM read-only refusal evidence. Never include
                 # native file contents, domains, Config values or full argv.
                 def file_shape(path: Path) -> dict:
@@ -5680,7 +5700,7 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
             require(not watcher.is_alive() and not watcher_errors and
                     len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
                     failed.returncode == 70 and expected_failure and
-                    after_failure == {**prepared, "phase": "restored"} and
+                    saved_restored_exact and
                     CONFIG.read_bytes() == config_image and
                     config_identity(CONFIG.lstat()) == config_identity_before and
                     old_ready.read_bytes() == old_ready_bytes and
