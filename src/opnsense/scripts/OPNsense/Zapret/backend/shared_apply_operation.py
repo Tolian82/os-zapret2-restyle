@@ -5258,6 +5258,38 @@ def _bound_fd9_running_acked_tree(operation: str, work, active, *, owner_uid: in
     return projected
 
 
+def _bound_fd9_stopping_acked_tree(operation: str, work, active, *,
+                                    owner_uid: int, phase: str) -> str:
+    """Original Stop partial/exited ACK tree, always bound to its true phase.
+
+    The exact old tree remains valid. Completed original ACKs may alter only
+    the existing managed HOSTLIST projection; require the original P2a/PHP
+    Config FD4/target-lock witness with phase-specific PID/birth/epoch and
+    repeated full-tree hash/seal under the same held original FD9.
+    """
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from shared_apply_seal import verify_seal, _release_hash
+    from auto_detect_original_lock_handoff import preview_native_stop_phase_acked_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if phase not in ("partial", "exited"):
+        raise SharedOperationError("original_stop_ack_phase_invalid")
+    require_lifecycle_lock()
+    seal = verify_seal(work, owner=owner_uid)
+    if (type(seal) is not dict or seal.get("schema") != 1 or
+            type(seal.get("sha256")) is not dict or
+            type(seal["sha256"].get("release")) is not str):
+        raise SharedOperationError("original_stop_ack_seal_unverified")
+    actual = _release_hash(active, owner_uid)
+    if actual == seal["sha256"]["release"]:
+        return _full_prior_tree(work, active, owner_uid)
+    projected = preview_native_stop_phase_acked_tree(operation, phase=phase)
+    if (projected != actual or verify_seal(work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != actual):
+        raise SharedOperationError("original_stop_ack_tree_unverified")
+    require_lifecycle_lock()
+    return projected
+
+
 def _native_bound_start_preimage(operation: str, page: str, *, force: bool = False,
                                  _retirement_only: bool = False,
                                  _inert_stop_only: bool = False,
@@ -5828,49 +5860,64 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         # This is the sole schema3 post-P1 Stop exception to raw full-tree
         # equality. It STILL proves the entire tree and original full ACK;
         # a forged, interrupted or foreign terminal always refuses.
+        def original_incomplete_p1_cleanup_preview():
+            # Preserve the pre-existing independent post-P1/empty-IPFW
+            # cleanup witness. It is not a fallback for ordinary partial
+            # Stop, no-checkpoint phases or an unverified kernel.
+            if (pending or not finalization or not cleanup):
+                raise SharedOperationError("original Stop cleanup-only scope required")
+            manifest = shared_release_manifest(old_work / "release")
+            if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+                raise SharedOperationError("original Stop preview range changed")
+            empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
+                     "rules": {}, "tables": {}}
+            adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
+            verify_prior_state(adapter, empty, empty)
+            exited = attest_learning_stop_finalization(operation)
+            if (store.read() != actual or
+                    any(record["stop_cleanup"][key] != getattr(exited, key)
+                        for key in ("operation_id", "candidate_sha256", "pid",
+                                    "started", "argv_sha256", "epoch_sha256"))):
+                raise SharedOperationError("original Stop preview owner changed")
+            from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
+            physical = preview_native_stopped_learning_cleanup(operation)
+            verify_prior_state(adapter, empty, empty)
+            if attest_learning_stop_finalization(operation) != exited or store.read() != actual:
+                raise SharedOperationError("original Stop preview owner raced")
+            return physical
+
         if not (pending or continuation or finalization or cleanup or allow_force_intent):
-            # Ordinary committed RUNNING Auto only, under the original FD9.
-            # Genuine completed ACK changes hostlists; a foreign edit still
-            # fails the unchanged original P2a/FD4 tree proof and later IPFW,
-            # epoch, PID/birth and journal observations.
+            # RUNNING committed Auto: retained original FD9/P2a/Config preview.
             physical = _bound_fd9_running_acked_tree(
                 operation, old_work, COMMON_ACTIVE, owner_uid=0)
         elif finalization and cleanup and _exists(terminal_ready):
             if pending:
-                # The pending retirement P1/ACK continuation is a separate
-                # unfinished integration. Never borrow the terminal route.
                 raise SharedOperationError("pending RUNNING Auto terminal retirement requires dedicated proof")
             physical = _native_bound_terminal_acked_tree(
                 operation, detail["candidate"], old_work, COMMON_ACTIVE, 0)
+        elif not pending and not allow_force_intent and (continuation or finalization):
+            # A monitor-less child or exited generation must never borrow the
+            # former RUNNING preview. Its separate original exact Stop phase
+            # witness is proved under FD9/P2a/Config FD4 and all target locks.
+            from auto_detect_original_lock_handoff import OriginalLockRefused
+            try:
+                physical = _bound_fd9_stopping_acked_tree(
+                    operation, old_work, COMMON_ACTIVE, owner_uid=0,
+                    phase="partial" if continuation else "exited")
+            except OriginalLockRefused:
+                if not (finalization and cleanup):
+                    raise
+                # Existing independently qualified interrupted-P1 cleanup
+                # remains eligible only AFTER full owned IPFW is empty.
+                physical = original_incomplete_p1_cleanup_preview()
         else:
             from neutral_schema3_previous_physical import PreviousPhysicalRefused
             try:
                 physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
             except PreviousPhysicalRefused as exc:
-                if (pending or not finalization or not cleanup or
-                        str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
+                if str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED":
                     raise
-                # Only a journaled exited owner with an already EMPTY kernel
-                # can have a legitimate post-P1 tree before terminal ACK.
-                # This is the original read-only P2a/FD4 proof; no P1 replay.
-                manifest = shared_release_manifest(old_work / "release")
-                if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
-                    raise SharedOperationError("original Stop preview range changed")
-                empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
-                         "rules": {}, "tables": {}}
-                adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
-                verify_prior_state(adapter, empty, empty)
-                exited = attest_learning_stop_finalization(operation)
-                if (store.read() != actual or
-                        any(record["stop_cleanup"][key] != getattr(exited, key)
-                            for key in ("operation_id", "candidate_sha256", "pid",
-                                        "started", "argv_sha256", "epoch_sha256"))):
-                    raise SharedOperationError("original Stop preview owner changed")
-                from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
-                physical = preview_native_stopped_learning_cleanup(operation)
-                verify_prior_state(adapter, empty, empty)
-                if attest_learning_stop_finalization(operation) != exited or store.read() != actual:
-                    raise SharedOperationError("original Stop preview owner raced")
+                physical = original_incomplete_p1_cleanup_preview()
         if finalization:
             # No journaled cleanup checkpoint yet: only the COMPLETE
             # previous kernel image qualifies. Partial/empty external

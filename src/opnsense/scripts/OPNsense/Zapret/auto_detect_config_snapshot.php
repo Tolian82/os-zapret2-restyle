@@ -284,7 +284,7 @@ final class AutoDetectConfigSnapshot
         bool $learning = false, bool $previewStop = false, string $runningPreview = ''
     ): array {
         if (($previewStop && !$learning) ||
-            !in_array($runningPreview, ['', 'locked', 'detached', 'prepared'], true) ||
+            !in_array($runningPreview, ['', 'locked', 'detached', 'prepared', 'stop-partial', 'stop-exited'], true) ||
             ($runningPreview !== '' && (!$learning || $previewStop))) {
             throw new \RuntimeException('Unqualified original Stop preview');
         }
@@ -309,9 +309,10 @@ final class AutoDetectConfigSnapshot
             ]);
             $preview = $previewStop || $runningPreview !== '';
             $kind = $previewStop ? 'original-learning-stop-preview' :
+                (str_starts_with($runningPreview, 'stop-') ? 'original-learning-stop-phase-preview' :
                 ($runningPreview === 'prepared' ? 'original-learning-prepared-preview' :
                     ($runningPreview !== '' ? 'original-learning-running-preview' :
-                        ($learning ? 'original-learning-minute-completed' : 'destination-and-cursor-committed')));
+                        ($learning ? 'original-learning-minute-completed' : 'destination-and-cursor-committed'))));
             if (!is_array($result) ||
                 ($result['kind'] ?? null) !== $kind ||
                 ($learning && preg_match('/^[0-9a-f]{32}$/D', $result['generation'] ?? '') !== 1) ||
@@ -354,7 +355,7 @@ final class AutoDetectConfigSnapshot
         bool $retired = false, bool $learning = false, bool $previewStop = false,
         string $runningPreview = ''
     ): array {
-        if (!in_array($runningPreview, ['', 'locked', 'detached', 'prepared'], true) ||
+        if (!in_array($runningPreview, ['', 'locked', 'detached', 'prepared', 'stop-partial', 'stop-exited'], true) ||
             ($runningPreview !== '' && (!$learning || $retired || $previewStop)) ||
             ($previewStop && !$learning) || ($retired && $learning) || $queueFd < 3 || $queueFd > 1024 || $queuePath === '' ||
             $configPath === '' || !str_starts_with($queuePath, '/') ||
@@ -370,6 +371,8 @@ final class AutoDetectConfigSnapshot
                 $pythonCommand[2] !== (match ($runningPreview) {
                     'detached' => 'observe-running-learning-fds',
                     'prepared' => 'preview-prepared-learning-fds',
+                    'stop-partial' => 'preview-stop-partial-learning-fds',
+                    'stop-exited' => 'preview-stop-exited-learning-fds',
                     default => 'preview-running-learning-fds',
                 }) ||
                 preg_match('/^[0-9a-f]{32}$/D', $pythonCommand[3]) !== 1)) {
@@ -770,6 +773,7 @@ final class AutoDetectConfigSnapshot
                           'commit-with-fds', 'commit-retired-with-fds',
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'preview-stop-partial-learning-with-fds', 'preview-stop-exited-learning-with-fds',
                           'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                           'preview-prepared-learning-with-fds',
                           'commit-pending-auto-learning-with-fds',
@@ -779,6 +783,7 @@ final class AutoDetectConfigSnapshot
                       preg_match(in_array($argv[1], [
                           'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                           'preview-stopped-learning-with-fds',
+                          'preview-stop-partial-learning-with-fds', 'preview-stop-exited-learning-with-fds',
                           'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                           'preview-prepared-learning-with-fds',
                           'commit-pending-auto-learning-with-fds',
@@ -794,6 +799,8 @@ final class AutoDetectConfigSnapshot
                      match ($argv[1]) {
                          'commit-pending-auto-learning-with-fds' => 'commit-pending-auto-learning-fds',
                          'preview-stopped-learning-with-fds' => 'preview-stopped-learning-fds',
+                         'preview-stop-partial-learning-with-fds' => 'preview-stop-partial-learning-fds',
+                         'preview-stop-exited-learning-with-fds' => 'preview-stop-exited-learning-fds',
                          'preview-running-learning-with-fds' => 'preview-running-learning-fds',
                          'observe-running-learning-with-fds' => 'observe-running-learning-fds',
                          'preview-prepared-learning-with-fds' => 'preview-prepared-learning-fds',
@@ -807,7 +814,8 @@ final class AutoDetectConfigSnapshot
                     in_array($argv[1], [
                         'commit-learning-with-fds', 'commit-stopped-learning-with-fds',
                         'preview-stopped-learning-with-fds',
-                        'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
+                        'preview-stop-partial-learning-with-fds', 'preview-stop-exited-learning-with-fds',
+                          'preview-running-learning-with-fds', 'observe-running-learning-with-fds',
                         'preview-prepared-learning-with-fds',
                         'commit-pending-auto-learning-with-fds',
                     ], true),
@@ -816,6 +824,8 @@ final class AutoDetectConfigSnapshot
                         'preview-running-learning-with-fds' => 'locked',
                         'observe-running-learning-with-fds' => 'detached',
                         'preview-prepared-learning-with-fds' => 'prepared',
+                         'preview-stop-partial-learning-with-fds' => 'stop-partial',
+                         'preview-stop-exited-learning-with-fds' => 'stop-exited',
                         default => '',
                     }
                 );

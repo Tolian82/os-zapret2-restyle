@@ -207,7 +207,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
             (stopped_learning and (retired or not learning)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
             type(running_preview) is not str or
-            running_preview not in ("", "locked", "detached", "prepared") or
+            running_preview not in ("", "locked", "detached", "prepared", "stop-partial", "stop-exited") or
             (running_preview and (not learning or retired or stopped_learning or
                                   preview_stop or _pending_auto_scope is not None)) or
             (_pending_auto_scope is not None and (
@@ -232,6 +232,8 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
             [php_bin, str(php_script),
              'commit-pending-auto-learning-with-fds' if _pending_auto_scope is not None else
              'preview-prepared-learning-with-fds' if running_preview == 'prepared' else
+             'preview-stop-partial-learning-with-fds' if running_preview == 'stop-partial' else
+             'preview-stop-exited-learning-with-fds' if running_preview == 'stop-exited' else
              'observe-running-learning-with-fds' if running_preview == 'detached' else
              'preview-running-learning-with-fds' if running_preview == 'locked' else
              'preview-stopped-learning-with-fds' if preview_stop else
@@ -270,6 +272,7 @@ def _original_completion_locked(queue: DurableInbox, pending: Path, *,
         raise OriginalLockRefused('invalid_original_owner_result') from exc
     if preview_stop or running_preview:
         kind = ("original-learning-stop-preview" if preview_stop else
+                "original-learning-stop-phase-preview" if running_preview.startswith("stop-") else
                 "original-learning-prepared-preview" if running_preview == "prepared" else
                 "original-learning-running-preview")
         if (type(response) is not dict or set(response) != {
@@ -453,6 +456,90 @@ def preview_native_stopped_learning_cleanup(operation: str) -> str:
             raise OriginalLockRefused("original_stop_preview_owner_changed")
     require_lifecycle_lock()
     return result["tree_sha256"]
+
+
+def _original_stopping_learning_phase_proof(operation: str, phase: str):
+    """Stop phase and sealed epoch form an original read-only projection source.
+
+    An historical LearningGenerationProof alone is NOT owner authority:
+    require the original partial/exited PID/birth/argv/epoch witness under FD9,
+    committed WAL and no Force on every observation.
+    """
+    import hashlib
+    import pwd
+    from auto_detect_learning_gc import _proof
+    from auto_detect_epoch_receipts import _read
+    from auto_detect_owner import (
+        attest_learning_stop_continuation, attest_learning_stop_finalization)
+    from auto_detect_storage import ENGINE_USER
+    from shared_apply_operation import SharedApplyOperation
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (phase not in ("partial", "exited") or
+            type(operation) is not str or not re.fullmatch(r"[a-f0-9]{32}", operation) or
+            not sys.platform.startswith("freebsd") or os.geteuid() != 0):
+        raise OriginalLockRefused("original_stopping_preview_scope_required")
+    require_lifecycle_lock()
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "committed" or
+            record.get("manifest", {}).get("schema") != 2 or
+            record.get("detail", {}).get("id") != operation or
+            record.get("detail", {}).get("page") != "strategies" or
+            {"found", "failure", "stop_force"} & record.keys() or
+            (phase == "partial" and "stop_cleanup" in record)):
+        raise OriginalLockRefused("original_stopping_preview_owner_required")
+    witness = (attest_learning_stop_continuation(operation) if phase == "partial"
+               else attest_learning_stop_finalization(operation))
+    if "stop_cleanup" in record and any(
+            record["stop_cleanup"].get(key) != getattr(witness, key)
+            for key in ("operation_id", "candidate_sha256", "pid", "started",
+                        "argv_sha256", "epoch_sha256")):
+        raise OriginalLockRefused("original_stopping_preview_checkpoint_changed")
+    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    if gid <= 0:
+        raise OriginalLockRefused("original_stopping_preview_gid_invalid")
+    receipts = EpochReceipts(owner_uid=0, writer_gid=gid)
+    full = _proof(receipts, operation)
+    epoch_path = receipts._generation(operation, create=False) / "epoch.json"
+    epoch_raw = _read(epoch_path, 0)
+    if not epoch_raw.endswith(b"\n"):
+        raise OriginalLockRefused("original_stopping_preview_epoch_unsealed")
+    epoch_digest = hashlib.sha256(epoch_raw[:-1]).hexdigest()
+    if ((full.operation_id, full.generation, full.owner_candidate_sha256,
+         full.owner.pid, full.owner.started, full.final_args_sha256, epoch_digest) !=
+            (operation, operation, witness.candidate_sha256, witness.pid,
+             witness.started, witness.argv_sha256, witness.epoch_sha256) or
+            store.read() != record):
+        raise OriginalLockRefused("original_stopping_preview_epoch_changed")
+    require_lifecycle_lock()
+    return full
+
+
+def preview_native_stop_phase_acked_tree(operation: str, *, phase: str) -> str:
+    """Original FD9 -> P2a -> Config FD4 -> target-lock full ACK read-only proof."""
+    from voice_ipfw_adapter import require_lifecycle_lock
+    from auto_detect_storage import ENGINE_USER
+    import pwd
+    if (phase not in ("partial", "exited") or type(operation) is not str or
+            not re.fullmatch(r"[a-f0-9]{32}", operation) or
+            not sys.platform.startswith("freebsd") or os.geteuid() != 0):
+        raise OriginalLockRefused("original_stop_phase_preview_scope_required")
+    require_lifecycle_lock()
+    proof = _original_stopping_learning_phase_proof(operation, phase)
+    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+    if gid <= 0:
+        raise OriginalLockRefused("original_stop_phase_preview_gid_invalid")
+    queue = DurableInbox(QUEUE_ROOT, owner_uid=0, writer_gid=gid)
+    with queue.exclusive(existing_only=True):
+        response = _original_completion_locked(
+            queue, queue.pending / operation, php_bin="/usr/local/bin/php",
+            php_script=PHP_CONFIG, timeout=25, learning=True,
+            running_preview="stop-" + phase)
+        if _original_stopping_learning_phase_proof(operation, phase) != proof:
+            raise OriginalLockRefused("original_stop_phase_preview_owner_changed")
+    require_lifecycle_lock()
+    return response["tree_sha256"]
 
 
 def _running_preview_owner(operation: str, *, detached: bool):
@@ -693,7 +780,7 @@ def _native_fd_child(pending_name: str, payload: dict, *,
             (stopped_learning and (not learning or retired)) or
             type(preview_stop) is not bool or (preview_stop and not stopped_learning) or
             type(running_preview) is not str or
-            running_preview not in ("", "locked", "detached", "prepared") or
+            running_preview not in ("", "locked", "detached", "prepared", "stop-partial", "stop-exited") or
             (running_preview and (not learning or retired or stopped_learning or
                                   preview_stop or _pending_auto_wal_sha256 is not None)) or
             (_pending_auto_wal_sha256 is not None and (
@@ -735,9 +822,10 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                 from shared_apply_operation import SharedApplyOperation, _managed_learning_terminal_pair
                 record = SharedApplyOperation(owner=0).read()
                 detached = running_preview == "detached"
+                stop_phase = running_preview in ("stop-partial", "stop-exited")
                 managed = type(record) is dict and "managed_learning_terminal" in record
                 if managed:
-                    if running_preview != "locked":
+                    if running_preview != "locked" or stop_phase:
                         raise OriginalLockRefused("original_managed_terminal_preview_fd9_required")
                     from auto_detect_owner import attest_managed_learning_terminal
                     (logical, _), (physical, _), _, _ = _managed_learning_terminal_pair(record)
@@ -746,6 +834,9 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                 def attest():
                     if SharedApplyOperation(owner=0).read() != record:
                         raise OriginalLockRefused("original_running_preview_owner_changed")
+                    if stop_phase:
+                        return _original_stopping_learning_phase_proof(
+                            pending_name, running_preview[5:])
                     if running_preview == "prepared":
                         return _prepared_preview_owner(record, config_fd=4)
                     if managed:
@@ -765,7 +856,8 @@ def _native_fd_child(pending_name: str, payload: dict, *,
                                    **({"managed_terminal_record": record} if managed else {}))
                     if attest() != proof:
                         raise OriginalLockRefused("original_running_preview_owner_changed")
-                return dict(kind=("original-learning-prepared-preview" if running_preview == "prepared" else
+                return dict(kind=("original-learning-stop-phase-preview" if stop_phase else
+                                  "original-learning-prepared-preview" if running_preview == "prepared" else
                                   "original-learning-running-preview"), generation=proof.generation,
                             tree_sha256=tree, ack_authorized=False)
             pending_scope = (PendingAutoLearningScope(pending_name, _pending_auto_wal_sha256)
@@ -840,7 +932,8 @@ def main(argv: list[str] | None = None) -> int:
         "commit-fds", "commit-retired-fds", "commit-learning-fds",
         "commit-stopped-learning-fds", "preview-stopped-learning-fds",
         "preview-running-learning-fds", "observe-running-learning-fds",
-        "preview-prepared-learning-fds")
+        "preview-prepared-learning-fds", "preview-stop-partial-learning-fds",
+        "preview-stop-exited-learning-fds")
     if (not (pending_auto or ordinary) or
             (pending_auto and not re.fullmatch(r"[0-9a-f]{64}", argv[2])) or
             not sys.platform.startswith("freebsd") or os.geteuid() != 0):
@@ -853,14 +946,18 @@ def main(argv: list[str] | None = None) -> int:
                                         "commit-stopped-learning-fds",
                                         "preview-stopped-learning-fds", "commit-pending-auto-learning-fds",
                                         "preview-running-learning-fds", "observe-running-learning-fds",
-                                        "preview-prepared-learning-fds"),
+                                        "preview-prepared-learning-fds",
+                                        "preview-stop-partial-learning-fds",
+                                        "preview-stop-exited-learning-fds"),
                                     stopped_learning=argv[0] in (
                                         "commit-stopped-learning-fds", "preview-stopped-learning-fds",
                                         "commit-pending-auto-learning-fds"),
                                     preview_stop=argv[0] == "preview-stopped-learning-fds",
                                     running_preview={"preview-running-learning-fds": "locked",
                                         "observe-running-learning-fds": "detached",
-                                        "preview-prepared-learning-fds": "prepared"}.get(argv[0], ""),
+                                        "preview-prepared-learning-fds": "prepared",
+                                        "preview-stop-partial-learning-fds": "stop-partial",
+                                        "preview-stop-exited-learning-fds": "stop-exited"}.get(argv[0], ""),
                                     _pending_auto_wal_sha256=argv[2] if pending_auto else None)
         print(json.dumps(response, sort_keys=True, separators=(",", ":")))
         return 0

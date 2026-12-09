@@ -1445,6 +1445,43 @@ shared_apply_callback_refusal_log()
     return 0
 }
 
+# Read-only positive admission after completed Auto ACK: the sealed old
+# HOSTLIST is NOT byte-for-byte identical to its original P1/ACK postimage.
+# This is only the existing original FD9 operator Stop, not another writer,
+# a shell-supplied digest, Restart, Force, callback or Remove authorization.
+shared_apply_stop_acked_tree_guard_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "$_shared_stop_operator" = 1 ] &&
+    [ "$_shared_stop_remove" = 0 ] &&
+    [ "$_shared_stop_force" = 0 ] &&
+    [ -z "$_shared_stop_pending_auto" ] &&
+    [ "$_shared_stop_bound" = 1 ] &&
+    [ "$_shared_stop_page" = strategies ] || return 69
+    case "$1:$_shared_stop_resume" in
+        before:0)
+            preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"
+            ;;
+        before:1)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-continuation=qualified ]
+            ;;
+        before:2)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-finalization "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-finalization=qualified ]
+            ;;
+        before:3|after:0|after:1|after:2|after:3)
+            [ "$1" != after ] || [ "$_shared_stop_cleanup" = 1 ] || return 69
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-cleanup=inspect ]
+            ;;
+        *) return 69 ;;
+    esac
+}
+
 shared_apply_stop_service()
 {
     _shared_callback_point=MONITOR
@@ -1638,7 +1675,13 @@ shared_apply_stop_service()
     # Check the entire installed tree, not merely the managed IPFW manifest.
     # Cleanup retry already passed the native full-tree/owner inspect gate;
     # resume rechecks that gate before and after the original IPFW action.
-    if [ "$_shared_stop_resume" != 3 ]; then
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # The exact phase-specific FD9/P2a/Config/ACK projection replaces
+        # the INCORRECT old literal equality, not the integrity requirement.
+        shared_apply_stop_acked_tree_guard_service before || return 69
+    elif [ "$_shared_stop_resume" != 3 ]; then
         atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
     fi
     _shared_stop_engine=0
@@ -1898,7 +1941,13 @@ shared_apply_stop_service()
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
     # The native cleanup-resume gate just re-attested the full projected
     # tree, original exited owner and empty kernel under the same FD9.
-    if [ "$_shared_stop_resume" != 3 ]; then
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # AFTER original IPFW cleanup, re-prove the same post-ACK tree,
+        # exact exited PID/epoch, journal and empty owned kernel.
+        shared_apply_stop_acked_tree_guard_service after || return 70
+    elif [ "$_shared_stop_resume" != 3 ]; then
         atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
     fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
