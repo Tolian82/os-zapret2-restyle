@@ -84,8 +84,8 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            # Temporary diagnostic-only route: never reaches package installation
-            # or claims ACK Reload acceptance on this candidate.
+            # Package-only qualification in a disposable guest. Never builds or
+            # installs the plugin or claims ACK Reload acceptance.
             case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
               true)
                 export GITHUB_ACTIONS=true

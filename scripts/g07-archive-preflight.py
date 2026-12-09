@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Diagnostic-only package catalogue/plan inspection in a disposable CI VM.
-Does not install packages or authorize a later installation.
-"""
+"""Package-only qualification; no plugin build, install or runtime test."""
 import os
 import pathlib
+import re
+import selectors
 import subprocess
 import sys
 import tempfile
+import time
 
 PKG = '/usr/local/sbin/pkg-static'
 REPO = 'OPNsense'
@@ -17,21 +18,21 @@ EXPECTED = {'pkg': '2.8.4_1,1', 'git': '2.56.1', 'ca_root_nss': '3.134',
             'jq': '1.8.2', 'gmake': '4.4.1', 'pkgconf': '3.0.9,1',
             'luajit': '2.1.0.20260908', 'p5-Error': '0.17031'}
 DEPENDENCIES = ('git', 'ca_root_nss', 'jq', 'gmake', 'pkgconf', 'luajit')
+NEW = ('git', 'gmake', 'luajit', 'p5-Error', 'pkgconf')
+PROMPT = b'Proceed with this action? [y/N]: '
+LIMIT = 1048576
+
+
+def environment():
+    return dict(os.environ, LC_ALL='C', ASSUME_ALWAYS_YES='NO', DEFAULT_ALWAYS_YES='NO')
 
 
 def command(args):
-    # Never allow affirmative mode for a real installation. Only the two
-    # fixed diagnostic dry-runs may use -y, with -n and -U mandatory.
     if 'install' in args or '-y' in args:
-        if (len(args) < 11 or args[0] != '-R' or args[2:10] !=
-                ['-o', 'REPO_AUTOUPDATE=false', 'install', '-n', '-U', '-y', '-r', REPO]
-                or tuple(args[10:]) not in (('pkg',), DEPENDENCIES)):
-            raise RuntimeError('unsupported diagnostic package command')
+        raise RuntimeError('package mutations require the separate guarded transaction')
     p = subprocess.run([PKG, *args], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                       text=True, timeout=120, check=False,
-                       env=dict(os.environ, LC_ALL='C',
-                                ASSUME_ALWAYS_YES='NO', DEFAULT_ALWAYS_YES='NO'))
+                       text=True, timeout=120, check=False, env=environment())
     if p.stderr:
         print(p.stderr, file=sys.stderr, end='')
     if p.returncode:
@@ -39,26 +40,130 @@ def command(args):
     return p.stdout
 
 
-def dry_run(run, options, packages):
-    if tuple(packages) not in (('pkg',), DEPENDENCIES):
-        raise RuntimeError('unsupported diagnostic package plan')
-    # pkg 2.3.1 assigns rc=yes before the dry-run break and returns 1
-    # if yes is false. -n still exits before pkg_jobs_apply; -U disables
-    # repository refresh. No real install is admitted by command().
-    return run([*options, 'install', '-n', '-U', '-y', '-r', REPO, *packages])
-
-
 def inventory(run):
-    lines = run(['query', '-a', '%n|%v|%o|%R|%a']).splitlines()
-    if not lines or any(len(row.split('|')) != 5 for row in lines):
+    rows = [line.split('|') for line in run(['query', '-a', '%n|%v|%o|%R|%a']).splitlines()]
+    if not rows or any(len(row) != 5 or not row[0] or not row[1] for row in rows):
         raise RuntimeError('invalid installed inventory')
-    names = [row.split('|')[0] for row in lines]
-    if len(set(names)) != len(names):
+    result = {row[0]: tuple(row[1:]) for row in rows}
+    if len(result) != len(rows):
         raise RuntimeError('duplicate installed package')
-    return sorted(lines)
+    return result
 
 
-def inspect(run, directory):
+def catalogue(run, options):
+    print(run([*options, 'update', '-f', '-r', REPO]), end='')
+    for name, version in EXPECTED.items():
+        actual = run([*options, 'rquery', '-U', '-r', REPO, '%n|%v|%R', name]).strip()
+        if actual != f'{name}|{version}|{REPO}':
+            raise RuntimeError(f'catalogue mismatch for {name}: {actual!r}')
+    print('G07_ARCHIVE_CATALOGUE_VERSIONS=PASS', flush=True)
+
+
+def check_prompt(data, phase):
+    if (len(data) > LIMIT or not data.endswith(PROMPT) or data.count(PROMPT) != 1
+            or any(c in data for c in (b'\x00', b'\x1b', b'\r'))):
+        raise RuntimeError('missing or repeated default-no prompt')
+    lines = [line for line in data[:-len(PROMPT)].decode('utf-8').splitlines() if line.strip()]
+    if phase == 'bootstrap':
+        if lines and lines[0] == 'New version of pkg detected; it needs to be installed first.':
+            lines.pop(0)
+        wanted = ['The following 1 package(s) will be affected (of 0 checked):',
+                  'Installed packages to be UPGRADED:', '\tpkg: 2.3.1_1 -> 2.8.4_1,1',
+                  'Number of packages to be upgraded: 1']
+    elif phase == 'dependencies':
+        wanted = ['The following 6 package(s) will be affected (of 0 checked):',
+                  'New packages to be INSTALLED:',
+                  *[f'\t{name}: {EXPECTED[name]}' for name in NEW],
+                  'Installed packages to be UPGRADED:', '\tca_root_nss: 3.124 -> 3.134',
+                  'Number of packages to be installed: 5', 'Number of packages to be upgraded: 1']
+    else:
+        raise RuntimeError('unknown phase')
+    # pkg -r may omit its repo suffix. No other repository suffix is accepted.
+    normalized = [line.removesuffix(' [OPNsense]') if line.startswith('\t') else line for line in lines]
+    if normalized[:len(wanted)] != wanted:
+        raise RuntimeError('transaction plan does not match exact historical package set')
+    footer = normalized[len(wanted):]
+    if len(footer) > 2 or any(not re.fullmatch(
+            r'(?:The operation will free [0-9.]+ [KMGT]?i?B\.|The process will (?:require|free) [0-9.]+ [KMGT]?i?B(?: more)? space\.|[0-9.]+ [KMGT]?i?B to be downloaded\.)', line)
+            for line in footer):
+        raise RuntimeError('unexpected plan footer')
+
+
+def transaction(options, phase):
+    if phase not in ('bootstrap', 'dependencies'):
+        raise RuntimeError('unknown phase')
+    packages = ('pkg',) if phase == 'bootstrap' else DEPENDENCIES
+    proc = subprocess.Popen([PKG, *options, 'install', '-U', '-r', REPO, *packages],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=environment(), start_new_session=True)
+    buf = bytearray()
+    approved = False
+    deadline = time.monotonic() + 180
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not sel.select(remaining):
+                    raise RuntimeError('package transaction timed out')
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                buf.extend(chunk)
+                if len(buf) > LIMIT:
+                    raise RuntimeError('package output exceeded limit')
+                if approved and buf.count(b'Proceed with this action?') > 1:
+                    raise RuntimeError('recomputed plan refused; guest must be discarded')
+                if not approved and PROMPT in buf:
+                    check_prompt(bytes(buf), phase)
+                    proc.stdin.write(b'y\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    approved = True
+            rc = proc.wait(timeout=max(0.1, deadline-time.monotonic()))
+        # pkg 2.3.1 EX_NEEDRESTART=4 is admitted only at bootstrap;
+        # caller must still verify the installed version and entire inventory.
+        if not approved or rc not in ((0, 4) if phase == 'bootstrap' else (0,)):
+            raise RuntimeError(f'{phase} unconfirmed; rc={rc}; guest must be discarded')
+        print(f'G07_ARCHIVE_{phase.upper()}_TRANSACTION_RC={rc}', flush=True)
+    finally:
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        proc.stdout.close()
+
+
+def check_initial(before):
+    for name, version in {'pkg': '2.3.1_1', 'ca_root_nss': '3.124', 'jq': EXPECTED['jq']}.items():
+        if before.get(name, (None,))[0] != version:
+            raise RuntimeError(f'unexpected initial version: {name}')
+    if any(name in before for name in NEW):
+        raise RuntimeError('expected fresh guest without build dependencies')
+
+
+def check_delta(before, after, phase):
+    changed = {'pkg'} if phase == 'bootstrap' else {'ca_root_nss', *NEW}
+    if {k: v for k, v in before.items() if k not in changed} != {
+            k: v for k, v in after.items() if k not in changed}:
+        raise RuntimeError('unrelated installed package metadata changed')
+    for name in changed:
+        row = after.get(name)
+        if not row or row[0] != EXPECTED[name] or row[2] != REPO:
+            raise RuntimeError(f'expected installed version/repository missing: {name}')
+        if name in before and (row[1] != before[name][1] or row[3] != before[name][3]):
+            raise RuntimeError(f'origin or automatic flag changed: {name}')
+    print(f'G07_ARCHIVE_{phase.upper()}_INVENTORY=PASS', flush=True)
+
+
+def qualify(run, apply, directory):
     config = pathlib.Path(directory) / 'OPNsense.conf'
     config.write_text('OPNsense: {\n'
                       f'  fingerprints: "{FINGERPRINTS}",\n'
@@ -67,23 +172,19 @@ def inspect(run, directory):
                       '  priority: 11,\n  enabled: yes\n}\n', encoding='utf-8')
     options = ['-R', str(directory), '-o', 'REPO_AUTOUPDATE=false']
     before = inventory(run)
-    try:
-        print(run([*options, 'update', '-f', '-r', REPO]), end='')
-        for name, version in EXPECTED.items():
-            actual = run([*options, 'rquery', '-r', REPO, '%n|%v|%R', name]).strip()
-            if actual != f'{name}|{version}|{REPO}':
-                raise RuntimeError(f'catalogue mismatch for {name}: {actual!r}')
-        print('G07_ARCHIVE_CATALOGUE_VERSIONS=PASS')
-        print('G07_ARCHIVE_BOOTSTRAP_PLAN_BEGIN')
-        print(dry_run(run, options, ('pkg',)), end='')
-        print('G07_ARCHIVE_BOOTSTRAP_PLAN_END')
-        print('G07_ARCHIVE_OLD_PKG_DEPENDENCY_PLAN_BEGIN')
-        print(dry_run(run, options, DEPENDENCIES), end='')
-        print('G07_ARCHIVE_OLD_PKG_DEPENDENCY_PLAN_END')
-    finally:
-        if inventory(run) != before:
-            raise RuntimeError('installed inventory changed during diagnostic')
-        print('G07_ARCHIVE_INSTALLED_INVENTORY_UNCHANGED=PASS')
+    check_initial(before)
+    catalogue(run, options)
+    if inventory(run) != before:
+        raise RuntimeError('installed inventory changed during catalogue update')
+    apply(options, 'bootstrap')
+    boot = inventory(run)
+    check_delta(before, boot, 'bootstrap')
+    # New pkg may require its own catalogue schema. Re-verify signed catalogue.
+    catalogue(run, options)
+    if inventory(run) != boot:
+        raise RuntimeError('installed inventory changed during upgraded catalogue update')
+    apply(options, 'dependencies')
+    check_delta(boot, inventory(run), 'dependencies')
 
 
 def main():
@@ -92,14 +193,14 @@ def main():
     if not (pathlib.Path(FINGERPRINTS) / 'trusted').is_dir():
         raise RuntimeError('stock OPNsense trusted fingerprint directory missing')
     with tempfile.TemporaryDirectory(prefix='g07-archive-') as directory:
-        inspect(command, directory)
-    print('G07_ARCHIVE_DIAGNOSTIC_COMPLETE: NO_INSTALL; ACK_RELOAD_NOT_RUN')
-    return 78  # deliberate non-success: this is not a functional G07 acceptance
+        qualify(command, transaction, directory)
+    print('G07_ARCHIVE_PACKAGE_ONLY_COMPLETE; ACK_RELOAD_NOT_RUN', flush=True)
+    return 78  # deliberate non-success: not a functional G07 acceptance
 
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f'G07_ARCHIVE_DIAGNOSTIC_REFUSED: {error}', file=sys.stderr)
+    except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError) as error:
+        print(f'G07_ARCHIVE_PACKAGE_ONLY_REFUSED: {error}', file=sys.stderr)
         sys.exit(1)
