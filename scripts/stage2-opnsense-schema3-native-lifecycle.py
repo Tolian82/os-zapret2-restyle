@@ -875,7 +875,48 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     # The next process has NO injection variable: ordinary protected
     # Boot first completes the exact old stopped plan, then creates a new
     # generation and one real engine without a second writer or IPFW owner.
-    service_action("start")
+    # S14 test-only readback: if this contract is refused, expose only safe
+    # equality/phase predicates. Never alter the original guarded Start.
+    before_boot_journal = JOURNAL.read_bytes()
+    try:
+        service_action("start")
+    except Refused:
+        after_boot_journal = JOURNAL.read_bytes()
+        def owner_shape(raw):
+            try:
+                record = json.loads(raw)
+                if type(record) is not dict:
+                    return {"readable": False}
+                detail = record.get("detail")
+                pin = record.get("manifest")
+                return {
+                    "readable": True,
+                    "phase_committed": record.get("phase") == "committed",
+                    "phase_restored": record.get("phase") == "restored",
+                    "phase_prepared": record.get("phase") == "prepared",
+                    "detail_matches_generation": (
+                        type(detail) is dict and detail.get("id") == generation),
+                    "detail_page_strategies": (
+                        type(detail) is dict and detail.get("page") == "strategies"),
+                    "manifest_schema2": (
+                        type(pin) is dict and pin.get("schema") == 2),
+                    "has_found": "found" in record,
+                    "has_failure": "failure" in record,
+                    "has_stop_force": "stop_force" in record,
+                    "has_stop_cleanup": "stop_cleanup" in record,
+                    "has_running_auto_retirement": "running_auto_retirement" in record,
+                }
+            except (OSError, ValueError, TypeError):
+                return {"readable": False}
+        print("S14_NATIVE_CRASH_BOOT_OWNER_READONLY=" + json.dumps({
+            "before": owner_shape(before_boot_journal),
+            "after": owner_shape(after_boot_journal),
+            "journal_same_bytes": before_boot_journal == after_boot_journal,
+            "original_backend_restored": source.read_bytes() == original_source,
+            "engine_pidfile_absent": not PID.exists() and not PID.is_symlink(),
+            "normal_ipfw_absent": not bool(g04_runtime.owned_rules()),
+        }, sort_keys=True), flush=True)
+        raise
     boot_pid = check_process(True)
     boot_id = committed_id()
     require(boot_pid is not None and boot_id != generation and
