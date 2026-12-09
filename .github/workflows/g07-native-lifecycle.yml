@@ -69,8 +69,19 @@ jobs:
           sudo test -r /dev/kvm
           sudo test -w /dev/kvm
           timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
-          curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst >/dev/null
-          curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg >/dev/null
+          probe_archive() {
+            local label="$1" target="$2" stats='' rc=0
+            printf 'G07_ARCHIVE_%s_HOST_PROBE_BEGIN\n' "$label"
+            stats=$(curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 \
+              --output /dev/null --write-out 'http=%{http_code} connect=%{time_connect} total=%{time_total}' "$target") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf 'G07_ARCHIVE_%s_HOST_PROBE=REFUSED curl_rc=%s %s\n' "$label" "$rc" "$stats" >&2
+              return "$rc"
+            fi
+            printf 'G07_ARCHIVE_%s_HOST_PROBE=PASS %s\n' "$label" "$stats"
+          }
+          probe_archive VM_IMAGE https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst
+          probe_archive PKG_CATALOGUE https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg
           echo G07_ARCHIVE_HOST_PREFLIGHT=PASS
       - name: One G04-installed real package and original-FD9 lifecycle guest
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
