@@ -56,6 +56,36 @@ def _observe_bound_engine() -> dict:
         sys.path.pop(0)
 
 
+def _observe_sealed_or_ack_tree(work: Path, active: Path, generation: str, *,
+                                owner_uid: int, schema: int, restored: bool) -> str:
+    """Observe original seal or authorized Auto ACK without expected-failure diagnostics.
+
+    Original full-tree mismatch deliberately emits a stderr diagnostic. A
+    legitimate completed Auto ACK makes that old tree unequal by design.
+    Qualify the exact sealed snapshot and real active hash first, and only
+    for schema-2 committed (not restored) use the already-qualified original
+    P2a/FD4 read-only preview. Arbitrary drift still fails closed.
+    """
+    from neutral_schema3_previous_physical import _full_prior_tree
+    if schema != 2 or restored:
+        return _full_prior_tree(work, active, owner_uid)
+    from shared_apply_seal import verify_seal, _release_hash
+    seal = verify_seal(work, owner=owner_uid)
+    if (type(seal) is not dict or seal.get('schema') != 1 or
+            type(seal.get('sha256')) is not dict or
+            type(seal['sha256'].get('release')) is not str):
+        raise ValueError('RELOAD_OBSERVATION_SEAL_UNVERIFIED')
+    actual = _release_hash(active, owner_uid)
+    if actual == seal['sha256']['release']:
+        return _full_prior_tree(work, active, owner_uid)
+    from auto_detect_original_lock_handoff import preview_native_running_learning_tree
+    projected = preview_native_running_learning_tree(generation, detached=True)
+    if (projected != actual or verify_seal(work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != actual):
+        raise ValueError('RELOAD_OBSERVATION_ACK_TREE_UNVERIFIED')
+    return projected
+
+
 def observe_native_running_pair() -> tuple[RunningObservation, RunningObservation]:
     """Observe exactly one terminal sealed RUNNING generation twice.
 
@@ -69,8 +99,7 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
     from config_projection_opnsense import CONFIG
     from neutral_root_stage import verify_original_operation_pins
     from neutral_schema3_previous_physical import (
-        _full_prior_tree, _running_native, _running_executable_identity,
-        PreviousPhysicalRefused)
+        _running_native, _running_executable_identity)
     from neutral_schema3_quiescent_preimage import (
         _observe_idle_producer, PRODUCER_ROOT)
     from reload_check_wan import observe_sealed_wan
@@ -107,16 +136,9 @@ def observe_native_running_pair() -> tuple[RunningObservation, RunningObservatio
         raise ValueError('RELOAD_OBSERVATION_CONFIG_OWNER')
 
     def observe_tree():
-        try:
-            return _full_prior_tree(work, COMMON_ACTIVE, 0)
-        except PreviousPhysicalRefused as exc:
-            if (pin['schema'] != 2 or restored or
-                    str(exc) != 'PREVIOUS_FULL_ACTIVE_TREE_CHANGED'):
-                raise
-            # No FD9 and no mutation grant. The existing queue, native
-            # Config and existing GUI locks qualify the complete ACK tree.
-            from auto_detect_original_lock_handoff import preview_native_running_learning_tree
-            return preview_native_running_learning_tree(generation, detached=True)
+        return _observe_sealed_or_ack_tree(
+            work, COMMON_ACTIVE, generation,
+            owner_uid=0, schema=pin['schema'], restored=restored)
 
     def observe():
         observe_clear_obligations()

@@ -330,6 +330,79 @@ service_with_lifecycle_lock 1 reload
         # Preserve the exact interpreter argv; no additional -B CLI flag.
         self.assertIn('exec "${PYTHON_BIN}" "$@"', entry)
 
+
+    def test_running_auto_ack_tree_uses_original_preview_without_expected_stderr(self):
+        # Portable source regression for the real four x 87-byte native
+        # PREVIOUS_TREE_DIAG leak. Do not mask stderr, weaken full-tree
+        # admission, add an FD9 lock, or trust a fabricated projected hash.
+        import io
+        import contextlib
+        from types import ModuleType
+        from unittest.mock import Mock
+        import reload_check_runtime as runtime
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        work, active = Path("/not-present/previous"), Path("/not-present/active")
+        seal = {"schema": 1, "sha256": {"release": "old"}}
+        full = Mock(return_value="old")
+        verify = Mock(return_value=seal)
+        release_hash = Mock(return_value="new")
+        preview = Mock(return_value="new")
+        fake = {
+            "neutral_schema3_previous_physical": module(
+                "neutral_schema3_previous_physical", _full_prior_tree=full),
+            "shared_apply_seal": module("shared_apply_seal",
+                                       verify_seal=verify, _release_hash=release_hash),
+            "auto_detect_original_lock_handoff": module(
+                "auto_detect_original_lock_handoff",
+                preview_native_running_learning_tree=preview),
+        }
+        def read(schema=2, restored=False):
+            return runtime._observe_sealed_or_ack_tree(
+                work, active, "a" * 32, owner_uid=0,
+                schema=schema, restored=restored)
+
+        with patch.dict(sys.modules, fake), patch.object(
+                ipfw, "require_lifecycle_lock", side_effect=AssertionError("FD9")) as fd9:
+            for schema, restored in ((1, False), (2, True)):
+                full.reset_mock()
+                verify.reset_mock()
+                preview.reset_mock()
+                self.assertEqual(read(schema, restored), "old")
+                full.assert_called_once_with(work, active, 0)
+                verify.assert_not_called()
+                preview.assert_not_called()
+            full.reset_mock()
+            verify.reset_mock()
+            preview.reset_mock()
+            release_hash.return_value = "old"
+            self.assertEqual(read(), "old")
+            full.assert_called_once_with(work, active, 0)
+            preview.assert_not_called()
+            full.reset_mock()
+            verify.reset_mock()
+            preview.reset_mock()
+            release_hash.return_value = "new"
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(read(), "new")
+            self.assertEqual(stderr.getvalue(), "")
+            full.assert_not_called()
+            preview.assert_called_once_with("a" * 32, detached=True)
+            preview.return_value = "foreign"
+            with self.assertRaisesRegex(ValueError, "RELOAD_OBSERVATION_ACK_TREE_UNVERIFIED"):
+                read()
+            preview.return_value = "new"
+            release_hash.side_effect = ["new", "raced"]
+            with self.assertRaisesRegex(ValueError, "RELOAD_OBSERVATION_ACK_TREE_UNVERIFIED"):
+                read()
+            fd9.assert_not_called()
+
     def test_no_independent_writer_in_reader(self):
         src = Path(cli.__file__).read_text()
         for forbidden in ("subprocess", "os.kill(", "flock(", "lockf ",
