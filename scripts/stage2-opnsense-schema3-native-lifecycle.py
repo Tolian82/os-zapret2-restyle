@@ -873,15 +873,19 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     require((PRODUCERS / "debug.log").stat().st_ino == original_debug_inode,
             "CANARY_DEBUG_INODE_WAS_EARLY_REPLACED")
 
-    # The next process has NO injection variable: ordinary protected
-    # Boot first completes the exact old stopped plan, then creates a new
-    # generation and one real engine without a second writer or IPFW owner.
-    # S14 test-only readback: if this contract is refused, expose only safe
-    # equality/phase predicates. Never alter the original guarded Start.
+    # Interrupted original Stop must complete its own FD9 transaction before
+    # any new Start. First assert premature Start is still refused read-only.
     before_boot_journal = JOURNAL.read_bytes()
+    incomplete_owner = json.loads(before_boot_journal)
+    require(type(incomplete_owner) is dict and
+            incomplete_owner.get("phase") == "committed" and
+            type(incomplete_owner.get("detail")) is dict and
+            incomplete_owner["detail"].get("id") == generation and
+            "stop_cleanup" in incomplete_owner,
+            "S14_NATIVE_CRASH_EXPECTED_DURABLE_STOP_CLEANUP_MISSING")
     try:
         service_action("start")
-    except Refused:
+    except Refused as failed_start:
         after_boot_journal = JOURNAL.read_bytes()
         def owner_shape(raw):
             try:
@@ -917,7 +921,37 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
             "engine_pidfile_absent": not PID.exists() and not PID.is_symlink(),
             "normal_ipfw_absent": not bool(g04_runtime.owned_rules()),
         }, sort_keys=True), flush=True)
-        raise
+        require(str(failed_start).startswith("CANARY_START_REFUSED:rc=69:") and
+                "bound-start-preflight:owner" in str(failed_start) and
+                before_boot_journal == after_boot_journal and
+                original_installed_source_path.read_bytes() == original_source and
+                not PID.exists() and not PID.is_symlink() and
+                not g04_runtime.owned_rules() and CONFIG.read_bytes() == saved_config,
+                "S14_NATIVE_CRASH_PREMATURE_START_FENCE_CHANGED_OWNER")
+    else:
+        raise Refused("S14_NATIVE_CRASH_PREMATURE_START_ALLOWED")
+
+    # Exact public Stop replays its own pending cleanup, then N retirement.
+    # No force, no journal edits, no blind retry on a refusal.
+    service_action("stop")
+    check_process(False)
+    stopped_receipts(generation, learning, original_debug_inode)
+    recovered_journal = json.loads(JOURNAL.read_bytes())
+    require(type(recovered_journal) is dict and
+            recovered_journal.get("phase") == "committed" and
+            type(recovered_journal.get("detail")) is dict and
+            recovered_journal["detail"].get("id") == generation and
+            "stop_cleanup" not in recovered_journal and
+            "stop_force" not in recovered_journal and
+            CONFIG.read_bytes() == saved_config and
+            committed_id() == generation and
+            not PID.exists() and not PID.is_symlink() and
+            not g04_runtime.owned_rules(),
+            "S14_NATIVE_CRASH_ORIGINAL_STOP_REPLAY_NOT_TERMINAL")
+    print("S14_NATIVE_CRASH_ORIGINAL_FD9_STOP_REPLAY=PASS", flush=True)
+
+    # Only now may ordinary guarded Start open a new original learning epoch.
+    service_action("start")
     boot_pid = check_process(True)
     boot_id = committed_id()
     require(boot_pid is not None and boot_id != generation and
