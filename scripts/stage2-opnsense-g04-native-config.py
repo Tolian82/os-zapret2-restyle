@@ -162,7 +162,11 @@ def setup_pristine_dependent():
     g06 = os.environ.get("ZAPRET2_G06_SHARED_NATIVE") == "1"
     g07_ack = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
                os.environ.get("ZAPRET2_S14_ACK_RELOAD_DISPOSABLE") == "1")
-    if g06 or g07_ack:
+    g07_negative = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+                    os.environ.get("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE") == "1")
+    g07_batch = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+                 os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1")
+    if g06 or g07_ack or g07_negative or g07_batch:
         # The published v1.0.7 cache is test-only setup metadata; the
         # original G03 installer still fetches and builds the real engine.
         def fixture(filename):
@@ -173,7 +177,8 @@ def setup_pristine_dependent():
             return item
         fixture("stage5-native-protected-update.py").seed_qualified_stable_tag_for_disposable_guest(
             fixture("stage2-opnsense-g03-first-install.py"),
-            g06_shared=g06, g07_ack=g07_ack)
+            g06_shared=g06, g07_ack=g07_ack,
+            g07_negative=g07_negative, g07_batch=g07_batch)
     runtime.setup_upstream()
     require(CONFIG.read_bytes() == before,
             "G04_DEPENDENT_UPSTREAM_CHANGED_CONFIG")
