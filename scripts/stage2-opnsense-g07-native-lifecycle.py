@@ -603,6 +603,18 @@ def self_test():
             rejected.stderr = "private test value"
             need(not reload_result(rejected, generation, check=check, diagnostic=diagnostic)
                  and diagnostic == ["stderr_nonempty"], "G07_FAST_RELOAD_DIAGNOSTIC_SCOPE")
+    for raw, expected in (
+        ("", "empty"),
+        ("/private/example.py:12: RuntimeWarning: private", "python_warning"),
+        ("Traceback (most recent call last):\nprivate", "python_traceback,unclassified"),
+        ("PHP Warning: private", "php_or_generic_warning"),
+        ("/bin/sh: private", "shell_diagnostic"),
+        ("/sbin/sysctl: private", "system_utility_diagnostic"),
+        ("ERROR: private", "explicit_error"),
+        ("private", "unclassified"),
+        ("x" * 65537, "oversize"),
+    ):
+        need(stderr_diagnostic(raw) == expected, "G07_FAST_STDERR_CLASSIFICATION")
     print("G07_NATIVE_LIFECYCLE_FAST=PASS")
 
 
@@ -712,6 +724,33 @@ def verify_stock_configd(web, g06, engine_sha, foreign, current):
          "G07_STOCK_RECONFIGURE_STOPPED_ON_OWNER_MISMATCH")
     print("G07_STOCK_RECONFIGURE_RUNNING_STOPPED_ON=PASS", flush=True)
     return final
+
+
+def stderr_diagnostic(stderr):
+    """Finite diagnostic categories only; never export the input or captures."""
+    if len(stderr) > 65536:
+        return "oversize"
+    categories = set()
+    for line in stderr.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("Traceback (most recent call last):"):
+            categories.add("python_traceback")
+        elif re.search(r":\d+: (?:DeprecationWarning|PendingDeprecationWarning|"
+                       r"ResourceWarning|RuntimeWarning|SyntaxWarning|UserWarning|"
+                       r"FutureWarning|ImportWarning|EncodingWarning|BytesWarning):", line):
+            categories.add("python_warning")
+        elif re.match(r"(?:PHP )?(?:Warning|Notice|Deprecated|Fatal error|Parse error):", line):
+            categories.add("php_or_generic_warning")
+        elif re.match(r"(?:/bin/)?(?:sh|dash|bash):", line):
+            categories.add("shell_diagnostic")
+        elif re.match(r"(?:/sbin/|/usr/bin/|/bin/)?(?:sysctl|ps|stat|find|pgrep):", line):
+            categories.add("system_utility_diagnostic")
+        elif line.startswith("ERROR:"):
+            categories.add("explicit_error")
+        else:
+            categories.add("unclassified")
+    return ",".join(sorted(categories)) or "empty"
 
 
 def reload_result(response, generation, *, check, diagnostic=None):
@@ -909,7 +948,9 @@ def verify_auto_acked_reload(g06, web, head, before):
     diagnostic = []
     accepted = reload_result(result, generation, check=True, diagnostic=diagnostic)
     need(accepted, "S14_ACK_RELOAD_CHECK_REFUSED:rc=" + str(result.returncode) +
-         ":predicate=" + (diagnostic[0] if diagnostic else "none"))
+         ":predicate=" + (diagnostic[0] if diagnostic else "none") +
+         (":stderr_class=" + stderr_diagnostic(result.stderr)
+          if diagnostic == ["stderr_nonempty"] else ""))
     need(image() == prior, "S14_ACK_RELOAD_CHECK_MUTATED")
     print("S14_NATIVE_ACK_RELOAD_CHECK=PASS", flush=True)
     with tempfile.TemporaryDirectory(prefix="s14-ack-reload-", dir="/root") as folder:
