@@ -5688,30 +5688,98 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                         "verification": "verified", "stderr_excerpt": None,
                         "log_ref": None}
 
-            expected_failure = any(failed.stdout == json.dumps({
-                "result": "saved-start-restored-failure", "id": failed_generation,
-                "stage": "D16", "activation_exit_status": rc, "cause": cause,
-                "lifecycle_result": canonical_start_result(
-                    failed_generation, 70, code, "D16")},
-                separators=(",", ":")) + "\n"
-                for rc in (1, 70) for cause, code in (
-                    ("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
-                    ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")))
-            require(not watcher.is_alive() and not watcher_errors and
-                    len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
-                    failed.returncode == 70 and expected_failure and
-                    saved_restored_exact and
-                    CONFIG.read_bytes() == config_image and
-                    config_identity(CONFIG.lstat()) == config_identity_before and
-                    old_ready.read_bytes() == old_ready_bytes and
-                    {name: (PRODUCERS / name).stat().st_ino
-                     for name in idle_inodes} == idle_inodes and
-                    not (EPOCHS / failed_generation).exists() and
-                    not any((PRODUCERS / ("learning-" + failed_generation + "-" +
-                             str(row["native_number"]) + ".txt")).exists()
-                            for row in learning) and
-                    g04_runtime.owned_rules() == stopped_rules and
-                    foreign_rules() == foreign_before,
+            # The shipped PHP contract allows a bounded diagnostic pair
+            # (stderr_excerpt, log_ref) following the original five fields.
+            # Accept no other keys, codes, stages or opaque diagnostic values.
+            try:
+                received = json.loads(failed.stdout)
+            except (TypeError, ValueError):
+                received = None
+            receipt_keys = tuple(received) if type(received) is dict else ()
+            base_keys = ("result", "id", "stage",
+                         "activation_exit_status", "cause")
+            plain_keys = base_keys + ("lifecycle_result",)
+            enriched_keys = base_keys + ("stderr_excerpt", "log_ref",
+                                         "lifecycle_result")
+            enriched = receipt_keys == enriched_keys
+            known_keys = receipt_keys in (plain_keys, enriched_keys)
+            excerpt = None
+            log_ref = None
+            diagnostic_ok = known_keys and not enriched
+            if enriched:
+                from engine_start_diagnostics import ENGINE_STDERR_EXCERPTS
+                excerpt, log_ref = received["stderr_excerpt"], received["log_ref"]
+                diagnostic_ok = (
+                    (excerpt is None or
+                     type(excerpt) is str and
+                     excerpt in ENGINE_STDERR_EXCERPTS.values()) and
+                    type(log_ref) is str and
+                    re.fullmatch("original-shared-apply-journal:" +
+                                 re.escape(failed_generation) +
+                                 ":[a-f0-9]{64}", log_ref) is not None)
+            stdout_canonical = (
+                type(received) is dict and
+                failed.stdout == json.dumps(received, ensure_ascii=False,
+                                             separators=(",", ":")) + "\n")
+            expected_failure = False
+            if diagnostic_ok and stdout_canonical:
+                for activation_rc in (1, 70):
+                    for cause, code in (
+                            ("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
+                            ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")):
+                        expected = {
+                            "result": "saved-start-restored-failure",
+                            "id": failed_generation, "stage": "D16",
+                            "activation_exit_status": activation_rc,
+                            "cause": cause,
+                        }
+                        canonical = canonical_start_result(
+                            failed_generation, 70, code, "D16")
+                        if enriched:
+                            expected["stderr_excerpt"] = excerpt
+                            expected["log_ref"] = log_ref
+                            canonical["stderr_excerpt"] = excerpt
+                            canonical["log_ref"] = log_ref
+                        expected["lifecycle_result"] = canonical
+                        if received == expected:
+                            expected_failure = True
+                            break
+                    if expected_failure:
+                        break
+            original_rollback_checks = {
+                "watcher_finished": not watcher.is_alive(),
+                "watcher_errors_empty": not watcher_errors,
+                "one_new_pid_terminated": (len(terminated_test_pid) == 1 and
+                    terminated_test_pid[0] != first_pid),
+                "exit_rc70": failed.returncode == 70,
+                "receipt_strict": expected_failure,
+                "restored_wal_typed_event": saved_restored_exact,
+                "config_bytes": CONFIG.read_bytes() == config_image,
+                "config_identity": (
+                    config_identity(CONFIG.lstat()) == config_identity_before),
+                "old_retired_ready": old_ready.read_bytes() == old_ready_bytes,
+                "idle_producer_inodes": {
+                    name: (PRODUCERS / name).stat().st_ino for name in idle_inodes
+                } == idle_inodes,
+                "failed_epoch_absent": not (EPOCHS / failed_generation).exists(),
+                "failed_learning_absent": not any(
+                    (PRODUCERS / ("learning-" + failed_generation + "-" +
+                     str(row["native_number"]) + ".txt")).exists()
+                    for row in learning),
+                "owned_ipfw_same": g04_runtime.owned_rules() == stopped_rules,
+                "foreign_ipfw_same": foreign_rules() == foreign_before,
+            }
+            if not all(original_rollback_checks.values()):
+                print("S14_NATIVE_EARLY_EXIT_PREDICATES=" +
+                      json.dumps({
+                          "checks": original_rollback_checks,
+                          "receipt_known_keys": known_keys,
+                          "receipt_enriched": enriched,
+                          "diagnostic_ok": diagnostic_ok,
+                          "stdout_canonical": stdout_canonical,
+                          "receipt_field_count": len(receipt_keys),
+                      }, sort_keys=True), flush=True)
+            require(all(original_rollback_checks.values()),
                     "S11_NATIVE_EARLY_EXIT_PRISTINE_ROLLBACK_REFUSED:rc=" +
                     str(failed.returncode) + ":" + failed.stderr[-700:] +
                     ":phase=" + after_failure.get("phase", "unknown") +
