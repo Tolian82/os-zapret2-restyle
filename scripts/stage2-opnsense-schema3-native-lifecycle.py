@@ -6565,21 +6565,61 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                 watcher.join(timeout=8)
             failed_wal = json.loads(JOURNAL.read_bytes())
             failure_lines = failed_restart.stdout.splitlines()
-            rollback_good = (
-                    not watcher.is_alive() and not watcher_errors and
+            # The original FD9 restored journal may carry the strictly typed
+            # D16 event. Reuse product validation and compare EVERY other
+            # field to the exact observed activating WAL before claiming GO.
+            prior_activating = (observed_restart_wal[0]
+                                if len(observed_restart_wal) == 1 else None)
+            expected_restored = ({**prior_activating, "phase": "restored"}
+                                 if prior_activating is not None else None)
+            old_restored_exact = (
+                expected_restored is not None and failed_wal == expected_restored)
+            typed_restored_exact = False
+            if (expected_restored is not None and
+                    type(failed_wal.get("saved_start_failure")) is dict):
+                import shared_apply_operation as original_saved_start
+                try:
+                    original_saved_start._validate_saved_start_failure(failed_wal)
+                except original_saved_start.SharedOperationError:
+                    pass
+                else:
+                    event = failed_wal["saved_start_failure"]
+                    typed_restored_exact = (
+                        event["code"] == "ENGINE_START_UNVERIFIED" and
+                        event["cause"] in ("no-live-pid", "stability-unverified") and
+                        event["operation_id"] == failed_wal["detail"]["id"] and
+                        {key: value for key, value in failed_wal.items()
+                         if key != "saved_start_failure"} == expected_restored)
+            failure_predicates = {
+                "watcher_finished": not watcher.is_alive(),
+                "watcher_errors_empty": not watcher_errors,
+                "one_exact_new_pid": (
                     len(terminated_test_pid) == len(observed_restart_wal) == 1 and
-                    terminated_test_pid[0] != restart_pid and
-                    failed_restart.returncode == 70 and
-                    failure_lines.count("native-common-stopped=" + restart_id) == 1 and
-                    failure_lines[-1:] in (
-                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"],
-                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-stability-unverified"],
-                        ["zapret-api-lifecycle-v1:restart:refused:ipfw-attach-failed"]) and
-                    not any(line.startswith(("native-common-boot=",
-                                             "zapret-api-lifecycle-before-v1:restart:",
-                                             "zapret-api-lifecycle-v1:restart:running"))
-                            for line in failure_lines) and
-                    failed_wal == {**observed_restart_wal[0], "phase": "restored"})
+                    terminated_test_pid[0] != restart_pid),
+                "exit_rc70": failed_restart.returncode == 70,
+                "one_original_stop_receipt": (
+                    failure_lines.count("native-common-stopped=" + restart_id) == 1),
+                "typed_public_refusal": failure_lines[-1:] in (
+                    ["zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"],
+                    ["zapret-api-lifecycle-v1:restart:refused:engine-start-stability-unverified"],
+                    ["zapret-api-lifecycle-v1:restart:refused:ipfw-attach-failed"]),
+                "no_false_success": not any(line.startswith((
+                    "native-common-boot=",
+                    "zapret-api-lifecycle-before-v1:restart:",
+                    "zapret-api-lifecycle-v1:restart:running"))
+                    for line in failure_lines),
+                "wal_original_restored_exact": old_restored_exact or typed_restored_exact,
+            }
+            rollback_good = all(failure_predicates.values())
+            if not rollback_good:
+                print("S12_NATIVE_PUBLIC_RESTART_FAILURE_PREDICATES=" +
+                      json.dumps({
+                          "checks": failure_predicates,
+                          "wal_typed_failure_present": "saved_start_failure" in failed_wal,
+                          "wal_typed_failure_valid_exact": typed_restored_exact,
+                          "wal_old_restored_exact": old_restored_exact,
+                          "receipt_line_count": len(failure_lines),
+                      }, sort_keys=True), flush=True)
             if not rollback_good:
                 # No automatic recovery/retry for an uncertain WAL. This
                 # diagnostic reports only fixed codes and metadata counts.
