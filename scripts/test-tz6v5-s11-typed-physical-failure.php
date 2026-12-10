@@ -104,7 +104,26 @@ namespace {
                     throw new \RuntimeException('S14_PUBLIC_DIAGNOSTIC_MESSAGE_MISMATCH');
                 }
             }
-            foreach ([$wire . $line . 'SECRET', $wire . "\n" . $line,
+            // Genuine installed OPNsense 26.7 configd appends two extra LF
+            // after the shell's own LF. Preserve exactly the same typed
+            // refusal and metadata: only terminal transport whitespace differs.
+            $nativeConfigd = $wire . $line . "\n\n";
+            if ($diagnosticMethod->invoke(null, $verb, $nativeConfigd) !==
+                    ['cause'=>$marker, 'terminal'=>$terminal]) {
+                throw new \RuntimeException('S14_PHP_CONFIGD_THREE_TRAILING_LF_LOST');
+            }
+            \OPNsense\Core\Backend::$raw = $nativeConfigd;
+            try {
+                $action->invoke($controller, $verb);
+                throw new \RuntimeException('S14_CONFIGD_LF_FALSE_SUCCESS');
+            } catch (\OPNsense\Base\UserException $exc) {
+                if ($exc->getMessage() !== $expected) {
+                    throw new \RuntimeException('S14_CONFIGD_LF_TYPED_CAUSE_LOST');
+                }
+            }
+            foreach ([$wire . $line . 'SECRET', $wire . $line . "\n",
+                $wire . $line . "\n\n\n", $wire . $line . "\r\n",
+                $wire . "\n" . $line,
                 $wire . str_replace($ref, str_replace($operation, $id, $ref), $line),
                 $wire . str_replace('"exit_status":70', '"exit_status":0', $line),
                 $wire . str_replace('"schema":1', '"schema":1,"schema":1', $line)] as $bad) {
@@ -211,6 +230,7 @@ namespace {
             throw new \RuntimeException('S14_RESTART_CONTINUATION_INVALID_DIAGNOSTIC_ACCEPTED');
         }
     }
+    echo "S14_PHP_CONFIGD_THREE_TRAILING_LF=PASS\n";
     echo "S14_PHP_RESTART_TYPED_CONTINUATION=PASS\n";
     echo "S14_PHP_JOINED_DIAGNOSTIC=PASS\n";
     echo "S14_PHP_READINESS_DIAGNOSTIC=PASS\n";

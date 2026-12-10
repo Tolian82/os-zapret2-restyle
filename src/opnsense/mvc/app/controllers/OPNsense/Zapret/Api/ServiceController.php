@@ -105,7 +105,12 @@ class ServiceController extends ApiMutableServiceControllerBase
     /** A second line is accepted only with the exact original refusal and canonical receipt. */
     private static function physicalStartFailureDiagnostic(string $action, string $raw): ?array
     {
-        if (strlen($raw) > 1400 || !preg_match('/\A(.+?[^\r\n])\nzapret-api-lifecycle-diagnostic-v1=([^\r\n]+)\n?\z/sD', $raw, $matches) ||
+        // Stock OPNsense 26.7 configd script_output can append exactly two
+        // additional LF after the original shell's one terminal LF. The
+        // observed physical D16 HTTP reply has three trailing LF, not
+        // additional content. Accept ONLY 0, 1 or 3 LF; reject 2, 4+, CR,
+        // prefixed text and any noncanonical original WAL diagnostic.
+        if (strlen($raw) > 1400 || !preg_match('/\A(.+?[^\r\n])\nzapret-api-lifecycle-diagnostic-v1=([^\r\n]+)(?:\n?|\n{3})\z/sD', $raw, $matches) ||
             strlen($matches[2]) > 1024) {
             return null;
         }
