@@ -1991,9 +1991,125 @@ def _remove_bound_pristine_stage_locked(record: dict, *, config_fd: int,
     return True
 
 
+def _finish_managed_learning_recovery_locked(store, record: dict, *, config_fd: int,
+                                             queue_fd: int, saved_image: str | None = None) -> dict:
+    """Original live same-epoch recovery; no cold Stop or new Config writer."""
+    import sys
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _restore_bound_managed_file_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_original_lock_handoff import (
+        CONFIG_PATH, assert_inherited_config_fd, inherited_original_locks)
+    from auto_detect_owner import attest_managed_learning_predecessor
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS, read_owned
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_shared_apply_source_gate import (
+        _managed_learning_ack_anchor_locked, _native_managed_running_digest,
+        _learning_owned_source_pins, _native_checkpoint_managed_learning_config_fd9)
+    from shared_apply_operation import _validate_record, _managed_learning_receipt, _config_save_witness
+    from shared_apply_seal import verify_seal, _stat
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(record) is not dict or store.read() != record or
+            type(config_fd) is not int or type(queue_fd) is not int or
+            min(config_fd, queue_fd) < 3 or config_fd == queue_fd or 9 in (config_fd, queue_fd)):
+        raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    _validate_record(record)
+    row, detail = record["managed"], record["detail"]
+    if ("learning" not in row or detail["base"] == detail["candidate"] or
+            (saved_image is None and record["phase"] != MANAGED_WRITING) or
+            (saved_image is not None and (record["phase"] != MANAGED_CONFIG_SAVING or
+                saved_image not in (detail["base"], detail["candidate"])))):
+        raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_IMAGE_REQUIRED")
+    if saved_image == detail["candidate"]:
+        if "restore" in row:
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_ROLLBACK_STARTED")
+        witness = _config_save_witness(detail, verify_seal(WORK / detail["id"], owner=0)["sha256"]["plan.json"])
+        if store.read() != record:
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_OWNER_CHANGED")
+        result = _native_checkpoint_managed_learning_config_fd9(detail["id"], witness,
+            config_fd=config_fd, queue_fd=queue_fd, saved=True)
+        expected = {**record, "phase": "committed", "managed_learning_terminal": row}
+        expected.pop("managed")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if result != expected or store.read() != result:
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_READBACK_REQUIRED")
+        return result
+
+    edit = _managed_learning_receipt(record)
+    anchor = (row["learning"]["ack_sequence"], row["learning"]["ack_sha256"])
+    scope = {"recover_base": True} if saved_image is not None else {}
+    proof, epoch = attest_managed_learning_predecessor(record, config_fd, **scope)
+    if (epoch != row["learning"]["epoch_sha256"] or
+            (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+            (edit.physical_generation, edit.physical_generation, edit.physical_candidate_sha256)):
+        raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_EPOCH_CHANGED")
+    queue, receipts = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+    workspace = WORK / edit.physical_generation
+    active = COMMON_ACTIVE
+    backup = active.with_name("runtime-v2-backups") / f"{active.name}-{detail['id']}"
+
+    def owned():
+        data = read_owned(OWNED_ROOT, owner_uid=0)
+        if (type(data) is not dict or set(data) != set(KNOWN_HOSTLISTS) or
+                any(type(value) is not str for value in data.values())):
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_P1_REQUIRED")
+        result = {name: data[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
+        if _learning_owned_source_pins(result) != edit.owned_source_sha256:
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_P1_CHANGED")
+        return result
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        current = store.read()
+        # The original rollback may durably add exactly one restore pin.
+        # No phase substitution, replacement intent or new owner is accepted.
+        if (type(current) is not dict or set(current) != set(record) or
+                {k:v for k,v in current.items() if k != "managed"} !=
+                {k:v for k,v in record.items() if k != "managed"} or
+                type(current["managed"]) is not dict or
+                any(current["managed"].get(k) != v for k,v in row.items()) or
+                set(current["managed"]) - set(row) not in (set(), {"restore"})):
+            return False
+        _validate_record(current)
+        _stat(active.parent, 0, directory=True)
+        if _present(backup.parent):
+            _stat(backup.parent, 0, directory=True)
+        if (_present(backup) or any(item.name.startswith((f".{active.name}.stage.",
+                f".{active.name}.old.", f"{active.name}.rollback-old.")) for item in active.parent.iterdir())):
+            raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_TREE_TRANSACTION_PRESENT")
+        return (attest_managed_learning_predecessor(current, config_fd, **scope) == (proof, epoch) and
+                _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace,
+                    queue_fd=queue_fd, epoch=epoch) == anchor and
+                _native_managed_running_digest(workspace / "release", config_fd) == row["running_sha256"] and
+                _learning_owned_source_pins(owned()) == edit.owned_source_sha256 and store.read() == current)
+
+    with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
+        with exclusive_destination_lock(AUTO_LOCK, 0, existing_only=True):
+            if not attest():
+                raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_OWNER_CHANGED")
+            if saved_image is not None:
+                os.fsync(config_fd)
+            result = _restore_bound_managed_file_locked(store, record, parent=WORK,
+                active=active, attest=attest, saved_base=saved_image, learning_owned=owned)
+    expected = {**record, "phase": "restored"}
+    expected.pop("managed")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if result != expected or store.read() != result:
+        raise QuiescentPreimageRefused("MANAGED_LEARNING_RECOVERY_READBACK_REQUIRED")
+    return result
+
+
 def _finish_managed_recovery_locked(store, record: dict, *, config_fd: int,
                                     queue_fd: int | None, saved_image: str | None = None) -> dict:
     """Reconcile one managed file with the original Config and producer locked."""
+    if "learning" in record.get("managed", {}):
+        return _finish_managed_learning_recovery_locked(store, record, config_fd=config_fd,
+            queue_fd=queue_fd, saved_image=saved_image)
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _restore_bound_managed_file_locked,
         _attest_bound_managed_installed_locked,
@@ -2717,6 +2833,12 @@ def native_install_first_enabled_bound_locked(record: dict, *, preimage: Quiesce
     _relay_first_enabled_trace(reply.stderr)
     if (reply.returncode != 0 or
             reply.stdout != b"first-enabled-physical=activated\n"):
+        if (not learning and reply.returncode == 70 and reply.stdout == b"" and
+                store.read() == record):
+            from shared_apply_operation import _first_inert_physical_diagnostic
+            if _first_inert_physical_diagnostic(reply.stderr) is not None:
+                store._record_first_inert_physical_failure_locked(record, reply.stderr,
+                                                                   config_fd=config_fd)
         raise QuiescentPreimageRefused("FIRST_ENABLED_INSTALL_OUTCOME_UNCERTAIN")
     _first_enabled_checkpoint("D21")
     # No optimistic success. The original writer independently verifies the
@@ -2914,6 +3036,14 @@ def native_install_stopped_bound_locked(record: dict, *, preimage: QuiescentPrei
         marker = (b"S13_STOPPED_TRACE=SX05" if reply.returncode == 0 else
                   explicit[0] if len(explicit) == 1 else b"S13_STOPPED_TRACE=SX00")
         print(marker.decode("ascii"), file=sys.stderr)
+        if (reply.returncode == 70 and enabled == "1" and
+                "remove_trial_sha256" not in record["stopped_predecessor"]):
+            from shared_apply_operation import _stopped_physical_diagnostic
+            stage_marker = marker.decode("ascii").split("=", 1)[1]
+            diagnostic = _stopped_physical_diagnostic(reply.stderr, stage_marker)
+            if diagnostic is not None:
+                rc, code = diagnostic
+                print(f"S13_STOPPED_DIAGNOSTIC={stage_marker}:{rc}:{code or '-'}", file=sys.stderr)
         raise QuiescentPreimageRefused("S13_STOPPED_INSTALL_OUTCOME_UNCERTAIN")
     result, receipt = store._record_native_bound_activated(record, preimage=preimage,
         config_fd=config_fd, config_digest=config_digest, **queue_options)
@@ -3720,7 +3850,9 @@ def _finish_first_pristine_locked(store, record: dict, *, config_fd: int,
         return observed == (expected_live, None, kernel, *first[3:]) and observe() == observed
 
     result = store._advance_bound_ordinary("restored", record, exact)
-    if result != {**record, "phase": "restored"} or store.read() != result:
+    expected = {**record, "phase": "restored"}
+    expected.pop("failure", None)  # Only after the original exact recovery.
+    if result != expected or store.read() != result:
         raise QuiescentPreimageRefused("FIRST_BOUND_PRISTINE_READBACK_REQUIRED")
     return result
 
@@ -3985,7 +4117,9 @@ def finish_bound_cold_restore_locked(operation: str, config_digest: str, *,
     if (type(record) is not dict or record["detail"]["id"] != operation or
             record["phase"] not in ("activating", "activated", MANAGED_WRITING) or
             "running_predecessor" in record or "stopped_predecessor" in record or
-            "found" in record or record.get("manifest", {}).get("schema") != 1 or
+            "found" in record or (record.get("manifest", {}).get("schema") != 1 and not (
+                record["phase"] == MANAGED_WRITING and
+                "learning" in record.get("managed", {}) and queue_fd is not None)) or
             record["detail"]["base"] != config_digest):
         raise QuiescentPreimageRefused("BOUND_COLD_RESTORE_ORIGINAL_OWNER_REQUIRED")
     if "previous" not in record:
@@ -4058,7 +4192,9 @@ def finish_managed_config_recovery_locked(operation: str, witness_sha256: str, *
               for image in (base, candidate)}
     image = images.get(witness_sha256)
     from shared_apply_operation import _managed_config_ready
-    if image is None or (image == candidate and not _managed_config_ready(record)):
+    learning = "learning" in record.get("managed", {})
+    if (image is None or (learning and queue_fd is None) or
+            (image == candidate and not learning and not _managed_config_ready(record))):
         raise QuiescentPreimageRefused("MANAGED_CONFIG_RECOVERY_IMAGE_REFUSED")
 
     phase = "committed" if image == candidate else "restored"
@@ -4066,6 +4202,8 @@ def finish_managed_config_recovery_locked(operation: str, witness_sha256: str, *
                                             queue_fd=queue_fd, saved_image=image)
     expected = {**record, "phase": phase}
     expected.pop("managed")
+    if learning and phase == "committed":
+        expected["managed_learning_terminal"] = record["managed"]
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     if result != expected or store.read() != result:
         raise QuiescentPreimageRefused("MANAGED_CONFIG_RECOVERY_READBACK_REQUIRED")
@@ -4087,10 +4225,16 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
         record.get("phase") in ("activated", "epoch-finalizing") and
         "previous" not in record and "previous_manifest" not in record and "found" not in record and
         "first_running_sha256" in record and "first_pretraffic_sha256" in record)
+    managed_learning = (type(record) is dict and
+        record.get("phase") in (MANAGED_WRITING, MANAGED_CONFIG_SAVING) and
+        record.get("manifest", {}).get("schema") == 2 and
+        record.get("previous_manifest", {}).get("schema") == 2 and
+        type(record.get("managed")) is dict and "learning" in record["managed"] and
+        "previous" in record)
     if (type(record) is not dict or store.read() != record or
             (not first_learning and (
             record.get("phase") not in ("activating", "activated", "config-saved", MANAGED_WRITING, MANAGED_CONFIG_SAVING) or
-            "found" in record or record.get("manifest", {}).get("schema") != 1 or
+            "found" in record or (record.get("manifest", {}).get("schema") != 1 and not managed_learning) or
             (record["phase"] == "config-saved" and "previous" in record) or
             ("previous" in record and record["previous"]["candidate"] != record["detail"]["base"]) or
             ("previous" not in record and (record["phase"] not in ("activating", "activated", "config-saved") or
@@ -4137,19 +4281,37 @@ def native_finish_bound_cold_restore(record: dict) -> dict:
         result = store.read()
         expected = {**record, "phase": phase}
         expected.pop("managed", None)
+        if managed_learning and phase == "committed":
+            if "restore" in record["managed"]:
+                raise QuiescentPreimageRefused("BOUND_MANAGED_RECOVERY_ROLLBACK_STARTED")
+            expected["managed_learning_terminal"] = record["managed"]
+        if phase == "restored":
+            from shared_apply_operation import _first_inert_pending_failure_scope
+            if _first_inert_pending_failure_scope(record):
+                expected.pop("failure", None)
         if result != expected:
             raise QuiescentPreimageRefused("BOUND_COLD_RESTORE_READBACK_REQUIRED")
         return result
 
-    if first_learning:
-        work, candidate, sources = _learning_release_sources(WORK / detail["id"] / "release")
-        if work != WORK / detail["id"] or candidate != detail["candidate"]:
+    if first_learning or managed_learning:
+        # A managed CAS retains the old physical generation. Borrow that
+        # generation's original P2a, never the new logical Config owner's.
+        source = record["previous"] if managed_learning else detail
+        if managed_learning:
+            from neutral_root_stage import verify_original_operation_pins
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        work, candidate, sources = _learning_release_sources(WORK / source["id"] / "release")
+        if work != WORK / source["id"] or candidate != source["candidate"]:
             raise QuiescentPreimageRefused("FIRST_LEARNING_SAVED_SOURCE_CHANGED")
-        _, names = _qualified_learning_sources(sources, PRODUCER_ROOT)
+        generation, names = _qualified_learning_sources(sources, PRODUCER_ROOT)
+        if managed_learning and generation != source["id"]:
+            raise QuiescentPreimageRefused("BOUND_MANAGED_RECOVERY_SOURCE_CHANGED")
         queue, receipts = _original_epoch_queue(names)
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise QuiescentPreimageRefused("FIRST_LEARNING_SAVED_QUEUE_CHANGED")
         with queue.exclusive(existing_only=True):
+            if managed_learning:
+                verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             return invoke(queue.locked_fd)
     retired = record.get("previous_manifest", {}).get("schema") == 2
     if "previous" not in record:

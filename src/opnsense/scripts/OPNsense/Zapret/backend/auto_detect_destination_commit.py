@@ -181,11 +181,12 @@ def _replace(path: Path, current: bytes, expected: bytes, uid: int, *,
 
 
 @contextmanager
-def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
+def exclusive_destination_lock(gui_lock: Path, owner_uid: int, *, existing_only: bool = False):
     """Shared native root flock for GUI save/read and P2k4 destination writes.
 
     This lock is intentionally independent of queue/FD9/Config locks; GUI
     edits neither assume nor acquire authority to mutate config.xml.
+    existing_only is the detached noncreating observation of this same flock.
     """
     path = Path(gui_lock)
     if not path.is_absolute():
@@ -194,7 +195,8 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
     if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid
             or parent.st_mode & 0o022):
         raise DestinationRefused("unsafe_gui_lock_directory")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDONLY if existing_only else os.O_RDWR | os.O_CREAT
+    fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
     try:
         st = os.fstat(fd)
         name = path.lstat()
@@ -207,7 +209,15 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int):
         except BlockingIOError:
             raise DestinationRefused("gui_writer_busy") from None
         try:
+            def identity(info):
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode,
+                        info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+            if existing_only and identity(st) != identity(path.lstat()):
+                raise DestinationRefused("unsafe_gui_lock")
             yield
+            if existing_only and (identity(st) != identity(path.lstat()) or
+                                  identity(st) != identity(os.fstat(fd))):
+                raise DestinationRefused("unsafe_gui_lock")
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
@@ -966,11 +976,15 @@ class DestinationCommit:
             raise DestinationRefused("unqualified_destination_mapping")
 
     @contextmanager
-    def exclusive_targets(self):
-        """Lock the P1 snapshot and P2k2b CAS under the same root flock."""
+    def exclusive_targets(self, *, existing_only: bool = False):
+        """Lock the P1 snapshot and P2k2b CAS under the same root flock.
+
+        Detached observation uses the existing lock without creating a file.
+        """
         if getattr(self, "_gui_held", False):
             raise DestinationRefused("gui_lock_already_held")
-        with exclusive_destination_lock(self.gui_lock, self.receipts.uid):
+        with exclusive_destination_lock(self.gui_lock, self.receipts.uid,
+                                        existing_only=existing_only):
             self._gui_held = True
             try:
                 yield self
@@ -1694,8 +1708,13 @@ def _attest_managed_unchanged_found_locked(work: Path, seal: dict, uid: int) -> 
              "auto": AUTO_HOSTLIST}, owned_root=OWNED_ROOT, owner_uid=uid)
 
 
-def _managed_write_images(store, record: dict, name: str, parent: Path) -> tuple:
-    """Read both sealed originals and prove a one-file complete release delta."""
+def _managed_write_images(store, record: dict, name: str, parent: Path, *,
+                          learning_owned=None, learning_preimage=None) -> tuple:
+    """Read both sealed originals and prove a one-file complete release delta.
+
+    A learning preimage retains the old physical epoch; its before-bytes
+    are independently recompiled from the original locked P1 sources.
+    """
     from neutral_effective_diff import _REF_FILE
     from neutral_root_stage import verify_original_operation_pins
     from shared_apply_seal import _release_hash, verify_seal
@@ -1707,6 +1726,29 @@ def _managed_write_images(store, record: dict, name: str, parent: Path) -> tuple
     old = parent / record["previous"]["id"]
     new = parent / record["detail"]["id"]
     relative = "managed/" + name
+    learning = "learning" in record.get("managed", {}) or learning_preimage is not None
+    if learning:
+        from shared_apply_operation import _managed_learning_receipt
+        from neutral_shared_apply_source_gate import _reconstruct_learning_single_edit_images
+        if (not callable(learning_owned) or record["manifest"]["schema"] != 2 or
+                record["previous_manifest"]["schema"] != 2 or
+                (learning_preimage is not None and
+                 (record.get("phase") != "prepared" or "managed" in record))):
+            raise DestinationRefused("original_managed_learning_source_required")
+        receipt = (learning_preimage if learning_preimage is not None else
+                   _managed_learning_receipt(record))
+        if receipt.name != name:
+            raise DestinationRefused("original_managed_learning_name_changed")
+        before, after = _reconstruct_learning_single_edit_images(previous=old, successor=new,
+            receipt=receipt, owned_known=learning_owned(), owner_uid=uid)
+        _, old_stat = _target(old / "release" / relative, uid)
+        wanted, new_stat = _target(new / "release" / relative, uid)
+        if wanted != after or _target_identity(new_stat) != receipt.candidate_identity:
+            raise DestinationRefused("original_managed_learning_candidate_changed")
+        return before, old_stat, after, new_stat, receipt.before_tree_sha256, receipt.after_tree_sha256
+    if (learning_owned is not None or record["manifest"]["schema"] != 1 or
+            record["previous_manifest"]["schema"] != 1):
+        raise DestinationRefused("original_managed_schema_required")
     old_bytes, old_stat = _target(old / "release" / relative, uid)
     new_bytes, new_stat = _target(new / "release" / relative, uid)
     old_hash = verify_seal(old, owner=uid)["sha256"]["release"]
@@ -1814,23 +1856,45 @@ def _write_bound_managed_batch_locked(store, record, preimages, *, parent, activ
     return record
 
 
-def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
+def _write_bound_managed_file_locked(store, record: dict, preimage, *,
                                      parent: Path, active: Path, attest,
-                                     running_sha256: str | None = None, batch_index=None) -> dict:
+                                     running_sha256: str | None = None, batch_index=None,
+                                     learning_owned=None, learning_epoch_sha256=None,
+                                     learning_ack_anchor=None) -> dict:
     """One original FD9/Config/P2 replacement. Keep the Config save fenced."""
     from shared_apply_seal import _release_hash, _stat
     from managed_inode_barrier import (ManagedBarrierRefused, seed as barrier_seed,
                                        finish as barrier_finish)
 
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage, _learning_owned_source_pins
+    from shared_apply_operation import _managed_learning_intent
+
+    learning = type(preimage) is LearningSingleEditPreimage
+    schema = 2 if learning else 1
     if (record.get("phase") != ("prepared" if batch_index is None else "managed-writing") or "found" in record or
-            record.get("manifest", {}).get("schema") != 1 or
-            record.get("previous_manifest", {}).get("schema") != 1 or
-            record["detail"]["page"] != "strategies"):
+            record.get("manifest", {}).get("schema") != schema or
+            record.get("previous_manifest", {}).get("schema") != schema or
+            record["detail"]["page"] != "strategies" or
+            (learning and (batch_index is not None or not callable(learning_owned))) or
+            (not learning and (learning_owned is not None or learning_epoch_sha256 is not None or
+                               learning_ack_anchor is not None))):
         raise DestinationRefused("original_managed_prepared_required")
-    name, old_sha, new_sha, old_identity, new_identity, live_identity = preimage
-    if batch_index is None:
-        images = _managed_write_images(store, record, name, parent)
+    if learning:
+        row = _managed_learning_intent(record, preimage, running_sha256=running_sha256,
+                                       epoch_sha256=learning_epoch_sha256, ack_anchor=learning_ack_anchor)
+        name, old_sha, new_sha = preimage.name, preimage.before_sha256, preimage.after_sha256
+        new_identity, live_identity = preimage.candidate_identity, preimage.live_identity
+        images = _managed_write_images(store, record, name, parent,
+            learning_owned=learning_owned, learning_preimage=preimage)
+        old_identity = _target_identity(images[1])
+        physical_attest = attest
+        def attest():
+            return physical_attest() is True and _learning_owned_source_pins(learning_owned()) == preimage.owned_source_sha256
     else:
+        name, old_sha, new_sha, old_identity, new_identity, live_identity = preimage
+    if batch_index is None and not learning:
+        images = _managed_write_images(store, record, name, parent)
+    elif batch_index is not None:
         from shared_apply_operation import _managed_batch_rows
         batch = _managed_batch_rows(record)
         if batch["rollback"] or batch["rows"][batch_index]["name"] != name:
@@ -1848,10 +1912,11 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
             len({identity[:2] for identity in (old_identity, new_identity, live_identity)}) != 3 or
             _release_hash(active, uid) != old_hash):
         raise DestinationRefused("original_managed_preimage_changed")
-    row = {"name": name, "before_sha256": old_sha, "after_sha256": new_sha,
-           "before_identity": list(live_identity)}
-    if running_sha256 is not None:
-        row["running_sha256"] = running_sha256
+    if not learning:
+        row = {"name": name, "before_sha256": old_sha, "after_sha256": new_sha,
+               "before_identity": list(live_identity)}
+        if running_sha256 is not None:
+            row["running_sha256"] = running_sha256
     if batch_index is None:
         record = store._checkpoint_managed_write(record, row, attest, shared_work_parent=parent)
     elif row != batch["rows"][batch_index]:
@@ -1912,7 +1977,7 @@ def _write_bound_managed_file_locked(store, record: dict, preimage: tuple, *,
 
 
 def _attest_bound_managed_installed_locked(store, record: dict, *, parent: Path,
-                                          active: Path) -> None:
+                                          active: Path, learning_owned=None) -> None:
     from shared_apply_seal import _release_hash, _stat
 
     row = record["managed"]
@@ -1924,7 +1989,8 @@ def _attest_bound_managed_installed_locked(store, record: dict, *, parent: Path,
         if _release_hash(active, store.owner) != hashes[-1]:
             raise DestinationRefused("managed_batch_installed_image_changed")
         return
-    before, _, after, _, _, after_hash = _managed_write_images(store, record, row["name"], parent)
+    before, _, after, _, _, after_hash = _managed_write_images(store, record, row["name"], parent,
+                                                            learning_owned=learning_owned)
     _stat(active, store.owner, directory=True)
     current, info = _target(active / "managed" / row["name"], store.owner)
     # Keep the original refusal and short-circuit order. Distinct source
@@ -1986,7 +2052,7 @@ def _restore_bound_managed_batch_locked(store, record, *, parent, active, attest
 
 def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
                                        active: Path, attest, saved_base: str | None = None,
-                                       batch_index=None) -> dict:
+                                       batch_index=None, learning_owned=None) -> dict:
     """Restore one interrupted CAS with the previous Config established."""
     from shared_apply_operation import MANAGED_WRITING, _managed_restore_has_base
     from shared_apply_seal import _release_hash, _stat
@@ -1996,12 +2062,25 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
     if not allowed or store.read() != record or attest() is not True:
         raise DestinationRefused("original_managed_restore_owner_required")
     row = record["managed"]
+    if "learning" in row:
+        from shared_apply_operation import _managed_learning_receipt
+        from neutral_shared_apply_source_gate import _learning_owned_source_pins
+        if batch_index is not None or not callable(learning_owned):
+            raise DestinationRefused("original_managed_learning_restore_scope")
+        receipt = _managed_learning_receipt(record)
+        physical_attest = attest
+        def attest():
+            return physical_attest() is True and _learning_owned_source_pins(learning_owned()) == receipt.owned_source_sha256
+        if attest() is not True:
+            raise DestinationRefused("original_managed_learning_restore_source_changed")
+    elif learning_owned is not None:
+        raise DestinationRefused("original_managed_learning_restore_scope")
     if "rows" in row and batch_index is None:
         return _restore_bound_managed_batch_locked(store, record, parent=parent, active=active,
                                                    attest=attest, saved_base=saved_base)
     if batch_index is None:
         name = row["name"]
-        images = _managed_write_images(store, record, name, parent)
+        images = _managed_write_images(store, record, name, parent, learning_owned=learning_owned)
     else:
         from shared_apply_operation import _managed_batch_rows
         row = _managed_batch_rows(record)["rows"][batch_index]
@@ -2034,6 +2113,12 @@ def _restore_bound_managed_file_locked(store, record: dict, *, parent: Path,
     from managed_inode_barrier import ManagedBarrierRefused, recover as barrier_recover
 
     state, identity = observe()
+    if "learning" in row and "ready" not in row:
+        if state != "before" or _release_hash(active, uid) != old_hash:
+            raise DestinationRefused("original_managed_learning_intent_preimage_changed")
+        return store._checkpoint_managed_write(record, None,
+            lambda: attest() is True and observe() == (state, identity) and
+                    _release_hash(active, uid) == old_hash, shared_work_parent=parent)
     if state == "after" and "installed" not in row:
         # The original forward rename may have left a UFS deferred ctime
         # update. Complete the exact installed vnode + directory fsync

@@ -264,12 +264,391 @@ service_with_lifecycle_lock 1 reload
                 if lab_rc:
                     lab.rmdir()
 
+    def test_sealed_wan_static_ipv6_readonly(self):
+        import hashlib
+        import reload_check_wan as wan
+        import voice_ipfw_adapter as ipfw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.xml"
+            for v6, names, address, stale, allowed in (
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 2001:db8::1", False, True),
+                ("2001:0db8:0:0:0:0:0:1", "em0 tun0 lo0", "inet6 2001:db8::1", False, True),
+                ("fd00::1", "em0 tun0 lo0", "inet6 fd00::1", False, True),
+                ("dhcp6", "em0 tun0 lo0", "inet 192.0.2.1", False, True),
+                ("6rd", "em0 tun0 opt1_stf lo0", "inet6 2001:db8::1", False, False),
+                ("6to4", "em0 tun0 opt1_stf lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::invalid", "em0 tun0 lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::1%tun0", "em0 tun0 lo0", "inet6 2001:db8::1", False, False),
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 ::", False, False),
+                ("2001:db8::1", "em0 tun0 lo0", "inet6 2001:db8::1", True, False),
+            ):
+                with self.subTest(v6=v6, names=names, address=address, stale=stale):
+                    raw = (f"<opnsense><interfaces><opt1><if>tun0</if><ipaddrv6>{v6}"
+                           "</ipaddrv6></opt1></interfaces><OPNsense><Zapret><general>"
+                           "<waninterface>opt1</waninterface></general></Zapret></OPNsense>"
+                           "</opnsense>").encode()
+                    config.write_bytes(raw)
+                    before = config.stat()
+                    digest = "0" * 64 if stale else hashlib.sha256(raw).hexdigest()
+
+                    def ifconfig(argv, **kwargs):
+                        self.assertTrue(kwargs["close_fds"])
+                        self.assertEqual(kwargs["pass_fds"], ())
+                        if argv == ("/sbin/ifconfig", "-l"):
+                            data = names + "\n"
+                        elif argv == ("/sbin/ifconfig", "tun0"):
+                            data = "tun0: flags=1\n    " + address + "\n"
+                        else:
+                            self.fail("unexpected native command")
+                        return subprocess.CompletedProcess(argv, 0, data.encode(), b"")
+
+                    with patch.object(subprocess, "run", side_effect=ifconfig) as run, \
+                            patch.object(ipfw, "require_lifecycle_lock", side_effect=AssertionError("FD9")) as lock:
+                        if allowed:
+                            result = wan.observe_sealed_wan(config, os.getuid(), digest,
+                                                           logical="opt1", device="tun0")
+                            self.assertEqual((result.logical, result.device, result.source,
+                                              result.config_sha256, result.authorization,
+                                              result.physical_transition_allowed),
+                                             ("opt1", "tun0", "assignment", digest, "NONE", False))
+                            self.assertEqual(run.call_count, 4)
+                        else:
+                            with self.assertRaises(ValueError):
+                                wan.observe_sealed_wan(config, os.getuid(), digest,
+                                                       logical="opt1", device="tun0")
+                        lock.assert_not_called()
+                    after = config.stat()
+                    self.assertEqual(config.read_bytes(), raw)
+                    self.assertEqual((before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_mode),
+                                     (after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_mode))
+
     def test_original_python_entrypoint_never_writes_import_bytecode(self):
         entry = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/python_runtime.sh").read_text()
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", entry)
         self.assertIn("export PYTHONDONTWRITEBYTECODE", entry)
         # Preserve the exact interpreter argv; no additional -B CLI flag.
         self.assertIn('exec "${PYTHON_BIN}" "$@"', entry)
+
+
+    def test_running_auto_ack_tree_uses_original_preview_without_expected_stderr(self):
+        # Portable source regression for the real four x 87-byte native
+        # PREVIOUS_TREE_DIAG leak. Do not mask stderr, weaken full-tree
+        # admission, add an FD9 lock, or trust a fabricated projected hash.
+        import io
+        import contextlib
+        from types import ModuleType
+        from unittest.mock import Mock
+        import reload_check_runtime as runtime
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        work, active = Path("/not-present/previous"), Path("/not-present/active")
+        seal = {"schema": 1, "sha256": {"release": "old"}}
+        full = Mock(return_value="old")
+        verify = Mock(return_value=seal)
+        release_hash = Mock(return_value="new")
+        preview = Mock(return_value="new")
+        fake = {
+            "neutral_schema3_previous_physical": module(
+                "neutral_schema3_previous_physical", _full_prior_tree=full),
+            "shared_apply_seal": module("shared_apply_seal",
+                                       verify_seal=verify, _release_hash=release_hash),
+            "auto_detect_original_lock_handoff": module(
+                "auto_detect_original_lock_handoff",
+                preview_native_running_learning_tree=preview),
+        }
+        def read(schema=2, restored=False):
+            return runtime._observe_sealed_or_ack_tree(
+                work, active, "a" * 32, owner_uid=0,
+                schema=schema, restored=restored)
+
+        with patch.dict(sys.modules, fake), patch.object(
+                ipfw, "require_lifecycle_lock", side_effect=AssertionError("FD9")) as fd9:
+            for schema, restored in ((1, False), (2, True)):
+                full.reset_mock()
+                verify.reset_mock()
+                preview.reset_mock()
+                self.assertEqual(read(schema, restored), "old")
+                full.assert_called_once_with(work, active, 0)
+                verify.assert_not_called()
+                preview.assert_not_called()
+            full.reset_mock()
+            verify.reset_mock()
+            preview.reset_mock()
+            release_hash.return_value = "old"
+            self.assertEqual(read(), "old")
+            full.assert_called_once_with(work, active, 0)
+            preview.assert_not_called()
+            full.reset_mock()
+            verify.reset_mock()
+            preview.reset_mock()
+            release_hash.return_value = "new"
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(read(), "new")
+            self.assertEqual(stderr.getvalue(), "")
+            full.assert_not_called()
+            preview.assert_called_once_with("a" * 32, detached=True)
+            preview.return_value = "foreign"
+            with self.assertRaisesRegex(ValueError, "RELOAD_OBSERVATION_ACK_TREE_UNVERIFIED"):
+                read()
+            preview.return_value = "new"
+            release_hash.side_effect = ["new", "raced"]
+            with self.assertRaisesRegex(ValueError, "RELOAD_OBSERVATION_ACK_TREE_UNVERIFIED"):
+                read()
+            fd9.assert_not_called()
+
+    def test_original_fd9_reload_ack_tree_retains_original_locked_preview(self):
+        # Original FD9 preimage (not detached CLI) must never emit a known
+        # benign prior-seal diagnostic for a correctly acknowledged Auto tree.
+        # All other verbs still use the original full-tree attestor.
+        import io
+        import contextlib
+        from types import ModuleType
+        from unittest.mock import Mock
+        import shared_apply_operation as operation
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        work, active, generation = Path("/not-present/previous"), Path("/not-present/active"), "a" * 32
+        seal = {"schema": 1, "sha256": {"release": "old"}}
+        full = Mock(return_value="old")
+        verify = Mock(return_value=seal)
+        release_hash = Mock(return_value="new")
+        preview = Mock(return_value="new")
+        fake = {
+            "neutral_schema3_previous_physical": module(
+                "neutral_schema3_previous_physical", _full_prior_tree=full),
+            "shared_apply_seal": module("shared_apply_seal",
+                                       verify_seal=verify, _release_hash=release_hash),
+            "auto_detect_original_lock_handoff": module(
+                "auto_detect_original_lock_handoff",
+                preview_native_running_learning_tree=preview),
+        }
+        def read():
+            return operation._bound_fd9_running_acked_tree(
+                generation, work, active, owner_uid=0)
+
+        with patch.dict(sys.modules, fake), patch.object(
+                ipfw, "require_lifecycle_lock", return_value=None) as fd9:
+            release_hash.return_value = "old"
+            self.assertEqual(read(), "old")
+            full.assert_called_once_with(work, active, 0)
+            preview.assert_not_called()
+            self.assertTrue(fd9.called)
+            full.reset_mock()
+            fd9.reset_mock()
+            release_hash.return_value = "new"
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(read(), "new")
+            self.assertEqual(stderr.getvalue(), "")
+            full.assert_not_called()
+            preview.assert_called_once_with(generation, detached=False)
+            self.assertEqual(fd9.call_count, 2)
+            preview.return_value = "foreign"
+            with self.assertRaises(operation.SharedOperationError):
+                read()
+            preview.return_value = "new"
+            release_hash.side_effect = ["new", "raced"]
+            with self.assertRaises(operation.SharedOperationError):
+                read()
+
+    def test_original_running_auto_stop_is_exact_fd9_ack_warm_scope(self):
+        # The source branch may only replace the initial warm Auto-Stop tree
+        # observation; no finalization, force, continuation, cleanup or
+        # pending owner can inherit its running preview proof.
+        import inspect
+        import shared_apply_operation as operation
+        source = inspect.getsource(operation.native_bound_auto_stop_gate)
+        self.assertIn(
+            "not (pending or continuation or finalization or cleanup or allow_force_intent)",
+            source)
+        self.assertIn(
+            "physical = _bound_fd9_running_acked_tree(",
+            source)
+        self.assertIn(
+            "elif finalization and cleanup and _exists(terminal_ready):",
+            source)
+        self.assertIn("physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)", source)
+        self.assertIn("require_lifecycle_lock()", source)
+
+
+    def test_stop_partial_exited_fd9_ack_tree_refuses_foreign_and_races(self):
+        # The completed ACK may modify the managed HOSTLIST. Never infer that
+        # monitor-less partial Stop has a RUNNING proof; use its own FD9 phase.
+        import contextlib
+        import io
+        from types import ModuleType
+        from unittest.mock import Mock
+        import shared_apply_operation as op
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        work, active, generation = Path("/not-present/work"), Path("/not-present/active"), "a" * 32
+        seal = {"schema": 1, "sha256": {"release": "old"}}
+        full = Mock(return_value="old")
+        verify = Mock(return_value=seal)
+        release_hash = Mock(return_value="new")
+        preview = Mock(return_value="new")
+        fake = {
+            "neutral_schema3_previous_physical": module(
+                "neutral_schema3_previous_physical", _full_prior_tree=full),
+            "shared_apply_seal": module("shared_apply_seal",
+                                       verify_seal=verify, _release_hash=release_hash),
+            "auto_detect_original_lock_handoff": module(
+                "auto_detect_original_lock_handoff",
+                preview_native_stop_phase_acked_tree=preview),
+        }
+        def read(phase):
+            return op._bound_fd9_stopping_acked_tree(
+                generation, work, active, owner_uid=0, phase=phase)
+
+        with patch.dict(sys.modules, fake), patch.object(
+                ipfw, "require_lifecycle_lock", return_value=None) as fd9:
+            for phase in ("partial", "exited"):
+                with self.subTest(phase=phase), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(read(phase), "new")
+                    self.assertEqual(stderr.getvalue(), "")
+                    preview.assert_called_with(generation, phase=phase)
+                self.assertGreaterEqual(fd9.call_count, 2)
+            preview.return_value = "foreign"
+            with self.assertRaises(op.SharedOperationError):
+                read("partial")
+            preview.return_value = "new"
+            release_hash.side_effect = ["new", "raced"]
+            with self.assertRaises(op.SharedOperationError):
+                read("exited")
+            release_hash.side_effect = None
+            release_hash.return_value = "old"
+            preview.reset_mock()
+            self.assertEqual(read("partial"), "old")
+            full.assert_called_with(work, active, 0)
+            preview.assert_not_called()
+            with self.assertRaises(op.SharedOperationError):
+                read("force")
+
+    def test_stop_phase_projection_requires_actual_original_pid_epoch(self):
+        # The historical source receipt is NOT owner authority by itself.
+        # The original Stop phase witness, immutable WAL and canonical epoch
+        # must all match before PHP FD4 may project a fully ACKed active tree.
+        import hashlib
+        import pwd
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import Mock
+        import auto_detect_original_lock_handoff as handoff
+        import voice_ipfw_adapter as ipfw
+
+        def module(name, **contents):
+            value = ModuleType(name)
+            for key, entry in contents.items():
+                setattr(value, key, entry)
+            return value
+
+        generation = "a" * 32
+        epoch_raw = b'{"a":1}\n'
+        owner = SimpleNamespace(pid=421, started="native-birth")
+        proof = SimpleNamespace(
+            operation_id=generation, generation=generation,
+            owner_candidate_sha256="b" * 64, final_args_sha256="c" * 64,
+            owner=owner)
+        witness = SimpleNamespace(
+            operation_id=generation, candidate_sha256="b" * 64,
+            pid=421, started="native-birth", argv_sha256="c" * 64,
+            epoch_sha256=hashlib.sha256(epoch_raw[:-1]).hexdigest())
+        record = {"phase": "committed", "manifest": {"schema": 2},
+                  "detail": {"id": generation, "page": "strategies"}}
+        saved = Mock(return_value=record)
+        partial = Mock(return_value=witness)
+        exited = Mock(return_value=witness)
+        fake = {
+            "auto_detect_learning_gc": module("auto_detect_learning_gc", _proof=Mock(return_value=proof)),
+            "auto_detect_epoch_receipts": module("auto_detect_epoch_receipts", _read=Mock(return_value=epoch_raw)),
+            "auto_detect_owner": module(
+                "auto_detect_owner", attest_learning_stop_continuation=partial,
+                attest_learning_stop_finalization=exited),
+            "auto_detect_storage": module("auto_detect_storage", ENGINE_USER="nobody"),
+            "shared_apply_operation": module(
+                "shared_apply_operation",
+                SharedApplyOperation=Mock(return_value=SimpleNamespace(read=saved))),
+        }
+        with patch.dict(sys.modules, fake), patch.object(
+                handoff, "EpochReceipts", return_value=SimpleNamespace(
+                    _generation=Mock(return_value=Path("/not-present/epoch")))), \
+                patch.object(ipfw, "require_lifecycle_lock", return_value=None) as fd9, \
+                patch.object(sys, "platform", "freebsd15"), \
+                patch.object(os, "geteuid", return_value=0), \
+                patch.object(pwd, "getpwnam", return_value=SimpleNamespace(pw_gid=11)):
+            self.assertIs(handoff._original_stopping_learning_phase_proof(generation, "partial"), proof)
+            partial.assert_called_with(generation)
+            self.assertIs(handoff._original_stopping_learning_phase_proof(generation, "exited"), proof)
+            exited.assert_called_with(generation)
+            self.assertGreaterEqual(fd9.call_count, 4)
+            with self.assertRaises(handoff.OriginalLockRefused):
+                handoff._original_stopping_learning_phase_proof(generation, "running")
+            saved.return_value = {**record, "stop_force": {"untrusted": True}}
+            with self.assertRaises(handoff.OriginalLockRefused):
+                handoff._original_stopping_learning_phase_proof(generation, "partial")
+            saved.return_value = record
+            exited.return_value = SimpleNamespace(**{**vars(witness), "pid": 422})
+            with self.assertRaises(handoff.OriginalLockRefused):
+                handoff._original_stopping_learning_phase_proof(generation, "exited")
+            exited.return_value = witness
+            saved.return_value = {**record, "stop_cleanup": {"pid": 0}}
+            with self.assertRaises(handoff.OriginalLockRefused):
+                handoff._original_stopping_learning_phase_proof(generation, "exited")
+
+    def test_s14_original_stop_phase_bridge_and_shell_remain_scoped(self):
+        import inspect
+        import shared_apply_operation as op
+        import auto_detect_original_lock_handoff as bridge
+
+        gate = inspect.getsource(op.native_bound_auto_stop_gate)
+        self.assertIn("physical = _bound_fd9_running_acked_tree(", gate)
+        self.assertIn("physical = _bound_fd9_stopping_acked_tree(", gate)
+        self.assertIn("phase=\"partial\" if continuation else \"exited\"", gate)
+        self.assertIn("original_incomplete_p1_cleanup_preview()", gate)
+        self.assertIn("allow_force_intent", gate)
+        self.assertIn("_native_bound_terminal_acked_tree(", gate)
+        self.assertIn("physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)", gate)
+
+        source = inspect.getsource(bridge.preview_native_stop_phase_acked_tree)
+        self.assertIn("queue.exclusive(existing_only=True)", source)
+        self.assertIn("running_preview=\"stop-\" + phase", source)
+        self.assertIn("_original_stopping_learning_phase_proof", source)
+        self.assertNotIn("os.kill(", source)
+        self.assertNotIn("Config::save", source)
+
+        shell = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh").read_text()
+        self.assertIn("shared_apply_stop_acked_tree_guard_service before || return 69", shell)
+        self.assertIn("shared_apply_stop_acked_tree_guard_service after || return 70", shell)
+        self.assertIn('common-bound-auto-stop-cleanup-inspect "$_shared_stop_id"', shell)
+        self.assertIn('common-bound-auto-stop-continuation "$_shared_stop_id"', shell)
+        self.assertIn('common-bound-auto-stop-finalization "$_shared_stop_id"', shell)
+        self.assertIn('atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69', shell)
+        self.assertIn('atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70', shell)
+
+        php = (ROOT / "src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php").read_text()
+        for verb in ("stop-partial", "stop-exited", "preview-stop-partial-learning-fds",
+                     "preview-stop-exited-learning-fds", "original-learning-stop-phase-preview"):
+            self.assertIn(verb, php)
+        for verb in ("preview-stop-partial-learning-fds",
+                     "preview-stop-exited-learning-fds"):
+            self.assertIn(verb, Path(bridge.__file__).read_text())
 
     def test_no_independent_writer_in_reader(self):
         src = Path(cli.__file__).read_text()

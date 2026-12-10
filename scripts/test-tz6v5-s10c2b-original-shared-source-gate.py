@@ -297,6 +297,868 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     else:
                         self.assertEqual(sealed.final_args_sha256, before.original_args_sha256)
 
+    def _s14_known_edit_pair(self, new_manual):
+        import shutil
+        import xml.etree.ElementTree as ET
+        from auto_detect_effective_known import compose_stage
+        from shared_apply_seal import _release_hash
+        uid = os.geteuid()
+        base, candidate = "d" * 64, "e" * 64
+        strategy = "--filter-tcp=443\n<HOSTLIST:youtube>\n--lua-desync=fake\n--new\n--filter-tcp=80\n<HOSTLIST:user>\n--lua-desync=fake\n"
+        old_manual = "youtube.com"
+        owned = {"youtube": b"learned.example.org\n", "user": b"learned.example.org\n"}
+        fixtures = []
+        def build(manual, digest, changed):
+            fixture = self.p2e.OriginalSharedGeneration("runTest")
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            if fixtures:
+                # Preserve a shared parent and static reference before build.
+                fixture.work.rmdir()
+                fixture.work = fixtures[0].root / fixture.work.name
+                fixture.work.mkdir(mode=0o700)
+                fixture.release = fixture.work / "release"
+                fixture.static = fixtures[0].static
+            fixtures.append(fixture)
+            fixture.build(strategy, mode="auto", rule_max="19099", youtube_domains=manual)
+            tree = ET.parse(fixture.work / "candidate.xml")
+            model = tree.getroot().find("./OPNsense/Zapret")
+            for section, field, value in (("general", "enabled", "1"),
+                    ("hostlist", "youtubedomains", manual), ("hostlist", "userdomains", "example.org")):
+                branch = model.find(section)
+                node = branch.find(field)
+                if node is None:
+                    node = ET.SubElement(branch, field)
+                node.text = value
+            tree.write(fixture.work / "candidate.xml", encoding="utf-8")
+            plan = {"result":"prepared", "page":"strategies", "dependencies":base,
+                    "changed_fields":changed, "candidate":{"general":{"enabled":"1"},
+                    "hostlist":{"mode":"auto", "youtubedomains":manual,"userdomains":"example.org"}}}
+            (fixture.work / "plan.json").write_text(json.dumps(plan))
+            return fixture
+        old = build(old_manual, base, [])
+        new = build(new_manual, candidate, ["hostlist.youtubedomains"])
+        private = old.root / "owned-parent"
+        private.mkdir(mode=0o700)
+        root = private / "owned"
+        root.mkdir(mode=0o700)
+        values = {"manifest.json": json.dumps({"schema":1,"kind":"native-auto-owned-known-hostlists",
+                  "known":["youtube","user"],"initial_config_sha256":base}).encode(),
+                  **{name+".txt":raw for name,raw in owned.items()}}
+        for name, raw in values.items():
+            (root/name).write_bytes(raw)
+            (root/name).chmod(0o600)
+        def compose(release):
+            compose_stage(release/"managed/hostlist-youtube.txt",release/"managed/hostlist-user.txt",
+                          root=root,lock=private/"destination.lock",owner_uid=uid)
+        def qualify(fixture, manual, digest, known):
+            inputs = original_input(strategy,mode="auto",exclude="",exclude_ipset="")
+            inputs["youtube"] = manual.encode()
+            result = qualify_source_to_managed(work=fixture.work,sources=BACKEND,inputs=inputs,
+                    owned_known=known,owner_uid=uid,candidate_sha256=digest,sealed=True,
+                    engine_version="v1.0.7")
+            self.assertFalse(result.physical_transition_allowed)
+            return result.effective
+        # Original predecessor sealed before controlled P1-managed evolution.
+        origin.promote_learning_release(old.work,base)
+        old_seal = create_seal(old.work,owner=uid)
+        old_effective = qualify(old,old_manual,base,None)
+        live = old.root/"retired"
+        shutil.copytree(old.release,live)
+        compose(live)
+        retired = _release_hash(live,uid)
+        pins = origin.observe_retired_managed_postimages(old.work,live,retired,owner=uid)
+        compose(new.release)
+        origin.promote_learning_release(new.work,candidate)
+        new_seal = create_seal(new.work,owner=uid)
+        new_effective = qualify(new,new_manual,candidate,owned)
+        return (old, new, live, retired, pins, owned, old_seal, new_seal,
+                old_effective, new_effective, base, candidate)
+
+    def test_s14_known_edit_retired_successor_compiler_parity(self):
+        from shared_apply_seal import _release_hash
+        uid = os.geteuid()
+        (old, new, live, retired, pins, owned, old_seal, new_seal,
+         _, _, base, candidate) = self._s14_known_edit_pair("youtube.com\n!learned.example.org")
+        proof = origin.verify_learning_retired_successor
+        kwargs = dict(retired_postimages=pins,owned_known=owned)
+        # The candidate is distinct from the original ACK-qualified preimage.
+        self.assertNotEqual(pins,tuple((path,hashlib.sha256((new.release/path).read_bytes()).hexdigest())
+                                      for path,_ in pins))
+        self.assertEqual(proof(old.work,new.work,base,candidate,retired,**kwargs),pins)
+        for bad in (dict(kwargs,owned_known={"youtube":b"", "user":b""}),
+                    dict(kwargs,retired_postimages=pins[::-1]),
+                    dict(kwargs,retired_postimages=None),dict(kwargs,owned_known=None)):
+            with self.assertRaises((ValueError,RuntimeError)):
+                proof(old.work,new.work,base,candidate,retired,**bad)
+        # Before retirement the old seal predates learned rows. Check the
+        # candidate against the original compiler, not the old sealed list bytes.
+        initial = origin.verify_learning_changed_successor
+        initial(old.work,new.work,base,candidate,owned_known=owned)
+        with self.assertRaises((ValueError,RuntimeError)):
+            initial(old.work,new.work,base,candidate)
+        with self.assertRaises((ValueError,RuntimeError)):
+            initial(old.work,new.work,base,candidate,owned_known={"youtube":b"foreign.example.org\n", "user":b""})
+        # Historical proof must use the exact previously qualified seal, not mutable P1.
+        seal_pin = hashlib.sha256((new.work / "bundle-seal.json").read_bytes()).hexdigest()
+        historical = dict(retired_postimages=pins, qualified_candidate_seal_sha256=seal_pin)
+        self.assertEqual(proof(old.work,new.work,base,candidate,retired,**historical),pins)
+        initial(old.work,new.work,base,candidate,qualified_candidate_seal_sha256=seal_pin)
+        for bad in (dict(qualified_candidate_seal_sha256="0"*64),
+                    dict(qualified_candidate_seal_sha256=seal_pin,owned_known=owned)):
+            with self.assertRaises((ValueError,RuntimeError)):
+                initial(old.work,new.work,base,candidate,**bad)
+        for bad in (dict(historical, qualified_candidate_seal_sha256="0"*64),
+                    dict(historical, retired_postimages=None),
+                    dict(historical, retired_postimages=pins[::-1]),
+                    dict(historical, owned_known=owned)):
+            with self.assertRaises((ValueError,RuntimeError)):
+                proof(old.work,new.work,base,candidate,retired,**bad)
+        # Even a semantically valid but differently encoded seal is not the pinned one.
+        seal_path = new.work / "bundle-seal.json"
+        original_seal = seal_path.read_bytes()
+        try:
+            seal_path.write_bytes(original_seal + b" ")
+            self.assertEqual(verify_seal(new.work,owner=uid),new_seal)
+            with self.assertRaises((ValueError,RuntimeError)):
+                proof(old.work,new.work,base,candidate,retired,**historical)
+            with self.assertRaises((ValueError,RuntimeError)):
+                initial(old.work,new.work,base,candidate,qualified_candidate_seal_sha256=seal_pin)
+        finally:
+            seal_path.write_bytes(original_seal)
+        # No unlisted or mixed Config edit may qualify through this path.
+        plan = json.loads((new.work / "plan.json").read_bytes())
+        prior_xml = (old.work / "candidate.xml").read_bytes()
+        candidate_xml = (new.work / "candidate.xml").read_bytes()
+        compiler = origin._learning_known_edit_postimages
+        for bad_plan in ({**plan,"changed_fields":[]},
+                         {**plan,"changed_fields":["hostlist.youtubedomains"]*2},
+                         {**plan,"changed_fields":["hostlist.youtubedomains","general.autorestart"]},
+                         {**plan,"changed_fields":["hostlist.userdomains"]},
+                         {**plan,"found_intent":{}},
+                         {**plan,"candidate":{**plan["candidate"],"hostlist":{
+                             **plan["candidate"]["hostlist"],"userdomains":"foreign.example"}}}):
+            with self.assertRaises((ValueError,RuntimeError)):
+                compiler(prior_xml,candidate_xml,bad_plan,base,owned)
+        with self.assertRaises((ValueError,RuntimeError)):
+            compiler(prior_xml,candidate_xml.replace(b"<divertport>19899</divertport>",
+                    b"<divertport>19900</divertport>"),plan,base,owned)
+        self.assertEqual(verify_seal(old.work,owner=uid),old_seal)
+        self.assertEqual(verify_seal(new.work,owner=uid),new_seal)
+        self.assertEqual(_release_hash(live,uid),retired)
+
+    def test_s14_auto_single_list_live_projection_and_owner_identity(self):
+        import shutil
+        from shared_apply_seal import _release_hash
+        from auto_detect_owner import _valid_learning_active, GenerationRefused, MAP_NAME
+        uid = os.geteuid()
+        (old, new, live, retired, pins, owned, old_seal, new_seal,
+         old_effective, new_effective, base, candidate) = self._s14_known_edit_pair(
+            "youtube.com\nmanual.example.org")
+        name = "hostlist-youtube.txt"
+        # The old seal predates both learned P1 rows.
+        stale = gate._ordinary_effective_decision((old_effective, True), (new_effective, True))
+        self.assertEqual(stale.kind, "RESTART_REQUIRED")
+        self.assertEqual(set(stale.changed_active), {name, "hostlist-user.txt"})
+        # Detached observation only: native ACK/owner/Config/FD9 proof remains mandatory.
+        self.assertEqual(origin.verify_learning_retired_successor(
+            old.work,new.work,base,candidate,retired,
+            retired_postimages=pins,owned_known=owned), pins)
+        observed = {Path(path).name: digest for path, digest in pins}
+        effective_live = replace(old_effective,
+            linked=tuple((key, observed.get(key, sha)) for key,sha in old_effective.linked),
+            unlinked=tuple((key, observed.get(key, sha)) for key,sha in old_effective.unlinked))
+        decision = gate._ordinary_effective_decision((effective_live,True),(new_effective,True))
+        self.assertEqual(decision.kind,"RELOAD_SAFE_CANDIDATE")
+        self.assertEqual(decision.changed_active,(name,))
+        self.assertEqual(decision.changed_inactive,())
+        self.assertFalse(decision.physical_transition_allowed)
+        # Drive the actual native PREPARED semantic consumer with genuine
+        # old/new seals and evolved HOSTLIST bytes. Only FreeBSD owner/FD9
+        # observations and the already qualified pinned-source reads are mocked.
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from neutral_native_parity import NativeParity
+        from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        op, prior = new.work.name, old.work.name
+        root, old_root = "1" * 64, "2" * 64
+        source = gate.SourceGateReceipt("auto", "3" * 64, (),
+            status="ORIGINAL_SEALED_POSTPROMOTION_PARITY_ONLY",
+            generation=op, original_seal_sha256=hashlib.sha256(
+                (new.work/"bundle-seal.json").read_bytes()).hexdigest(),
+            effective=new_effective, requested_enabled=True,
+            native=NativeParity("auto", "4" * 64, "5" * 64,
+                "ORIGINAL_SOURCE_MAP", 0, 2, 2, (), (), "6" * 64, 19000, 19099))
+        record = {"schema":2, "phase":"prepared",
+            "detail":{"id":op,"base":base,"candidate":candidate,
+                      "page":"strategies","changed_fields":["hostlist.youtubedomains"]},
+            "previous":{"id":prior,"candidate":base,"page":"strategies"},
+            "manifest":{"schema":2,"root_sha256":root,"seal_sha256":source.original_seal_sha256},
+            "previous_manifest":{"schema":2,"root_sha256":old_root,
+                "seal_sha256":hashlib.sha256((old.work/"bundle-seal.json").read_bytes()).hexdigest()}}
+        physical = CompletePriorPreimage(op,root,prior,old_seal["sha256"]["release"],
+            retired,base,"tun0",5432,"birth",6543,"monitor-birth","7" * 64)
+        state = PreviousRuntimeReceipt(op,root,prior,base,"ready",5,2)
+        store = Mock(read=Mock(return_value=record))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+            stack.enter_context(patch("shared_apply_seal.WORK",old.work.parent))
+            stack.enter_context(patch("neutral_schema3_previous_physical.COMMON_ACTIVE",live))
+            stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",
+                return_value={"engine_version":"v1.0.7"}))
+            stack.enter_context(patch.object(gate,"_read_pinned_effective",
+                side_effect=lambda *,detail,**kw: (new_effective if detail["id"]==op else old_effective,True)))
+            stack.enter_context(patch("neutral_schema3_previous_preimage.attest_prepared_previous_under_fd9",
+                return_value=state))
+            physical_read=stack.enter_context(patch(
+                "neutral_schema3_previous_physical.attest_previous_physical_under_fd9",return_value=physical))
+            proposal=gate.native_plan_original_prepared_fd9(source)
+            self.assertEqual(proposal.decision,decision)
+            self.assertEqual(proposal.lifecycle_proposal,"RELOAD")
+            self.assertEqual(proposal.authorization,"NONE")
+            self.assertFalse(proposal.promotion_allowed)
+            self.assertFalse(proposal.physical_transition_allowed)
+            self.assertTrue(proposal.final_original_fd9_reattest_required)
+            # Wrong independently observed tree, old seal, or out-of-scope
+            # edit may never become a corrected semantic proposal.
+            for bad in (replace(physical,active_release_sha256="0" * 64),
+                        replace(physical,old_release_sha256="0" * 64)):
+                physical_read.return_value=bad
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    gate.native_plan_original_prepared_fd9(source)
+            physical_read.return_value=physical
+            record["detail"]["changed_fields"].append("general.autorestart")
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                gate.native_plan_original_prepared_fd9(source)
+            record["detail"]["changed_fields"].pop()
+            # The existing locked native consumer must use the exact same
+            # ACK-qualified decision and genuine compiler/CAS observation.
+            # Only native lock/owner readers are substituted in this fixture.
+            from contextlib import contextmanager
+            from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
+            running = PriorRunningToken(5432,"birth",6543,"monitor-birth","7" * 64)
+            locked = LockedRunningPredecessor(op,prior,old_root,base,retired,running,"8" * 64)
+            held = {"tree":retired,"owned":owned}
+            @contextmanager
+            def lock_observation(record_arg, *, queue_fd, config_fd):
+                self.assertIs(record_arg,record)
+                self.assertEqual((queue_fd,config_fd),(3,4))
+                yield held["tree"], held["owned"]
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.prepared_learning_observation_locked",
+                side_effect=lock_observation))
+            stack.enter_context(patch.object(gate,"decode_pipe",return_value={"mode":b"auto"}))
+            stack.enter_context(patch.object(gate,"native_original_bound_effective_fd9",return_value=source))
+            stack.enter_context(patch.object(gate,"_s10_native_bound_engine_readback",
+                return_value={"engine_version":"v1.0.7","engine_sha256":"9" * 64}))
+            attested = stack.enter_context(patch(
+                "neutral_schema3_previous_physical.attest_bound_running_predecessor_under_fd9",return_value=locked))
+            stack.enter_context(patch("neutral_schema3_previous_physical._running_executable_identity",
+                return_value=(1,2,"9" * 64)))
+            stack.enter_context(patch("neutral_schema3_previous_physical._running_native",return_value=running))
+            legacy = stack.enter_context(patch.object(gate,"_managed_change_preimages",
+                side_effect=AssertionError("legacy sealed preimage")))
+            def recheck(**kw):
+                return gate.native_recheck_running_prepared_fd9(op,b"original",source=source,
+                    semantic=proposal,config_fd=4,config_digest=base,**kw)
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                recheck()
+            exact = recheck(queue_fd=3)
+            self.assertEqual(exact.learning_single_edit.before_tree_sha256,retired)
+            self.assertEqual(exact.learning_single_edit.name,name)
+            self.assertEqual(exact.learning_single_edit.acked_postimages,pins)
+            self.assertEqual(exact.learning_single_edit.logical_candidate_sha256,candidate)
+            self.assertEqual(exact.running,running)
+            self.assertIsNone(exact.managed_preimages)
+            self.assertFalse(exact.physical_transition_allowed)
+            self.assertEqual(exact.authorization,"NONE")
+            attested.assert_called_with(record,preimage=physical,config_fd=4,config_digest=base,queue_fd=3)
+            held["tree"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                recheck(queue_fd=3)
+            held["tree"]=retired
+            # Reconstruct the proposal under the original FD4/P2a lock.
+            import io
+            from shared_apply_operation import _config_save_witness
+            wire = gate._managed_handoff_wire(source, proposal, b"original", learning=True)
+            witness = _config_save_witness(record["detail"], new_seal["sha256"]["plan.json"])
+            writer = stack.enter_context(patch.object(gate, "native_write_running_managed_file_fd9",
+                return_value={**record, "phase": "managed-writing"}))
+            def handoff(data=wire, fd=3):
+                return gate.native_write_managed_handoff_locked(op, witness, io.BytesIO(data),
+                    config_fd=4, queue_fd=fd)
+            self.assertEqual(handoff()["phase"], "managed-writing")
+            writer.assert_called_once_with(op, b"original", source=source, semantic=proposal,
+                config_fd=4, config_digest=base, queue_fd=3)
+            writer.reset_mock()
+            for fd in (None, 4, 9):
+                with self.assertRaises(gate.OriginalSourceGateRefused):
+                    handoff(fd=fd)
+            held["tree"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                handoff()
+            held["tree"]=retired
+            header, raw = wire.split(b"\n", 1)
+            altered = json.loads(header)
+            altered["semantic"]="0" * 64
+            with self.assertRaises(gate.OriginalSourceGateRefused):
+                handoff(gate._managed_handoff_json(altered)+b"\n"+raw)
+            writer.assert_not_called()
+            legacy.assert_not_called()
+            store._persist_record.assert_not_called()
+        # Existing writer must refuse a detached observation of live drift.
+        with self.assertRaises(gate.OriginalSourceGateRefused):
+            gate._managed_change_preimages(effective_live,new_effective,decision,
+                previous_release=old.release,candidate_release=new.release,
+                active=live,owner_uid=uid)
+        relative = "managed/"+name
+        wanted = dict(new_effective.linked)[name]
+        expected = _release_hash(live,uid,replacements=((relative,observed[name],wanted),))
+        projected = old.root/"single-projected"
+        shutil.copytree(live,projected)
+        (projected/relative).write_bytes((new.release/relative).read_bytes())
+        self.assertEqual(_release_hash(projected,uid),expected)
+        self.assertNotEqual(expected,new_seal["sha256"]["release"])
+        # The original semantic gate must produce a distinct, non-authorizing
+        # live-edit preimage, rather than passing drift to the schema1 writer.
+        scope = dict(previous=old.work, successor=new.work, active=live,
+                     previous_digest=base, candidate_digest=candidate,
+                     ack_tree_sha256=retired, owned_known=owned,
+                     old=old_effective, candidate=new_effective, owner_uid=uid)
+        observe = gate._observe_learning_single_edit
+        receipt = observe(**scope)
+        self.assertEqual(receipt, observe(**scope))
+        self.assertEqual((receipt.physical_generation, receipt.physical_candidate_sha256),
+                         (old.work.name, base))
+        self.assertEqual((receipt.logical_generation, receipt.logical_candidate_sha256),
+                         (new.work.name, candidate))
+        self.assertEqual((receipt.before_tree_sha256, receipt.after_tree_sha256), (retired, expected))
+        self.assertEqual(receipt.acked_postimages, pins)
+        self.assertEqual((receipt.name, receipt.before_sha256, receipt.after_sha256),
+                         (name, observed[name], wanted))
+        self.assertEqual(receipt.live_identity[1], (live/relative).stat().st_ino)
+        self.assertEqual(receipt.candidate_identity[1], (new.release/relative).stat().st_ino)
+        self.assertEqual(receipt.physical_seal_sha256,
+                         hashlib.sha256((old.work/'bundle-seal.json').read_bytes()).hexdigest())
+        self.assertEqual(receipt.logical_seal_sha256,
+                         hashlib.sha256((new.work/'bundle-seal.json').read_bytes()).hexdigest())
+        self.assertEqual(receipt.authorization,"NONE")
+        self.assertFalse(receipt.physical_transition_allowed)
+        # Exact pre-P1 sealed bytes cannot restore the live learned preimage.
+        self.assertNotEqual((old.release/relative).read_bytes(), (live/relative).read_bytes())
+        reconstruct = gate._reconstruct_learning_single_edit_images
+        images = dict(previous=old.work, successor=new.work, receipt=receipt,
+                      owned_known=owned, owner_uid=uid)
+        self.assertEqual(receipt.owned_source_sha256, tuple(
+            (key, hashlib.sha256(value).hexdigest()) for key,value in sorted(owned.items())))
+        before, after = reconstruct(**images)
+        self.assertEqual(before, (live/relative).read_bytes())
+        self.assertEqual(after, (projected/relative).read_bytes())
+        # The target may already contain the new bytes (crash after CAS).
+        # Reconstruction is independent of that target, and returns only data.
+        (projected/relative).write_bytes(before)
+        self.assertEqual(_release_hash(projected,uid),retired)
+        (projected/relative).write_bytes(after)
+        self.assertEqual(_release_hash(projected,uid),expected)
+        self.assertEqual(reconstruct(**images),(before,after))
+        same_output_owned = {**owned,"youtube":owned["youtube"]+b"youtube.com\n"}
+        compiler = origin._learning_known_edit_images
+        original_args = ((old.work/"candidate.xml").read_bytes(),
+                         (new.work/"candidate.xml").read_bytes(),
+                         json.loads((new.work/"plan.json").read_bytes()), base)
+        self.assertEqual(compiler(*original_args,owned),
+                         compiler(*original_args,same_output_owned))
+        for bad in (dict(receipt=replace(receipt, before_sha256="0"*64)),
+                    dict(receipt=replace(receipt, after_tree_sha256="0"*64)),
+                    dict(receipt=replace(receipt, physical_seal_sha256="0"*64)),
+                    dict(receipt=replace(receipt, logical_seal_sha256="0"*64)),
+                    dict(receipt=replace(receipt, owned_source_sha256=receipt.owned_source_sha256[::-1])),
+                    dict(owned_known=same_output_owned),
+                    dict(receipt=replace(receipt, authorization="WRITE"))):
+            with self.assertRaises((ValueError,RuntimeError)):
+                reconstruct(**dict(images,**bad))
+        for bad in (dict(ack_tree_sha256="0"*64), dict(active=old.release),
+                    dict(owned_known={"youtube":b"foreign.example.org\n", "user":b""}),
+                    dict(candidate=replace(new_effective, linked=tuple(
+                        (k, "0"*64 if k==name else h) for k,h in new_effective.linked))),
+                    dict(old=replace(old_effective, linked=tuple(
+                        (k,h) for k,h in old_effective.linked if k!=name),
+                        unlinked=tuple(sorted(old_effective.unlinked+((name,dict(old_effective.linked)[name]),)))))):
+            with self.assertRaises((ValueError,RuntimeError)):
+                observe(**dict(scope,**bad))
+        # Even replacement by an identical file changes the CAS identity.
+        target = live/relative
+        temp = target.with_suffix(".temporary")
+        temp.write_bytes(target.read_bytes())
+        temp.chmod(target.stat().st_mode & 0o777)
+        os.replace(temp,target)
+        self.assertNotEqual(receipt,observe(**scope))
+        for path in (MAP_NAME,origin.ORIGIN_FILE,"dvtws.args","dvtws.original.args"):
+            self.assertEqual((projected/path).read_bytes(),(old.release/path).read_bytes())
+        raw = (projected/MAP_NAME).read_bytes()
+        source = json.loads((projected/origin.ORIGIN_FILE).read_bytes())
+        original = (projected/"dvtws.original.args").read_bytes()
+        argv = (projected/"dvtws.args").read_bytes()
+        self.assertTrue(_valid_learning_active(raw,{"id":old.work.name,"candidate":base},source,original,argv))
+        for owner in ({"id":old.work.name,"candidate":candidate},
+                      {"id":new.work.name,"candidate":candidate}):
+            with self.assertRaises(GenerationRefused):
+                _valid_learning_active(raw,owner,source,original,argv)
+        self.assertEqual(verify_seal(old.work,owner=uid),old_seal)
+        self.assertEqual(verify_seal(new.work,owner=uid),new_seal)
+        self.assertEqual(_release_hash(live,uid),retired)
+
+    def test_s14_managed_learning_ack_anchor_refuses_history_substitution(self):
+        from unittest.mock import Mock
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        import auto_detect_cursor_chain as chain
+        epoch, ack = "2"*64, "8"*64
+        generation = "a"*32
+        proof = LearningGenerationProof(OwnerToken(5432,"birth","dvtws2"),
+            generation,generation,"d"*64,"3"*64,"4"*64,())
+        work = Path("/original") / generation
+        queue = Mock(uid=0, locked_fd=3)
+        queue.segments.return_value = []
+        receipts = Mock(uid=0)
+        tip = dict(root=work/"chain", cycle=0, sequence=1, slot=None,
+            intent=None, acked_plans=({},), epoch_sha256=epoch,
+            previous_ack_sha256=ack)
+        with patch.object(chain,"CursorChain") as factory, \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("shared_apply_seal._project_acked_learning_tree",return_value="c"*64) as project:
+            read = factory.return_value.learning_tip
+            read.return_value = tip
+            def run(**extra):
+                return gate._managed_learning_ack_anchor_locked(queue,receipts,proof,
+                    work,queue_fd=3,epoch=epoch,**extra)
+            self.assertEqual(run(expected_tree="c"*64),(1,ack))
+            project.assert_called_once()
+            self.assertEqual(run(),(1,ack))
+            for change in (dict(cycle=1),dict(slot=work),dict(intent={}),
+                           dict(debug_cut_pending=work),dict(sequence=2),
+                           dict(epoch_sha256="0"*64),dict(previous_ack_sha256="bad"),
+                           dict(previous_ack_sha256=epoch)):
+                read.return_value = {**tip,**change}
+                with self.assertRaises((ValueError,RuntimeError)):
+                    run()
+            read.return_value = {**tip,"sequence":0,"acked_plans":(),"previous_ack_sha256":epoch}
+            self.assertEqual(run(),(0,epoch))
+            read.side_effect = [tip,{**tip,"previous_ack_sha256":"9"*64}]
+            with self.assertRaises((ValueError,RuntimeError)):
+                run()
+            read.side_effect = None
+            read.return_value = tip
+            queue.segments.return_value = [work]
+            with self.assertRaises((ValueError,RuntimeError)):
+                run()
+            queue.segments.return_value = []
+            project.return_value = "0"*64
+            with self.assertRaises((ValueError,RuntimeError)):
+                run(expected_tree="c"*64)
+
+    def test_s14_managed_config_checkpoint_keeps_original_locks_and_epoch(self):
+        import fcntl
+        import stat
+        import tempfile
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from auto_detect_queue import DurableInbox, QueueSafetyError
+        from auto_detect_original_lock_handoff import assert_inherited_config_fd, inherited_original_locks
+        from auto_detect_destination_commit import exclusive_destination_lock
+        from managed_inode_barrier import _payload
+        from shared_apply_operation import (_managed_learning_intent, _managed_learning_terminal_pair,
+            _config_save_witness, _managed_config_ready)
+        uid = os.geteuid()
+        prior = dict(id="a"*32,page="strategies",base="b"*64,candidate="c"*64,changed_fields=[])
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],candidate="e"*64,
+                      changed_fields=["hostlist.youtubedomains"])
+        def manifest(owner, seal):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=seal)
+        prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail,"1"*64),previous_manifest=manifest(prior,"2"*64))
+        def identity(inode, ctime=1, mtime=1, filemode=stat.S_IFREG|0o600, links=1):
+            return [1,inode,ctime,mtime,7,filemode,uid,os.getgid(),links]
+        owned = {"user":"one.example\n", "youtube":"two.example\n"}
+        edit = gate.LearningSingleEditPreimage(prior["id"],prior["candidate"],"2"*64,
+            detail["id"],detail["candidate"],"1"*64,"3"*64,"4"*64,
+            (("managed/hostlist-youtube.txt","5"*64),("managed/hostlist-user.txt","6"*64)),
+            gate._learning_owned_source_pins({k:v.encode() for k,v in owned.items()}),
+            "hostlist-youtube.txt","5"*64,"7"*64,tuple(identity(11)),tuple(identity(12)))
+        epoch, anchor, running = "8"*64, (1,"9"*64), "0"*64
+        row = _managed_learning_intent(prepared,edit,running_sha256=running,
+                                      epoch_sha256=epoch,ack_anchor=anchor)
+        token = ".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        writing = dict(prepared,phase="managed-writing",managed=row)
+        saving = dict(writing,phase="managed-config-saving")
+        proof = SimpleNamespace(operation_id=prior["id"],generation=prior["id"],
+                                owner_candidate_sha256=prior["candidate"],learning=())
+        plan = "a"*64
+        witness = _config_save_witness(detail,plan)
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            parent = Path(folder)
+            config, target = parent/"config.xml", parent/"target.lock"
+            base, candidate = b"<base/>", b"<candidate/>"
+            config.write_bytes(base)
+            target.touch(mode=0o600)
+            qroot = parent/"queue"
+            qroot.mkdir(mode=0o700)
+            (qroot/"pending").mkdir(mode=0o700)
+            (qroot/"inbox.txt").touch(mode=0o600)
+            owner = DurableInbox(qroot,owner_uid=uid)
+            borrowed = DurableInbox(qroot,owner_uid=uid)
+            stack.enter_context(owner.exclusive())
+            queue_fd = fcntl.fcntl(owner.locked_fd,fcntl.F_DUPFD,20)
+            stack.callback(os.close,queue_fd)
+            config_file = stack.enter_context(config.open("r+b"))
+            config_fd = fcntl.fcntl(config_file.fileno(),fcntl.F_DUPFD,20)
+            stack.callback(os.close,config_fd)
+            fcntl.flock(config_fd,fcntl.LOCK_EX)
+            store = SharedApplyOperation(parent/"journal",owner=uid)
+            store._persist_record(writing)
+            self.assertFalse(_managed_config_ready(writing))
+            def locks():
+                self.assertEqual(borrowed.locked_fd,queue_fd)
+                for path in (config,owner.lock,target):
+                    with path.open("rb") as other, self.assertRaises(BlockingIOError):
+                        fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            def physical(record, fd, *, saved=False):
+                self.assertEqual(store.read(),record)
+                self.assertEqual(fd,config_fd)
+                expected = candidate if saved else base
+                if os.pread(fd,1024,0)!=expected:
+                    raise OriginalSourceGateRefused("fixture wrong Config image")
+                return proof,epoch
+            def installed(*args, **kwargs):
+                locks()
+                self.assertEqual(kwargs["learning_owned"](),{k:v.encode() for k,v in owned.items()})
+            def history(*args, **kwargs):
+                locks()
+                return anchor
+            def sync(fd):
+                if fd==config_fd:
+                    locks()
+                    if fail_sync[0]:
+                        raise OSError("fixture Config fsync failure")
+                    syncs.append(fd)
+                real_sync(fd)
+            def persist(record):
+                locks()
+                if record["phase"]=="committed":
+                    self.assertTrue(syncs)
+                return real_persist(record)
+            real_sync, real_persist = os.fsync, store._persist_record
+            syncs, fail_sync = [], [False]
+            stack.enter_context(patch.object(gate.sys,"platform","freebsd"))
+            stack.enter_context(patch.object(gate.os,"geteuid",return_value=0))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd",
+                side_effect=lambda fd,path,**kw:assert_inherited_config_fd(fd,config,owner_uid=uid)))
+            stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",
+                side_effect=lambda q,qfd,cfd,path,**kw:inherited_original_locks(q,qfd,cfd,config,owner_uid=uid)))
+            stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                side_effect=lambda path,owner_uid,**kw:exclusive_destination_lock(target,uid,**kw)))
+            stack.enter_context(patch("auto_detect_destination_commit._attest_bound_managed_installed_locked",
+                                     side_effect=installed))
+            stack.enter_context(patch("auto_detect_owner.attest_managed_learning_predecessor",side_effect=physical))
+            stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(borrowed,object())))
+            stack.enter_context(patch("auto_detect_owned_sources.read_owned",return_value=owned))
+            stack.enter_context(patch.object(gate,"verify_seal",return_value={"sha256":{"plan.json":plan}}))
+            history_mock = stack.enter_context(patch.object(gate,"_managed_learning_ack_anchor_locked",side_effect=history))
+            stack.enter_context(patch.object(gate,"_native_managed_running_digest",return_value=running))
+            stack.enter_context(patch.object(store,"_persist_record",side_effect=persist))
+            stack.enter_context(patch.object(gate.os,"fsync",side_effect=sync))
+            def run(saved, **changes):
+                args = dict(operation=detail["id"],witness_sha256=witness,config_fd=config_fd,queue_fd=queue_fd,saved=saved)
+                return gate._native_checkpoint_managed_learning_config_fd9(**dict(args,**changes))
+            self.assertEqual(gate.native_attest_managed_learning_config_fd9(detail["id"],witness,
+                              config_fd=config_fd,queue_fd=queue_fd),writing)
+            self.assertEqual(store.read(),writing)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(False,witness_sha256="b"*64)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),writing)
+            self.assertEqual(run(False),saving)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),saving)
+            self.assertEqual(syncs,[])
+            os.pwrite(config_fd,candidate,0)
+            os.ftruncate(config_fd,len(candidate))
+            history_mock.side_effect = lambda *a,**kw:(1,"b"*64)
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),saving)
+            history_mock.side_effect = history
+            fail_sync[0] = True
+            with self.assertRaises(QueueSafetyError) as failed_sync:
+                run(True)
+            self.assertIsInstance(failed_sync.exception.__cause__,OSError)
+            self.assertEqual(store.read(),saving)
+            self.assertEqual(syncs,[])
+            fail_sync[0] = False
+            terminal = run(True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(terminal["phase"],"committed")
+            self.assertEqual(_managed_learning_terminal_pair(terminal),
+                             ((detail,prepared["manifest"]),(prior,prepared["previous_manifest"]),edit,anchor))
+            self.assertEqual(syncs,[config_fd])
+            with self.assertRaises(OriginalSourceGateRefused):
+                run(True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(os.pread(config_fd,1024,0),candidate)
+            self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+
+    def test_s14_auto_single_list_original_wal_cas_rollback(self):
+        from auto_detect_destination_commit import (
+            _write_bound_managed_file_locked, _restore_bound_managed_file_locked,
+            _attest_bound_managed_installed_locked)
+        from shared_apply_operation import (_managed_config_ready, committed_owner,
+            committed_manifest, MAX_RECORD)
+        from shared_apply_seal import _release_hash
+        uid = os.geteuid()
+        (old, new, live, retired, pins, owned, old_seal, new_seal,
+         old_effective, new_effective, base, candidate) = self._s14_known_edit_pair(
+            "youtube.com\nmanual.example.org")
+        parent = old.work.parent
+        store = SharedApplyOperation(parent / "cas-journal", owner=uid)
+        prior = {"id": old.work.name, "page": "strategies", "base": base,
+                 "candidate": base, "changed_fields": []}
+        detail = {"id": new.work.name, "page": "strategies", "base": base,
+                  "candidate": candidate, "changed_fields": ["hostlist.youtubedomains"]}
+        def pin(d, work):
+            return {"schema": 2, "generation": d["id"], "candidate_sha256": d["candidate"],
+                    "root_sha256": "a" * 64,
+                    "seal_sha256": hashlib.sha256((work / "bundle-seal.json").read_bytes()).hexdigest()}
+        prepared = {"schema": 1, "phase": "prepared", "detail": detail, "previous": prior,
+                    "manifest": pin(detail, new.work), "previous_manifest": pin(prior, old.work)}
+        def observe():
+            return gate._observe_learning_single_edit(previous=old.work, successor=new.work,
+                active=live, previous_digest=base, candidate_digest=candidate,
+                ack_tree_sha256=retired, owned_known=owned, old=old_effective,
+                candidate=new_effective, owner_uid=uid)
+        receipt = observe()
+        target = live / "managed" / receipt.name
+        before, after = target.read_bytes(), (new.release / "managed" / receipt.name).read_bytes()
+        self.assertNotEqual(before, (old.release / "managed" / receipt.name).read_bytes())
+        # Portable: native FD9/root proof mocked; seals, bytes, inodes, WAL real.
+        opts = dict(parent=parent, active=live, attest=lambda: True,
+                    learning_owned=lambda: dict(owned))
+        for fault in (False, True):
+            with self.subTest(after_rename_failure=fault), \
+                    patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                    patch("neutral_root_stage.verify_original_operation_pins"):
+                store._persist_record(prepared)
+                receipt = observe()
+                replace_file = os.replace
+                seen = []
+                def replace_once(source, dest, **kwargs):
+                    if Path(dest) == target:
+                        intent = store.read()
+                        self.assertEqual(intent["phase"], "managed-writing")
+                        self.assertIn("learning", intent["managed"])
+                        self.assertEqual(intent["managed"]["ready"]["inode"], Path(source).stat().st_ino)
+                        seen.append(True)
+                    result = replace_file(source, dest, **kwargs)
+                    if fault and Path(dest) == target:
+                        raise OSError("S14 injected after rename")
+                    return result
+                with patch("os.replace", side_effect=replace_once):
+                    if fault:
+                        with self.assertRaisesRegex(OSError, "S14 injected after rename"):
+                            _write_bound_managed_file_locked(store, prepared, receipt, **opts,
+                                running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
+                    else:
+                        _write_bound_managed_file_locked(store, prepared, receipt, **opts,
+                            running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
+                pending = store.read()
+                self.assertEqual(seen, [True])
+                self.assertEqual(target.read_bytes(), after)
+                self.assertEqual(_release_hash(live, uid), receipt.after_tree_sha256)
+                self.assertLess((store.root / "operation.json").stat().st_size, MAX_RECORD)
+                self.assertFalse(_managed_config_ready(pending))
+                self.assertEqual("installed" in pending["managed"], not fault)
+                if not fault:
+                    _attest_bound_managed_installed_locked(store, pending, parent=parent,
+                        active=live, learning_owned=opts["learning_owned"])
+                with self.assertRaises(SharedOperationError):
+                    store._checkpoint_managed_config(pending, saved=False, attest=lambda: True,
+                        shared_work_parent=parent)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    _restore_bound_managed_file_locked(store, pending,
+                        parent=parent, active=live, attest=lambda: True)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    _restore_bound_managed_file_locked(store, pending, **dict(opts,
+                        learning_owned=lambda: {**owned, "youtube": owned["youtube"]+b"youtube.com\n"}))
+                self.assertEqual(store.read(), pending)
+                self.assertEqual(target.read_bytes(), after)
+                restored = _restore_bound_managed_file_locked(store, pending, **opts)
+                self.assertEqual(restored["phase"], "restored")
+                self.assertEqual(committed_owner(restored), prior)
+                self.assertEqual(committed_manifest(restored), prepared["previous_manifest"])
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(_release_hash(live, uid), retired)
+                self.assertEqual(verify_seal(old.work, owner=uid), old_seal)
+                self.assertEqual(verify_seal(new.work, owner=uid), new_seal)
+        # A crash just after intent fsync has no owned scratch namespace yet.
+        with patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("neutral_root_stage.verify_original_operation_pins"):
+            store._persist_record(prepared)
+            receipt = observe()
+            with patch("auto_detect_destination_commit._replace",
+                       side_effect=OSError("S14 injected after intent")):
+                with self.assertRaisesRegex(OSError, "S14 injected after intent"):
+                    _write_bound_managed_file_locked(store, prepared, receipt, **opts,
+                        running_sha256="1"*64, learning_epoch_sha256="2"*64,
+                                learning_ack_anchor=(1,"8"*64))
+            pending = store.read()
+            self.assertNotIn("ready", pending["managed"])
+            from shared_apply_operation import _validate_record
+            for key, value in (("schema", 2),
+                               ("candidate_identity", pending["managed"]["before_identity"]),
+                               ("ack_sequence", True), ("ack_sequence", 513),
+                               ("ack_sequence", 0), ("ack_sha256", "2"*64),
+                               ("acked_postimages", list(reversed(pending["managed"]["learning"]["acked_postimages"])))):
+                bad = json.loads(json.dumps(pending))
+                bad["managed"]["learning"][key] = value
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(bad)
+            residue = target.parent / ".auto-detect-00000000000000000000000000000000.tmp"
+            residue.write_bytes(b"foreign")
+            with self.assertRaises((ValueError, RuntimeError)):
+                _restore_bound_managed_file_locked(store, pending, **opts)
+            self.assertEqual(residue.read_bytes(), b"foreign")
+            self.assertEqual(store.read(), pending)
+            residue.unlink()  # Test-owned fixture only, not production recovery.
+            self.assertEqual(_restore_bound_managed_file_locked(store, pending, **opts)["phase"], "restored")
+            self.assertEqual(_release_hash(live, uid), retired)
+
+        # Exercise the original native writer entry (not just its file primitive).
+        # Only native process/epoch/descriptor and P1 readers are substituted;
+        # the file lock, compiled files, CAS, WAL and rollback remain real.
+        from contextlib import ExitStack, nullcontext
+        from unittest.mock import Mock
+        from neutral_schema3_previous_physical import LockedRunningPredecessor, PriorRunningToken
+        from auto_detect_owner import LearningGenerationProof, OwnerToken
+        running = PriorRunningToken(5432,"birth",6543,"monitor-birth","7"*64)
+        executable = (1,2,"9"*64)
+        epoch = "2"*64
+        proof = LearningGenerationProof(OwnerToken(5432,"birth","dvtws2"),
+            prior["id"],prior["id"],base,"3"*64,"4"*64,())
+        effective_live = replace(old_effective,linked=tuple(
+            (k,dict((Path(path).name,h) for path,h in pins).get(k,h)) for k,h in old_effective.linked),
+            unlinked=tuple((k,dict((Path(path).name,h) for path,h in pins).get(k,h)) for k,h in old_effective.unlinked))
+        decision = gate._ordinary_effective_decision((effective_live,True),(new_effective,True))
+        semantic = gate.OriginalSemanticReceipt(detail["id"],prior["id"],"a"*64,"a"*64,
+            decision,None,lifecycle_proposal="RELOAD")
+        source = gate.SourceGateReceipt("auto","3"*64,(),generation=detail["id"],
+            effective=new_effective,requested_enabled=True)
+        lock = parent / "native-target.lock"
+        lock.touch(mode=0o600)
+        queue = Mock(uid=0,locked_fd=3)
+        queue.segments.return_value = []
+        receipts = Mock(uid=0)
+        plans = ({"live": {Path(path).name.removeprefix("hostlist-").removesuffix(".txt"): {
+            "path": str(live/path), "before": hashlib.sha256((old.release/path).read_bytes()).hexdigest(),
+            "after": digest} for path,digest in pins
+            if hashlib.sha256((old.release/path).read_bytes()).hexdigest() != digest}},)
+        tip = dict(root=old.work/"chain",cycle=0,sequence=1,slot=None,intent=None,
+            acked_plans=plans,epoch_sha256=epoch,previous_ack_sha256="8"*64,
+            acked_sha256=("8"*64,))
+        for fault in (False, True):
+            store._persist_record(prepared)
+            receipt = observe()
+            physical = LockedRunningPredecessor(detail["id"],prior["id"],"a"*64,base,
+                retired,running,epoch,executable_identity=executable,learning_single_edit=receipt)
+            with ExitStack() as stack:
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
+                stack.enter_context(patch("shared_apply_seal.WORK",parent))
+                stack.enter_context(patch("neutral_schema3_previous_physical.COMMON_ACTIVE",live))
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",lock))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                chain = stack.enter_context(patch("auto_detect_cursor_chain.CursorChain"))
+                chain.return_value.learning_tip.return_value = tip
+                stack.enter_context(patch("auto_detect_original_lock_handoff.inherited_original_locks",return_value=nullcontext()))
+                stack.enter_context(patch("auto_detect_owned_sources.read_owned",return_value={k:v.decode() for k,v in owned.items()}))
+                stack.enter_context(patch("auto_detect_owner.attest_prepared_ordinary_learning_predecessor",return_value=(proof,epoch)))
+                pending_attest=stack.enter_context(patch("auto_detect_owner.attest_managed_learning_predecessor",return_value=(proof,epoch),create=True))
+                stack.enter_context(patch.object(gate,"native_recheck_running_prepared_fd9",return_value=physical))
+                stack.enter_context(patch.object(gate,"_native_managed_running_digest",return_value=gate._managed_running_digest(running,executable)))
+                write = lambda: gate.native_write_running_managed_file_fd9(detail["id"],b"original",
+                    source=source,semantic=semantic,config_fd=4,config_digest=base,queue_fd=3)
+                original_replace=os.replace
+                def replace_once(src,dst,**kwargs):
+                    out=original_replace(src,dst,**kwargs)
+                    if fault and Path(dst)==target and target.read_bytes()==after:
+                        raise OSError("S14 injected native writer after rename")
+                    return out
+                with patch("os.replace",side_effect=replace_once):
+                    if fault:
+                        with self.assertRaisesRegex(OSError,"S14 injected native writer after rename"):
+                            write()
+                    else:
+                        result=write()
+                        self.assertEqual(result,store.read())
+                        self.assertIn("installed",result["managed"])
+                        self.assertEqual(result["managed"]["learning"]["ack_sequence"],1)
+                        self.assertEqual(result["managed"]["learning"]["ack_sha256"],"8"*64)
+                        self.assertFalse(_managed_config_ready(result))
+                        self.assertEqual(target.read_bytes(),after)
+                        # Fresh original Config-held evidence after CAS, before any save.
+                        from shared_apply_operation import _config_save_witness
+                        witness = _config_save_witness(detail, new_seal["sha256"]["plan.json"])
+                        def pre_save(**changes):
+                            args = dict(operation=detail["id"], witness_sha256=witness,
+                                        config_fd=4, queue_fd=3)
+                            with patch.object(gate.sys, "platform", "freebsd"):
+                                return gate.native_attest_managed_learning_config_fd9(**dict(args, **changes))
+                        self.assertEqual(pre_save(), result)
+                        # Identical installed bytes do not prove the same ACK prefix.
+                        chain.return_value.learning_tip.return_value = {**tip,"previous_ack_sha256":"9"*64}
+                        with self.assertRaises((ValueError,RuntimeError)):
+                            pre_save()
+                        chain.return_value.learning_tip.return_value = tip
+                        for bad in (dict(witness_sha256="0"*64), dict(queue_fd=4),
+                                    dict(queue_fd=9), dict(queue_fd=None),
+                                    dict(operation=prior["id"])):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save(**bad)
+                        with patch("auto_detect_owned_sources.read_owned", return_value={
+                                **{k:v.decode() for k,v in owned.items()},
+                                "youtube":owned["youtube"].decode()+"youtube.com\n"}):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        with patch("auto_detect_owner.attest_managed_learning_predecessor",
+                                   return_value=(proof,"0"*64)):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        with patch.object(gate,"_native_managed_running_digest",return_value="0"*64):
+                            with self.assertRaises((ValueError,RuntimeError)):
+                                pre_save()
+                        self.assertEqual(store.read(), result)
+                        self.assertEqual(target.read_bytes(), after)
+                        self.assertFalse(_managed_config_ready(result))
+                        _restore_bound_managed_file_locked(store,result,**opts)
+                self.assertTrue(pending_attest.called)
+                self.assertEqual(store.read()["phase"],"restored")
+                self.assertEqual(target.read_bytes(),before)
+                self.assertEqual(_release_hash(live,uid),retired)
+
     def test_same_original_source_to_prepared_and_bound_root(self):
         for mode in ("all", "list", "auto"):
             with self.subTest(mode=mode):
@@ -749,18 +1611,154 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                               "discordips":"192.0.2.0/24"}})
         self.assertEqual(rejected.returncode,42)
         values = dict(fields["hostlist"])
+        values["excludedomains"] = "blocked.example"
+        values["excludeipset"] = "192.0.2.0/25"
         fixtures = []
-        def build(values):
+        import xml.etree.ElementTree as ET
+        from jinja2 import Environment, FileSystemLoader
+        from shared_apply_render import observe_rendered_images, TARGETS
+        from reload_check_config import _observe_model_pair, _observe_known_candidate, _parse_model
+        from reload_check_runtime import RunningObservation
+        import reload_check_readonly as cli
+        from component_inventory import classify
+
+        class NativeConfigFacade:
+            def __init__(self, path): self.path = Path(path)
+            def get(self):
+                return {"OPNsense": {"Zapret": _parse_model(self.path.read_bytes())}}
+        class Helpers:
+            def __init__(self, data): self.data = data
+            def exists(self, tag):
+                node = self.data
+                for part in tag.split('.'):
+                    if part not in node: return False
+                    node = node[part]
+                return True
+        class NativeTemplateFacade:
+            def __init__(self):
+                self._j2_env = Environment(loader=FileSystemLoader(str(
+                    ROOT/'src/opnsense/service/templates')), trim_blocks=True,
+                    extensions=['jinja2.ext.do', 'jinja2.ext.loopcontrols'])
+            def list_module(self, name):
+                assert name == 'OPNsense/Zapret'
+                return {'+TARGETS': TARGETS}
+            def set_config(self, value): self._config = value
+            def generate(self, *args): raise AssertionError('writer forbidden')
+        upstream = os.environ.get("S14_OPNSENSE_CORE")
+        if upstream is not None:
+            # In focused CI require exact stock OPNsense modules, not a
+            # facade. Pin bytes before importing, keep outputs in scratch.
+            module_root = Path(upstream).resolve()
+            pins = {
+                "__init__.py": "1e0e40618806d2711352fb16e0ac7ce975dda51a",
+                "config.py": "7832cf94fae23ad1fb411f9a1e59b49909b0b52c",
+                "template.py": "54adc420bb418a3779d2fc0afff678d15c223f67",
+                "addons/__init__.py": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                "addons/template_helpers.py": "8edfab39774350c8c552bed1d7f1bd3fcb895a1e",
+            }
+            for name, digest in pins.items():
+                raw = (module_root / 'modules' / name).read_bytes()
+                self.assertEqual(hashlib.sha1(("blob " + str(len(raw)) + "\0").encode() + raw).hexdigest(), digest)
+            self.assertNotIn('modules', sys.modules)
+            sys.path.insert(0, str(module_root))
+            self.addCleanup(sys.path.remove, str(module_root))
+            from modules import config, template
+            from modules.addons import template_helpers
+            for mod, name in ((config, 'config.py'), (template, 'template.py'),
+                              (template_helpers, 'addons/template_helpers.py')):
+                self.assertEqual(Path(mod.__file__).resolve(), module_root / 'modules' / name)
+            from shared_apply_render import canonical_rendered_images
+            def native_template(**kwargs):
+                return template.Template(template_dir=str(ROOT / 'src/opnsense/service/templates') + '/', **kwargs)
+            def render(path, raw, uid):
+                observed = observe_rendered_images(path, raw, uid, template_factory=native_template,
+                        config_factory=config.Config, helpers_factory=template_helpers.Helpers)
+                original = canonical_rendered_images(raw, template_factory=native_template,
+                                                     config_factory=config.Config)
+                self.assertEqual(observed, original)
+                return observed
+        else:
+            def render(path, raw, uid):
+                return observe_rendered_images(path, raw, uid, template_factory=NativeTemplateFacade,
+                        config_factory=NativeConfigFacade, helpers_factory=Helpers)
+        def build(values, strategy=None, *, voice_on=False):
+            strategy = strategy or fields["strategy"]["trafficargs"]
+            registered = {name: values.get(name+"ips", "91.108.13.10" if name == "telegram" else "")
+                          for name in ("telegram", "discord", "x", "sip", "custom")}
             fixture = self.p2e.OriginalSharedGeneration("runTest")
             fixture.setUp()
             self.addCleanup(fixture.doCleanups)
             if fixtures:
                 fixture.static = fixtures[0].static
             fixtures.append(fixture)
-            fixture.build(fields["strategy"]["trafficargs"], mode="list",rule_max="19099",
-                          youtube_domains=values["youtubedomains"],user_domains=values["userdomains"])
-            return fixture.release
-        old = build(values)
+            fixture.build(strategy, mode="list",rule_max="19099", voice_on=voice_on,
+                          youtube_domains=values["youtubedomains"],user_domains=values["userdomains"],
+                          exclude_domains=values["excludedomains"],
+                          exclude_ipset=values["excludeipset"], registered_ips=registered)
+            from neutral_resource_compiler import compile_known_hostlists
+            known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
+                values["youtubedomains"].encode("utf-8"), values["userdomains"].encode("utf-8"), None)
+            self.assertEqual((manual_empty, effective_empty, owned_supplied), ((), (), False))
+            self.assertEqual(known, {name: (fixture.release / "managed" / ("hostlist-"+name+".txt")).read_bytes()
+                                     for name in ("youtube", "user")})
+            # Fill the original fixture's incomplete XML with the exact
+            # scalars passed to its real shell builder. Render installed
+            # template source via Jinja with only the native modules facaded.
+            xml = fixture.work / 'candidate.xml'
+            tree = ET.parse(xml)
+            model = tree.find('./OPNsense/Zapret')
+            ET.SubElement(model.find('general'), 'enabled').text = '1'
+            strategy_node = ET.SubElement(model, 'strategy')
+            ET.SubElement(strategy_node, 'trafficargs').text = strategy
+            ET.SubElement(strategy_node, 'extraargs').text = ''
+            for name in ('youtube', 'user'):
+                ET.SubElement(model.find('hostlist'), name+'domains').text = values[name+'domains']
+            for name in ('discord', 'x', 'sip', 'custom'):
+                item = ET.SubElement(model.find('voice'), name)
+                ET.SubElement(item, 'enabled').text = '0'
+                ET.SubElement(item, 'args').text = ''
+            ET.SubElement(model.find('hostlist'), 'excludeipset').text = values['excludeipset']
+            ET.SubElement(model.find('hostlist'), 'excludedomains').text = values['excludedomains']
+            tree.write(xml, encoding='utf-8')
+            self.original_plan(fixture)
+            create_seal(fixture.work, owner=os.geteuid())
+            inputs = original_input(strategy, mode='list',
+                                    exclude=values['excludedomains'], exclude_ipset=values['excludeipset'])
+            inputs.update({name: value.encode() for name, value in registered.items()})
+            inputs.update(youtube=values['youtubedomains'].encode(), user=values['userdomains'].encode())
+            proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND, inputs=inputs,
+                    owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version='v1.0.7')
+            return fixture.release, proof.effective
+        old, old_effective = build(values)
+        baseline, baseline_effective = old, old_effective
+        def check_candidate(previous, effective, current, expected, rc):
+            old_xml, new_xml = (p.parent/'candidate.xml' for p in (previous, current))
+            def image():
+                return [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+                        for p in (old_xml, new_xml)]
+            before = image()
+            model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+            candidate = _observe_known_candidate(new_xml, old_xml, uid, model, effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            self.assertEqual(candidate, expected)
+            observation = RunningObservation(previous.parent.name, model, {}, effective, 'tree',
+                        None, (), {}, None, 'lo0', None, False, None, candidate=candidate)
+            facts = classify({'plugin':'installed', 'engine':'valid', 'config':'initialized',
+                              'manifest':'valid', 'runtime':'RUNNING'})
+            with patch.object(cli, 'collect', return_value=facts), \
+                    patch('reload_check_runtime.observe_native_running_pair', return_value=(observation, observation)), \
+                    patch('builtins.print') as emit:
+                actual = cli.main(['reload_check_readonly.py', '--json'])
+            result = json.loads(emit.call_args.args[0])
+            self.assertEqual((actual, result['decision']), rc)
+            self.assertFalse(result['physical_transition_allowed'])
+            self.assertEqual(result['authorization'], 'NONE')
+            self.assertEqual(result['lifecycle_result']['exit_status'], actual)
+            self.assertEqual(image(), before)
+            with self.assertRaises(ValueError):
+                _observe_known_candidate(new_xml, old_xml, uid, model, effective, BACKEND,
+                    sealed_uid=uid, render=render, owned_reader=lambda: {'youtube': b'foreign.example\n', 'user': b''})
+            return candidate
         uid = os.geteuid()
         for name,field,before,after,choice in canary.MANAGED_LIST_CASES:
             with self.subTest(choice=choice):
@@ -769,14 +1767,158 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                  choice=="RELOAD")
                 self.assertEqual((old/"managed"/name).read_text().splitlines(),[before])
                 values[field] = after
-                changed = build(values)
+                changed, changed_effective = build(values)
+                check_candidate(old, old_effective, changed, changed_effective,
+                                (0, 'RELOAD_SAFE') if choice == 'RELOAD' else (2, 'REFUSE'))
                 former,wanted = ((p/"managed"/name).read_bytes() for p in (old,changed))
                 self.assertEqual(wanted.decode().splitlines(),[after])
                 self.assertNotEqual(former,wanted)
                 self.assertEqual(_release_hash(old,uid,replacement=("managed/"+name,
                     hashlib.sha256(former).hexdigest(),hashlib.sha256(wanted).hexdigest())),
                     _release_hash(changed,uid))
-                old = changed
+                old, old_effective = changed, changed_effective
+        check_candidate(baseline, baseline_effective, old, old_effective, (2, 'RESTART_REQUIRED'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (baseline, old))
+        before = new_xml.read_bytes()
+        for bad in (before.replace(b'<mode>list</mode>', b'<mode>all</mode>'),
+                    before.replace(b'<divertport>19899</divertport>', b'<divertport>19898</divertport>'),
+                    before.replace(values['youtubedomains'].encode(), b''),
+                    before.replace(values['youtubedomains'].encode(), b'not a domain!')):
+            self.assertNotEqual(bad, before)
+            try:
+                new_xml.write_bytes(bad)
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, baseline_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        # Changing a nonempty global exclusion changes only its existing
+        # managed resource, not profile selection or native arguments.
+        values['excludedomains'] = 'another-blocked.example'
+        changed, changed_effective = build(values)
+        self.assertIn('hostlist-exclude.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        name = 'managed/hostlist-exclude.txt'
+        former, wanted = ((p / name).read_bytes() for p in (old, changed))
+        self.assertNotEqual(former, wanted)
+        self.assertEqual(_release_hash(old, uid, replacement=(name,
+            hashlib.sha256(former).hexdigest(), hashlib.sha256(wanted).hexdigest())),
+            _release_hash(changed, uid))
+        check_candidate(old, old_effective, changed, changed_effective, (0, 'RELOAD_SAFE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'not a domain!'):
+            try:
+                new_xml.write_bytes(before.replace(values['excludedomains'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        def tampered_render(path, raw, owner):
+            images = render(path, raw, owner)
+            if path == new_xml:
+                images['hostlist-exclude.txt'] += b'foreign.example\n'
+            return images
+        model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+        with self.assertRaisesRegex(ValueError, 'RELOAD_KNOWN_EXCLUDE_TEMPLATE_UNVERIFIED'):
+            _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                BACKEND, sealed_uid=uid, render=tampered_render, owned_reader=lambda: None)
+        # Active global Exclude IPSet changes the original batch manifest
+        # and Voice plan as well as the managed file. Never claim Reload.
+        old, old_effective = changed, changed_effective
+        values['excludeipset'] = '192.0.2.128/25'
+        changed, changed_effective = build(values)
+        self.assertIn('ipset-exclude.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        images = [{p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in root.rglob("*") if p.is_file()} for root in (old, changed)]
+        self.assertEqual(set(images[0]), set(images[1]))
+        self.assertEqual({name for name in images[0] if images[0][name] != images[1][name]},
+                         {"managed/ipset-exclude.txt", "ipset-manifest.json", "voice-plan.json"})
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'RESTART_REQUIRED'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'192.0.2.1/25', b'0.0.0.0/0'):
+            try:
+                new_xml.write_bytes(before.replace(values['excludeipset'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        # Registered IPSet content: existing active references and unchanged
+        # presence. One active logical change and a batch of inactive edits.
+        from ipset_policy import LISTS
+        registered = LISTS[:-1]
+        for i, name in enumerate(registered, 1):
+            values[name+'ips'] = f'198.51.100.{i}'
+        registered_strategy = "--filter-tcp=443\n<IPSET:telegram>\n--lua-desync=fake"
+        old, old_effective = build(values, registered_strategy)
+        values['telegramips'] = '198.51.100.11'
+        changed, changed_effective = build(values, registered_strategy)
+        self.assertIn('ipset-telegram.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'RESTART_REQUIRED'))
+        old, old_effective = changed, changed_effective
+        for i, name in enumerate(registered[1:], 12):
+            values[name+'ips'] = f'198.51.100.{i}'
+        changed, changed_effective = build(values, registered_strategy)
+        check_candidate(old, old_effective, changed, changed_effective, (2, 'REFUSE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for invalid in (b'', b'198.51.100.1/24', b'0.0.0.0/0'):
+            try:
+                new_xml.write_bytes(before.replace(values['customips'].encode(), invalid))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        # Combined Voice + Strategies: the original common release must
+        # be identical except for the one attached HOSTLIST, including the
+        # Voice capture/plan and exact final argv. This is not a Voice edit.
+        values['telegramips'] = '91.108.13.10'
+        old, old_effective = build(values, voice_on=True)
+        values['youtubedomains'] = 'voice-hostlist.example'
+        changed, changed_effective = build(values, voice_on=True)
+        capture = json.loads((old / 'voice-plan.json').read_bytes())['capture']
+        self.assertTrue(capture['voice'])
+        self.assertIn('hostlist-youtube.txt', dict(old_effective.linked))
+        self.assertEqual(old_effective.structural_sha256, changed_effective.structural_sha256)
+        self.assertEqual(old_effective.argv_sha256, changed_effective.argv_sha256)
+        name = 'managed/hostlist-youtube.txt'
+        former, wanted = ((p / name).read_bytes() for p in (old, changed))
+        self.assertNotEqual(former, wanted)
+        self.assertEqual(_release_hash(old, uid, replacement=(name,
+            hashlib.sha256(former).hexdigest(), hashlib.sha256(wanted).hexdigest())),
+            _release_hash(changed, uid))
+        check_candidate(old, old_effective, changed, changed_effective, (0, 'RELOAD_SAFE'))
+        old_xml, new_xml = (p.parent/'candidate.xml' for p in (old, changed))
+        before = new_xml.read_bytes()
+        for original, altered in ((b'91.108.13.10', b'91.108.13.11'),
+                                  (b'--filter-udp=3478', b'--filter-udp=3479')):
+            self.assertIn(original, before)
+            try:
+                new_xml.write_bytes(before.replace(original, altered))
+                model = _observe_model_pair(new_xml, old_xml, uid, sealed_uid=uid)
+                with self.assertRaises(ValueError):
+                    _observe_known_candidate(new_xml, old_xml, uid, model, old_effective,
+                        BACKEND, sealed_uid=uid, render=render, owned_reader=lambda: None)
+            finally:
+                new_xml.write_bytes(before)
+        print('S14_COMBINED_VOICE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
+        print('S14_REGISTERED_IPSET_ORIGINAL_PARITY=PASS', flush=True)
+        print('S14_EXCLUDE_IPSET_ORIGINAL_PARITY=PASS', flush=True)
+        print('S14_EXCLUDE_HOSTLIST_ORIGINAL_PARITY=PASS', flush=True)
+        if upstream is not None:
+            print("S14_STOCK_OPNSENSE_TEMPLATE_PARITY=PASS", flush=True)
 
     def test_rl4_multi_inactive_real_release_projection(self):
         """Real Strategies fields + original generator, no synthetic list names."""
@@ -814,9 +1956,66 @@ class OriginalFd9SourceGate(unittest.TestCase):
             replacements.append((relative, hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest()))
         self.assertEqual(_release_hash(old, os.geteuid(), replacements=tuple(replacements)), _release_hash(new, os.geteuid()))
 
+    def test_s14_active_ipset_requires_original_restart_before_wal(self):
+        from neutral_effective_diff import EffectiveSnapshot, plan
+        from shared_apply_seal import _release_hash
+        from ipset_policy import LISTS
+        fixtures, effective = [], []
+        for value in ("192.0.2.0/25", "192.0.2.128/25"):
+            fixture = self.p2e.OriginalSharedGeneration("runTest")
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            if fixtures:
+                fixture.static = fixtures[0].static
+            fixtures.append(fixture)
+            fixture.build(STRATEGY, mode="list", rule_max="19099", exclude_ipset=value)
+            self.original_plan(fixture)
+            create_seal(fixture.work, owner=os.geteuid())
+            proof = qualify_source_to_managed(work=fixture.work, sources=BACKEND,
+                inputs=original_input(STRATEGY, mode="list", exclude="", exclude_ipset=value),
+                owned_known=None, owner_uid=os.geteuid(), sealed=True, engine_version="v1.0.7")
+            effective.append(proof.effective)
+        old, new = effective
+        releases = [fixture.release for fixture in fixtures]
+        images = [{p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in root.rglob("*") if p.is_file()} for root in releases]
+        self.assertEqual(set(images[0]), set(images[1]))
+        self.assertEqual({name for name in images[0] if images[0][name] != images[1][name]},
+                         {"managed/ipset-exclude.txt", "ipset-manifest.json", "voice-plan.json"})
+        self.assertEqual(old.structural_sha256, new.structural_sha256)
+        self.assertEqual(old.argv_sha256, new.argv_sha256)
+        self.assertEqual(plan(old, new).kind, "RELOAD_SAFE_CANDIDATE")
+        name = "managed/ipset-exclude.txt"
+        old_hash, new_hash = (_release_hash(root, os.geteuid()) for root in releases)
+        projected = _release_hash(releases[0], os.geteuid(),
+            replacements=((name, images[0][name], images[1][name]),))
+        self.assertNotEqual(projected, new_hash)
+        decision = gate._ordinary_effective_decision((old, True), (new, True))
+        self.assertEqual((decision.kind, decision.changed_active, decision.changed_inactive),
+                         ("RESTART_REQUIRED", ("ipset-exclude.txt",), ()))
+        self.assertEqual(gate._managed_names(decision, "RESTART"), ())
+        self.assertEqual(gate._bound_list_apply_choice((old, True), (new, True),
+            config_changed=True, old_hash=old_hash, new_hash=new_hash, projected_hash=None), "RESTART")
+        for changed, final in ((False, new_hash), (True, old_hash)):
+            with self.assertRaises(gate.BoundListChoiceRefused):
+                gate._bound_list_apply_choice((old, True), (new, True), config_changed=changed,
+                    old_hash=old_hash, new_hash=final, projected_hash=None)
+        # Every registered IPSet participates in the original batch manifest.
+        for registered in LISTS:
+            with self.subTest(registered=registered):
+                filename = "ipset-" + registered + ".txt"
+                prior = EffectiveSnapshot("a"*64, "b"*64, ((filename, "c"*64),), (), 0)
+                candidate = replace(prior, linked=((filename, "d"*64),))
+                self.assertEqual(gate._ordinary_effective_decision((prior, True),
+                    (candidate, True)).kind, "RESTART_REQUIRED")
+                inactive = replace(prior, linked=(), unlinked=prior.linked)
+                inactive_changed = replace(candidate, linked=(), unlinked=candidate.linked)
+                self.assertEqual(gate._ordinary_effective_decision((inactive, True),
+                    (inactive_changed, True)).kind, "SAVE_ONLY")
+
     def test_s13_public_list_choice_before_prepared(self):
         from neutral_effective_diff import EffectiveSnapshot
-        links = (("hostlist-youtube.txt", "1" * 64), ("ipset-custom.txt", "2" * 64))
+        links = (("hostlist-youtube.txt", "1" * 64), ("hostlist-user.txt", "2" * 64))
         draft = (("hostlist-exclude.txt", "3" * 64),)
         old = EffectiveSnapshot("4" * 64, "5" * 64, links, draft, 0)
         single = replace(old, linked=(links[0], (links[1][0], "6" * 64)))
@@ -852,9 +2051,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
         self.assertEqual(select(single, enabled=False), "STOP")
         self.assertEqual(select(inactive, enabled=False), "STOP")
         self.assertEqual(select(old, enabled=False, final="old"), "STOP")
-        two_drafts = replace(old, unlinked=draft + (("hostlist-user.txt", "a" * 64),))
+        two_drafts = replace(old, unlinked=draft + (("hostlist-extra.txt", "a" * 64),))
         two_changed = replace(two_drafts, unlinked=((draft[0][0], "b" * 64),
-                                                   ("hostlist-user.txt", "c" * 64)))
+                                                   ("hostlist-extra.txt", "c" * 64)))
         self.assertEqual(select(two_changed, before=two_drafts), "SAVE_ONLY")
         for after, kwargs in ((old, {}), (old, {"changed": False}),
                               (single, {"changed": False}), (single, {"projected": None}),
@@ -1199,6 +2398,31 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 (b"S13_STOPPED_TRACE=PH00", "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING"),
                 (b"x"*8193, "S13_STOPPED_HANDOFF_OUTCOME_UNCERTAIN_ACTIVATING")):
             self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), expected)
+
+        # Same-request detail is admitted only by the exact changed STOPPED
+        # join, never an old trace, another phase or the Remove caller.
+        for marker, rc, code in (("SX21", 70, "divert4-operation-not-permitted"),
+                                 ("SX22", 1, None), ("SX23", 1, "invalid-argument")):
+            prefix = f"S13_STOPPED_TRACE={marker}\n".encode("ascii")
+            raw = prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:{rc}:{code or '-'}\n".encode("ascii")
+            base = "S13_STOPPED_ACTIVATING_" + marker
+            expected = base + "_RC" + str(rc) + ("_" + code.upper().replace("-", "_") if code else "")
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"}), base)
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activating"},
+                qualified_diagnostic=True), expected)
+            self.assertEqual(gate._stopped_refusal_code(gate.OriginalSourceGateRefused(expected)), expected)
+            self.assertEqual(gate._stopped_php_refusal_code(raw, {"phase":"activated"},
+                qualified_diagnostic=True), "S13_STOPPED_ACTIVATED_" + marker)
+            for bad in (raw + b"S13_STOPPED_DIAGNOSTIC=private\n", raw.rstrip(b"\n"),
+                        prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:2:private.example\n".encode("ascii"),
+                        prefix + f"S13_STOPPED_DIAGNOSTIC={marker}:1:{'invalid-argument' if marker != 'SX23' else 'hostlists-load'}\n".encode("ascii")):
+                self.assertEqual(gate._stopped_php_refusal_code(bad, {"phase":"activating"},
+                    qualified_diagnostic=True), base)
+        for bad in ("S13_STOPPED_ACTIVATING_SX21_RC1_PRIVATE",
+                    "S13_STOPPED_ACTIVATING_SX23_RC70_INVALID_ARGUMENT",
+                    "S13_STOPPED_ACTIVATING_SX21_RC1_INVALID_ARGUMENT"):
+            self.assertEqual(gate._stopped_refusal_code(gate.OriginalSourceGateRefused(bad)),
+                "S13_STOPPED_APPLY_REFUSED")
 
     def test_s13_remove_unbound_prepared_resume_no_activation(self):
         from contextlib import ExitStack
@@ -1813,9 +3037,9 @@ class OriginalFd9SourceGate(unittest.TestCase):
         import neutral_schema3_previous_physical as physical
         from neutral_effective_diff import EffectiveSnapshot
         old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
-        old = EffectiveSnapshot("1"*64, "2"*64, (("ipset-custom.txt", "3"*64),),
+        old = EffectiveSnapshot("1"*64, "2"*64, (("hostlist-user.txt", "3"*64),),
                                 (("hostlist-exclude.txt", "3"*64),), 0)
-        changed = replace(old, linked=(("ipset-custom.txt", "4"*64),))
+        changed = replace(old, linked=(("hostlist-user.txt", "4"*64),))
         inactive = replace(old, unlinked=(("hostlist-exclude.txt", "4"*64),))
         prior = {"id": old_id, "page": "strategies", "candidate": base,
                  "base": base, "changed_fields": []}
@@ -1854,7 +3078,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 enabled = not (case.startswith("off") or case == "voice-off")
                 new = (old if equal else replace(changed, structural_sha256="9"*64) if structural and enabled else
                        inactive if saving else changed)
-                name = "hostlist-exclude.txt" if saving else "ipset-custom.txt"
+                name = "hostlist-exclude.txt" if saving else "hostlist-user.txt"
                 proposal = ("RESTART" if enabled else "STOP") if structural else ("SAVE_ONLY" if saving else "RELOAD")
                 root = Path(folder)
                 work = root / operation
@@ -1872,7 +3096,7 @@ class OriginalFd9SourceGate(unittest.TestCase):
                                      [idle,idle,None] if case == "restart-idle-after" else None),
                         return_value=idle))
                 fields = ([] if equal else ["general.enabled"] if not enabled else
-                          ["voice.telegram.enabled"] if voice_page == "voice" else ["hostlist.customips"])
+                          ["voice.telegram.enabled"] if voice_page == "voice" else ["hostlist.userdomains"])
                 digest = base if equal else candidate
                 plan = {"page": "strategies" if case == "voice-wrong-page" else page,
                         "result": "prepared", "dependencies": base,

@@ -81,7 +81,8 @@ def _hash_file(path: Path, owner: int, maximum: int) -> str:
 
 
 def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str] | None = None,
-                  replacements: tuple[tuple[str, str, str], ...] = ()) -> str:
+                  replacements: tuple[tuple[str, str, str], ...] = (),
+                  _inventory: dict | None = None) -> str:
     _stat(release, owner, directory=True)
     if replacement is not None:
         if replacements:
@@ -104,6 +105,10 @@ def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str
             name = child.relative_to(release).as_posix()
             proof.update(("D\0" + name + "\n").encode())
             count += 1
+            if _inventory is not None:
+                if count > MAX_FILES:
+                    raise SharedBundleError("diagnostic inventory exceeds limit")
+                _inventory[name] = ("directory", None)
         for filename in files:
             child = path / filename
             info = _stat(child, owner)
@@ -119,11 +124,30 @@ def _release_hash(release: Path, owner: int, *, replacement: tuple[str, str, str
                     raise SharedBundleError("release projection preimage changed")
                 sha = after
             proof.update(("F\0" + name + "\0" + sha + "\n").encode())
+            if _inventory is not None:
+                _inventory[name] = ("file", sha)
     if projected:
         raise SharedBundleError("release projection target missing")
     if count == 0:
         raise SharedBundleError("empty shared candidate release")
     return proof.hexdigest()
+
+
+def _release_difference_counts(sealed: Path, active: Path, owner: int,
+                               expected: str, observed: str) -> dict:
+    """Diagnostic aggregate only; never returns authorization or private names."""
+    old, new = {}, {}
+    if (_release_hash(sealed, owner, _inventory=old) != expected or
+            _release_hash(active, owner, _inventory=new) != observed):
+        raise SharedBundleError("diagnostic snapshot changed")
+    common = old.keys() & new.keys()
+    return {
+        "added": len(new.keys() - old.keys()),
+        "removed": len(old.keys() - new.keys()),
+        "type_changed": sum(old[name][0] != new[name][0] for name in common),
+        "content_changed": sum(old[name][0] == new[name][0] == "file" and
+                               old[name][1] != new[name][1] for name in common),
+    }
 
 
 def fingerprint(work: Path, *, owner: int | None = None) -> dict:
@@ -404,6 +428,107 @@ def _project_acked_learning_tree(work: Path, active: Path, plans: tuple, *,
     return digest
 
 
+def _managed_learning_boundary_digest(edit, epoch, anchor):
+    from dataclasses import asdict
+    return hashlib.sha256(json.dumps(dict(edit=asdict(edit), epoch=epoch, anchor=anchor),
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _project_managed_learning_tree(work: Path, active: Path, tip: dict, *,
+                                   owner: int, edit, epoch: str, anchor: tuple,
+                                   pending: dict | None = None, checkpointed: bool = False,
+                                   prepared: bool = False):
+    """Project one original managed CAS across qualified ACKs and cursor anchors.
+
+    A rolled-over anchor is produced only by the original locked cursor swap
+    after full readback. It carries two managed hashes, not a second journal.
+    Caller authenticates the original cursor anchor and immutable WAL pair.
+    An optional ONE open, separately qualified plan is not an ACK and never
+    grants commit/cleanup permission. Its live prefix is checked by the
+    existing partial projection against the managed-adjusted ACK history.
+    For a separately reattested source intent without destination effects,
+    prepared=True projects only the closed ACK prefix.
+    """
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    def digest(value):
+        return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if (type(edit) is not LearningSingleEditPreimage or edit.authorization != "NONE" or
+            edit.physical_transition_allowed is not False or work.name != edit.physical_generation or
+            not ID.fullmatch(edit.logical_generation) or edit.logical_generation == work.name or
+            not digest(epoch) or type(anchor) is not tuple or len(anchor) != 2 or
+            type(anchor[0]) is not int or not 0 <= anchor[0] <= 512 or not digest(anchor[1]) or
+            type(tip) is not dict or type(tip.get("cycle")) is not int or tip["cycle"] < 0 or
+            type(prepared) is not bool or type(checkpointed) is not bool or
+            (prepared and (pending is not None or checkpointed)) or
+            (checkpointed and pending is None) or
+            (pending is not None and type(pending) is not dict) or
+            (pending is None and not prepared and (tip.get("slot") is not None or tip.get("intent") is not None)) or
+            ((pending is not None or prepared) and (
+             tip.get("slot") is None or type(tip.get("intent")) is not dict or
+             tip["intent"].get("kind") != "original-learning-cycle-prepared" or
+             tip["intent"].get("sequence") != tip.get("sequence") or
+             tip["intent"].get("cycle") != tip["cycle"])) or
+            tip.get("debug_cut_pending") is not None or tip.get("epoch_sha256") != epoch or
+            type(tip.get("sequence")) is not int or not 0 <= tip["sequence"] <= 512 or
+            type(tip.get("acked_plans")) is not tuple or type(tip.get("acked_sha256")) is not tuple or
+            len(tip["acked_plans"]) != tip["sequence"] or len(tip["acked_sha256"]) != tip["sequence"] or
+            not all(digest(value) for value in tip["acked_sha256"])):
+        raise SharedBundleError("invalid managed learning ACK boundary")
+    base = tip.get("managed_projection")
+    if tip["cycle"] == 0:
+        if (base is not None or anchor[0] > tip["sequence"] or
+                (epoch, *tip["acked_sha256"])[anchor[0]] != anchor[1]):
+            raise SharedBundleError("invalid managed learning ACK boundary")
+        first_ack = epoch
+        kwargs = dict(_managed_boundary=(anchor[0], edit))
+    else:
+        if (type(base) is not dict or set(base) != {"boundary_sha256", "tree_sha256", "postimages", "ack_sha256"} or
+                base["ack_sha256"] != tip.get("projection_anchor_ack_sha256") or
+                base["boundary_sha256"] != _managed_learning_boundary_digest(edit, epoch, anchor) or
+                not digest(base["tree_sha256"]) or not digest(tip.get("projection_anchor_ack_sha256"))):
+            raise SharedBundleError("invalid managed learning rollover boundary")
+        first_ack = tip["projection_anchor_ack_sha256"]
+        kwargs = dict(_managed_projection_base=base)
+    if ((first_ack, *tip["acked_sha256"])[-1] != tip.get("previous_ack_sha256") or
+            len(set((first_ack, *tip["acked_sha256"]))) != tip["sequence"] + 1):
+        raise SharedBundleError("invalid managed learning ACK continuation")
+    successor = work.with_name(edit.logical_generation)
+    def sealed():
+        prior, logical = verify_seal(work, owner=owner), verify_seal(successor, owner=owner)
+        if (_hash_file(work / SEAL, owner, 1024) != edit.physical_seal_sha256 or
+                _hash_file(successor / SEAL, owner, 1024) != edit.logical_seal_sha256 or
+                edit.name not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+                _hash_file(successor / "release" / "managed" / edit.name, owner, MAX_BYTES) != edit.after_sha256):
+            raise SharedBundleError("managed learning sealed boundary changed")
+        return prior, logical
+    pins = sealed()
+    result, installed, remaining = _project_learning_tree(
+        work, active, tip["acked_plans"], owner=owner, pending=pending, checkpointed=checkpointed, **kwargs)
+    if sealed() != pins:
+        raise SharedBundleError("managed learning boundary seals raced")
+    if pending is None:
+        return result
+    return dict(tree_sha256=result, installed_live=installed,
+                remaining_live=remaining, checkpointed=checkpointed,
+                commit_authorized=False, ack_authorized=False)
+
+
+def _fold_managed_learning_tree(work, active, tip, *, owner, edit, epoch, anchor):
+    """Compact the already validated history in the existing next cursor anchor."""
+    tree = _project_managed_learning_tree(work, active, tip, owner=owner,
+        edit=edit, epoch=epoch, anchor=anchor)
+    postimages = {name: _hash_file(active / ("managed/hostlist-" + name + ".txt"), owner, MAX_BYTES)
+                  for name in ("youtube", "user")}
+    base = dict(boundary_sha256=_managed_learning_boundary_digest(edit, epoch, anchor),
+                tree_sha256=tree, postimages=postimages, ack_sha256=tip["previous_ack_sha256"])
+    # Verify the compact form itself against the exact sealed and active tree.
+    if _project_learning_tree(work, active, (), owner=owner, _managed_projection_base=base)[0] != tree:
+        raise SharedBundleError("managed learning rollover tree changed")
+    return base
+
+
 def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
                                    pending: dict, *, owner: int,
                                    checkpointed: bool = False) -> dict:
@@ -427,7 +552,9 @@ def _project_partial_learning_tree(work: Path, active: Path, plans: tuple,
 
 def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int,
                            pending: dict | None = None, checkpointed: bool = False,
-                           _retired_logical_active: Path | None = None):
+                           _retired_logical_active: Path | None = None,
+                           _managed_boundary: tuple | None = None,
+                           _managed_projection_base: dict | None = None):
     # Historical Remove compares the archived physical trial against plans
     # which still name the ORIGINAL live paths. No pending plan may use it.
     if _retired_logical_active is not None and (
@@ -449,7 +576,44 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
                for name in ("youtube", "user")}
     originals = {}
     current = {}
-    for plan in plans:
+    def apply_managed_boundary():
+        _, edit = _managed_boundary
+        for path in allowed.values():
+            if path not in originals:
+                originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+                current[path] = originals[path]
+        if tuple((path, current[path]) for path in allowed.values()) != edit.acked_postimages:
+            raise SharedBundleError("managed learning ACK postimages changed")
+        def projected():
+            return _release_hash(release, owner, replacements=tuple(
+                (path, originals[path], current[path]) for path in sorted(originals)))
+        path = "managed/" + edit.name
+        if (path not in current or current[path] != edit.before_sha256 or
+                edit.before_sha256 == edit.after_sha256 or projected() != edit.before_tree_sha256):
+            raise SharedBundleError("managed learning before-tree changed")
+        current[path] = edit.after_sha256
+        if projected() != edit.after_tree_sha256:
+            raise SharedBundleError("managed learning after-tree changed")
+
+    if _managed_projection_base is not None:
+        base = _managed_projection_base
+        images = base.get("postimages") if type(base) is dict else None
+        if (_managed_boundary is not None or _retired_logical_active is not None or
+                type(images) is not dict or set(images) != set(allowed) or
+                any(type(v) is not str or re.fullmatch(r"[0-9a-f]{64}", v) is None for v in images.values())):
+            raise SharedBundleError("invalid managed learning rollover postimages")
+        for name, path in allowed.items():
+            originals[path] = _hash_file(release / path, owner, MAX_BYTES)
+            current[path] = images[name]
+        if _release_hash(release, owner, replacements=tuple(
+                (path, originals[path], current[path]) for path in sorted(originals))) != base.get("tree_sha256"):
+            raise SharedBundleError("managed learning rollover base tree changed")
+
+    if _managed_boundary is not None and _retired_logical_active is not None:
+        raise SharedBundleError("invalid managed learning boundary projection scope")
+    for index, plan in enumerate(plans):
+        if _managed_boundary is not None and index == _managed_boundary[0]:
+            apply_managed_boundary()
         if type(plan) is not dict or type(plan.get("live", {})) is not dict:
             raise SharedBundleError("invalid ACK projection plan")
         live = plan.get("live", {})
@@ -469,6 +633,8 @@ def _project_learning_tree(work: Path, active: Path, plans: tuple, *, owner: int
             if row["before"] != current[path]:
                 raise SharedBundleError("ACK projection chain discontinuity")
             current[path] = row["after"]
+    if _managed_boundary is not None and len(plans) == _managed_boundary[0]:
+        apply_managed_boundary()
     # A pending plan is NOT another ACK. Its before image must continue
     # the full ACK chain even when the physical write has not happened.
     pins = {}

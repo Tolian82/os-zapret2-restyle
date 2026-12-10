@@ -276,7 +276,9 @@ def _managed_batch_rows(record: dict) -> dict:
     """Decode the compact batch in the original journal; no new authority."""
     from managed_batch_wal import unpack_batch, BatchRefused
 
-    if record["detail"]["base"] == record["detail"]["candidate"] or not record["detail"]["changed_fields"]:
+    if (record["detail"]["base"] == record["detail"]["candidate"] or not record["detail"]["changed_fields"] or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
         raise SharedOperationError("managed batch requires distinct Config")
 
     def validate(row):
@@ -290,6 +292,11 @@ def _managed_batch_rows(record: dict) -> dict:
 
 def _managed_config_ready(record: dict) -> bool:
     row = record["managed"]
+    # The existing schema1 terminal path would publish the fresh logical
+    # candidate as a physical generation. Learning needs its own proven
+    # same-epoch terminal semantics before any Config save can be admitted.
+    if "learning" in row:
+        return False
     if "rows" in row:
         batch = _managed_batch_rows(record)
         return not batch["rollback"] and all("installed" in item for item in batch["rows"])
@@ -303,6 +310,105 @@ def _validate_managed_write(record: dict) -> None:
         _validate_managed_single(record)
 
 
+def _managed_learning_intent(record: dict, receipt, *, running_sha256: str,
+                             epoch_sha256: str, ack_anchor: tuple) -> dict:
+    """Encode a qualified same-epoch preimage in the existing managed WAL.
+
+    The native caller must still independently attest FD9, FD4, P2a, P1,
+    running process and epoch. This is data binding, not that authority.
+    Existing physical and logical IDs/Config/seals are already in the WAL.
+    """
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    if (type(receipt) is not LearningSingleEditPreimage or
+            receipt.authorization != "NONE" or receipt.physical_transition_allowed is not False or
+            (receipt.physical_generation, receipt.physical_candidate_sha256,
+             receipt.physical_seal_sha256) != (record["previous"]["id"],
+                record["previous"]["candidate"], record["previous_manifest"]["seal_sha256"]) or
+            (receipt.logical_generation, receipt.logical_candidate_sha256,
+             receipt.logical_seal_sha256) != (record["detail"]["id"],
+                record["detail"]["candidate"], record["manifest"]["seal_sha256"])):
+        raise SharedOperationError("managed learning preimage identity changed")
+    if type(ack_anchor) is not tuple or len(ack_anchor) != 2:
+        raise SharedOperationError("managed learning ACK anchor required")
+    row = {"name": receipt.name, "before_sha256": receipt.before_sha256,
+           "after_sha256": receipt.after_sha256, "before_identity": list(receipt.live_identity),
+           "running_sha256": running_sha256, "learning": {
+               "schema": 1, "epoch_sha256": epoch_sha256,
+               "ack_sequence": ack_anchor[0], "ack_sha256": ack_anchor[1],
+               "before_tree_sha256": receipt.before_tree_sha256,
+               "after_tree_sha256": receipt.after_tree_sha256,
+               "acked_postimages": [list(item) for item in receipt.acked_postimages],
+               "owned_source_sha256": [list(item) for item in receipt.owned_source_sha256],
+               "candidate_identity": list(receipt.candidate_identity)}}
+    _validate_managed_single({**record, "phase": MANAGED_WRITING, "managed": row})
+    return row
+
+
+def _managed_learning_receipt(record: dict):
+    """Read the exact immutable intent; no inferred ownership or P1 bytes."""
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+
+    _validate_managed_single(record)
+    row = record["managed"]
+    pins = row["learning"]
+    return LearningSingleEditPreimage(record["previous"]["id"], record["previous"]["candidate"],
+        record["previous_manifest"]["seal_sha256"], record["detail"]["id"],
+        record["detail"]["candidate"], record["manifest"]["seal_sha256"],
+        pins["before_tree_sha256"], pins["after_tree_sha256"],
+        tuple(map(tuple, pins["acked_postimages"])), tuple(map(tuple, pins["owned_source_sha256"])),
+        row["name"], row["before_sha256"], row["after_sha256"],
+        tuple(row["before_identity"]), tuple(pins["candidate_identity"]))
+
+
+def _validate_managed_identity(identity: object) -> None:
+    if (type(identity) is not list or len(identity) != 9 or
+            any(type(n) is not int or n < 0 for n in identity) or
+            not identity[1] or identity[8] != 1 or not stat.S_ISREG(identity[5]) or
+            identity[5] & 0o022):
+        raise SharedOperationError("invalid managed file identity")
+
+
+def _validate_managed_learning(record: dict, row: dict) -> None:
+    from auto_detect_cursor_chain import MAX_STEPS
+    pins = row["learning"]
+    names = ("user", "youtube")
+    paths = tuple("managed/hostlist-" + name + ".txt" for name in ("youtube", "user"))
+    fields = {"hostlist." + name + "domains" for name in names}
+    detail = record["detail"]
+    if (record["phase"] not in (MANAGED_WRITING, MANAGED_CONFIG_SAVING) or
+            (record["phase"] == MANAGED_CONFIG_SAVING and
+             not {"ready", "barrier", "installed"} <= row.keys()) or
+            record["previous"]["page"] != "strategies" or
+            detail["base"] == detail["candidate"] or not detail["changed_fields"] or
+            not set(detail["changed_fields"]).issubset(fields) or
+            row["name"] not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+            "running_sha256" not in row or type(pins) is not dict or set(pins) != {
+                "schema", "epoch_sha256", "ack_sequence", "ack_sha256",
+                "before_tree_sha256", "after_tree_sha256",
+                "acked_postimages", "owned_source_sha256", "candidate_identity"} or
+            type(pins["schema"]) is not int or pins["schema"] != 1 or
+            any(type(pins[k]) is not str or not DIGEST.fullmatch(pins[k]) for k in
+                ("epoch_sha256", "ack_sha256", "before_tree_sha256", "after_tree_sha256")) or
+            type(pins["ack_sequence"]) is not int or not 0 <= pins["ack_sequence"] <= MAX_STEPS or
+            (pins["ack_sequence"] == 0) != (pins["ack_sha256"] == pins["epoch_sha256"]) or
+            pins["before_tree_sha256"] == pins["after_tree_sha256"]):
+        raise SharedOperationError("invalid managed learning intent")
+    for key, expected in (("acked_postimages", paths), ("owned_source_sha256", names)):
+        pairs = pins[key]
+        if (type(pairs) is not list or len(pairs) != len(expected) or
+                any(type(pair) is not list or len(pair) != 2 or pair[0] != name or
+                    type(pair[1]) is not str or not DIGEST.fullmatch(pair[1])
+                    for pair, name in zip(pairs, expected))):
+            raise SharedOperationError("invalid managed learning source pins")
+    if dict(pins["acked_postimages"])["managed/" + row["name"]] != row["before_sha256"]:
+        raise SharedOperationError("managed learning before-image differs from ACK")
+    _validate_managed_identity(pins["candidate_identity"])
+    _validate_managed_identity(row["before_identity"])
+    if pins["candidate_identity"][:2] == row["before_identity"][:2]:
+        raise SharedOperationError("managed learning candidate aliases live file")
+
+
 def _validate_managed_single(record: dict) -> None:
     from neutral_effective_diff import _REF_FILE
 
@@ -311,15 +417,19 @@ def _validate_managed_single(record: dict) -> None:
                         "previous_manifest", "managed"} or
             record["detail"]["page"] != "strategies" or
             record["previous"]["candidate"] != record["detail"]["base"] or
-            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
             type(row) is not dict or not _MANAGED_BASE <= row.keys() or
-            row.keys() - _MANAGED_BASE - {"ready", "barrier", "installed", "restore", "running_sha256"} or
+            row.keys() - _MANAGED_BASE - {"ready", "barrier", "installed", "restore", "running_sha256", "learning"} or
             type(row["name"]) is not str or not _REF_FILE.fullmatch(row["name"]) or
             any(type(row[k]) is not str or not DIGEST.fullmatch(row[k])
                 for k in ("before_sha256", "after_sha256")) or
             row["before_sha256"] == row["after_sha256"] or
             ("ready" not in row and ("installed" in row or "restore" in row))):
         raise SharedOperationError("invalid original managed write intent")
+    schema = 2 if "learning" in row else 1
+    if record["manifest"]["schema"] != schema or record["previous_manifest"]["schema"] != schema:
+        raise SharedOperationError("invalid original managed write intent")
+    if "learning" in row:
+        _validate_managed_learning(record, row)
     if "running_sha256" in row and (type(row["running_sha256"]) is not str or
                                     not DIGEST.fullmatch(row["running_sha256"])):
         raise SharedOperationError("invalid managed running owner digest")
@@ -332,12 +442,7 @@ def _validate_managed_single(record: dict) -> None:
     for key in ("before_identity", "installed"):
         if key not in row:
             continue
-        identity = row[key]
-        if (type(identity) is not list or len(identity) != 9 or
-                any(type(n) is not int or n < 0 for n in identity) or
-                not identity[1] or identity[8] != 1 or not stat.S_ISREG(identity[5]) or
-                identity[5] & 0o022):
-            raise SharedOperationError("invalid managed file identity")
+        _validate_managed_identity(row[key])
     for key, digest in (("ready", "after_sha256"), ("restore", "before_sha256")):
         if key in row:
             pin = row[key]
@@ -366,6 +471,39 @@ def _validate_managed_single(record: dict) -> None:
                 [ready[k] for k in ("device", "inode", "mtime_ns", "size")] or
                 installed[5:] != row["before_identity"][5:]):
             raise SharedOperationError("managed installed inode differs from ready")
+
+
+def _managed_learning_terminal_pending(record: dict) -> dict:
+    """Recover the exact installed intent from a bounded terminal record.
+
+    This is a data projection only: it never changes the phase on disk and
+    must not be used as permission to resume a pending write or ACK.
+    """
+    if (type(record) is not dict or set(record) != {"schema", "phase", "detail",
+            "previous", "manifest", "previous_manifest", "managed_learning_terminal"} or
+            record["phase"] != "committed" or
+            type(record["managed_learning_terminal"]) is not dict or
+            ("learning" not in record["managed_learning_terminal"] or
+             "restore" in record["managed_learning_terminal"])):
+        raise SharedOperationError("invalid original managed learning terminal scope")
+    pending = {**record, "phase": MANAGED_CONFIG_SAVING}
+    pending["managed"] = pending.pop("managed_learning_terminal")
+    _validate_record(pending)
+    return pending
+
+
+def _managed_learning_terminal_pair(record: dict) -> tuple:
+    """Read logical/physical pins and the exact single CAS boundary together.
+
+    Callers still need native Config, process, epoch and ACK projection
+    evidence. No unqualified consumer may pick one ID as both owners.
+    """
+    pending = _managed_learning_terminal_pending(record)
+    pins = pending["managed"]["learning"]
+    return ((pending["detail"], pending["manifest"]),
+            (pending["previous"], pending["previous_manifest"]),
+            _managed_learning_receipt(pending),
+            (pins["ack_sequence"], pins["ack_sha256"]))
 
 
 def _validate_found_post(post: object) -> dict:
@@ -800,6 +938,8 @@ def _validate_running_auto_origin(record: dict) -> None:
     marker = record["running_auto_origin"]
     fields = {"schema", "retirement", "cleanup", "wal_sha256",
               "retired_tree_sha256", "retired_ready_sha256", "idle_producer"}
+    if type(marker) is dict and marker.get("schema") == 2:
+        fields.add("retired_postimages")
     recovery = type(marker) is dict and "recovery" in marker
     rebuilt = type(marker) is dict and "rebuilt" in marker
     if recovery:
@@ -818,12 +958,20 @@ def _validate_running_auto_origin(record: dict) -> None:
                       RUNNING_AUTO_RESTORE_REQUIRED) or
             not required <= set(record) or set(record) - allowed or
             type(marker) is not dict or set(marker) != fields or
-            type(marker["schema"]) is not int or marker["schema"] != 1 or
+            type(marker["schema"]) is not int or marker["schema"] not in (1, 2) or
             any(type(marker[key]) is not str or not DIGEST.fullmatch(marker[key])
                 for key in ("wal_sha256", "retired_tree_sha256", "retired_ready_sha256")) or
             type(marker["idle_producer"]) is not list or
             any(type(row) is not list for row in marker["idle_producer"])):
         raise SharedOperationError("untrusted RUNNING Auto retired handoff")
+    if marker["schema"] == 2:
+        paths = ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt")
+        pins = marker["retired_postimages"]
+        if (type(pins) is not list or len(pins) != len(paths) or
+                any(type(row) is not list or len(row) != 2 or row[0] != path or
+                    type(row[1]) is not str or not DIGEST.fullmatch(row[1])
+                    for path, row in zip(paths, pins))):
+            raise SharedOperationError("RUNNING Auto retired managed pins refused")
     original_detail = record["detail"]
     if recovery:
         transfer = marker["recovery"]
@@ -1327,6 +1475,149 @@ def _auto_remove_cold_after_terminal_projection(origin: dict, completed: list,
     return _auto_remove_cold_prepared_projection(terminal,selected)
 
 
+def _ipfw_stderr_excerpt(code: object) -> str | None:
+    """Map only the original adapter's finite stderr code to a safe line."""
+    if type(code) is not str:
+        return None
+    from voice_ipfw_adapter import IPFW_ADD_STDERR_EXCERPTS
+    return IPFW_ADD_STDERR_EXCERPTS.get(code)
+
+
+def _failure_stderr_excerpt(failure_code: object, stderr_code: object) -> str | None:
+    """Resolve only a finite code from the matching original producer."""
+    if type(stderr_code) is not str:
+        return None
+    if failure_code == "IPFW_ATTACH_FAILED":
+        return _ipfw_stderr_excerpt(stderr_code)
+    if failure_code == "ENGINE_START_UNVERIFIED":
+        from engine_start_diagnostics import ENGINE_STDERR_EXCERPTS
+        return ENGINE_STDERR_EXCERPTS.get(stderr_code)
+    return None
+
+
+def _stopped_physical_diagnostic(raw: bytes, marker: str) -> tuple | None:
+    """Private same-request actuator trace, not a WAL event or recovery proof."""
+    if (type(raw) is not bytes or len(raw) > 8192 or
+            marker not in ("SX21", "SX22", "SX23") or
+            raw.count(b"S13_STOPPED_DIAGNOSTIC=") != 1):
+        return None
+    lines = raw.split(b"\n")[:-1]
+    # No detail from a truncated/ambiguous trace. The old stage remains usable.
+    explicit = [line for line in lines if re.fullmatch(
+        rb"S13_STOPPED_TRACE=SX(?:0[0-5]|1[4-9]|2[0-3])", line)]
+    if explicit != [b"S13_STOPPED_TRACE=" + marker.encode("ascii")]:
+        return None
+    match = next((re.fullmatch(
+        rb"S13_STOPPED_DIAGNOSTIC=(SX2[1-3]):(1|70):(-|[a-z0-9-]{1,40})", line)
+        for line in lines[:64] if line.startswith(b"S13_STOPPED_DIAGNOSTIC=")), None)
+    if match is None or match[1].decode("ascii") != marker:
+        return None
+    rc = int(match[2])
+    code = None if match[3] == b"-" else match[3].decode("ascii")
+    event_code = "IPFW_ATTACH_FAILED" if marker == "SX23" else "ENGINE_START_UNVERIFIED"
+    if ((marker == "SX23" and rc != 1) or
+            (code is not None and _failure_stderr_excerpt(event_code, code) is None)):
+        return None
+    return rc, code
+
+
+def _restored_linked_start_shape(record: dict | None) -> bool:
+    """Original saved-unchanged linked Auto shape, without recursive validation."""
+    if type(record) is not dict or record.get("phase") != "restored":
+        return False
+    try:
+        if set(record) - {"saved_start_failure"} != {"schema", "phase", "detail", "previous",
+                           "manifest", "previous_manifest"}:
+            return False
+        failed, prior = record["detail"], record["previous"]
+        return (record["manifest"]["schema"] == 2 and
+                record["previous_manifest"]["schema"] == 2 and
+                failed["page"] == prior["page"] == "strategies" and
+                failed["changed_fields"] == [] and
+                failed["base"] == failed["candidate"] == prior["candidate"] and
+                failed["id"] != prior["id"])
+    except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
+        return False
+
+
+def _saved_start_failure_event(operation: str, stage: str, cause: str,
+                               stderr_code: str | None) -> dict:
+    if stage == "D16" and type(cause) is str and cause in EARLY_START_CAUSES:
+        code = "ENGINE_START_UNVERIFIED"
+    elif stage == "D17" and cause == "rule-add-rejected":
+        code = "IPFW_ATTACH_FAILED"
+    else:
+        raise SharedOperationError("invalid original saved Start cause")
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            (stderr_code is not None and _failure_stderr_excerpt(code, stderr_code) is None)):
+        raise SharedOperationError("invalid original saved Start diagnostic")
+    event = {"schema": 1, "code": code, "action": "start",
+             "operation_id": operation, "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "exit_status": None, "cause": cause}
+    if stderr_code is not None:
+        event["stderr_code"] = stderr_code
+    return event
+
+
+def _validate_saved_start_failure(record: dict) -> None:
+    event = record["saved_start_failure"]
+    fields = {"schema", "code", "action", "operation_id", "observed_at", "exit_status", "cause"}
+    if type(event) is dict and "stderr_code" in event:
+        if _failure_stderr_excerpt(event.get("code"), event["stderr_code"]) is None:
+            raise SharedOperationError("untrusted saved Start stderr code")
+        fields.add("stderr_code")
+    if (not _restored_linked_start_shape(record) or type(event) is not dict or
+            set(event) != fields or type(event["schema"]) is not int or event["schema"] != 1 or
+            event["action"] != "start" or
+            not ((event["code"] == "IPFW_ATTACH_FAILED" and event["cause"] == "rule-add-rejected") or
+                 (event["code"] == "ENGINE_START_UNVERIFIED" and type(event["cause"]) is str and
+                  event["cause"] in EARLY_START_CAUSES)) or
+            event["operation_id"] != record["detail"]["id"] or event["exit_status"] is not None or
+            type(event["observed_at"]) is not str or len(event["observed_at"]) != 20):
+        raise SharedOperationError("untrusted original saved Start diagnostic")
+    try:
+        at = datetime.strptime(event["observed_at"], "%Y-%m-%dT%H:%M:%SZ")
+        if at.strftime("%Y-%m-%dT%H:%M:%SZ") != event["observed_at"]:
+            raise ValueError("noncanonical")
+    except ValueError as exc:
+        raise SharedOperationError("untrusted original saved Start diagnostic time") from exc
+
+
+def _first_inert_pending_failure_scope(record: object) -> bool:
+    """An observed failure is not a new phase or recovery authorization."""
+    return (type(record) is dict and
+            set(record) - {"failure"} == {"schema", "phase", "detail", "manifest"} and
+            record.get("phase") == "activating" and
+            type(record.get("manifest")) is dict and record["manifest"].get("schema") == 1 and
+            type(record.get("detail")) is dict and record["detail"].get("page") == "strategies" and
+            record["detail"].get("base") != record["detail"].get("candidate") and
+            bool(record["detail"].get("changed_fields")))
+
+
+def _first_inert_physical_diagnostic(raw: bytes) -> tuple | None:
+    """Exact finite original first-enabled actuator refusal, never raw stderr."""
+    if (type(raw) is not bytes or len(raw) > 8192 or not raw.endswith(b"\n") or
+            raw.count(b"S10_FIRST_DIAGNOSTIC=") != 1):
+        return None
+    lines = raw.split(b"\n")[:-1]
+    if len(lines) > 64:
+        return None
+    match = next((re.fullmatch(
+        rb"S10_FIRST_DIAGNOSTIC=(D16|D17):(1|70):(no-live-pid|stability-unverified|rule-add-rejected):(-|[a-z0-9-]{1,40})", line)
+        for line in lines if line.startswith(b"S10_FIRST_DIAGNOSTIC=")), None)
+    if match is None:
+        return None
+    stage, rc, cause, stderr = (part.decode("ascii") for part in match.groups())
+    if [line for line in lines if re.fullmatch(rb"S10_FIRST_TRACE=D(?:1[4-9]|20)", line)] != [b"S10_FIRST_TRACE=" + match[1]]:
+        return None
+    code = "ENGINE_START_UNVERIFIED" if stage == "D16" else "IPFW_ATTACH_FAILED"
+    if ((stage == "D16" and cause not in EARLY_START_CAUSES) or
+            (stage == "D17" and (rc != "1" or cause != "rule-add-rejected")) or
+            (stderr != "-" and _failure_stderr_excerpt(code, stderr) is None)):
+        return None
+    return stage, cause, None if stderr == "-" else stderr
+
+
 def _validate_record(record: object) -> dict:
     # Existing unextended records remain readable; a new transaction can
     # retain precisely ONE predecessor inside the SAME durable journal.
@@ -1341,14 +1632,15 @@ def _validate_record(record: object) -> dict:
         {"schema", "phase", "detail", "previous", "found"},
     )
     if (type(record) is not dict or
-            (keys - {"failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
+            (keys - {"failure", "saved_start_failure", "manifest", "previous_manifest", "managed", "first_running_sha256",
                      "first_pretraffic_sha256", "first_retry_archive", "stop_force", "stop_cleanup",
-                     "running_predecessor", "stopped_predecessor", "linked_learning",
+                     "managed_learning_terminal", "running_predecessor", "stopped_predecessor", "linked_learning",
                      "running_auto_retirement", "running_auto_origin", "restored_remove_sha256",
                      "auto_remove_restore", "auto_remove_recovery",
                      "auto_remove_cold_successor", "auto_remove_cold_activation", "auto_remove_cold_staged"}) not in allowed or
-            ("failure" in record and (record.get("phase") not in
-                                      ("committed", "requires-review", "restored") or
+            ("failure" in record and ((record.get("phase") not in
+                                      ("committed", "requires-review", "restored") and
+                                      not _first_inert_pending_failure_scope(record)) or
                                       "found" in record)) or
             type(record["schema"]) is not int or record["schema"] != SCHEMA or
             record["phase"] not in PHASES):
@@ -1426,6 +1718,8 @@ def _validate_record(record: object) -> dict:
         raise SharedOperationError("managed write phase lacks original intent")
     if "managed" in record:
         _validate_managed_write(record)
+    if "managed_learning_terminal" in record:
+        _managed_learning_terminal_pending(record)
     _validate_first_running_pin(record)
     if "running_predecessor" in record:
         _validate_running_predecessor(record)
@@ -1441,15 +1735,24 @@ def _validate_record(record: object) -> dict:
         cleanup_owner = (record["running_auto_retirement"]["previous_record"]
                          if record["phase"] == RUNNING_AUTO_RETIRING else record)
         _validate_stop_cleanup(record["stop_cleanup"], cleanup_owner)
+    if "saved_start_failure" in record:
+        _validate_saved_start_failure(record)
     if "failure" in record:
         failure = record["failure"]
         late_restored = _restored_inert_shape(record)
         late = record["phase"] == "committed" or late_restored
-        early = record["phase"] == "requires-review"
+        early = record["phase"] == "requires-review" or _first_inert_pending_failure_scope(record)
         base_fields = {"schema", "code", "action", "operation_id",
                        "observed_at", "exit_status"}
+        expected_fields = base_fields if late else base_fields | {"cause"}
+        if (early and type(failure) is dict and
+                failure.get("code") in ("IPFW_ATTACH_FAILED", "ENGINE_START_UNVERIFIED") and
+                "stderr_code" in failure):
+            if _failure_stderr_excerpt(failure["code"], failure["stderr_code"]) is None:
+                raise SharedOperationError("untrusted original startup stderr code")
+            expected_fields = expected_fields | {"stderr_code"}
         if (type(failure) is not dict or
-                set(failure) != (base_fields if late else base_fields | {"cause"}) or
+                set(failure) != expected_fields or
                 type(failure["schema"]) is not int or failure["schema"] != 1 or
                 not ((late and failure["code"] == "ENGINE_EXIT_AFTER_READY" and
                       failure["action"] == "runtime-failure") or
@@ -1479,6 +1782,10 @@ def committed_owner(record: dict | None) -> dict | None:
     if record is None:
         return None
     _validate_record(record)
+    if "managed_learning_terminal" in record:
+        # Until each native caller explicitly understands the pair, never
+        # publish either the old generation or the new Config as both.
+        raise SharedOperationError("managed learning terminal owner pair required")
     if record["phase"] == "committed":
         return record["detail"]
     if record["phase"] == "restored":
@@ -1974,7 +2281,7 @@ class SharedApplyOperation:
         if saved_base is not None and not recovering_save:
             raise SharedOperationError("managed restore requires exact saved base")
         if (expected["phase"] == "prepared" and type(managed) is dict and
-                managed.keys() - {"running_sha256"} == _MANAGED_BASE):
+                managed.keys() - {"running_sha256", "learning"} == _MANAGED_BASE):
             next_record.update(phase=MANAGED_WRITING, managed=managed)
         elif expected["phase"] == MANAGED_WRITING or recovering_save:
             if managed is None:
@@ -2036,16 +2343,32 @@ class SharedApplyOperation:
                                                 shared_work_parent=shared_work_parent)
 
     def _checkpoint_managed_config(self, expected: dict, *, saved: bool, attest,
-                                   shared_work_parent: Path) -> dict:
-        """Begin the uncertain Config window or publish the verified new owner."""
+                                   shared_work_parent: Path, managed_learning: bool = False) -> dict:
+        """Begin the uncertain Config window or publish the verified new owner.
+
+        The private learning scope requires an original native caller with
+        FD9/P2a/FD4/target locks and phase-specific physical AND Config
+        evidence. No current PHP/CLI entry grants that scope. Retain the
+        installed CAS boundary rather than publish a fictitious fresh epoch.
+        """
+        if type(saved) is not bool or type(managed_learning) is not bool or not callable(attest):
+            raise SharedOperationError("invalid managed Config checkpoint scope")
         phase = MANAGED_CONFIG_SAVING if saved else MANAGED_WRITING
         if self.read() != expected or expected["phase"] != phase:
             raise SharedOperationError("managed Config checkpoint owner changed")
-        if not _managed_config_ready(expected):
+        _validate_record(expected)
+        row = expected["managed"]
+        if managed_learning:
+            if ("learning" not in row or not {"ready", "barrier", "installed"} <= row.keys()
+                    or "restore" in row):
+                raise SharedOperationError("managed learning Config checkpoint lacks installed owner")
+        elif not _managed_config_ready(expected):
             raise SharedOperationError("managed Config checkpoint lacks installed owner")
         next_record = {**expected, "phase": "committed" if saved else MANAGED_CONFIG_SAVING}
         if saved:
             next_record.pop("managed")
+            if managed_learning:
+                next_record["managed_learning_terminal"] = row
         return self._persist_managed_checkpoint(expected, next_record, attest,
                                                 shared_work_parent=shared_work_parent)
 
@@ -2086,7 +2409,8 @@ class SharedApplyOperation:
                                 stopped_remove_config_fd: int | None = None,
                                 linked_learning_preimage=None,
                                 linked_learning_activation: tuple | None = None,
-                                _running_auto_origin: dict | None = None) -> dict:
+                                _running_auto_origin: dict | None = None,
+                                _saved_start_failure: dict | None = None) -> dict:
         """Internal original FD9 transition with exact immutable pins.
 
         This is the same WAL writer and phase table as ordinary Apply.
@@ -2149,6 +2473,18 @@ class SharedApplyOperation:
                                                   ("config-saved", "committed"))):
             raise SharedOperationError("unscoped STOPPED Remove Config lock")
         next_record = {**before, "phase": phase}
+        if _first_inert_pending_failure_scope(before) and "failure" in before:
+            # Only the existing attested pristine recovery may clear this
+            # pending event. Never use a diagnostic as an activation permit.
+            if phase != "restored":
+                raise SharedOperationError("first inert physical failure requires original recovery")
+            next_record.pop("failure")
+        if _saved_start_failure is not None:
+            if (before["phase"] != "activating" or phase != "restored" or
+                    not _restored_linked_start_shape(next_record)):
+                raise SharedOperationError("saved Start diagnostic transition scope refused")
+            next_record["saved_start_failure"] = _saved_start_failure
+            _validate_saved_start_failure(next_record)
         if linked_learning_preimage is not None:
             from neutral_schema3_quiescent_preimage import QuiescentPreimage
             preimage = linked_learning_preimage
@@ -3015,14 +3351,47 @@ class SharedApplyOperation:
             raise SharedOperationError("original bound Remove restored readback refused")
         return result
 
-    def record_early_start_failure(self, operation_id: str, cause: str) -> dict:
+    def _record_first_inert_physical_failure_locked(self, expected: dict, raw: bytes, *,
+                                                    config_fd: int) -> dict:
+        """Same original FD9/FD4 writer; leave ACTIVATING recovery intact."""
+        import sys
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from neutral_root_stage import verify_original_operation_pins
+        from shared_apply_seal import WORK
+        from voice_ipfw_adapter import require_lifecycle_lock
+        diagnostic = _first_inert_physical_diagnostic(raw)
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                self.owner != 0 or self.root != DEFAULT_ROOT or config_fd != 4 or
+                not _first_inert_pending_failure_scope(expected) or "failure" in expected or
+                diagnostic is None):
+            raise SharedOperationError("first inert failure writer scope refused")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if self.read() != expected:
+            raise SharedOperationError("first inert failure owner changed")
+        verify_original_operation_pins(record=expected, parent=WORK, owner_uid=0)
+        stage, cause, stderr = diagnostic
+        event = _saved_start_failure_event(expected["detail"]["id"], stage, cause, stderr)
+        event["action"] = "engine-start" if stage == "D16" else "ipfw-attach"
+        if self.read() != expected:
+            raise SharedOperationError("first inert failure owner raced")
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        result = self._persist_record({**expected, "failure": event})
+        if self.read() != result:
+            raise SharedOperationError("first inert failure readback refused")
+        return result
+
+    def record_early_start_failure(self, operation_id: str, cause: str, *,
+                                    stderr_code: str | None = None) -> dict:
         """Original FD9 Apply only: the real launcher could not prove readiness.
 
-        No child wait status is obtained from daemon(8); this never asserts
-        that the process exited, nor exposes stderr/arguments or private logs.
+        No child wait status is obtained from daemon(8); only a finite,
+        source-qualified stderr code can accompany this readiness failure.
         """
         if (type(operation_id) is not str or not OP_ID.fullmatch(operation_id) or
-                type(cause) is not str or cause not in EARLY_START_CAUSES):
+                type(cause) is not str or cause not in EARLY_START_CAUSES or
+                (stderr_code is not None and
+                 _failure_stderr_excerpt("ENGINE_START_UNVERIFIED", stderr_code) is None)):
             raise SharedOperationError("invalid original early-start receipt")
         before = self.read()
         if (before is None or before["phase"] != "requires-review" or
@@ -3030,21 +3399,26 @@ class SharedApplyOperation:
             raise SharedOperationError("original early-start owner changed")
         if "failure" in before:
             if (before["failure"]["code"] == "ENGINE_START_UNVERIFIED" and
-                    before["failure"]["cause"] == cause):
+                    before["failure"]["cause"] == cause and
+                    before["failure"].get("stderr_code") == stderr_code):
                 return before
             raise SharedOperationError("original early-start event conflict")
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         event = {"schema": 1, "code": "ENGINE_START_UNVERIFIED",
                  "action": "engine-start", "operation_id": operation_id,
                  "observed_at": at, "exit_status": None, "cause": cause}
+        if stderr_code is not None:
+            event["stderr_code"] = stderr_code
         if self.read() != before:
             raise SharedOperationError("original early-start journal raced")
         return self._persist_record({**before, "failure": event})
 
-    def record_ipfw_attach_failure(self, operation_id: str, cause: str) -> dict:
+    def record_ipfw_attach_failure(self, operation_id: str, cause: str, *,
+                                   stderr_code: str | None = None) -> dict:
         """Original held FD9 only, after native IPFW and previous runtime restoration."""
         if (type(operation_id) is not str or not OP_ID.fullmatch(operation_id) or
-                type(cause) is not str or cause not in IPFW_ATTACH_CAUSES):
+                type(cause) is not str or cause not in IPFW_ATTACH_CAUSES or
+                (stderr_code is not None and _ipfw_stderr_excerpt(stderr_code) is None)):
             raise SharedOperationError("invalid original IPFW attach receipt")
         before = self.read()
         if (before is None or before["phase"] != "requires-review" or
@@ -3052,13 +3426,16 @@ class SharedApplyOperation:
             raise SharedOperationError("original IPFW attach owner changed")
         if "failure" in before:
             if (before["failure"]["code"] == "IPFW_ATTACH_FAILED" and
-                    before["failure"]["cause"] == cause):
+                    before["failure"]["cause"] == cause and
+                    before["failure"].get("stderr_code") == stderr_code):
                 return before
             raise SharedOperationError("original IPFW attach event conflict")
         at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         event = {"schema": 1, "code": "IPFW_ATTACH_FAILED",
                  "action": "ipfw-attach", "operation_id": operation_id,
                  "observed_at": at, "exit_status": None, "cause": cause}
+        if stderr_code is not None:
+            event["stderr_code"] = stderr_code
         if self.read() != before:
             raise SharedOperationError("original IPFW attach journal raced")
         return self._persist_record({**before, "failure": event})
@@ -3551,6 +3928,9 @@ class SharedApplyOperation:
 
     def advisory(self) -> dict:
         record = self.read()
+        if record is not None and "managed_learning_terminal" in record:
+            return {"state": "blocked", "reason": "managed-learning-owner-pair-required",
+                    "phase": record["phase"], "safe_to_mutate": False}
         if record is None or record["phase"] in TERMINAL:
             return {"state": "clear", "safe_to_mutate": True}
         return {
@@ -4430,21 +4810,11 @@ def _observe_restored_inert_layout(record: dict) -> tuple:
 
 def restored_linked_start_owner(record: dict | None) -> bool:
     """Recognize only the saved-unchanged linked Auto retry scope; no permit."""
-    if type(record) is not dict or record.get("phase") != "restored":
+    if not _restored_linked_start_shape(record):
         return False
     try:
-        # Reuse the original durable WAL schema and immutable binding checks.
         _validate_record(record)
-        if set(record) != {"schema", "phase", "detail", "previous",
-                           "manifest", "previous_manifest"}:
-            return False
-        failed, prior = record["detail"], record["previous"]
-        return (record["manifest"]["schema"] == 2 and
-                record["previous_manifest"]["schema"] == 2 and
-                failed["page"] == prior["page"] == "strategies" and
-                failed["changed_fields"] == [] and
-                failed["base"] == failed["candidate"] == prior["candidate"] and
-                failed["id"] != prior["id"])
+        return True
     except (KeyError, ValueError, TypeError, RuntimeError, AttributeError):
         return False
 
@@ -4857,11 +5227,75 @@ def native_bound_start_preflight(operation: str, page: str, *, force: bool = Fal
         return "running-auto-retirement-warm"
     return "retirement-only" if _retirement_only else before[0][0]
 
+def _bound_fd9_running_acked_tree(operation: str, work, active, *, owner_uid: int) -> str:
+    """Original FD9 read-only tree proof for running committed Auto ACK.
+
+    Used only by explicit Reload and initial ordinary running-Auto Stop.
+    Completed P1/ACK legitimately changes the active managed hostlist.
+    Preserve original P2a/FD4 preview with detached=False and strict double
+    seal/hash attestations, not a second authority or a new lock. Never admit
+    Start/Restart/Force, interrupted Stop, finalization or cleanup here.
+    """
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from shared_apply_seal import verify_seal, _release_hash
+    from auto_detect_original_lock_handoff import preview_native_running_learning_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    require_lifecycle_lock()
+    seal = verify_seal(work, owner=owner_uid)
+    if (type(seal) is not dict or seal.get('schema') != 1 or
+            type(seal.get('sha256')) is not dict or
+            type(seal['sha256'].get('release')) is not str):
+        raise SharedOperationError('RELOAD_ACK_SEAL_UNVERIFIED')
+    active_digest = _release_hash(active, owner_uid)
+    if active_digest == seal['sha256']['release']:
+        return _full_prior_tree(work, active, owner_uid)
+    projected = preview_native_running_learning_tree(operation, detached=False)
+    if (projected != active_digest or verify_seal(work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != active_digest):
+        raise SharedOperationError('RELOAD_ACK_TREE_UNVERIFIED')
+    require_lifecycle_lock()
+    return projected
+
+
+def _bound_fd9_stopping_acked_tree(operation: str, work, active, *,
+                                    owner_uid: int, phase: str) -> str:
+    """Original Stop partial/exited ACK tree, always bound to its true phase.
+
+    The exact old tree remains valid. Completed original ACKs may alter only
+    the existing managed HOSTLIST projection; require the original P2a/PHP
+    Config FD4/target-lock witness with phase-specific PID/birth/epoch and
+    repeated full-tree hash/seal under the same held original FD9.
+    """
+    from neutral_schema3_previous_physical import _full_prior_tree
+    from shared_apply_seal import verify_seal, _release_hash
+    from auto_detect_original_lock_handoff import preview_native_stop_phase_acked_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+    if phase not in ("partial", "exited"):
+        raise SharedOperationError("original_stop_ack_phase_invalid")
+    require_lifecycle_lock()
+    seal = verify_seal(work, owner=owner_uid)
+    if (type(seal) is not dict or seal.get("schema") != 1 or
+            type(seal.get("sha256")) is not dict or
+            type(seal["sha256"].get("release")) is not str):
+        raise SharedOperationError("original_stop_ack_seal_unverified")
+    actual = _release_hash(active, owner_uid)
+    if actual == seal["sha256"]["release"]:
+        return _full_prior_tree(work, active, owner_uid)
+    projected = preview_native_stop_phase_acked_tree(operation, phase=phase)
+    if (projected != actual or verify_seal(work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != actual):
+        raise SharedOperationError("original_stop_ack_tree_unverified")
+    require_lifecycle_lock()
+    return projected
+
+
 def _native_bound_start_preimage(operation: str, page: str, *, force: bool = False,
                                  _retirement_only: bool = False,
                                  _inert_stop_only: bool = False,
                                  _running_auto_retirement: dict | None = None,
-                                 _early_remove: bool = False) -> tuple:
+                                 _early_remove: bool = False,
+                                 _reload_only: bool = False) -> tuple:
     """Read the committed Start preimage under original FD9 without changing it.
 
     Explicit force adds only a proven live blocker classification. No signal,
@@ -4895,6 +5329,10 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
     runtime_state = "unclassified"
     try:
         require_lifecycle_lock()
+        if (type(_reload_only) is not bool or (_reload_only and (
+                force or _retirement_only or _inert_stop_only or _early_remove or
+                _running_auto_retirement is not None))):
+            raise SharedOperationError("private Reload preflight scope refused")
         store = SharedApplyOperation(owner=0)
         actual = store.read()
         record = actual
@@ -4987,7 +5425,12 @@ def _native_bound_start_preimage(operation: str, page: str, *, force: bool = Fal
                     raise SharedOperationError("inert Stop requires All/List owner")
             if not enabled and not _inert_stop_only:
                 raise SharedOperationError("sealed Start owner disabled")
-            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            if _reload_only and learning and not restored:
+                # Exact same original FD9 and P2a/FD4 admission, but avoid
+                # emitting expected old-tree diagnostics on completed Auto ACK.
+                tree = _bound_fd9_running_acked_tree(operation, work, COMMON_ACTIVE, owner_uid=0)
+            else:
+                tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             capture = json.loads(_read(release / "voice-plan.json", 0, 1_048_576))["capture"]
             stage = "wan"
             if not _inert_stop_only and _native_wan() != capture["wan"]:
@@ -5417,42 +5860,64 @@ def native_bound_auto_stop_gate(operation: str, *, continuation: bool = False,
         # This is the sole schema3 post-P1 Stop exception to raw full-tree
         # equality. It STILL proves the entire tree and original full ACK;
         # a forged, interrupted or foreign terminal always refuses.
-        if finalization and cleanup and _exists(terminal_ready):
+        def original_incomplete_p1_cleanup_preview():
+            # Preserve the pre-existing independent post-P1/empty-IPFW
+            # cleanup witness. It is not a fallback for ordinary partial
+            # Stop, no-checkpoint phases or an unverified kernel.
+            if (pending or not finalization or not cleanup):
+                raise SharedOperationError("original Stop cleanup-only scope required")
+            manifest = shared_release_manifest(old_work / "release")
+            if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
+                raise SharedOperationError("original Stop preview range changed")
+            empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
+                     "rules": {}, "tables": {}}
+            adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
+            verify_prior_state(adapter, empty, empty)
+            exited = attest_learning_stop_finalization(operation)
+            if (store.read() != actual or
+                    any(record["stop_cleanup"][key] != getattr(exited, key)
+                        for key in ("operation_id", "candidate_sha256", "pid",
+                                    "started", "argv_sha256", "epoch_sha256"))):
+                raise SharedOperationError("original Stop preview owner changed")
+            from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
+            physical = preview_native_stopped_learning_cleanup(operation)
+            verify_prior_state(adapter, empty, empty)
+            if attest_learning_stop_finalization(operation) != exited or store.read() != actual:
+                raise SharedOperationError("original Stop preview owner raced")
+            return physical
+
+        if not (pending or continuation or finalization or cleanup or allow_force_intent):
+            # RUNNING committed Auto: retained original FD9/P2a/Config preview.
+            physical = _bound_fd9_running_acked_tree(
+                operation, old_work, COMMON_ACTIVE, owner_uid=0)
+        elif finalization and cleanup and _exists(terminal_ready):
             if pending:
-                # The pending retirement P1/ACK continuation is a separate
-                # unfinished integration. Never borrow the terminal route.
                 raise SharedOperationError("pending RUNNING Auto terminal retirement requires dedicated proof")
             physical = _native_bound_terminal_acked_tree(
                 operation, detail["candidate"], old_work, COMMON_ACTIVE, 0)
+        elif not pending and not allow_force_intent and (continuation or finalization):
+            # A monitor-less child or exited generation must never borrow the
+            # former RUNNING preview. Its separate original exact Stop phase
+            # witness is proved under FD9/P2a/Config FD4 and all target locks.
+            from auto_detect_original_lock_handoff import OriginalLockRefused
+            try:
+                physical = _bound_fd9_stopping_acked_tree(
+                    operation, old_work, COMMON_ACTIVE, owner_uid=0,
+                    phase="partial" if continuation else "exited")
+            except OriginalLockRefused:
+                if not (finalization and cleanup):
+                    raise
+                # Existing independently qualified interrupted-P1 cleanup
+                # remains eligible only AFTER full owned IPFW is empty.
+                physical = original_incomplete_p1_cleanup_preview()
         else:
             from neutral_schema3_previous_physical import PreviousPhysicalRefused
             try:
                 physical = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
             except PreviousPhysicalRefused as exc:
-                if (pending or not finalization or not cleanup or
-                        str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED"):
+                if str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED":
                     raise
-                # Only a journaled exited owner with an already EMPTY kernel
-                # can have a legitimate post-P1 tree before terminal ACK.
-                # This is the original read-only P2a/FD4 proof; no P1 replay.
-                manifest = shared_release_manifest(old_work / "release")
-                if (manifest["rule_base"], manifest["rule_max"]) != (19000, 19099):
-                    raise SharedOperationError("original Stop preview range changed")
-                empty = {"rule_base": manifest["rule_base"], "rule_max": manifest["rule_max"],
-                         "rules": {}, "tables": {}}
-                adapter = FreeBSDIPFWAdapter(manifest["rule_base"], manifest["rule_max"])
-                verify_prior_state(adapter, empty, empty)
-                exited = attest_learning_stop_finalization(operation)
-                if (store.read() != actual or
-                        any(record["stop_cleanup"][key] != getattr(exited, key)
-                            for key in ("operation_id", "candidate_sha256", "pid",
-                                        "started", "argv_sha256", "epoch_sha256"))):
-                    raise SharedOperationError("original Stop preview owner changed")
-                from auto_detect_original_lock_handoff import preview_native_stopped_learning_cleanup
-                physical = preview_native_stopped_learning_cleanup(operation)
-                verify_prior_state(adapter, empty, empty)
-                if attest_learning_stop_finalization(operation) != exited or store.read() != actual:
-                    raise SharedOperationError("original Stop preview owner raced")
+                physical = original_incomplete_p1_cleanup_preview()
         if finalization:
             # No journaled cleanup checkpoint yet: only the COMPLETE
             # previous kernel image qualifies. Partial/empty external
@@ -5678,6 +6143,16 @@ def native_bound_stop_cleanup(operation: str, action: str, *,
     if (type(before) is not dict or type(owner) is not dict or
             owner.get("detail", {}).get("id") != operation or
             ("stop_cleanup" in before) != (action != "begin")):
+        # Bounded refusal metadata only; preserve the original predicate and error.
+        record_ok = type(before) is dict
+        owner_ok = type(owner) is dict
+        detail = owner.get("detail") if owner_ok else None
+        id_match = type(detail) is dict and detail.get("id") == operation
+        checkpoint_present = "stop_cleanup" in before if record_ok else None
+        print("STOP_CHECKPOINT_DIAG action=" + action +
+              f" record_dict={record_ok} owner_dict={owner_ok} id_match={id_match}" +
+              f" checkpoint_present={checkpoint_present} expected={action != 'begin'}",
+              file=sys.stderr)
         raise SharedOperationError("original Stop cleanup checkpoint mismatch")
     scope = {"_pending_auto_retirement": before} if pending else {}
     proof = native_bound_auto_stop_gate(operation, finalization=True,
@@ -5859,6 +6334,7 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
     import contextlib
     import io
     from auto_detect_owner import PendingAutoLearningScope
+    from auto_detect_origin_map import observe_retired_managed_postimages
     from auto_detect_minute import native_retired_ready
     from auto_detect_post_drop import _original_epoch_queue
     from neutral_schema3_quiescent_preimage import (
@@ -5887,6 +6363,8 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         tree = _native_bound_terminal_acked_tree(
             previous["id"], previous["candidate"], WORK / previous["id"],
             COMMON_ACTIVE, 0, _pending_auto_scope=scope)
+        pins = observe_retired_managed_postimages(
+            WORK / previous["id"], COMMON_ACTIVE, tree, owner=0)
         queue, receipts = _original_epoch_queue()
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise SharedOperationError("RUNNING Auto handoff original queue scope refused")
@@ -5900,7 +6378,7 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         if (scope.require_empty_ipfw() != before[0] or
                 _observe_pending_auto_retirement(store, record, scope) != before):
             raise SharedOperationError("RUNNING Auto handoff preimage raced")
-        return before, tree, ready, idle
+        return before, tree, ready, idle, pins
 
     # Read-only original terminal readiness includes physical P2b census.
     # No new retirement/P1 attempt is authorized by this handoff.
@@ -5914,11 +6392,12 @@ def native_bound_pending_auto_record_prepared(operation: str) -> dict:
         raise SharedOperationError("RUNNING Auto handoff evidence changed")
     result = {"schema": SCHEMA, "phase": "prepared", "detail": record["detail"],
               "previous": previous, "previous_manifest": record["previous_manifest"],
-              "running_auto_origin": {"schema": 1,
+              "running_auto_origin": {"schema": 2,
                   "retirement": record["running_auto_retirement"],
                   "cleanup": record["stop_cleanup"], "wal_sha256": scope.wal_sha256,
                   "retired_tree_sha256": first[1], "retired_ready_sha256": first[2],
-                  "idle_producer": [list(row) for row in first[3]]}}
+                  "idle_producer": [list(row) for row in first[3]],
+                  "retired_postimages": [list(row) for row in first[4]]}}
     _validate_record(result)
     require_lifecycle_lock()
     if store.read() != record:
@@ -5987,11 +6466,7 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
         if (json.loads(raw) != sealed or hashlib.sha256(raw).hexdigest() !=
                 _running_auto_candidate_seal_sha256(record)):
             raise SharedOperationError("RUNNING Auto recovery failed candidate seal changed")
-        if _running_auto_retired_projection(record):
-            from auto_detect_origin_map import verify_learning_retired_successor
-            verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
-                                               marker["retired_tree_sha256"])
-        else:
+        if not _running_auto_retired_projection(record):
             verify_learning_changed_successor(old, work, detail["base"], detail["candidate"])
         # Exact native base classification: no save or restoration of Config
         # through a second writer. A candidate-image/foreign image refuses.
@@ -6017,8 +6492,19 @@ def native_bound_running_auto_recovery_gate(operation: str, *, transferred: bool
         postimages = tuple((path, hashlib.sha256(
             _capture_file(COMMON_ACTIVE / path, MAX_BYTES, 0)).hexdigest())
             for path in ("managed/hostlist-youtube.txt", "managed/hostlist-user.txt"))
+        if (marker["schema"] == 2 and
+                postimages != tuple(tuple(row) for row in marker["retired_postimages"])):
+            raise SharedOperationError("RUNNING Auto recovery retired managed pins changed")
         if _release_hash(COMMON_ACTIVE, 0) != tree:
             raise SharedOperationError("RUNNING Auto recovery managed tree raced")
+        if _running_auto_retired_projection(record):
+            # Independently re-observe the retired ACK image before using it
+            # to verify the transferred immutable successor. In schema 2
+            # the same pair must also match the original durable WAL pins.
+            from auto_detect_origin_map import verify_learning_retired_successor
+            if verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
+                    tree, retired_postimages=postimages) != postimages:
+                raise SharedOperationError("RUNNING Auto recovery successor managed pins changed")
         queue, receipts = _original_epoch_queue()
         if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
             raise SharedOperationError("RUNNING Auto recovery queue scope refused")
@@ -6168,7 +6654,7 @@ def native_bound_running_auto_rebuild_gate(operation: str, fresh: str,
         if sealed:
             signature = verify_seal(work, owner=0)
             if (verify_learning_retired_successor(old, work, detail["base"], detail["candidate"],
-                                                  history[1]) != history[4] or
+                                                  history[1], retired_postimages=history[4]) != history[4] or
                     verify_seal(work, owner=0) != signature):
                 raise SharedOperationError("RUNNING Auto rebuild lost retired postimages")
         if (_capture_file(work / "plan.json", 65536, 0) != plan or
@@ -7907,7 +8393,8 @@ def native_bound_running_auto_recovery_candidate_gate(operation: str, fresh: str
         signature = None
         if sealed:
             signature = verify_seal(work, owner=0)
-            if (verify_learning_retired_successor(old, work, digest, digest, history[1]) != history[4] or
+            if (verify_learning_retired_successor(old, work, digest, digest, history[1],
+                                                  retired_postimages=history[4]) != history[4] or
                     verify_seal(work, owner=0) != signature):
                 raise SharedOperationError("RUNNING Auto recovery successor differs from retired image")
         if (_capture_file(work / "plan.json", 65536, 0) != plan or
@@ -9269,6 +9756,9 @@ def native_lifecycle_gate(action: str | None = None, *,
     if action is not None and action not in exceptions:
         raise SharedOperationError("invalid native lifecycle gate action")
     record = SharedApplyOperation(root).read()
+    if record is not None and "managed_learning_terminal" in record:
+        return {"state": "blocked", "reason": "managed-learning-owner-pair-required",
+                "phase": record["phase"], "safe_to_mutate": False}
     if record is not None and {"stop_force", "stop_cleanup"} & record.keys():
         return {"state": "blocked",
                 "reason": ("original-stop-force-incomplete" if "stop_force" in record
@@ -9598,10 +10088,13 @@ def main(argv: list[str]) -> int:
     finish_review_native = (len(argv) == 3 and argv[1] == "finish-reviewed-native" and
                             bool(OP_ID.fullmatch(argv[2])))
     finish_review = len(argv) == 3 and argv[1] == "finish-reviewed-legacy" and bool(OP_ID.fullmatch(argv[2]))
-    early_start = (len(argv) == 4 and argv[1] == "record-early-start" and
-                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in EARLY_START_CAUSES)
-    ipfw_attach = (len(argv) == 4 and argv[1] == "record-ipfw-attach" and
-                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in IPFW_ATTACH_CAUSES)
+    early_start = (len(argv) in (4, 5) and argv[1] == "record-early-start" and
+                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in EARLY_START_CAUSES and
+                   (len(argv) == 4 or
+                    _failure_stderr_excerpt("ENGINE_START_UNVERIFIED", argv[4]) is not None))
+    ipfw_attach = (len(argv) in (4, 5) and argv[1] == "record-ipfw-attach" and
+                   bool(OP_ID.fullmatch(argv[2])) and argv[3] in IPFW_ATTACH_CAUSES and
+                   (len(argv) == 4 or _ipfw_stderr_excerpt(argv[4]) is not None))
     runtime_record = (len(argv) == 3 and argv[1] == "runtime-exit-record" and
                       bool(OP_ID.fullmatch(argv[2])))
     runtime_clear = (len(argv) == 3 and argv[1] == "runtime-exit-clear" and
@@ -9663,10 +10156,12 @@ def main(argv: list[str]) -> int:
         elif early_start:
             # Original held FD9 and exact requires-review operation; no
             # independent error database or event writer is created.
-            SharedApplyOperation(owner=0).record_early_start_failure(argv[2], argv[3])
+            SharedApplyOperation(owner=0).record_early_start_failure(argv[2], argv[3],
+                stderr_code=argv[4] if len(argv) == 5 else None)
             print("original-engine-start=unverified")
         elif ipfw_attach:
-            SharedApplyOperation(owner=0).record_ipfw_attach_failure(argv[2], argv[3])
+            SharedApplyOperation(owner=0).record_ipfw_attach_failure(argv[2], argv[3],
+                stderr_code=argv[4] if len(argv) == 5 else None)
             print("original-ipfw-attach=refused")
         elif found_pending:
             record = SharedApplyOperation().read()
@@ -10012,8 +10507,10 @@ def main(argv: list[str]) -> int:
             admitted = (("restored", "committed") if record["phase"] == "activated" else
                 ("committed",)) if learning else {"activating": ("restored",),
                 "activated": ("restored", "committed"), "config-saved": ("committed",)}[record["phase"]]
-            if (result["phase"] not in admitted or result != {**record, "phase": result["phase"]} or
-                    store.read() != result):
+            expected = {**record, "phase": result["phase"]}
+            if result["phase"] == "restored" and _first_inert_pending_failure_scope(record):
+                expected.pop("failure", None)
+            if (result["phase"] not in admitted or result != expected or store.read() != result):
                 raise SharedOperationError("first Config recovery readback mismatch")
             print("first-" + record["phase"] + "-" + result["phase"] + "=" + argv[2])
         elif managed_recovery:

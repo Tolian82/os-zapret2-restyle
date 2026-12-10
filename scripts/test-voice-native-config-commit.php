@@ -155,6 +155,89 @@ namespace {
             $managedConfig->saves === 1 && $managedConfig->locks === 0,
             'managed Config checkpoints must share the original single writer');
     }
+    // Use the original managed Apply adapter and Config writer together.
+    // The borrowed queue descriptor stays the same across all three child
+    // calls, including the fresh Config lock after native save unlocks it.
+    $managedPersist = new \ReflectionMethod(\OPNsense\Zapret\Native\SharedApplyConfigWorker::class,
+        'persistManagedApply');
+    $autoBase = state();
+    $autoBase['hostlist']['mode'] = ['list'=>['selected'=>0], 'auto'=>['selected'=>1]];
+    $autoPlan = SettingsApply::prepareStrategies($autoBase,
+        ['hostlist'=>['userdomains'=>"manual.example"]], '91.108.0.0/16');
+    $autoPlan['page'] = 'strategies';
+    $legacyPlan = $strategyPlan + ['page'=>'strategies'];
+    $id = str_repeat('a',32);
+    $planSha = str_repeat('b',64);
+    $queue = tmpfile();
+    verify(is_resource($queue) && flock($queue, LOCK_EX), 'borrowed queue fixture');
+    foreach ([['legacy',$prior,$legacyPlan,null], ['auto',$autoBase,$autoPlan,$queue]] as [$kind,$base,$p,$q]) {
+        $expectedWitness = hash('sha256', implode("\0", ['strategies',$p['dependencies'],
+            VoiceSettingsSnapshot::digest($p['candidate']),$planSha,implode(',',$p['changed_fields'])]));
+        foreach (['success','write-refused','begin-refused','confirm-refused','save-failed','saved-drift'] as $fault) {
+            $fixture = new FakeConfig($base);
+            $fixture->saveFails = $fault === 'save-failed';
+            $fixture->raceAfterSave = $fault === 'saved-drift';
+            $steps = [];
+            $transport = static function(string $mode,string $witness,$borrowed) use (
+                &$steps,$fixture,$id,$q,$fault,$expectedWitness): array {
+                verify($fixture->locks === 1 && $borrowed === $q && $witness === $expectedWitness,
+                    'managed adapter lost locked witness or original queue');
+                $steps[] = $mode;
+                $stage = match ($mode) {
+                    'write-managed-handoff-locked'=>'write',
+                    'begin-managed-config-save-locked'=>'begin',
+                    'confirm-managed-config-save-locked'=>'confirm',
+                    default=>throw new \RuntimeException('foreign managed child mode')};
+                verify($fixture->saves === ($stage === 'confirm' ? 1 : 0), 'managed stage crossed save boundary');
+                $receipt = ['result'=>match($stage) {'write'=>'managed-writing','begin'=>'managed-config-saving',
+                    'confirm'=>'committed'},'id'=>$id];
+                if ($fault === $stage.'-refused') {
+                    // Even a shaped receipt with one foreign field is not a grant.
+                    $receipt['unexpected'] = true;
+                }
+                return $receipt;
+            };
+            try {
+                $receipt = $managedPersist->invoke(null,$p,$planSha,$id,$fixture,
+                    static fn()=>new FakeModel(),$transport,$q);
+                verify($fault==='success' && $receipt['result']==='saved' && $receipt['saved']===true,
+                    'managed adapter returned unexpected success');
+            } catch (\OPNsense\Zapret\Native\SharedConfigSaveUncertain $error) {
+                verify(in_array($fault,['confirm-refused','save-failed','saved-drift'],true), 'unexpected uncertainty');
+            } catch (\RuntimeException $error) {
+                verify(in_array($fault,['write-refused','begin-refused'],true), 'unexpected before-save refusal: '.$error->getMessage());
+            }
+            $attempted = !in_array($fault,['write-refused','begin-refused'],true);
+            $expectedSteps = ['write-managed-handoff-locked'];
+            if ($fault!=='write-refused') $expectedSteps[]='begin-managed-config-save-locked';
+            if (in_array($fault,['success','confirm-refused'],true)) $expectedSteps[]='confirm-managed-config-save-locked';
+            verify($steps===$expectedSteps && $fixture->saves===($attempted?1:0) && $fixture->locks===0,
+                'managed adapter ordering or save count changed');
+            if (!$attempted) verify($fixture->disk===$base,'refused adapter modified Config');
+        }
+    }
+    $badAuto = $autoPlan;
+    $badAuto['changed_fields'][]='general.enabled';
+    foreach ([$legacyPlan,$badAuto,array_replace($autoPlan,['changed_fields'=>[]]),
+        array_replace($autoPlan,['changed_fields'=>['hostlist.userdomains','hostlist.userdomains']]),
+        array_replace($autoPlan,['changed_fields'=>[['hostlist.userdomains']]])] as $bad) {
+        $fixture = new FakeConfig($autoBase);
+        $calls=0;
+        try {
+            $managedPersist->invoke(null,$bad,$planSha,$id,$fixture,static fn()=>new FakeModel(),
+                static function() use (&$calls):array { ++$calls; return []; },$queue);
+            verify(false,'foreign learning Config plan admitted');
+        } catch (\RuntimeException | \InvalidArgumentException $expected) {}
+        verify($calls===0 && $fixture->saves===0 && $fixture->locks===0,'foreign plan reached child');
+    }
+    fclose($queue);
+    // The production parent still must not admit a borrowed queue before
+    // original terminal consumers and recovery have been integrated.
+    verify(\OPNsense\Zapret\Native\SharedApplyConfigWorker::main(
+        ['shared_apply_config.php','managed-apply',$id,'strategies','--queue-fd=3'])===64,
+        'managed learning parent admitted prematurely');
+    echo "S14_MANAGED_CONFIG_ADAPTER=PASS\n";
+
     $config->disk['strategylab']['enablequic'] = '0';
     $result = SharedConfigCommit::persist(
         $strategyPlan,'strategies',$config,static fn()=>new FakeModel()

@@ -2,6 +2,8 @@
 """Read qualified terminal failures from the original lifecycle owners."""
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -67,6 +69,20 @@ def _read_setup_failure(facts: dict) -> dict | None:
     }
 
 
+def _event_log_ref(event: dict) -> str:
+    """Logical identity of the validated current protected journal event.
+
+    This is NOT a path, an archive locator, or a reference to the shared
+    engine output file. The reference ceases to be current when the
+    original writer retires/replaces the event. Call only after original
+    record validation and unchanged readback; never hash private Config.
+    """
+    canonical = json.dumps(event, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("ascii")
+    return ("original-shared-apply-journal:" + event["operation_id"] + ":" +
+            hashlib.sha256(canonical).hexdigest())
+
+
 def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     """Return exactly one original qualified failure; errors fail to unknown.
 
@@ -84,7 +100,8 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stopped = facts["runtime"] == "STOPPED" and facts["manifest"] == "valid"
     if not (pending or stopped):
         return _read_setup_failure(facts)
-    from shared_apply_operation import SharedApplyOperation, _validate_record, restored_inert_owner
+    from shared_apply_operation import (SharedApplyOperation, _validate_record,
+                                        restored_inert_owner, _failure_stderr_excerpt)
     if reader is None:
         reader = lambda: SharedApplyOperation(owner=0).read()
     first = reader()
@@ -93,6 +110,30 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
     stable = _validate_record(first)
     phase = stable["phase"]
     if stopped:
+        if "saved_start_failure" in stable:
+            # The original atomic RESTORED transition attested STOPPED.
+            # The event belongs to the failed successor, not the old owner.
+            if reader() != first:
+                raise ValueError("S14_RACING_SAVED_START_DIAGNOSTIC")
+            event = stable["saved_start_failure"]
+            ipfw_refusal = event["code"] == "IPFW_ATTACH_FAILED"
+            return {
+                "source": "original-shared-apply-journal",
+                "action": "start", "stage": "ipfw-attach" if ipfw_refusal else "engine-start",
+                "code": event["code"],
+                "message": ("Original IPFW rule add was rejected; previous runtime restored"
+                            if ipfw_refusal else
+                            "Original engine did not produce a verified live PID; previous runtime restored"
+                            if event["cause"] == "no-live-pid" else
+                            "Original engine lost verified readiness during startup; previous runtime restored"),
+                "operation_id": event["operation_id"],
+                "timestamp": event["observed_at"],
+                "generation": None, "exit_status": None,
+                "runtime_before": "STOPPED", "runtime_after": "STOPPED",
+                "verification": "verified",
+                "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
+                "log_ref": _event_log_ref(event),
+            }
         if (phase != "committed" and not restored_inert_owner(stable)) or "failure" not in stable:
             return None
         if reader() != first:
@@ -108,9 +149,9 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": "RUNNING", "runtime_after": "STOPPED",
             "verification": "uncertain",
-            "stderr_excerpt": None, "log_ref": None,
+            "stderr_excerpt": None, "log_ref": _event_log_ref(event),
         }
-    if phase == "requires-review" and "failure" in stable:
+    if phase in ("requires-review", "activating") and "failure" in stable:
         # The original launcher attested only a failed readiness check;
         # absence of a live PID cannot prove child exit or native exit rc.
         event = stable["failure"]
@@ -132,7 +173,8 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
             "generation": None, "exit_status": None,
             "runtime_before": None, "runtime_after": "INCOMPLETE",
             "verification": "uncertain",
-            "stderr_excerpt": None, "log_ref": None,
+            "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
+            "log_ref": _event_log_ref(event),
         }
     if phase not in _CODES:
         return None
@@ -157,3 +199,122 @@ def read_qualified_failure(report: dict, *, reader=None) -> dict | None:
         "stderr_excerpt": None,
         "log_ref": None,
     }
+
+
+def saved_start_failure_payload(record: dict, operation: str, stage: str,
+                                activation_rc: int, cause: str) -> dict:
+    """Project only a matching, already terminal original saved Start event."""
+    from shared_apply_operation import _validate_record, _failure_stderr_excerpt
+    stable = _validate_record(record)
+    event = stable.get("saved_start_failure")
+    if (type(operation) is not str or re.fullmatch(r"[a-f0-9]{32}", operation) is None or
+            type(activation_rc) is not int or type(event) is not dict or
+            event["operation_id"] != operation or event["cause"] != cause or
+            not ((stage == "D16" and activation_rc in (1, 70) and
+                  event["code"] == "ENGINE_START_UNVERIFIED") or
+                 (stage == "D17" and activation_rc == 1 and
+                  event["code"] == "IPFW_ATTACH_FAILED"))):
+        raise ValueError("S14_SAVED_START_DIAGNOSTIC_MISMATCH")
+    return {"result": "saved-start-restored-failure", "id": operation,
+            "stage": stage, "activation_exit_status": activation_rc, "cause": cause,
+            "stderr_excerpt": _failure_stderr_excerpt(event["code"], event.get("stderr_code")),
+            "log_ref": _event_log_ref(event)}
+
+
+def verify_saved_start_failure_reply(raw: bytes, operation: str, *, reader) -> str:
+    """Exact canonical PHP reply must agree with the same original WAL event."""
+    if type(raw) is not bytes or not 0 < len(raw) <= 1024:
+        raise ValueError("S14_SAVED_START_REPLY_SIZE")
+    reply = json.loads(raw.decode("ascii"))
+    if type(reply) is not dict:
+        raise ValueError("S14_SAVED_START_REPLY_SHAPE")
+    first = reader()
+    payload = saved_start_failure_payload(first, operation, reply["stage"],
+                                          reply["activation_exit_status"], reply["cause"])
+    code, marker = {
+        "no-live-pid": ("ENGINE_START_NO_LIVE_PID", "engine-start-no-live-pid"),
+        "stability-unverified": ("ENGINE_START_STABILITY_UNVERIFIED", "engine-start-stability-unverified"),
+        "rule-add-rejected": ("IPFW_ATTACH_FAILED", "ipfw-attach-failed"),
+    }[payload["cause"]]
+    expected = {**payload, "lifecycle_result": {
+        "schema": 1, "action": "start", "operation_id": operation,
+        "code": code, "stage": payload["stage"], "exit_status": 70,
+        "runtime_before": "STOPPED", "runtime_after": "STOPPED",
+        "active_generation": None, "verification": "verified",
+        "stderr_excerpt": payload["stderr_excerpt"], "log_ref": payload["log_ref"],
+    }}
+    if (raw != json.dumps(expected, separators=(",", ":"), ensure_ascii=True).encode("ascii") or
+            reader() != first):
+        raise ValueError("S14_SAVED_START_REPLY_MISMATCH")
+    return marker
+
+
+def saved_start_apply_failure_payload(raw: bytes, operation: str, *, reader) -> dict:
+    """Project a verified linked saved Start into its Strategies Apply request."""
+    verify_saved_start_failure_reply(raw, operation, reader=reader)
+    terminal = json.loads(raw.decode("ascii"))["lifecycle_result"]
+    return {**terminal, "action": "apply"}
+
+
+def ordinary_apply_failure_payload(operation: str, page: str, cause: str, *, reader) -> dict:
+    """Project this FD9 request's original failure, never a later Status error."""
+    from shared_apply_operation import _validate_record, _failure_stderr_excerpt
+    cases = {
+        "no-live-pid": ("D16", "ENGINE_START_UNVERIFIED", "ENGINE_START_NO_LIVE_PID"),
+        "stability-unverified": ("D16", "ENGINE_START_UNVERIFIED", "ENGINE_START_STABILITY_UNVERIFIED"),
+        "rule-add-rejected": ("D17", "IPFW_ATTACH_FAILED", "IPFW_ATTACH_FAILED"),
+    }
+    if (type(operation) is not str or re.fullmatch(r"[a-f0-9]{32}", operation) is None or
+            page not in ("strategies", "voice") or cause not in cases):
+        raise ValueError("S14_APPLY_FAILURE_INPUT")
+    stage, event_code, code = cases[cause]
+    first = reader()
+    record = _validate_record(first)
+    event = record.get("failure")
+    if (record["phase"] not in ("requires-review", "activating") or "found" in record or
+            record["detail"]["id"] != operation or record["detail"]["page"] != page or
+            type(event) is not dict or event["operation_id"] != operation or
+            event["code"] != event_code or event["cause"] != cause or reader() != first):
+        raise ValueError("S14_APPLY_FAILURE_MISMATCH")
+    # The command refuses with rc70; the child wait status is unknown.
+    # A qualified D17 cause does not resolve the entire Apply transaction.
+    return {"schema": 1, "action": "voice-apply" if page == "voice" else "apply",
+            "operation_id": operation, "code": code, "stage": stage, "exit_status": 70,
+            "runtime_before": "UNKNOWN", "runtime_after": "UNKNOWN", "active_generation": None,
+            "verification": "uncertain", "stderr_excerpt": _failure_stderr_excerpt(event_code, event.get("stderr_code")),
+            "log_ref": _event_log_ref(event)}
+
+
+def _main_saved_start_receipt(argv: list[str]) -> int:
+    import sys
+    if len(argv) == 4 and argv[0] == "ordinary-apply-failure":
+        try:
+            from voice_ipfw_adapter import require_lifecycle_lock
+            from shared_apply_operation import SharedApplyOperation
+            require_lifecycle_lock()
+            payload = ordinary_apply_failure_payload(*argv[1:], reader=SharedApplyOperation(owner=0).read)
+            print("zapret-api-apply-diagnostic-v1=" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+            return 69
+        return 0
+    if len(argv) != 2 or argv[0] not in ("verify-saved-start-receipt", "project-saved-start-apply-receipt"):
+        return 64
+    try:
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from shared_apply_operation import SharedApplyOperation
+        require_lifecycle_lock()
+        raw = sys.stdin.buffer.read(1025)
+        reader = SharedApplyOperation(owner=0).read
+        if argv[0] == "project-saved-start-apply-receipt":
+            payload = saved_start_apply_failure_payload(raw, argv[1], reader=reader)
+            print("zapret-api-apply-diagnostic-v1=" + json.dumps(payload, separators=(",", ":"), ensure_ascii=True))
+        else:
+            print(verify_saved_start_failure_reply(raw, argv[1], reader=reader))
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        return 69
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    raise SystemExit(_main_saved_start_receipt(sys.argv[1:]))

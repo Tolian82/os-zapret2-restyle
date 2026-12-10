@@ -114,6 +114,59 @@ def render_detached(
         os.umask(mode)
 
 
+def observe_rendered_images(candidate: Path, raw: bytes, uid: int, *,
+                            template_factory=None, config_factory=None,
+                            helpers_factory=None) -> dict[str, bytes]:
+    """Use the installed native template environment without its file writer.
+
+    Only the three fixed Zapret targets are allowed. The caller must attest
+    the source and compare a second complete observation; no FD9, scratch
+    files or Config mutation is allowed. No template syntax is duplicated.
+    """
+    from copy import deepcopy
+    from neutral_shared_apply_source_gate import _read
+    if _read(candidate, uid, MAX_XML) != raw:
+        raise NativeDetachedRenderError("read-only Config source changed")
+    if template_factory is None and config_factory is None and helpers_factory is None:
+        sys.path.insert(0, "/usr/local/opnsense/service")
+        try:
+            from modules import config, template
+            from modules.addons.template_helpers import Helpers
+        finally:
+            sys.path.pop(0)
+        template_factory, config_factory, helpers_factory = template.Template, config.Config, Helpers
+    if not all(callable(value) for value in (template_factory, config_factory, helpers_factory)):
+        raise NativeDetachedRenderError("native read-only template capability unavailable")
+    tmpl = template_factory()
+    configured = tmpl.list_module(MODULE)
+    if not isinstance(configured, dict) or configured.get("+TARGETS") != TARGETS:
+        raise NativeDetachedRenderError("unexpected Zapret native template targets")
+    data = config_factory(str(candidate)).get()
+    tmpl.set_config(data)
+    env = tmpl._j2_env
+    if env.bytecode_cache is not None:
+        raise NativeDetachedRenderError("native template bytecode writer unavailable in read-only mode")
+    images = {}
+    for name in TARGETS:
+        settings = deepcopy(tmpl._config)
+        settings['TARGET_FILTERS'] = {}
+        env.globals['helpers'] = helpers_factory(settings)
+        page = env.get_template(MODULE.replace('.', '/') + '/' + name)
+        text = page.render(settings)
+        # Match the native _generate trailing newline policy. It applies
+        # only to nontrivial output with a source-final LF or CR.
+        if len(text) > 1 and not text.endswith('\n'):
+            source, _, _ = env.loader.get_source(env, page.name)
+            if source.endswith(('\n', '\r')):
+                text += '\n'
+        images[name] = text.encode('utf-8')
+        if len(images[name]) > MAX_XML:
+            raise NativeDetachedRenderError("oversized read-only template image")
+    if not images['zapret.conf'] or _read(candidate, uid, MAX_XML) != raw:
+        raise NativeDetachedRenderError("read-only Config source changed")
+    return images
+
+
 def canonical_rendered_images(saved_xml: bytes, *, owner_xml: bytes | None = None,
                               template_factory=None, config_factory=None) -> dict[str, bytes]:
     """Reproduce native outputs from already attested XML images, in scratch only.

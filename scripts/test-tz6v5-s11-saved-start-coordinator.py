@@ -332,6 +332,23 @@ class Coordinator(unittest.TestCase):
             create(new,next_files)
             proof = origin.verify_learning_retired_successor
             self.assertEqual(proof(old,new,DIG,DIG,retired),expected)
+            observe = origin.observe_retired_managed_postimages
+            self.assertEqual(observe(old, active, retired, owner=uid), expected)
+            (active/"ipfw.txt").write_bytes(b"foreign\n")
+            with self.assertRaises(origin.AttributionError):
+                observe(old, active, retired, owner=uid)
+            (active/"ipfw.txt").write_bytes(files["ipfw.txt"])
+            project = origin._retired_managed_projection
+            replacements = project(old/"release", expected, retired, owner=uid)
+            self.assertEqual(tuple((name, after) for name, _, after in replacements), expected)
+            self.assertEqual(seal._release_hash(old/"release",uid,replacements=replacements),retired)
+            wrong_candidate = ((expected[0][0], hashlib.sha256(b"different.example\n").hexdigest()),
+                               expected[1])
+            for pins in (wrong_candidate, expected[::-1], expected[:1],
+                         (expected[0],expected[0]), (("ipfw.txt",expected[0][1]),expected[1]),
+                         ((expected[0][0],"bad"),expected[1])):
+                with self.assertRaises(origin.AttributionError):
+                    project(old/"release",pins,retired,owner=uid)
             self.assertEqual(seal.verify_seal(old,owner=uid),original)
             for changes, retired_hash in (
                     ({"managed/hostlist-youtube.txt":managed["managed/hostlist-youtube.txt"]},retired),
@@ -655,6 +672,10 @@ class Coordinator(unittest.TestCase):
         empty = hashlib.sha256(b"").hexdigest()
         idle = ((1,2,0,empty),(1,3,0,empty))
         config = self.config.read_bytes()
+        managed_bytes = {"hostlist-youtube.txt":b"youtube.example\n",
+                         "hostlist-user.txt":b"user.example\n"}
+        pins = tuple(("managed/"+name,hashlib.sha256(data).hexdigest())
+                     for name,data in managed_bytes.items())
         from unittest.mock import MagicMock
         queue = MagicMock(root=q.PRODUCER_ROOT, uid=0)
         receipts = types.SimpleNamespace(root=q.EPOCH_ROOT)
@@ -666,6 +687,7 @@ class Coordinator(unittest.TestCase):
              patch.object(owner.PendingAutoLearningScope, "require_empty_ipfw", return_value=proof), \
              patch.object(op, "_observe_pending_auto_retirement", return_value=(proof,b"seal","config")), \
              patch.object(op, "_native_bound_terminal_acked_tree", return_value=TREE) as tree, \
+             patch.object(origin, "observe_retired_managed_postimages", return_value=pins) as observe_pins, \
              patch.object(post, "_original_epoch_queue", return_value=(queue,receipts)), \
              patch.object(q, "_retired_ready_digest", return_value=READY), \
              patch.object(q, "_verify_retired_history"), \
@@ -690,9 +712,26 @@ class Coordinator(unittest.TestCase):
                 run(NEW)
             self.assertEqual(self.store.read(),checkpoint)
             tree.side_effect = None
+            observe_pins.side_effect = [pins, ((pins[0][0], "c"*64), pins[1])]
+            with self.assertRaises(op.SharedOperationError):
+                run(NEW)
+            self.assertEqual(self.store.read(),checkpoint)
+            observe_pins.side_effect = None
             result = run(NEW)
             self.assertEqual(result["phase"], "prepared")
             marker = result["running_auto_origin"]
+            self.assertEqual(marker["schema"], 2)
+            self.assertEqual(marker["retired_postimages"], [list(row) for row in pins])
+            legacy = copy.deepcopy(result)
+            legacy["running_auto_origin"]["schema"] = 1
+            del legacy["running_auto_origin"]["retired_postimages"]
+            op._validate_record(legacy)
+            for invalid in ([], [list(row) for row in pins[::-1]],
+                            [list(pins[0]), list(pins[0])],
+                            [[pins[0][0], "bad"], list(pins[1])]):
+                with self.assertRaises(op.SharedOperationError):
+                    op._validate_record({**result, "running_auto_origin":
+                        {**marker, "retired_postimages": invalid}})
             self.assertEqual(marker["retirement"], pending["running_auto_retirement"])
             self.assertEqual(marker["cleanup"], cleanup)
             self.assertEqual(marker["wal_sha256"], scope.wal_sha256)
@@ -701,6 +740,44 @@ class Coordinator(unittest.TestCase):
             self.assertEqual(marker["idle_producer"], [list(row) for row in idle])
             self.assertEqual(self.store.read(), result)
             self.assertIsNone(op.committed_owner(result))
+            # Real native sealed rebuild and saved-recovery gates must pass
+            # the independently ACK-qualified retired pair, not derive it
+            # from the proposed successor. Native I/O seams alone are doubled.
+            from unittest.mock import Mock
+            import shared_apply_render as render
+            work = seal.WORK / RETRY
+            plan = b"{}"
+            changed_config = {"result":"prepared", "snapshot":candidate["candidate"], "enabled":"1",
+                "changes":1, "base":DIG, "candidate":candidate["candidate"],
+                "fields":["general.autorestart"]}
+            saved_config = {"result":"prepared", "snapshot":DIG, "enabled":"1",
+                "changes":0, "base":DIG, "candidate":DIG, "fields":[]}
+            for gate, record, receipt in (
+                (op.native_bound_running_auto_rebuild_gate, result, changed_config),
+                (op.native_bound_running_auto_recovery_candidate_gate,
+                    {**result,"phase":op.RUNNING_AUTO_RESTORE_REQUIRED}, saved_config)):
+                self.store._persist_record(record)
+                history = (proof,TREE,READY,idle,pins,receipt)
+                with contextlib.ExitStack() as native:
+                    for module,name,kwargs in (
+                        (op,"native_bound_running_auto_recovery_gate",{"return_value":history}),
+                        (origin,"_capture_file",{"side_effect":lambda path,*a: plan if path.name == "plan.json" else config}),
+                        (render,"regular",{}),
+                        (op,"_changed_auto_plan_scope",{}), (op,"_saved_start_plan_scope",{}),
+                        (wan,"_native_preflight",{"return_value":receipt}),
+                        (seal,"verify_seal",{"return_value":{"id":RETRY}})):
+                        native.enter_context(patch.object(module,name,**kwargs))
+                    project = native.enter_context(patch.object(origin,"verify_learning_retired_successor",return_value=pins))
+                    gate(NEW, RETRY, sealed=True)
+                    self.assertGreaterEqual(project.call_count, 2)
+                    for call in project.call_args_list:
+                        self.assertEqual(call.args,(seal.WORK / OLD,work,DIG,receipt["candidate"],TREE))
+                        self.assertEqual(call.kwargs,{"retired_postimages":pins})
+                    project.return_value = ((pins[0][0],"0"*64),pins[1])
+                    with self.assertRaises(op.SharedOperationError):
+                        gate(NEW, RETRY, sealed=True)
+                    self.assertEqual(self.store.read(), record)
+            self.store._persist_record(result)
             # Both unbound and bound preactivation refusals must retain
             # original RUNNING intent; no generic restored owner is visible.
             from unittest.mock import Mock
@@ -762,12 +839,24 @@ class Coordinator(unittest.TestCase):
                         "failed_manifest": failed.get("manifest"),
                         "failed_wal_sha256": owner.PendingAutoLearningScope._digest(failed),
                         "candidate_seal_sha256": hashlib.sha256(raw).hexdigest()})
+                    with patch.object(origin, "verify_learning_retired_successor", return_value=pins) as project:
+                        self.assertEqual(origin.verify_learning_recovery_successor(successor, self.t), pins)
+                        project.assert_called_once_with(self.t / OLD, self.t / RETRY,
+                            successor["detail"]["base"], successor["detail"]["candidate"],
+                            saved_origin["retired_tree_sha256"], retired_postimages=pins)
+                        project.return_value = ((pins[0][0], "0"*64), pins[1])
+                        with self.assertRaises(origin.AttributionError):
+                            origin.verify_learning_recovery_successor(successor, self.t)
                     self.assertIsNone(op.committed_owner(successor))
                     self.assertFalse(op.native_lifecycle_gate(root=self.store.root)["safe_to_mutate"])
                     with self.assertRaises(op.SharedOperationError):
                         transfer(NEW, RETRY)
                     with self.assertRaises(op.SharedOperationError):
                         self.store.recover_prepared(RETRY, lambda: True)
+                    corrupted = copy.deepcopy(successor)
+                    corrupted["running_auto_origin"]["retired_postimages"][0][1] = "0"*64
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(corrupted)
                     corrupted = copy.deepcopy(successor)
                     corrupted["running_auto_origin"]["recovery"]["failed_detail"]["candidate"] = "0"*64
                     with self.assertRaises(op.SharedOperationError):
@@ -812,6 +901,39 @@ class Coordinator(unittest.TestCase):
                     {**rebuilt,"detail":{**rebuilt["detail"],"id":NEW}}):
                     with self.assertRaises(op.SharedOperationError):
                         op._validate_record(bad)
+                # The actual recovery gate must re-attest the transferred
+                # candidate against the independently read original live pair.
+                import auto_detect_learning_retirement as retirement
+                with contextlib.ExitStack() as actual_recovery:
+                    retired_scope = Mock()
+                    retired_scope.read_record.return_value = rebuilt
+                    retired_scope.require_empty_ipfw.return_value = proof
+                    for module,name,kwargs in (
+                        (owner.RetiredRunningAutoScope,"from_record",{"return_value":retired_scope}),
+                        (origin,"_capture_file",{"side_effect":lambda path,*a: managed_bytes.get(path.name,raw)}),
+                        (wan,"_native_preflight",{"return_value":changed_config}),
+                        (q,"_reject_cold_recovery_residue",{}), (q,"_present",{"return_value":False}),
+                        (seal,"_release_hash",{"return_value":TREE}),
+                        (retirement,"retired_learning_stopped",{"return_value":True})):
+                        actual_recovery.enter_context(patch.object(module,name,**kwargs))
+                    project = actual_recovery.enter_context(patch.object(origin,"verify_learning_retired_successor",return_value=pins))
+                    self.assertEqual(op.native_bound_running_auto_recovery_gate(RETRY),
+                                     (proof,TREE,READY,idle,pins,changed_config))
+                    self.assertGreaterEqual(project.call_count,2)
+                    for call in project.call_args_list:
+                        self.assertEqual(call.args,(seal.WORK / OLD,seal.WORK / RETRY,DIG,candidate["candidate"],TREE))
+                        self.assertEqual(call.kwargs,{"retired_postimages":pins})
+                    project.return_value = ((pins[0][0],"0"*64),pins[1])
+                    with self.assertRaises(op.SharedOperationError):
+                        op.native_bound_running_auto_recovery_gate(RETRY)
+                    self.assertEqual(self.store.read(),rebuilt)
+                    project.reset_mock()
+                    with patch.object(origin,"_capture_file",side_effect=lambda path,*a:
+                            b"changed" if path.name == "hostlist-youtube.txt" else managed_bytes.get(path.name,raw)):
+                        with self.assertRaises(op.SharedOperationError):
+                            op.native_bound_running_auto_recovery_gate(RETRY)
+                    project.assert_not_called()
+                    self.assertEqual(self.store.read(),rebuilt)
                 rebuilt_bound = {**rebuilt,"manifest":{**pin(RETRY,NEW_ROOT),
                     "candidate_sha256":candidate["candidate"],"seal_sha256":hashlib.sha256(raw).hexdigest()}}
                 op._validate_record(rebuilt_bound)
@@ -5419,22 +5541,99 @@ class Coordinator(unittest.TestCase):
         self.assertEqual(successor['previous_manifest'],pin(OLD,OLD_ROOT))
         self.assertNotIn('manifest',successor)
     def test_typed_failure_requires_restored_real_wal(self):
-        for stage, rc, cause in (
-                ('D16', 1, 'no-live-pid'), ('D16', 70, 'no-live-pid'),
-                ('D16', 1, 'stability-unverified'), ('D16', 70, 'stability-unverified'),
-                ('D17', 1, 'rule-add-rejected')):
-            with self.subTest(stage=stage, rc=rc, cause=cause):
+        from component_inventory import classify
+        from status_error_original import read_qualified_failure, verify_saved_start_failure_reply
+        import hashlib
+        import json
+        for stage, rc, cause, stderr in (
+                ('D16', 1, 'no-live-pid', None), ('D16', 70, 'no-live-pid', None),
+                ('D16', 1, 'stability-unverified', None), ('D16', 70, 'stability-unverified', None),
+                ('D16', 1, 'no-live-pid', 'divert4-address-in-use'),
+                ('D16', 70, 'stability-unverified', 'out-of-memory'),
+                ('D17', 1, 'rule-add-rejected', None),
+                ('D17', 1, 'rule-add-rejected', 'invalid-argument')):
+            with self.subTest(stage=stage, rc=rc, cause=cause, stderr=stderr):
                 self.store._persist_record(copy.deepcopy(self.initial))
                 self.calls.clear()
-                receipt = f'saved-start-physical=failed:{stage}:{rc}:{cause}\n'.encode()
+                suffix = ':stderr=' + stderr if stderr is not None else ''
+                receipt = f'saved-start-physical=failed:{stage}:{rc}:{cause}{suffix}\n'.encode()
                 self.reply = subprocess.CompletedProcess([],70,receipt,b'')
                 with self.assertRaises(ek.SavedStartPhysicalRestored) as result:
                     self.start()
                 self.assertEqual((result.exception.stage, result.exception.activation_exit_status,
                                   result.exception.cause), (stage, rc, cause))
-                self.assertEqual(self.store.read(), {**self.initial, 'phase':'restored'})
+                restored = self.store.read()
+                expected = {**self.initial, 'phase':'restored'}
+                event = restored['saved_start_failure']
+                self.assertEqual(event['operation_id'], NEW)
+                self.assertIsNone(event['exit_status'])
+                self.assertEqual(event.get('stderr_code'), stderr)
+                expected['saved_start_failure'] = event
+                facts = classify({'plugin':'installed', 'engine':'valid',
+                    'config':'initialized', 'manifest':'valid', 'runtime':'STOPPED'})
+                original = (self.store.root/'operation.json').read_bytes()
+                diagnostic = read_qualified_failure(facts, reader=self.store.read)
+                self.assertEqual(diagnostic['operation_id'], NEW)
+                self.assertEqual(diagnostic['runtime_after'], 'STOPPED')
+                expected_excerpt = {
+                    None: None, 'invalid-argument': 'ipfw: getsockopt(IP_FW_XADD): Invalid argument',
+                    'divert4-address-in-use': 'bind (DIVERT4): Address already in use',
+                    'out-of-memory': 'out of memory',
+                }[stderr]
+                self.assertEqual(diagnostic['stderr_excerpt'], expected_excerpt)
+                self.assertEqual(diagnostic['code'],
+                    'IPFW_ATTACH_FAILED' if stage == 'D17' else 'ENGINE_START_UNVERIFIED')
+                self.assertEqual(diagnostic['stage'], 'ipfw-attach' if stage == 'D17' else 'engine-start')
+                digest = hashlib.sha256(json.dumps(event, sort_keys=True,
+                    separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+                self.assertEqual(diagnostic['log_ref'], 'original-shared-apply-journal:' + NEW + ':' + digest)
+                payload = result.exception.receipt
+                self.assertEqual(payload, {
+                    'result':'saved-start-restored-failure', 'id':NEW, 'stage':stage,
+                    'activation_exit_status':rc, 'cause':cause,
+                    'stderr_excerpt':expected_excerpt, 'log_ref':diagnostic['log_ref'],
+                })
+                lifecycle_code, marker = {
+                    'no-live-pid': ('ENGINE_START_NO_LIVE_PID','engine-start-no-live-pid'),
+                    'stability-unverified': ('ENGINE_START_STABILITY_UNVERIFIED','engine-start-stability-unverified'),
+                    'rule-add-rejected': ('IPFW_ATTACH_FAILED','ipfw-attach-failed'),
+                }[cause]
+                php = {**payload, 'lifecycle_result': {
+                    'schema':1, 'action':'start', 'operation_id':NEW, 'code':lifecycle_code,
+                    'stage':stage, 'exit_status':70, 'runtime_before':'STOPPED',
+                    'runtime_after':'STOPPED', 'active_generation':None, 'verification':'verified',
+                    'stderr_excerpt':expected_excerpt, 'log_ref':diagnostic['log_ref'],
+                }}
+                encode = lambda row: json.dumps(row, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+                self.assertEqual(verify_saved_start_failure_reply(encode(php), NEW,
+                    reader=self.store.read), marker)
+                from status_error_original import saved_start_apply_failure_payload
+                self.assertEqual(saved_start_apply_failure_payload(encode(php), NEW,
+                    reader=self.store.read), {**php['lifecycle_result'], 'action':'apply'})
+                raced = iter((restored, None))
+                with self.assertRaises(ValueError):
+                    saved_start_apply_failure_payload(encode(php), NEW, reader=lambda: next(raced))
+                forged_reply = copy.deepcopy(php)
+                forged_reply['lifecycle_result']['log_ref'] = None
+                with self.assertRaises(ValueError):
+                    verify_saved_start_failure_reply(encode(forged_reply), NEW, reader=self.store.read)
+                with self.assertRaises((ValueError, op.SharedOperationError)):
+                    verify_saved_start_failure_reply(encode(php), OLD, reader=self.store.read)
+                for update in ({'operation_id':OLD}, {'stderr_code':'private.example'},
+                               {'exit_status':1}, {'action':'runtime-failure'}):
+                    forged = copy.deepcopy(restored)
+                    forged['saved_start_failure'].update(update)
+                    with self.assertRaises(op.SharedOperationError):
+                        op._validate_record(forged)
+                self.assertEqual((self.store.root/'operation.json').read_bytes(), original)
+                self.assertEqual(restored, expected)
+                self.assertTrue(op.restored_linked_start_owner(restored))
+                self.assertEqual(op.committed_owner(restored), detail(OLD))
                 self.assertEqual(self.calls, ['launch'])
                 self.assertEqual(self.config.read_bytes(), b'<config/>')
+                successor = self.store.advance('prepared', detail(RETRY))
+                self.assertEqual(successor['previous'], detail(OLD))
+                self.assertNotIn('saved_start_failure', successor)
 
     def test_typed_failure_does_not_override_restore_refusal(self):
         self.reply = subprocess.CompletedProcess([],70,
@@ -5452,7 +5651,11 @@ class Coordinator(unittest.TestCase):
                 (0, b'saved-start-physical=failed:D16:1:no-live-pid\n'),
                 (70, b'saved-start-physical=failed:D17:70:rule-add-rejected\n'),
                 (70, b'saved-start-physical=failed:D16:1:rule-add-rejected\n'),
-                (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n')):
+                (70, b'saved-start-physical=failed:D16:1:no-live-pid\nextra\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=private-example\n'),
+                (70, b'saved-start-physical=failed:D16:1:no-live-pid:stderr=invalid-argument\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=divert4-address-in-use\n'),
+                (70, b'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=invalid-argument\nextra\n')):
             with self.subTest(rc=rc, receipt=receipt):
                 self.store._persist_record(copy.deepcopy(self.initial))
                 self.calls.clear()
@@ -5631,6 +5834,39 @@ class Coordinator(unittest.TestCase):
             rc, row = invoke()
             self.assertEqual((rc, row["decision"]), (2, "REFUSE"))
             self.assertEqual(image(), before)
+            # A learned Auto tree is eligible only on the exact original
+            # full-tree mismatch with a successful detached ACK observation.
+            import auto_detect_owner as owner
+            from auto_detect_fd import OwnerToken
+            auto_record = {**record, "manifest": pin(OLD, OLD_ROOT)}
+            self.store._persist_record(auto_record)
+            raw_auto = raw.replace(b"<mode>all</mode>", b"<mode>auto</mode>")
+            self.config.write_bytes(raw_auto)
+            (work / "candidate.xml").write_bytes(raw_auto)
+            epoch = owner.LearningGenerationProof(OwnerToken(123, "birth", live.CHILD_EXEC),
+                OLD, OLD, DIG, DIG, DIG, ())
+            with patch.object(owner, "_attest_core", return_value=epoch), \
+                 patch.object(physical, "_full_prior_tree", side_effect=physical.PreviousPhysicalRefused(
+                     "PREVIOUS_FULL_ACTIVE_TREE_CHANGED")), \
+                 patch.object(seal, "verify_seal", return_value={
+                     "schema": 1, "sha256": {"release": DIG}}), \
+                 patch.object(seal, "_release_hash", return_value=TREE), \
+                 patch.object(locks, "preview_native_running_learning_tree", return_value=TREE) as ack:
+                before = image()
+                rc, row = invoke()
+                self.assertEqual((rc, row["decision"]), (0, "RELOAD_SAFE"))
+                self.assertFalse(row["physical_transition_allowed"])
+                self.assertEqual(image(), before)
+                self.assertEqual(ack.call_count, 4)
+                self.assertTrue(all(c.args == (OLD,) and c.kwargs == {"detached": True}
+                                    for c in ack.call_args_list))
+                ack.side_effect = ValueError("incomplete original history")
+                self.assertEqual(invoke()[0], 2)
+                self.assertEqual(image(), before)
+                ack.reset_mock(side_effect=True)
+                self.config.write_bytes(raw_auto.replace(b"--foo=abc", b"--foo=xyz"))
+                self.assertEqual(invoke()[0], 2)
+                ack.assert_not_called()
             fd9.assert_not_called()
 
     def test_explicit_reload_uses_original_running_preimage_and_real_wal(self):
@@ -5697,6 +5933,39 @@ class Coordinator(unittest.TestCase):
             kill.side_effect = lose_owner
             self.assertEqual(reload.request()["code"], "RELOAD_UNCERTAIN")
             kill.assert_called_once_with(123, signal.SIGHUP)
+            kill.reset_mock(side_effect=True)
+            state["state"] = "ready"
+            # Separate Auto owner with actual WAL. The ordinary Start gate
+            # must still refuse drift; only explicit Reload may project ACKs.
+            import auto_detect_owner as owner
+            from auto_detect_fd import OwnerToken
+            self.store._persist_record({**record, "manifest": pin(OLD, OLD_ROOT)})
+            epoch = owner.LearningGenerationProof(OwnerToken(123, "birth", live.CHILD_EXEC),
+                OLD, OLD, DIG, DIG, DIG, ())
+            auto_before = (wal.read_bytes(), self.config.read_bytes(), wal.stat().st_ino,
+                           wal.stat().st_mtime_ns, wal.stat().st_ctime_ns)
+            with patch.object(owner, "attest_learning_running_generation", return_value=epoch), \
+                 patch.object(physical, "_full_prior_tree", side_effect=physical.PreviousPhysicalRefused(
+                     "PREVIOUS_FULL_ACTIVE_TREE_CHANGED")), \
+                 patch.object(seal, "verify_seal", return_value={
+                     "schema": 1, "sha256": {"release": DIG}}), \
+                 patch.object(seal, "_release_hash", return_value=TREE), \
+                 patch.object(locks, "preview_native_running_learning_tree", return_value=TREE) as ack:
+                with self.assertRaisesRegex(op.SharedOperationError, "bound-start-preflight:release"):
+                    op.native_bound_start_preflight(OLD, "strategies")
+                ack.assert_not_called()
+                self.assertEqual(reload.request()["code"], "RELOAD_REQUESTED")
+                kill.assert_called_once_with(123, signal.SIGHUP)
+                self.assertTrue(all(c.args == (OLD,) and c.kwargs == {"detached": False}
+                                    for c in ack.call_args_list))
+                kill.reset_mock()
+                ack.side_effect = ValueError("incomplete history")
+                self.assertEqual(reload.request()["code"], "RELOAD_REFUSED")
+                kill.assert_not_called()
+                self.assertEqual(auto_before, (wal.read_bytes(), self.config.read_bytes(),
+                    wal.stat().st_ino, wal.stat().st_mtime_ns, wal.stat().st_ctime_ns))
+            # The fixture intentionally changed the WAL between scenarios.
+            before = auto_before
         self.assertEqual(before, (wal.read_bytes(), self.config.read_bytes(),
                                   wal.stat().st_ino, wal.stat().st_mtime_ns,
                                   wal.stat().st_ctime_ns))

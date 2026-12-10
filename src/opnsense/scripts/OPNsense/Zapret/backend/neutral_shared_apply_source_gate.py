@@ -1859,13 +1859,19 @@ def _ordinary_effective_decision(old, candidate) -> EffectiveDecision:
     No atomic multi-file active update has been proved for this path. An
     active list change together with any other managed list change must
     therefore be classified before mutation, not upgraded to Restart
-    after a failed Reload. Inactive-only edits remain SAVE_ONLY.
+    after a failed Reload. The original IPSet batch also binds every
+    registered IPSet's bytes in ipset-manifest.json (and Voice metadata).
+    An active IPSet change cannot use the single-managed-file writer.
+    Inactive-only edits retain SAVE_ONLY and the exact release-hash fence.
     """
     if old is None:
         return EffectiveDecision("RESTART_REQUIRED", (), ())
     decision = plan(old[0], candidate[0])
+    from ipset_policy import LISTS
+    registered_ipsets = {"ipset-" + name + ".txt" for name in LISTS}
     if (decision.kind == "RELOAD_SAFE_CANDIDATE" and
-            len(decision.changed_active) + len(decision.changed_inactive) > 1):
+            (len(decision.changed_active) + len(decision.changed_inactive) > 1 or
+             registered_ipsets.intersection(decision.changed_active))):
         return EffectiveDecision("RESTART_REQUIRED", decision.changed_active,
                                  decision.changed_inactive)
     return decision
@@ -2038,9 +2044,48 @@ def native_plan_original_prepared_fd9(source: SourceGateReceipt) -> OriginalSema
                       not physical.verified_wan_device))):
                 raise OriginalSourceGateRefused("S10_SEMANTIC_QUIESCENT_UNQUALIFIED")
             lifecycle = ("START" if source.requested_enabled else "SAVE_ONLY")
+        # A learning predecessor may already have ACK-qualified known-list
+        # postimages. Keep the immutable sealed input for source parity, but
+        # classify the actual prior effective image rather than stale bytes.
+        # This is ONLY a proposal; the original locked writer stays fenced.
+        classification_old = old
+        acked_effective = None
+        if (type(physical) is CompletePriorPreimage and
+                physical.old_release_sha256 != physical.active_release_sha256):
+            from auto_detect_original_lock_handoff import _prepared_preview_scope
+            from auto_detect_origin_map import (
+                _learning_known_edit_models, observe_retired_managed_postimages)
+            from neutral_schema3_previous_physical import COMMON_ACTIVE
+            if (old is None or old[1] is not True or source.mode != "auto" or
+                    source.requested_enabled is not True or not _prepared_preview_scope(before)):
+                raise OriginalSourceGateRefused("S14_AUTO_SEMANTIC_ACK_SCOPE")
+            previous_work = WORK / prior["id"]
+            candidate_work = WORK / before["detail"]["id"]
+
+            def acked_effective():
+                if (verify_seal(previous_work, owner=0)["sha256"]["release"] !=
+                        physical.old_release_sha256):
+                    raise OriginalSourceGateRefused("S14_AUTO_SEMANTIC_ACK_SEAL_CHANGED")
+                original_plan = json.loads(_read(candidate_work / "plan.json", 0, MAX_FILE))
+                if original_plan.get("changed_fields") != before["detail"]["changed_fields"]:
+                    raise OriginalSourceGateRefused("S14_AUTO_SEMANTIC_ACK_PLAN_CHANGED")
+                _learning_known_edit_models(
+                    _read(previous_work / "candidate.xml", 0, MAX_XML),
+                    _read(candidate_work / "candidate.xml", 0, MAX_XML),
+                    original_plan, prior["candidate"])
+                pins = observe_retired_managed_postimages(previous_work, COMMON_ACTIVE,
+                    physical.active_release_sha256, owner=0)
+                known = {Path(path).name: digest for path, digest in pins}
+                if not set(known).issubset(dict(old[0].linked + old[0].unlinked)):
+                    raise OriginalSourceGateRefused("S14_AUTO_SEMANTIC_ACK_EFFECTIVE_CHANGED")
+                return (replace(old[0],
+                    linked=tuple((name, known.get(name, digest)) for name, digest in old[0].linked),
+                    unlinked=tuple((name, known.get(name, digest)) for name, digest in old[0].unlinked)), True)
+
+            classification_old = acked_effective()
         # S08d remains the ONE pure structural classifier. Old unpinned
         # and true cold have no equality evidence, hence structural RESTART.
-        decision = _ordinary_effective_decision(old, candidate)
+        decision = _ordinary_effective_decision(classification_old, candidate)
         if lifecycle is None:
             # Physical state (RUNNING) dominates OFF even if equal S08d.
             lifecycle = _running_lifecycle_proposal(source.requested_enabled, decision)
@@ -2048,6 +2093,7 @@ def native_plan_original_prepared_fd9(source: SourceGateReceipt) -> OriginalSema
                 detail=before["detail"], binding=current_pin, **read) or
                 (old is not None and old != _read_pinned_effective(
                     detail=prior, binding=old_pin, **read)) or
+                (acked_effective is not None and acked_effective() != classification_old) or
                 engine != _s10_native_bound_engine_readback() or
                 store.read() != before):
             raise OriginalSourceGateRefused("S10_SEMANTIC_ORIGINAL_OWNER_CHANGED")
@@ -2109,9 +2155,232 @@ def _managed_change_preimages(old: EffectiveSnapshot, candidate: EffectiveSnapsh
     return tuple(rows)
 
 
+@dataclass(frozen=True)
+class LearningSingleEditPreimage:
+    """Detached original live-file observation; NOT a managed-write intent."""
+
+    physical_generation: str
+    physical_candidate_sha256: str
+    physical_seal_sha256: str
+    logical_generation: str
+    logical_candidate_sha256: str
+    logical_seal_sha256: str
+    before_tree_sha256: str
+    after_tree_sha256: str
+    acked_postimages: tuple
+    owned_source_sha256: tuple
+    name: str
+    before_sha256: str
+    after_sha256: str
+    live_identity: tuple
+    candidate_identity: tuple
+    authorization: str = "NONE"
+    physical_transition_allowed: bool = False
+
+
+def _learning_owned_source_pins(owned_known: dict) -> tuple:
+    from auto_detect_owned_sources import KNOWN_HOSTLISTS
+    if (type(owned_known) is not dict or set(owned_known) != set(KNOWN_HOSTLISTS) or
+            any(type(data) is not bytes for data in owned_known.values())):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OWNED_SCOPE")
+    return tuple((name, hashlib.sha256(owned_known[name]).hexdigest())
+                 for name in sorted(KNOWN_HOSTLISTS))
+
+
+def _reconstruct_learning_single_edit_images(*, previous: Path, successor: Path,
+                                               receipt: LearningSingleEditPreimage,
+                                               owned_known: dict, owner_uid: int) -> tuple:
+    """Recover original CAS bytes without relying on the mutable live target.
+
+    This is only byte parity. The original transaction must independently
+    authorize the receipt and hold the original locks, and P1 must still
+    match the exact pinned sources. Any changed source refuses, including
+    changes producing identical compiled bytes. No file or journal write.
+    """
+    from auto_detect_origin_map import (_learning_known_edit_images,
+                                       verify_learning_retired_successor)
+    from auto_detect_destination_commit import _target, _target_identity
+    from shared_apply_seal import _release_hash, _hash_file, MAX_BYTES
+
+    if (type(receipt) is not LearningSingleEditPreimage or
+            receipt.authorization != "NONE" or receipt.physical_transition_allowed is not False or
+            type(owner_uid) is not int or owner_uid != os.geteuid() or
+            not previous.is_absolute() or not successor.is_absolute() or
+            previous.parent != successor.parent or previous == successor or
+            previous.name != receipt.physical_generation or successor.name != receipt.logical_generation or
+            receipt.name not in ("hostlist-youtube.txt", "hostlist-user.txt") or
+            _learning_owned_source_pins(owned_known) != receipt.owned_source_sha256):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SCOPE")
+    owned = dict(owned_known)
+    relative = "managed/" + receipt.name
+
+    def seal_pins():
+        return (_hash_file(previous / "bundle-seal.json", owner_uid, 1024),
+                _hash_file(successor / "bundle-seal.json", owner_uid, 1024))
+
+    pins = (receipt.physical_seal_sha256, receipt.logical_seal_sha256)
+    if seal_pins() != pins:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SEAL")
+    before_seal = verify_seal(previous, owner=owner_uid)
+    after_seal = verify_seal(successor, owner=owner_uid)
+    prior_xml = _read(previous / "candidate.xml", owner_uid, 16777216)
+    new_xml = _read(successor / "candidate.xml", owner_uid, 16777216)
+    plan_raw = _read(successor / "plan.json", owner_uid, 65536)
+    if (hashlib.sha256(prior_xml).hexdigest() != before_seal["sha256"]["candidate.xml"] or
+            hashlib.sha256(new_xml).hexdigest() != after_seal["sha256"]["candidate.xml"] or
+            hashlib.sha256(plan_raw).hexdigest() != after_seal["sha256"]["plan.json"]):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_SOURCE")
+    old_pair, new_pair = _learning_known_edit_images(prior_xml, new_xml,
+        json.loads(plan_raw), receipt.physical_candidate_sha256, owned)
+    old, new = dict(old_pair), dict(new_pair)
+    before, after = old[relative], new[relative]
+    if (tuple(path for path in old if old[path] != new[path]) != (relative,) or
+            tuple((path, hashlib.sha256(data).hexdigest()) for path,data in old_pair) != receipt.acked_postimages or
+            hashlib.sha256(before).hexdigest() != receipt.before_sha256 or
+            hashlib.sha256(after).hexdigest() != receipt.after_sha256):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_BYTES")
+    if verify_learning_retired_successor(previous, successor,
+            receipt.physical_candidate_sha256, receipt.logical_candidate_sha256,
+            receipt.before_tree_sha256, retired_postimages=receipt.acked_postimages,
+            owned_known=owned) != receipt.acked_postimages:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_PARITY")
+    changes = tuple((path, _hash_file(previous / "release" / path, owner_uid, MAX_BYTES),
+                     hashlib.sha256(data).hexdigest()) for path,data in new_pair)
+    desired, desired_info = _target(successor / "release" / relative, owner_uid)
+    if (_release_hash(previous / "release", owner_uid, replacements=changes) != receipt.after_tree_sha256 or
+            desired != after or _target_identity(desired_info) != receipt.candidate_identity or
+            verify_seal(previous, owner=owner_uid) != before_seal or
+            verify_seal(successor, owner=owner_uid) != after_seal or seal_pins() != pins or
+            owned != owned_known):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_RECONSTRUCTION_CHANGED")
+    return before, after
+
+
+def _observe_learning_single_edit(*, previous: Path, successor: Path,
+                                  active: Path, previous_digest: str,
+                                  candidate_digest: str, ack_tree_sha256: str,
+                                  owned_known: dict, old: EffectiveSnapshot,
+                                  candidate: EffectiveSnapshot,
+                                  owner_uid: int) -> LearningSingleEditPreimage:
+    """Prepare the exact read-side evidence for a same-epoch known-list CAS.
+
+    The native caller must independently obtain the ACK-tree digest, owned
+    sources and effective snapshots under original FD9/P2a/FD4/target locks.
+    Reuse the existing compiler/full-tree parity and original CAS readers.
+    No WAL change, no file replacement, no Config save and no new owner.
+    In particular the fresh candidate's epoch is NOT the live epoch.
+    """
+    from auto_detect_origin_map import observe_retired_managed_postimages
+    from auto_detect_destination_commit import _target, _target_identity
+    from neutral_effective_diff import _MANAGED, _REF_OPTIONS
+    from global_exclusions import segments
+    from shared_apply_seal import _release_hash, _hash_file, MAX_BYTES
+
+    if (type(owner_uid) is not int or owner_uid != os.geteuid() or
+            type(owned_known) is not dict or previous.parent != successor.parent or
+            not _ID.fullmatch(previous.name) or not _ID.fullmatch(successor.name) or
+            previous == successor or not all(p.is_absolute() for p in (previous, successor, active))):
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_SCOPE")
+    # The pure classifier validates detached snapshot shapes before their
+    # locators are used. The sealed bytes and actual argv are rechecked below.
+    _ordinary_effective_decision((old, True), (candidate, True))
+    owned = dict(owned_known)
+    owned_pins = _learning_owned_source_pins(owned)
+    roots = (previous / "release", successor / "release", active)
+    def root_identities():
+        stats = tuple(_stat(root, owner_uid, directory=True) for root in roots)
+        return tuple((info.st_dev, info.st_ino) for info in stats)
+
+    root_ids = root_identities()
+    if len(set(root_ids)) != 3:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_ROOT_ALIAS")
+
+    def seal_snapshot(work):
+        seal = verify_seal(work, owner=owner_uid)
+        pin = _hash_file(work / "bundle-seal.json", owner_uid, 1024)
+        return seal, pin
+
+    def check_effective(work, effective):
+        release = work / "release"
+        args = _read(release / "dvtws.original.args", owner_uid, 262144)
+        if hashlib.sha256(args).hexdigest() != effective.argv_sha256:
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_ARGV_CHANGED")
+        linked = set()
+        for row in segments(args.decode("utf-8")):
+            for token in row:
+                flag, sep, value = token.partition("=")
+                if flag in _REF_OPTIONS:
+                    if not sep or not value.startswith(_MANAGED):
+                        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_EXTERNAL_REF")
+                    linked.add(value[len(_MANAGED):])
+        managed = release / "managed"
+        _stat(managed, owner_uid, directory=True)
+        digests = dict(effective.linked + effective.unlinked)
+        if (linked != set(dict(effective.linked)) or
+                set(os.listdir(managed)) != set(digests) or
+                any(_hash_file(managed / name, owner_uid, MAX_BYTES) != digest
+                    for name, digest in digests.items())):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_EFFECTIVE_CHANGED")
+
+    def observe():
+        before_seal, before_pin = seal_snapshot(previous)
+        after_seal, after_pin = seal_snapshot(successor)
+        check_effective(previous, old)
+        check_effective(successor, candidate)
+        pins = observe_retired_managed_postimages(previous, active, ack_tree_sha256,
+                                                   owner=owner_uid)
+        known = {Path(path).name: digest for path, digest in pins}
+        effective_live = replace(old,
+            linked=tuple((name, known.get(name, digest)) for name, digest in old.linked),
+            unlinked=tuple((name, known.get(name, digest)) for name, digest in old.unlinked))
+        decision = _ordinary_effective_decision((effective_live, True), (candidate, True))
+        if (decision.kind != "RELOAD_SAFE_CANDIDATE" or decision.changed_inactive or
+                len(decision.changed_active) != 1 or decision.changed_active[0] not in known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_NOT_ONE_ACTIVE_KNOWN")
+        name = decision.changed_active[0]
+        relative = "managed/" + name
+        before, live_stat = _target(active / relative, owner_uid)
+        after, candidate_stat = _target(successor / "release" / relative, owner_uid)
+        old_stat = _stat(previous / "release" / relative, owner_uid)
+        old_sha = hashlib.sha256(before).hexdigest()
+        new_sha = hashlib.sha256(after).hexdigest()
+        live_id, candidate_id = _target_identity(live_stat), _target_identity(candidate_stat)
+        if (old_sha != known[name] or new_sha != dict(candidate.linked)[name] or
+                old_sha == new_sha or
+                len({live_id[:2], candidate_id[:2], (old_stat.st_dev, old_stat.st_ino)}) != 3):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_CAS_CHANGED")
+        # The projected live tree keeps every physical epoch byte; do NOT
+        # use the fresh candidate seal as the expected post-write tree.
+        after_tree = _release_hash(active, owner_uid, replacement=(relative, old_sha, new_sha))
+        if (_release_hash(active, owner_uid) != ack_tree_sha256 or
+                root_identities() != root_ids or
+                seal_snapshot(previous) != (before_seal, before_pin) or
+                seal_snapshot(successor) != (after_seal, after_pin) or
+                _target_identity(_target(active / relative, owner_uid)[1]) != live_id or
+                _target_identity(_target(successor / "release" / relative, owner_uid)[1]) != candidate_id or
+                owned != owned_known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OBSERVATION_CHANGED")
+        receipt = LearningSingleEditPreimage(previous.name, previous_digest, before_pin,
+            successor.name, candidate_digest, after_pin, ack_tree_sha256, after_tree,
+            pins, owned_pins, name, old_sha, new_sha, live_id, candidate_id)
+        if (_reconstruct_learning_single_edit_images(previous=previous, successor=successor,
+                receipt=receipt, owned_known=owned, owner_uid=owner_uid) != (before, after) or
+                _release_hash(active, owner_uid) != ack_tree_sha256 or
+                _target_identity(_target(active / relative, owner_uid)[1]) != live_id or
+                owned != owned_known):
+            raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_COMPILER_CHANGED")
+        return receipt
+
+    first = observe()
+    if observe() != first:
+        raise OriginalSourceGateRefused("S14_AUTO_SINGLE_EDIT_OBSERVATION_RACED")
+    return first
+
+
 def native_recheck_running_prepared_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
-        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str):
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None):
     """Join the ordinary PREPARED proposal to the original locked native owner.
 
     The original coordinator must obtain source/semantic before Config lock,
@@ -2123,7 +2392,8 @@ def native_recheck_running_prepared_fd9(
     """
     from shared_apply_operation import SharedApplyOperation, DEFAULT_ROOT
     from shared_apply_seal import WORK
-    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
+        _prepared_preview_scope, prepared_learning_observation_locked)
     from neutral_schema3_previous_physical import (
         CompletePriorPreimage, LockedRunningPredecessor,
         attest_bound_running_predecessor_under_fd9, _running_executable_identity,
@@ -2161,7 +2431,16 @@ def native_recheck_running_prepared_fd9(
                 semantic.previous_root_sha256 != old_pin["root_sha256"] or
                 source.original_seal_sha256 != pin["seal_sha256"]):
             raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_IDENTITY_CHANGED")
+        learning_locked = queue_fd is not None
+        if learning_locked and (type(queue_fd) is not int or queue_fd < 3 or
+                queue_fd in (9, config_fd) or not _prepared_preview_scope(before) or
+                source.mode != "auto" or source.requested_enabled is not True or
+                semantic.lifecycle_proposal != "RELOAD" or
+                semantic.decision.kind != "RELOAD_SAFE_CANDIDATE"):
+            raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_SCOPE_REQUIRED")
         inputs = decode_pipe(raw_pipe)
+        if learning_locked and inputs["mode"] != b"auto":
+            raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_INPUT_CHANGED")
         digest = detail["candidate"] if inputs["mode"] == b"auto" else None
 
         def observe():
@@ -2180,7 +2459,29 @@ def native_recheck_running_prepared_fd9(
             old = _read_pinned_effective(detail=prior, binding=old_pin, **read)
             if candidate != (fresh.effective, fresh.requested_enabled) or old[1] is not True:
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_EFFECTIVE_CHANGED")
-            decision = _ordinary_effective_decision(old, candidate)
+            learning_edit = None
+            if learning_locked:
+                with prepared_learning_observation_locked(before, queue_fd=queue_fd,
+                                                           config_fd=config_fd) as (tree, owned):
+                    if tree != semantic.previous_physical.active_release_sha256:
+                        raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_ACK_CHANGED")
+                    learning_edit = _observe_learning_single_edit(previous=WORK / prior["id"],
+                        successor=WORK / detail["id"], active=COMMON_ACTIVE,
+                        previous_digest=prior["candidate"], candidate_digest=detail["candidate"],
+                        ack_tree_sha256=tree, owned_known=owned, old=old[0], candidate=candidate[0],
+                        owner_uid=0)
+                    if (learning_edit.physical_seal_sha256 != old_pin["seal_sha256"] or
+                            learning_edit.logical_seal_sha256 != pin["seal_sha256"]):
+                        raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_SEAL_CHANGED")
+                    known = {Path(path).name: sha for path, sha in learning_edit.acked_postimages}
+                    effective_live = replace(old[0],
+                        linked=tuple((name, known.get(name, sha)) for name, sha in old[0].linked),
+                        unlinked=tuple((name, known.get(name, sha)) for name, sha in old[0].unlinked))
+                    decision = _ordinary_effective_decision((effective_live, True), candidate)
+                    if decision.changed_active != (learning_edit.name,) or decision.changed_inactive:
+                        raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_DECISION_CHANGED")
+            else:
+                decision = _ordinary_effective_decision(old, candidate)
             unchanged_restart = (_unchanged_running_restart(detail) and
                                  semantic.lifecycle_proposal == "RESTART")
             proposal = (_running_transaction_proposal(detail, fresh.requested_enabled, decision)
@@ -2191,20 +2492,23 @@ def native_recheck_running_prepared_fd9(
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_DECISION_CHANGED")
             physical = attest_bound_running_predecessor_under_fd9(
                 before, preimage=semantic.previous_physical,
-                config_fd=config_fd, config_digest=config_digest)
+                config_fd=config_fd, config_digest=config_digest,
+                **({"queue_fd": queue_fd} if learning_locked else {}))
             if (type(physical) is not LockedRunningPredecessor or
                     physical.generation != operation or physical.previous_generation != prior["id"] or
                     physical.previous_root_sha256 != old_pin["root_sha256"] or
                     physical.config_base_sha256 != config_digest or
                     physical.authorization != "NONE" or physical.physical_transition_allowed or
                     physical.executable_identity is not None or
-                    physical.managed_preimages is not None):
+                    physical.managed_preimages is not None or physical.learning_single_edit is not None or
+                    (learning_locked and (physical.release_sha256 != learning_edit.before_tree_sha256 or
+                                          physical.epoch_sha256 is None))):
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_PHYSICAL_CHANGED")
             executable = _running_executable_identity(
                 physical.running.pid, engine["engine_sha256"],
                 executable=Path(CHILD_EXEC), runner=subprocess.run)
             managed = None
-            if not unchanged_restart and fresh.requested_enabled and decision.kind in (
+            if not learning_locked and not unchanged_restart and fresh.requested_enabled and decision.kind in (
                     "NO_CHANGE", "SAVE_ONLY", "RELOAD_SAFE_CANDIDATE"):
                 managed = _managed_change_preimages(
                     old[0], candidate[0], decision,
@@ -2219,7 +2523,7 @@ def native_recheck_running_prepared_fd9(
                     store.read() != before):
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_EXECUTABLE_CHANGED")
             physical = replace(physical, executable_identity=executable,
-                               managed_preimages=managed)
+                               managed_preimages=managed, learning_single_edit=learning_edit)
             require_lifecycle_lock()
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             return fresh, candidate, old, decision, physical, engine
@@ -2451,10 +2755,75 @@ def _managed_names(decision: EffectiveDecision, proposal: str) -> tuple[str, ...
     return ()
 
 
+def _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace: Path, *,
+                                        queue_fd: int, epoch: str,
+                                        expected_tree: str | None = None,
+                                        installed_edit=None, installed_anchor=None) -> tuple:
+    """Bind the original complete ACK prefix to the same-epoch CAS boundary.
+
+    Caller holds original FD9/P2a/FD4/target locks and independently attests
+    the owner and P1. Before mutation also prove the full live ACK tree;
+    afterwards the installed-image attester checks the new tree instead.
+    No ACK, rollover, recovery or mutable history operation is allowed.
+    """
+    from auto_detect_cursor_chain import CursorChain, MAX_STEPS
+    from auto_detect_owner import LearningGenerationProof
+    from auto_detect_gui_hostlist import AUTO_HOSTLIST
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS
+    from neutral_schema3_previous_physical import COMMON_ACTIVE
+    from shared_apply_seal import _project_acked_learning_tree, _project_managed_learning_tree
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (type(proof) is not LearningGenerationProof or
+            proof.operation_id != proof.generation or workspace.name != proof.generation or
+            type(queue_fd) is not int or queue_fd < 3 or queue_fd == 9 or
+            queue.uid != 0 or receipts.uid != 0 or
+            type(epoch) is not str or re.fullmatch(r"[a-f0-9]{64}", epoch) is None):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_SCOPE_REQUIRED")
+    targets = {"auto": AUTO_HOSTLIST, **{name: OWNED_ROOT / (name + ".txt")
+                                       for name in KNOWN_HOSTLISTS}}
+    chain = CursorChain(receipts, queue)
+
+    def snapshot():
+        require_lifecycle_lock()
+        queue._verify()
+        if queue.locked_fd != queue_fd or queue.segments():
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_QUEUE_CHANGED")
+        tip = chain.learning_tip(proof, workspace, reclaim_unsealed=False,
+                                 _projection_targets=targets)
+        seq, ack = tip["sequence"], tip["previous_ack_sha256"]
+        if (tip["root"].parent.name != proof.generation or tip["cycle"] != 0 or
+                tip["slot"] is not None or tip["intent"] is not None or
+                tip.get("debug_cut_pending") is not None or tip["epoch_sha256"] != epoch or
+                type(seq) is not int or not 0 <= seq <= MAX_STEPS or
+                type(tip["acked_plans"]) is not tuple or len(tip["acked_plans"]) != seq or
+                type(ack) is not str or re.fullmatch(r"[a-f0-9]{64}", ack) is None or
+                (seq == 0) != (ack == epoch) or queue.segments() or queue.locked_fd != queue_fd):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_HISTORY_REQUIRED")
+        return tip
+
+    first = snapshot()
+    if expected_tree is not None and _project_acked_learning_tree(
+            workspace, COMMON_ACTIVE, first["acked_plans"], owner=0) != expected_tree:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_TREE_CHANGED")
+    if installed_edit is not None:
+        if (expected_tree is not None or installed_anchor !=
+                (first["sequence"], first["previous_ack_sha256"]) or
+                _project_managed_learning_tree(workspace, COMMON_ACTIVE, first, owner=0,
+                    edit=installed_edit, epoch=epoch, anchor=installed_anchor) != installed_edit.after_tree_sha256):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_INSTALLED_TREE_CHANGED")
+    elif installed_anchor is not None:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_INSTALLED_SCOPE_REQUIRED")
+    if snapshot() != first:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_ACK_HISTORY_CHANGED")
+    return first["sequence"], first["previous_ack_sha256"]
+
+
 def native_write_running_managed_file_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
-        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str) -> dict:
-    """Stage one RELOAD list or an inactive-only batch under the original three locks."""
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None) -> dict:
+    """Stage one RELOAD list or an inactive-only batch under the original locks."""
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _write_bound_managed_file_locked,
         _write_bound_managed_batch_locked, _restore_bound_managed_file_locked)
@@ -2465,10 +2834,103 @@ def native_write_running_managed_file_fd9(
 
     physical = native_recheck_running_prepared_fd9(
         operation, raw_pipe, source=source, semantic=semantic,
-        config_fd=config_fd, config_digest=config_digest)
+        config_fd=config_fd, config_digest=config_digest,
+        **({} if queue_fd is None else {"queue_fd": queue_fd}))
     store = SharedApplyOperation(owner=0)
     record = store.read()
     names = _managed_names(semantic.decision, semantic.lifecycle_proposal)
+    if queue_fd is not None:
+        # Private, original FD9/P2a/FD4 handoff only. The existing managed
+        # WAL Config gate remains closed for learning records.
+        from auto_detect_original_lock_handoff import (
+            CONFIG_PATH, _prepared_preview_scope, inherited_original_locks,
+            assert_inherited_config_fd)
+        from auto_detect_owner import (attest_prepared_ordinary_learning_predecessor,
+                                      attest_managed_learning_predecessor)
+        from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS, read_owned
+        from auto_detect_post_drop import _original_epoch_queue
+        from shared_apply_operation import _managed_learning_intent
+        from voice_ipfw_adapter import require_lifecycle_lock
+
+        edit = physical.learning_single_edit
+        if (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
+                not _prepared_preview_scope(record) or type(edit) is not LearningSingleEditPreimage or
+                operation != record["detail"]["id"] or physical.generation != operation or
+                physical.previous_generation != record["previous"]["id"] or
+                physical.previous_root_sha256 != record["previous_manifest"]["root_sha256"] or
+                semantic.candidate_root_sha256 != record["manifest"]["root_sha256"] or
+                semantic.lifecycle_proposal != "RELOAD" or names != (edit.name,) or
+                source.mode != "auto" or source.requested_enabled is not True or
+                type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
+                physical.config_base_sha256 != config_digest or config_digest != record["detail"]["base"] or
+                physical.release_sha256 != edit.before_tree_sha256 or physical.epoch_sha256 is None or
+                physical.executable_identity is None or physical.managed_preimages is not None or
+                physical.authorization != "NONE" or physical.physical_transition_allowed):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_SCOPE_REQUIRED")
+        prior_release = WORK / physical.previous_generation / "release"
+        running_sha256 = _managed_running_digest(physical.running, physical.executable_identity)
+        proof, epoch = attest_prepared_ordinary_learning_predecessor(record, config_fd)
+        if (epoch != physical.epoch_sha256 or
+                (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+                (physical.previous_generation, physical.previous_generation, config_digest) or
+                (proof.owner.pid, proof.owner.started) != (physical.running.pid, physical.running.started)):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_EPOCH_CHANGED")
+        queue, receipts = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+        workspace = WORK / proof.operation_id
+
+        def matches_pending(current):
+            return (type(current) is dict and current.get("phase") == MANAGED_WRITING and
+                    {k:v for k,v in current.items() if k not in ("phase", "managed")} ==
+                    {k:v for k,v in record.items() if k != "phase"} and
+                    type(current.get("managed")) is dict and
+                    all(current["managed"].get(k) == v for k,v in intent.items()))
+
+        def attest():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            current = store.read()
+            if current == record:
+                observed = attest_prepared_ordinary_learning_predecessor(current, config_fd)
+            elif matches_pending(current):
+                observed = attest_managed_learning_predecessor(current, config_fd)
+            else:
+                return False
+            return (observed == (proof, epoch) and
+                    _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace,
+                        queue_fd=queue_fd, epoch=epoch) == anchor and
+                    _native_managed_running_digest(prior_release, config_fd) == running_sha256 and
+                    store.read() == current)
+
+        def owned():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            data = read_owned(OWNED_ROOT, owner_uid=0)
+            if (type(data) is not dict or set(data) != set(KNOWN_HOSTLISTS) or
+                    any(type(value) is not str for value in data.values())):
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_P1_REQUIRED")
+            return {name:data[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
+
+        with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
+            with exclusive_destination_lock(AUTO_LOCK, 0, existing_only=True):
+                anchor = _managed_learning_ack_anchor_locked(queue, receipts, proof, workspace,
+                    queue_fd=queue_fd, epoch=epoch, expected_tree=edit.before_tree_sha256)
+                intent = _managed_learning_intent(record, edit, running_sha256=running_sha256,
+                    epoch_sha256=epoch, ack_anchor=anchor)
+                if store.read() != record or not attest():
+                    raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_OWNER_CHANGED")
+                try:
+                    return _write_bound_managed_file_locked(store, record, edit, parent=WORK,
+                        active=COMMON_ACTIVE, attest=attest, running_sha256=running_sha256,
+                        learning_owned=owned, learning_epoch_sha256=epoch, learning_ack_anchor=anchor)
+                except (OSError, ValueError, RuntimeError):
+                    pending = store.read()
+                    if matches_pending(pending):
+                        try:
+                            _restore_bound_managed_file_locked(store, pending, parent=WORK,
+                                active=COMMON_ACTIVE, attest=attest, learning_owned=owned)
+                        except (OSError, ValueError, RuntimeError):
+                            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_RESTORE_UNCERTAIN") from None
+                    raise
     if (type(record) is not dict or record.get("phase") != "prepared" or "found" in record or
             record["detail"]["id"] != physical.generation or
             record["detail"]["base"] != physical.config_base_sha256 or
@@ -2519,9 +2981,15 @@ def _managed_handoff_digest(value) -> str:
     return hashlib.sha256(_managed_handoff_json(asdict(value))).hexdigest()
 
 
-def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> dict:
+def _managed_handoff_scope(record, operation: str, *, running: bool = False,
+                           learning: bool = False) -> dict:
     from shared_apply_operation import _running_bound_page_scope
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
 
+    if learning:
+        if running or not _prepared_preview_scope(record) or record["detail"]["id"] != operation:
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SCOPE_REQUIRED")
+        return record["detail"]
     if (type(record) is not dict or record.get("phase") != "prepared" or
             "found" in record or record.get("manifest", {}).get("schema") != 1 or
             record.get("previous_manifest", {}).get("schema") != 1 or
@@ -2538,13 +3006,18 @@ def _managed_handoff_scope(record, operation: str, *, running: bool = False) -> 
 
 def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticReceipt,
                           raw_pipe: bytes, *, running: bool = False,
-                          unchanged_restart: bool = False, idle_pin: str | None = None) -> bytes:
+                          unchanged_restart: bool = False, idle_pin: str | None = None,
+                          learning: bool = False) -> bytes:
     from dataclasses import asdict
     from neutral_schema3_previous_physical import CompletePriorPreimage
 
     if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or
             type(semantic.previous_physical) is not CompletePriorPreimage or
-            type(running) is not bool or
+            type(running) is not bool or type(learning) is not bool or
+            (learning and (running or source.mode != "auto" or
+                semantic.lifecycle_proposal != "RELOAD" or
+                _managed_names(semantic.decision, semantic.lifecycle_proposal) not in
+                (("hostlist-youtube.txt",), ("hostlist-user.txt",)))) or
             (idle_pin is not None and (not running or type(idle_pin) is not str or
                 re.fullmatch(r"[a-f0-9]{64}", idle_pin) is None)) or
             type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count != 0 or
@@ -2562,6 +3035,8 @@ def _managed_handoff_wire(source: SourceGateReceipt, semantic: OriginalSemanticR
         "physical": asdict(semantic.previous_physical)}
     if idle_pin is not None:
         fields["idle_producer_sha256"] = idle_pin
+    if learning:
+        fields["learning"] = True
     header = _managed_handoff_json(fields)
     if len(header) > 8192:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_HEADER_TOO_LARGE")
@@ -2577,8 +3052,9 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     the complete existing locked physical/CAS writer. No nested PHP call.
     """
     from dataclasses import asdict
-    from neutral_schema3_previous_physical import CompletePriorPreimage
-    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_previous_physical import CompletePriorPreimage, COMMON_ACTIVE
+    from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
+        prepared_learning_observation_locked)
     from shared_apply_operation import SharedApplyOperation, _config_save_witness
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
@@ -2591,7 +3067,10 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
     store = SharedApplyOperation(owner=0)
     before = store.read()
-    detail = _managed_handoff_scope(before, operation, running=running)
+    learning = queue_fd is not None and not running
+    if learning and (type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_LOCK_REQUIRED")
+    detail = _managed_handoff_scope(before, operation, running=running, learning=learning)
     if witness != _config_save_witness(detail, verify_seal(WORK / operation, owner=0)["sha256"]["plan.json"]):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_CONFIG_CHANGED")
     line = stream.readline(8194)
@@ -2601,8 +3080,10 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     keys = {"source", "semantic", "physical"}
     if running and queue_fd is not None:
         keys.add("idle_producer_sha256")
+    if learning:
+        keys.add("learning")
     if (type(header) is not dict or set(header) != keys or
-            (queue_fd is not None and not running) or
+            (learning and header["learning"] is not True) or
             ("idle_producer_sha256" in header and (
                 type(header["idle_producer_sha256"]) is not str or
                 re.fullmatch(r"[a-f0-9]{64}", header["idle_producer_sha256"]) is None)) or
@@ -2623,9 +3104,11 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                 not (running and k == "resolved_wan_device" and data[k] is None))):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_PHYSICAL_INVALID")
     raw = stream.read(MAX_PIPE + 1)
-    if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (b"all", b"list"):
+    if len(raw) > MAX_PIPE or decode_pipe(raw)["mode"] not in (
+            (b"auto",) if learning else (b"all", b"list")):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_INVALID")
-    source = native_original_bound_effective_fd9(operation, raw, bound_record=before)
+    source = native_original_bound_effective_fd9(operation, raw,
+        **({"candidate_sha256": detail["candidate"]} if learning else {}), bound_record=before)
     if _managed_handoff_digest(source) != header["source"]:
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SOURCE_CHANGED")
     pin, old_pin = before["manifest"], before["previous_manifest"]
@@ -2634,7 +3117,28 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
                 engine_version=engine["engine_version"])
     old = _read_pinned_effective(detail=before["previous"], binding=old_pin, **read)
     candidate = _read_pinned_effective(detail=detail, binding=pin, **read)
-    decision = _ordinary_effective_decision(old, candidate)
+    if learning:
+        if (source.mode != "auto" or source.requested_enabled is not True or
+                candidate != (source.effective, True) or old[1] is not True):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SOURCE_CHANGED")
+        # Reconstruct the proposal from current ACK-qualified P1/CAS bytes,
+        # not from a decision or write permit supplied in the wire. The
+        # existing writer independently reattests this again before mutation.
+        with prepared_learning_observation_locked(before, queue_fd=queue_fd,
+                                                  config_fd=config_fd) as (tree, owned):
+            if tree != physical.active_release_sha256:
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_ACK_CHANGED")
+            edit = _observe_learning_single_edit(previous=WORK / before["previous"]["id"],
+                successor=WORK / operation, active=COMMON_ACTIVE,
+                previous_digest=detail["base"], candidate_digest=detail["candidate"],
+                ack_tree_sha256=tree, owned_known=owned, old=old[0], candidate=candidate[0],
+                owner_uid=0)
+            if (edit.physical_seal_sha256 != old_pin["seal_sha256"] or
+                    edit.logical_seal_sha256 != pin["seal_sha256"]):
+                raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_HANDOFF_SEAL_CHANGED")
+            decision = EffectiveDecision("RELOAD_SAFE_CANDIDATE", (edit.name,), ())
+    else:
+        decision = _ordinary_effective_decision(old, candidate)
     semantic = OriginalSemanticReceipt(operation, before["previous"]["id"],
         pin["root_sha256"], old_pin["root_sha256"], decision, physical,
         lifecycle_proposal=(_running_transaction_proposal(detail, source.requested_enabled, decision)
@@ -2646,7 +3150,7 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
     wire = (_managed_handoff_wire(source, semantic, raw, running=True,
                 unchanged_restart=_unchanged_running_restart(detail),
                 **({} if idle_pin is None else {"idle_pin": idle_pin})) if running else
-            _managed_handoff_wire(source, semantic, raw))
+            _managed_handoff_wire(source, semantic, raw, learning=learning))
     if (_managed_handoff_digest(semantic) != header["semantic"] or
             wire != line + raw or store.read() != before):
         raise OriginalSourceGateRefused("S10_MANAGED_HANDOFF_SEMANTIC_CHANGED")
@@ -2662,7 +3166,7 @@ def native_write_managed_handoff_locked(operation: str, witness: str, stream, *,
             raise OriginalSourceGateRefused("S13_RUNNING_PRE_SAVE_READBACK_REQUIRED")
         return verified
     return native_write_running_managed_file_fd9(operation, raw, source=source,
-        semantic=semantic, config_fd=config_fd, config_digest=detail["base"])
+        semantic=semantic, config_fd=config_fd, config_digest=detail["base"], **queue_args)
 
 
 def native_run_managed_apply_fd9(operation: str, raw_pipe: bytes, *,
@@ -3064,6 +3568,128 @@ def native_run_running_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     return expected
 
 
+def native_attest_managed_learning_config_fd9(operation: str, witness_sha256: str, *,
+                                               config_fd: int, queue_fd: int) -> dict:
+    """Read-only installed-image observation; never permission to save or ACK."""
+    return _native_managed_learning_config_fd9(operation, witness_sha256,
+        config_fd=config_fd, queue_fd=queue_fd, saved=False, checkpoint=False)
+
+
+def _native_checkpoint_managed_learning_config_fd9(operation: str, witness_sha256: str, *,
+                                                    config_fd: int, queue_fd: int,
+                                                    saved: bool) -> dict:
+    """Private original WAL transition; no public PHP/CLI route yet."""
+    return _native_managed_learning_config_fd9(operation, witness_sha256,
+        config_fd=config_fd, queue_fd=queue_fd, saved=saved, checkpoint=True)
+
+
+def _native_managed_learning_config_fd9(operation: str, witness_sha256: str, *,
+                                       config_fd: int, queue_fd: int,
+                                       saved: bool, checkpoint: bool) -> dict:
+    """Reuse the installed-image proof inside the original WAL checkpoint.
+
+    Keep original FD9/P2a/FD4/target locks through durable publication.
+    A saved candidate changes only logical Config, never the physical epoch.
+    """
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_bound_managed_installed_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_original_lock_handoff import (
+        CONFIG_PATH, assert_inherited_config_fd, inherited_original_locks)
+    from auto_detect_owner import attest_managed_learning_predecessor
+    from auto_detect_owned_sources import OWNED_ROOT, KNOWN_HOSTLISTS, read_owned
+    from auto_detect_post_drop import _original_epoch_queue
+    from neutral_schema3_previous_physical import COMMON_ACTIVE
+    from shared_apply_operation import (SharedApplyOperation, MANAGED_WRITING, MANAGED_CONFIG_SAVING,
+        DIGEST, _validate_record, _config_save_witness, _managed_learning_receipt)
+    from shared_apply_seal import WORK
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(operation) is not str or not _ID.fullmatch(operation) or
+            type(witness_sha256) is not str or not DIGEST.fullmatch(witness_sha256) or
+            type(config_fd) is not int or type(queue_fd) is not int or
+            min(config_fd, queue_fd) < 3 or config_fd == queue_fd or
+            9 in (config_fd, queue_fd) or type(saved) is not bool or
+            type(checkpoint) is not bool or (saved and not checkpoint)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    record = store.read()
+    phase = MANAGED_CONFIG_SAVING if saved else MANAGED_WRITING
+    if (type(record) is not dict or record.get("phase") != phase or
+            record["detail"]["id"] != operation or "learning" not in record["managed"] or
+            not {"ready", "barrier", "installed"} <= record["managed"].keys() or
+            "restore" in record["managed"]):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_INSTALLED_REQUIRED")
+    _validate_record(record)
+    row = record["managed"]
+    edit = _managed_learning_receipt(record)
+    def owner_proof():
+        return attest_managed_learning_predecessor(record, config_fd,
+            **({"saved": True} if saved else {}))
+
+    proof, epoch = owner_proof()
+    if (epoch != row["learning"]["epoch_sha256"] or
+            (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+            (edit.physical_generation, edit.physical_generation, edit.physical_candidate_sha256)):
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_EPOCH_CHANGED")
+    queue, receipts = _original_epoch_queue(tuple(Path(path).name for _, _, path in proof.learning))
+    anchor = (row["learning"]["ack_sequence"], row["learning"]["ack_sha256"])
+    prior_release = WORK / edit.physical_generation / "release"
+
+    def owned():
+        data = read_owned(OWNED_ROOT, owner_uid=0)
+        if (type(data) is not dict or set(data) != set(KNOWN_HOSTLISTS) or
+                any(type(value) is not str for value in data.values())):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_P1_REQUIRED")
+        result = {name: data[name].encode("utf-8") for name in KNOWN_HOSTLISTS}
+        if _learning_owned_source_pins(result) != edit.owned_source_sha256:
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_P1_CHANGED")
+        return result
+
+    def attest():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        seal = verify_seal(WORK / operation, owner=0)
+        if (_config_save_witness(record["detail"], seal["sha256"]["plan.json"]) != witness_sha256 or
+                store.read() != record or
+                owner_proof() != (proof, epoch) or
+                _managed_learning_ack_anchor_locked(queue, receipts, proof, WORK / proof.operation_id,
+                    queue_fd=queue_fd, epoch=epoch) != anchor or
+                _native_managed_running_digest(prior_release, config_fd) != row["running_sha256"]):
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OWNER_CHANGED")
+
+    def installed():
+        attest()
+        before = owned()
+        _attest_bound_managed_installed_locked(store, record, parent=WORK,
+            active=COMMON_ACTIVE, learning_owned=owned)
+        _managed_learning_ack_anchor_locked(queue, receipts, proof, WORK / proof.operation_id,
+            queue_fd=queue_fd, epoch=epoch, installed_edit=edit, installed_anchor=anchor)
+        if saved:
+            os.fsync(config_fd)
+        attest()
+        if owned() != before or store.read() != record:
+            raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OBSERVATION_CHANGED")
+        return True
+
+    with inherited_original_locks(queue, queue_fd, config_fd, CONFIG_PATH, owner_uid=0):
+        with exclusive_destination_lock(AUTO_LOCK, 0, existing_only=True):
+            if checkpoint:
+                result = store._checkpoint_managed_config(record, saved=saved,
+                    attest=installed, shared_work_parent=WORK, managed_learning=True)
+            else:
+                installed()
+                result = record
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    if store.read() != result:
+        raise OriginalSourceGateRefused("S14_MANAGED_LEARNING_CONFIG_OWNER_CHANGED")
+    return result
+
+
 def native_checkpoint_managed_config_fd9(operation: str, witness_sha256: str, *,
                                          config_fd: int, saved: bool) -> dict:
     """Original PHP owner: durable intent before save, exact commit after relock."""
@@ -3334,6 +3960,16 @@ def native_run_first_enabled_apply_fd9(operation: str, raw_pipe: bytes, *,
     committed = {**activating, "phase": "committed"}
     saved = store.read()
     pins = {"first_running_sha256", "first_pretraffic_sha256"} if learning else {"first_running_sha256"}
+    if (not learning and reply.returncode == 70 and reply.stdout == b"" and
+            type(saved) is dict and "failure" in saved and
+            {k: v for k, v in saved.items() if k != "failure"} == activating):
+        from status_error_original import ordinary_apply_failure_payload
+        cause = saved["failure"]["cause"]
+        ordinary_apply_failure_payload(operation, before["detail"]["page"], cause, reader=store.read)
+        raise OriginalSourceGateRefused({
+            "no-live-pid": "S14_FIRST_INERT_NO_LIVE_PID",
+            "stability-unverified": "S14_FIRST_INERT_STABILITY_UNVERIFIED",
+            "rule-add-rejected": "S14_FIRST_INERT_IPFW_ATTACH_FAILED"}[cause])
     if (reply.returncode != 0 or type(reply.stdout) is not bytes or
             not 0 < len(reply.stdout) <= 4096 or reply.stdout.count(b"\n") != 1 or
             not reply.stdout.endswith(b"\n") or
@@ -3413,7 +4049,18 @@ def _stopped_refusal_code(error: BaseException) -> str:
     if isinstance(error, (OriginalSourceGateRefused, QuiescentPreimageRefused,
                           SavedWanPreimageRefused, OriginalPredecessorRefused, RootStageRefused)):
         code = str(error)
-        if re.fullmatch(r"(?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
+        if code.startswith("S13_STOPPED_ACTIVATING_SX") and "_RC" in code:
+            # The extended form must pass the same finite stage/rc/code
+            # validator. A malformed extension cannot fall back to grammar.
+            match = re.fullmatch(r"S13_STOPPED_ACTIVATING_(SX2[1-3])_RC(1|70)(?:_([A-Z0-9_]{1,40}))?", code)
+            if match is not None and len(code) <= 64:
+                from shared_apply_operation import _stopped_physical_diagnostic
+                marker, rc, suffix = match.groups()
+                stderr = suffix.lower().replace("_", "-") if suffix is not None else "-"
+                raw = f"S13_STOPPED_TRACE={marker}\nS13_STOPPED_DIAGNOSTIC={marker}:{rc}:{stderr}\n".encode("ascii")
+                if _stopped_physical_diagnostic(raw, marker) is not None:
+                    return code
+        elif re.fullmatch(r"(?:S13_REMOVE_|S13_STOPPED_|S10_|ORIGINAL_|BOUND_|QUIESCENT_|RECOVERY_)[A-Z0-9_]{1,43}", code) and len(code) <= 64:
             return code
     # Fixed file IDs and line numbers locate an internal failure without
     # relaying an exception string, local data, paths or stack contents.
@@ -3433,7 +4080,7 @@ def _stopped_refusal_code(error: BaseException) -> str:
     return ("S13_STOPPED_REFUSED_%s_L%d" % last if last else "S13_STOPPED_APPLY_REFUSED")
 
 
-def _stopped_php_refusal_code(raw: bytes, record) -> str:
+def _stopped_php_refusal_code(raw: bytes, record, *, qualified_diagnostic: bool = False) -> str:
     """Only the deepest bounded checkpoint from the joined original writer."""
     phase = record.get("phase") if type(record) is dict else None
     label = phase.upper().replace("-", "_") if phase in (
@@ -3443,7 +4090,17 @@ def _stopped_php_refusal_code(raw: bytes, record) -> str:
         explicit = [line for line in lines if re.fullmatch(
             rb"S13_STOPPED_TRACE=SX(?:0[0-5]|1[4-9]|2[0-3])", line)]
         if len(explicit) == 1:
-            return "S13_STOPPED_" + label + "_" + explicit[0].split(b"=", 1)[1].decode("ascii")
+            marker = explicit[0].split(b"=", 1)[1].decode("ascii")
+            reason = "S13_STOPPED_" + label + "_" + marker
+            if qualified_diagnostic and phase == "activating":
+                from shared_apply_operation import _stopped_physical_diagnostic
+                diagnostic = _stopped_physical_diagnostic(raw, marker)
+                if diagnostic is not None:
+                    rc, code = diagnostic
+                    reason += "_RC" + str(rc)
+                    if code is not None:
+                        reason += "_" + code.upper().replace("-", "_")
+            return reason
         if len(explicit) > 1:
             return "S13_STOPPED_" + label + "_SX00"
         for line in reversed(lines):
@@ -3561,7 +4218,10 @@ def native_run_stopped_bound_apply_fd9(operation: str, raw_pipe: bytes, *,
     if (reply.returncode != 0 or not 0 < len(reply.stdout) <= 4096 or
             _managed_handoff_json(json.loads(reply.stdout)) != _managed_handoff_json(receipt) or
             store.read() != expected):
-        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, store.read()))
+        current = store.read()
+        raise OriginalSourceGateRefused(_stopped_php_refusal_code(reply.stderr, current,
+            qualified_diagnostic=(reply.returncode == 70 and reply.stdout == b"" and
+                                  source.requested_enabled and current == activating)))
     return expected
 
 
@@ -4875,8 +5535,12 @@ def main(argv: list[str] | None = None) -> int:
                 args[0], sys.stdin.buffer.read(MAX_PIPE + 1), args[1])
             print("apply-decision=" + choice + "\napplied-id=" + args[0])
             return 0
-        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError):
-            print("ORIGINAL_SOURCE_GATE_REFUSAL=S13_FIRST_INERT_APPLY_REFUSED", file=sys.stderr)
+        except (ValueError, RuntimeError, OSError, TypeError, KeyError, IndexError) as error:
+            reason = str(error) if type(error) is OriginalSourceGateRefused else ""
+            if reason not in ("S14_FIRST_INERT_NO_LIVE_PID", "S14_FIRST_INERT_STABILITY_UNVERIFIED",
+                              "S14_FIRST_INERT_IPFW_ATTACH_FAILED"):
+                reason = "S13_FIRST_INERT_APPLY_REFUSED"
+            print("ORIGINAL_SOURCE_GATE_REFUSAL=" + reason, file=sys.stderr)
             return 70
     if "--first-auto-apply" in args:
         if len(args) != 3 or args[-1] != "--first-auto-apply":

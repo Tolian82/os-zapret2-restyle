@@ -459,6 +459,63 @@
           "S13_NATIVE_REMOVE_FINAL_STOPPED=PASS"
         ]
       }
+    },
+    "s14-known-reload-check": {
+      "entrypoint": "scripts/stage2-opnsense-schema3-native-lifecycle.py",
+      "args": [
+        "--native-known-reload-check"
+      ],
+      "environment": {
+        "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1",
+        "ZAPRET2_G04_DISPOSABLE_NATIVE": "1",
+        "ZAPRET2_G04_RUNTIME_NATIVE": "1",
+        "ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL": "1",
+        "ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE": "1"
+      },
+      "runners": [
+        "tnas"
+      ],
+      "filesystems": [
+        "zfs"
+      ],
+      "prerequisites": [
+        "native-builder"
+      ],
+      "initial": "CLEAN",
+      "final": "STOPPED",
+      "runtime": "v1.0.7",
+      "timeout_seconds": 1100,
+      "requires_reboot": false,
+      "requires_disposable": false,
+      "cleanup": "purge",
+      "evidence": {
+        "prefix": "TZ6V4_SCHEMA3_NATIVE=",
+        "status": "PASS_S14_KNOWN_HOSTLIST_RELOAD_CHECK",
+        "source_field": "source_sha",
+        "fields": {
+          "single_reload_safe": true,
+          "multi_restart_required": true,
+          "inactive_refused": true,
+          "original_model_restored": true,
+          "readonly_check": true,
+          "foreign_config_preserved": true,
+          "foreign_ipfw_preserved": true,
+          "terminal_stopped": true,
+          "actual_power_reboot": false,
+          "disposable_fault_injection": false
+        },
+        "hex_fields": {
+          "generation": 32
+        },
+        "markers": [
+          "S14_NATIVE_KNOWN_RELOAD_BASELINE=PASS",
+          "S14_NATIVE_KNOWN_RELOAD_SINGLE=PASS",
+          "S14_NATIVE_KNOWN_RELOAD_MULTI=PASS",
+          "S14_NATIVE_KNOWN_RELOAD_INACTIVE=PASS",
+          "S14_NATIVE_KNOWN_RELOAD_RESTORED=PASS",
+          "S14_NATIVE_KNOWN_RELOAD_STOPPED=PASS"
+        ]
+      }
     }
   }
 }

@@ -21,15 +21,26 @@ firewall_shared_runtime()
     case "$1" in
         install)
             FIREWALL_SHARED_ATTACH_CAUSE=
+            FIREWALL_SHARED_ATTACH_STDERR_CODE=
             if _firewall_shared_receipt=$("$_firewall_shared_python" \
                 "${BACKEND_DIR}/voice_ipfw_adapter.py" shared "$1" "$2" "$3"); then
                 _firewall_shared_receipt=
                 return 0
             else
                 _firewall_shared_rc=$?
-                if [ "$_firewall_shared_receipt" = 'ipfw-attach-failure=rule-add-rejected' ]; then
-                    FIREWALL_SHARED_ATTACH_CAUSE=rule-add-rejected
-                fi
+                case "$_firewall_shared_receipt" in
+                    'ipfw-attach-failure=rule-add-rejected')
+                        FIREWALL_SHARED_ATTACH_CAUSE=rule-add-rejected ;;
+                    'ipfw-attach-failure=rule-add-rejected:stderr=invalid-argument'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=operation-not-permitted'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=permission-denied'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=no-buffer-space'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=out-of-memory'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=file-exists'|\
+                    'ipfw-attach-failure=rule-add-rejected:stderr=no-such-process')
+                        FIREWALL_SHARED_ATTACH_CAUSE=rule-add-rejected
+                        FIREWALL_SHARED_ATTACH_STDERR_CODE="${_firewall_shared_receipt##*:stderr=}" ;;
+                esac
                 _firewall_shared_receipt=
                 return "$_firewall_shared_rc"
             fi

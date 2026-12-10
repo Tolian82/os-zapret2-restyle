@@ -159,18 +159,26 @@ def setup_pristine_dependent():
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
     before = CONFIG.read_bytes()
-    if os.environ.get("ZAPRET2_G06_SHARED_NATIVE") == "1":
-        # The same public pinned stable-tag cache used by the Schema3 canary.
-        # Seed only the disposable G06 prerequisite; original G03 still
-        # obtains the upstream source, verifies the tag and builds the engine.
+    g06 = os.environ.get("ZAPRET2_G06_SHARED_NATIVE") == "1"
+    g07_ack = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+               os.environ.get("ZAPRET2_S14_ACK_RELOAD_DISPOSABLE") == "1")
+    g07_negative = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+                    os.environ.get("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE") == "1")
+    g07_batch = (os.environ.get("ZAPRET2_G07_NATIVE_LIFECYCLE") == "1" and
+                 os.environ.get("ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE") == "1")
+    if g06 or g07_ack or g07_negative or g07_batch:
+        # The published v1.0.7 cache is test-only setup metadata; the
+        # original G03 installer still fetches and builds the real engine.
         def fixture(filename):
             spec = importlib.util.spec_from_file_location(
-                "g04_g06_" + filename.replace("-", "_"), ROOT / "scripts" / filename)
+                "g04_setup_" + filename.replace("-", "_"), ROOT / "scripts" / filename)
             item = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(item)
             return item
         fixture("stage5-native-protected-update.py").seed_qualified_stable_tag_for_disposable_guest(
-            fixture("stage2-opnsense-g03-first-install.py"), g06_shared=True)
+            fixture("stage2-opnsense-g03-first-install.py"),
+            g06_shared=g06, g07_ack=g07_ack,
+            g07_negative=g07_negative, g07_batch=g07_batch)
     runtime.setup_upstream()
     require(CONFIG.read_bytes() == before,
             "G04_DEPENDENT_UPSTREAM_CHANGED_CONFIG")
