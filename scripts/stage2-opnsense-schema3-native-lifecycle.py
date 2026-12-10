@@ -190,7 +190,92 @@ def render_changed_auto_exit(original: bytes, *, after_save: bool) -> bytes:
     return source.replace(anchor, replacement).encode("utf-8")
 
 
+def s14_public_restart_failure_receipt(lines, restored_wal, *, validator):
+    """Match the exact original refusal plus authenticated optional D16 receipt.
+
+    The canonical original FD9 service prints a refusal and then, if the
+    original WAL contains its typed event, the PHP reply after the refusal.
+    Both terminal lines must agree with the original read-only WAL validator.
+    No unchecked JSON payload or post-failure success can be admitted.
+    """
+    refusal_prefix = "zapret-api-lifecycle-v1:restart:refused:"
+    diagnostic_prefix = "zapret-api-lifecycle-diagnostic-v1="
+    allowed = frozenset(("engine-start-no-live-pid",
+                         "engine-start-stability-unverified",
+                         "ipfw-attach-failed"))
+    if (type(lines) is not list or not lines or
+            not all(type(line) is str for line in lines) or
+            type(restored_wal) is not dict):
+        return False
+    if type(restored_wal.get("saved_start_failure")) is not dict:
+        return (not any(line.startswith(diagnostic_prefix) for line in lines)
+                and lines[-1] in {refusal_prefix + marker for marker in allowed}
+                and lines.count(lines[-1]) == 1)
+    if (len(lines) < 2 or not lines[-1].startswith(diagnostic_prefix) or
+            sum(line.startswith(diagnostic_prefix) for line in lines) != 1):
+        return False
+    payload = lines[-1][len(diagnostic_prefix):]
+    if not 0 < len(payload) <= 1024 or not payload.isascii():
+        return False
+    try:
+        # Original validator reconstructs the exact JSON from the existing
+        # restored WAL, checks its event and typed lifecycle projection,
+        # and requires a canonical one-line wire reply. Never accept a raw
+        # response solely because it parses as JSON.
+        marker = validator(payload.encode("ascii"),
+                           restored_wal["detail"]["id"],
+                           reader=lambda: restored_wal)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        return False
+    return (marker in allowed and lines[-2] == refusal_prefix + marker and
+            lines.count(refusal_prefix + marker) == 1 and
+            sum(line.startswith(refusal_prefix) for line in lines) == 1)
+
+
 def self_test() -> None:
+    # Native late-Start error must retain BOTH canonical refusal and
+    # finite authenticated diagnostic (not just last-line comparison).
+    sample_id = "a" * 32
+    sample_wal = {"detail": {"id": sample_id}, "saved_start_failure": {
+        "schema": 1, "code": "ENGINE_START_UNVERIFIED",
+        "cause": "no-live-pid", "operation_id": sample_id}}
+    sample_payload = '{"result":"saved-start-restored-failure"}'
+    valid_last = "zapret-api-lifecycle-diagnostic-v1=" + sample_payload
+    valid_refusal = "zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"
+    valid_lines = ["native-common-stopped=" + sample_id,
+                   valid_refusal, valid_last]
+    def source_validator(raw, operation, *, reader):
+        if (raw != sample_payload.encode("ascii") or
+                operation != sample_id or reader() != sample_wal):
+            raise ValueError("S14_RESTART_SOURCE_DIAGNOSTIC_REFUSED")
+        return "engine-start-no-live-pid"
+    require(s14_public_restart_failure_receipt(
+                valid_lines, sample_wal, validator=source_validator),
+            "S14_RESTART_SOURCE_EXTENDED_RECEIPT_VALID")
+    invalid_receipts = (
+        valid_lines[:-1],
+        [valid_lines[0], valid_last, valid_refusal],
+        valid_lines + [valid_last],
+        [valid_lines[0], valid_refusal,
+         valid_last.replace("saved-start-restored-failure", "wrong")],
+        [valid_lines[0], valid_refusal.replace("no-live-pid",
+                                            "stability-unverified"), valid_last],
+        [valid_lines[0], valid_refusal, valid_last + " "],
+        [valid_lines[0], valid_refusal, valid_last + "x" * 1100],
+        [valid_lines[0], valid_refusal, valid_last + "\\u0430"],
+    )
+    for bad in invalid_receipts:
+        require(not s14_public_restart_failure_receipt(
+                    bad, sample_wal, validator=source_validator),
+                "S14_RESTART_SOURCE_EXTENDED_RECEIPT_FALSE_ACCEPT")
+    require(s14_public_restart_failure_receipt(
+                [valid_lines[0], valid_refusal], {"detail": {"id": sample_id}},
+                validator=source_validator) and
+            not s14_public_restart_failure_receipt(
+                [valid_lines[0], valid_refusal, valid_last],
+                {"detail": {"id": sample_id}}, validator=source_validator),
+            "S14_RESTART_SOURCE_LEGACY_RECEIPT_MISMATCH")
+    print("S14_RESTART_TYPED_TERMINAL_SOURCE=PASS", flush=True)
     for label in ("before", "after"):
         script = render_reboot_observer(label)
         require(subprocess.run(["/bin/sh", "-n"], input=script, capture_output=True,
@@ -6590,6 +6675,15 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                         event["operation_id"] == failed_wal["detail"]["id"] and
                         {key: value for key, value in failed_wal.items()
                          if key != "saved_start_failure"} == expected_restored)
+            # Read-only original product verifier; never duplicate the
+            # WAL's authority in the canary fixture or ignore trailing JSON.
+            import status_error_original as original_status_error
+            require(Path(original_status_error.__file__).resolve() ==
+                    (SERVICE.parent / "backend" / "status_error_original.py").resolve(),
+                    "S12_NATIVE_RESTART_ORIGINAL_DIAG_VERIFIER_UNQUALIFIED")
+            native_public_failure_valid = s14_public_restart_failure_receipt(
+                failure_lines, failed_wal,
+                validator=original_status_error.verify_saved_start_failure_reply)
             failure_predicates = {
                 "watcher_finished": not watcher.is_alive(),
                 "watcher_errors_empty": not watcher_errors,
@@ -6599,10 +6693,7 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                 "exit_rc70": failed_restart.returncode == 70,
                 "one_original_stop_receipt": (
                     failure_lines.count("native-common-stopped=" + restart_id) == 1),
-                "typed_public_refusal": failure_lines[-1:] in (
-                    ["zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"],
-                    ["zapret-api-lifecycle-v1:restart:refused:engine-start-stability-unverified"],
-                    ["zapret-api-lifecycle-v1:restart:refused:ipfw-attach-failed"]),
+                "typed_public_refusal": native_public_failure_valid,
                 "no_false_success": not any(line.startswith((
                     "native-common-boot=",
                     "zapret-api-lifecycle-before-v1:restart:",
