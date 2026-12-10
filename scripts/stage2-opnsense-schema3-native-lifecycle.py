@@ -4741,7 +4741,7 @@ def retired_disable_journey(saved, retry_id, retry_pid, retry_wal,
 
 
 def execute(*, crash: bool = False, start_preflight: bool = False,
-            start_physical: bool = False, stopped_p2c: bool = False,
+            start_physical: bool = False, browser_prepare: bool = False, stopped_p2c: bool = False,
             stopped_list: bool = False, first_on: bool = False,
             reusable_auto: bool = False, auto_no_change: bool = False,
             reusable_list: bool = False, retired_disable: bool = False,
@@ -4820,6 +4820,9 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
     if running_auto_recovery_fault:
         require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
                 "S13_RUNNING_AUTO_FAULT_REUSABLE_GUEST_FORBIDDEN")
+    if browser_prepare:
+        require(os.environ.get("ZAPRET2_S14_BROWSER_NATIVE") == "1",
+                "S14_BROWSER_DISPOSABLE_PROFILE_REQUIRED")
     g04 = module("stage2-opnsense-g04-native-config.py")
     # The SAME official-Mk physical archive, pkg installation and real
     # upstream v1.0.7 as ordinary G04/G07. No direct Config XML editing.
@@ -4963,6 +4966,23 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             (not (start_physical or auto_no_change or retired_disable or retired_enable) or saved_root.findtext("general/autorestart") == "daily"),
             "CANARY_SCHEMA3_NATIVE_CONFIG_NOT_COMMITTED")
 
+    if browser_prepare:
+        # Only the existing original physical owner may Start/Stop. This
+        # leaves a real G04-installed bound Auto STOPPED preimage for one
+        # authenticated Chromium Start. No test-only process or FD9 owner.
+        original_config = CONFIG.read_bytes()
+        original_journal = JOURNAL.read_bytes()
+        service_action("stop")
+        check_process(False)
+        stopped_receipts(ident, learning, debug_inode)
+        require(CONFIG.read_bytes() == original_config and
+                JOURNAL.read_bytes() == original_journal and
+                not g04_runtime.owned_rules(),
+                "S14_BROWSER_STOPPED_ORIGINAL_OWNER_CHANGED")
+        print("S14_BROWSER_FIRST_AUTO_STOP_CONFIRMED=PASS", flush=True)
+        return {"status": "PASS_S14_BROWSER_BOUND_AUTO_STOPPED_READY",
+                "source_sha": head, "physical_first_owner": True,
+                "ready_for_genuine_browser_start": True}
     if remove_auto:
         prior = json.loads(JOURNAL.read_bytes())
         before_rules = stopped_list_kernel_census()
@@ -7124,7 +7144,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-known-reload-check"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-browser-prepare"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-known-reload-check"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -7135,6 +7155,7 @@ def main() -> int:
         record = execute(crash=sys.argv[1:] == ["--native-crash"],
                          start_preflight=sys.argv[1:] == ["--native-start-preflight"],
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
+                         browser_prepare=sys.argv[1:] == ["--native-browser-prepare"],
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
                          wan_only=sys.argv[1:] == ["--native-static-ipv6-wan"],
