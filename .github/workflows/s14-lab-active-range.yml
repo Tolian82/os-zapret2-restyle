@@ -68,9 +68,26 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            # Reuse the previously qualified OPNsense-signed G07 archive:
+            # stock catalogue lacks gmake; never enable a FreeBSD fallback.
             export GITHUB_ACTIONS=true
+            archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+            trap 'rm -rf "$archive_dir"' EXIT
+            archive_rc=0
+            archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+            printf '%s\n' "$archive_log"
+            archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+            if [ "$archive_rc" -ne 78 ] ||
+               [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+               [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+               [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+               [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+              echo S14_LAB_ARCHIVE_HANDOFF_REFUSED >&2
+              exit 1
+            fi
+            export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+            unset archive_log archive_rc archive_marker
+            echo S14_LAB_ARCHIVE_HANDOFF=PASS
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
             export ZAPRET2_NATIVE_BUILD_CI=1
