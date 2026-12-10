@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""S14.4 disposable original-FD9 physical Start → actual installed Chromium RU/EN.
+
+Test-only: no intercepts for mutating HTTP; no second lifecycle writer/lock.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+ENGINE = Path('/usr/local/etc/zapret2/binaries/my/dvtws2')
+PID = Path('/var/run/dvtws2.pid')
+JOURNAL = Path('/var/db/zapret2/shared-apply/operation.json')
+CONFIG = Path('/conf/config.xml')
+SERVICE = Path('/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh')
+
+
+def need(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def native_watcher():
+    need(sys.platform.startswith('freebsd') and os.geteuid() == 0 and
+         os.environ.get('GITHUB_ACTIONS') == 'true' and
+         os.environ.get('ZAPRET2_S14_BROWSER_NATIVE') == '1' and
+         Path('/usr/local/opnsense').is_dir(),
+         'S14_BROWSER_DISPOSABLE_GUEST_REQUIRED')
+    before = JOURNAL.read_bytes()
+    prior = json.loads(before)
+    need(prior.get('phase') in ('committed', 'restored') and
+         prior.get('manifest', {}).get('schema') == 2 and
+         re.fullmatch('[a-f0-9]{32}', prior['detail']['id']) is not None and
+         not PID.exists() and not PID.is_symlink() and
+         ENGINE.is_file() and not ENGINE.is_symlink(),
+         'S14_BROWSER_STOPPED_BOUND_AUTO_PREIMAGE_REFUSED')
+    original_config = hashlib.sha256(CONFIG.read_bytes()).digest()
+    status = subprocess.run([str(SERVICE), 'status'], capture_output=True, timeout=30)
+    need(status.returncode == 1 and b'not running' in status.stdout,
+         'S14_BROWSER_REAL_STOPPED_STATUS_REQUIRED')
+    print('S14_BROWSER_NATIVE_WATCHER_READY', flush=True)
+    deadline = time.monotonic() + 210
+    candidate = None
+    victim = None
+    while time.monotonic() < deadline:
+        record = None
+        try:
+            if PID.is_file() and not PID.is_symlink():
+                raw = PID.read_text().strip()
+                if raw.isascii() and raw.isdecimal() and int(raw) > 1:
+                    trial = json.loads(JOURNAL.read_bytes())
+                    if (trial.get('phase') == 'activating' and
+                            trial.get('previous') == prior['detail'] and
+                            trial.get('previous_manifest') == prior['manifest'] and
+                            trial.get('detail', {}).get('id') != prior['detail']['id'] and
+                            re.fullmatch('[a-f0-9]{32}', trial['detail']['id'])):
+                        fresh = int(raw)
+                        proc = subprocess.run(['/bin/ps', '-ww', '-p', str(fresh),
+                            '-o', 'command='], capture_output=True, text=True, timeout=5)
+                        argv = proc.stdout.strip().splitlines()
+                        if (proc.returncode == 0 and len(argv) == 1 and
+                                (argv[0] == str(ENGINE) or
+                                 argv[0].startswith(str(ENGINE) + ' ')) and
+                                PID.read_text().strip() == raw and
+                                json.loads(JOURNAL.read_bytes()) == trial):
+                            record = trial
+                            victim = fresh
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            record = None
+        if record is not None:
+            candidate = record
+            os.kill(victim, signal.SIGKILL)
+            break
+        time.sleep(0.025)
+    need(candidate is not None, 'S14_BROWSER_NEW_ATTESTED_ENGINE_NOT_OBSERVED')
+    # The original FD9 is the ONLY owner that can restore this real failure.
+    deadline = time.monotonic() + 160
+    restored = None
+    while time.monotonic() < deadline:
+        try:
+            observed = json.loads(JOURNAL.read_bytes())
+            if (observed.get('phase') == 'restored' and
+                    observed.get('detail', {}).get('id') == candidate['detail']['id'] and
+                    isinstance(observed.get('saved_start_failure'), dict)):
+                restored = observed
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+    need(restored is not None, 'S14_BROWSER_ORIGINAL_WAL_NOT_RESTORED')
+    event = restored['saved_start_failure']
+    need(event.get('code') == 'ENGINE_START_UNVERIFIED' and
+         event.get('cause') in ('no-live-pid', 'stability-unverified') and
+         event.get('operation_id') == candidate['detail']['id'] and
+         {k:v for k,v in restored.items() if k != 'saved_start_failure'} ==
+            {**candidate, 'phase':'restored'} and
+         hashlib.sha256(CONFIG.read_bytes()).digest() == original_config,
+         'S14_BROWSER_RESTORED_WAL_OR_CONFIG_NOT_EXACT')
+    no_pid = not PID.exists() and not PID.is_symlink()
+    census = subprocess.run(['/bin/ps','-axww','-o','pid=','-o','command='],
+                            capture_output=True, text=True, timeout=15)
+    active = [row for row in census.stdout.splitlines()
+              if len(row.strip().split(None, 1)) == 2 and
+              (row.strip().split(None, 1)[1] == str(ENGINE) or
+               row.strip().split(None, 1)[1].startswith(str(ENGINE) + ' '))]
+    result = subprocess.run([str(SERVICE),'status'], capture_output=True, text=True, timeout=30)
+    fw = subprocess.run(['/sbin/ipfw','list'], capture_output=True, text=True, timeout=15)
+    owned = [row for row in fw.stdout.splitlines() if row.split() and
+             row.split()[0].isdigit() and 19000 <= int(row.split()[0]) <= 19099]
+    need(no_pid and census.returncode == 0 and not active and
+         result.returncode == 1 and 'not running' in result.stdout and
+         fw.returncode == 0 and not owned,
+         'S14_BROWSER_ORIGINAL_STOPPED_PROCESS_IPFW_RESIDUE')
+    print('S14_BROWSER_NATIVE_ORIGINAL_D16_RESTORED=PASS:' +
+          candidate['detail']['id'], flush=True)
+
+
+def actual_browser(locale):
+    from playwright.sync_api import sync_playwright
+    need(locale in ('en','ru') and os.environ.get('GITHUB_ACTIONS') == 'true' and
+         os.environ.get('ZAPRET2_S14_BROWSER_NATIVE') == '1',
+         'S14_BROWSER_QUALIFIED_HOST_ONLY')
+    folder = Path(os.environ['RUNNER_TEMP']) / 'zapret2-browser-ssh'
+    key,known = folder/'key',folder/'known_hosts'
+    need(key.is_file() and known.is_file(), 'S14_BROWSER_DISPOSABLE_SSH_KEY_REQUIRED')
+    ssh = ['ssh','-T','-i',str(key),'-p','32222','-o','BatchMode=yes',
+           '-o','ConnectTimeout=20','-o','StrictHostKeyChecking=accept-new',
+           '-o','UserKnownHostsFile='+str(known),'root@127.0.0.1',
+           'env','GITHUB_ACTIONS=true','ZAPRET2_S14_BROWSER_NATIVE=1',
+           '/usr/local/bin/python3','/root/s14-browser-physical.py','--native-watch']
+    watcher = subprocess.Popen(ssh,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                               text=True,bufsize=1)
+    payload = None
+    observed = None
+    try:
+        ready,_,_ = select.select([watcher.stdout],[],[],60)
+        need(bool(ready) and watcher.stdout.readline().strip() ==
+             'S14_BROWSER_NATIVE_WATCHER_READY' and watcher.poll() is None,
+             'S14_BROWSER_REAL_ORIGINAL_WATCHER_NOT_READY')
+        with sync_playwright() as pw:
+            kwargs = {'executable_path':os.environ['STAGE5_LOCAL_CHROMIUM']} if os.environ.get('STAGE5_LOCAL_CHROMIUM') else {}
+            browser = pw.chromium.launch(headless=True,**kwargs)
+            try:
+                ctx = browser.new_context(ignore_https_errors=True)
+                page = ctx.new_page()
+                actions = []
+                page.on('request',lambda req: actions.append(req.url.split('?')[0].rsplit('/',1)[-1])
+                    if req.method=='POST' and req.url.split('?')[0].endswith((
+                        '/api/zapret/service/start','/api/zapret/service/stop',
+                        '/api/zapret/service/restart')) else None)
+                origin='https://127.0.0.1:18443'
+                page.goto(origin+'/index.php',wait_until='domcontentloaded',timeout=45000)
+                page.locator('input[name="usernamefld"]').fill('root')
+                page.locator('input[name="passwordfld"]').fill('opnsense')
+                submit=page.locator('button[type="submit"],input[type="submit"]')
+                if submit.count(): submit.first.click()
+                else: page.locator('input[name="passwordfld"]').press('Enter')
+                with page.expect_response(lambda r:'/api/zapret/settings/get' in r.url and r.status==200,timeout=45000):
+                    page.goto(origin+'/ui/zapret',wait_until='domcontentloaded',timeout=45000)
+                need(page.evaluate('document.documentElement.lang || ""').lower().startswith(locale),
+                     'S14_BROWSER_INSTALLED_LOCALE_WRONG_'+locale)
+                page.locator('form#frm_GeneralSettings').wait_for(timeout=45000)
+                page.wait_for_function("() => {let b=document.querySelector('#zapretServiceControl'); return !!b && !b.disabled && b.offsetWidth>0 && b.textContent.trim().length>0;}",timeout=30000)
+                need(page.locator('#zapretServiceControl').inner_text().strip().lower() in
+                     ('start','запустить','старт'), 'S14_BROWSER_SERVICE_CONTROL_NOT_START')
+                with page.expect_response(lambda r:r.request.method=='POST' and
+                    r.url.split('?')[0].endswith('/api/zapret/service/start'),timeout=220000) as reply:
+                    page.locator('#zapretServiceControl').click(timeout=15000)
+                result=reply.value
+                need(400 <= result.status < 600,'S14_BROWSER_PHYSICAL_START_HTTP_NOT_REFUSED')
+                payload=result.json()
+                msg=payload.get('errorMessage') if isinstance(payload,dict) else None
+                need(isinstance(msg,str) and '\nZapret2 diagnostic: ' in msg,
+                     'S14_BROWSER_ORIGINAL_PHP_DIAGNOSTIC_NOT_HTTP')
+                prefix,raw=msg.split('\nZapret2 diagnostic: ',1)
+                cases={
+                    'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.':'ENGINE_START_NO_LIVE_PID',
+                    'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.':'ENGINE_START_STABILITY_UNVERIFIED',
+                }
+                diag=json.loads(raw)
+                need(prefix in cases and isinstance(diag,dict) and
+                     diag.get('schema')==1 and diag.get('action')=='start' and
+                     diag.get('code')==cases[prefix] and diag.get('stage')=='D16' and
+                     diag.get('exit_status')==70 and
+                     diag.get('runtime_before')=='STOPPED' and
+                     diag.get('runtime_after')=='STOPPED' and
+                     diag.get('active_generation') is None and
+                     diag.get('verification')=='verified' and
+                     isinstance(diag.get('operation_id'),str) and
+                     re.fullmatch('[a-f0-9]{32}',diag['operation_id']) is not None and
+                     isinstance(diag.get('log_ref'),str) and
+                     re.fullmatch('original-shared-apply-journal:'+diag['operation_id']+':[a-f0-9]{64}',diag['log_ref']) is not None,
+                     'S14_BROWSER_PHP_START_D16_NOT_CANONICAL')
+                visible='Диагностика: D16 /' if locale=='ru' else 'Diagnostic: D16 /'
+                page.get_by_text(visible,exact=False).first.wait_for(state='visible',timeout=15000)
+                page.get_by_text(diag['log_ref'],exact=False).first.wait_for(state='visible',timeout=15000)
+                title='Ошибка управления службой' if locale=='ru' else 'Service operation failed'
+                page.get_by_text(title,exact=False).first.wait_for(state='visible',timeout=15000)
+                need(actions==['start'],'S14_BROWSER_UNEXPECTED_MUTATING_ACTION')
+                observed=diag['operation_id']
+                ctx.close()
+            finally:
+                browser.close()
+    finally:
+        try:
+            output,err=watcher.communicate(timeout=190)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('S14_BROWSER_ORIGINAL_WATCHER_TIMEOUT') from None
+    need(observed is not None and watcher.returncode==0 and
+         output.splitlines()==['S14_BROWSER_NATIVE_ORIGINAL_D16_RESTORED=PASS:'+observed],
+         'S14_BROWSER_PHP_GUI_AND_WAL_CAUSE_NOT_SAME_OPERATION')
+    receipt={'locale':locale,'physical_start_http_failed':True,'visible_d16':True,
+             'original_fd9_wal_restored':True,'mutating_requests':['start'],
+             'diagnostic_operation_matched':True,'source':'real-installed-opnsense-chromium'}
+    path=Path('dist/s14-browser-physical-'+locale+'.json')
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(receipt,sort_keys=True)+'\n')
+    print('S14_NATIVE_BROWSER_PHYSICAL_D16_'+locale.upper()+'=PASS',flush=True)
+
+
+def main():
+    modes={'--native-watch':native_watcher,'--browser-en':lambda:actual_browser('en'),
+           '--browser-ru':lambda:actual_browser('ru')}
+    if sys.argv[1:] not in ([item] for item in modes):
+        print('S14_BROWSER=REFUSED_INVALID_MODE',file=sys.stderr)
+        return 2
+    try:
+        modes[sys.argv[1]]()
+    except (OSError,RuntimeError,ValueError,TypeError,KeyError,subprocess.TimeoutExpired) as exc:
+        text=str(exc)
+        if not re.fullmatch('[A-Z0-9_]{5,100}',text): text='UNKNOWN'
+        print('S14_BROWSER=REFUSED:'+text,file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__=='__main__':
+    raise SystemExit(main())
