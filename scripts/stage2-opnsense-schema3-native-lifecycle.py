@@ -6750,6 +6750,68 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                 }
                 raise RuntimeError("S12_NATIVE_PUBLIC_RESTART_FAILED_START_NOT_RESTORED:" +
                                    json.dumps(evidence, sort_keys=True))
+
+            # S14.4: route the ACTUAL original FD9 failure stdout to the
+            # INSTALLED native PHP controller, not a synthetic marker/mocked
+            # Backend or second service invocation. No new mutation.
+            installed_php = r'''require_once('script/load_phalcon.php');
+$raw = file_get_contents('php://stdin');
+if (!is_string($raw) || strlen($raw) > 1400 ||
+    !str_contains($raw, 'zapret-api-lifecycle-diagnostic-v1=')) {
+    fwrite(STDERR, 'S14_NATIVE_PHP_INPUT_REFUSED');
+    exit(69);
+}
+$klass = \OPNsense\Zapret\Api\ServiceController::class;
+if (!class_exists($klass)) {
+    fwrite(STDERR, 'S14_NATIVE_INSTALLED_CONTROLLER_UNAVAILABLE');
+    exit(69);
+}
+$parser = new \ReflectionMethod($klass, 'physicalStartFailureDiagnostic');
+$found = $parser->invoke(null, 'restart', $raw);
+$allowed = ['engine-start-no-live-pid', 'engine-start-stability-unverified'];
+if (!is_array($found) || array_keys($found) !== ['cause','terminal'] ||
+    !in_array($found['cause'], $allowed, true) || !is_array($found['terminal']) ||
+    $found['terminal']['schema'] !== 1 || $found['terminal']['stage'] !== 'D16' ||
+    $found['terminal']['action'] !== 'start' || $found['terminal']['exit_status'] !== 70 ||
+    $found['terminal']['runtime_before'] !== 'STOPPED' ||
+    $found['terminal']['runtime_after'] !== 'STOPPED' ||
+    $found['terminal']['verification'] !== 'verified' ||
+    $found['terminal']['active_generation'] !== null) {
+    fwrite(STDERR, 'S14_NATIVE_INSTALLED_PHP_D16_REFUSED');
+    exit(70);
+}
+echo json_encode($found, JSON_UNESCAPED_SLASHES);
+'''
+            installed_result = subprocess.run(
+                ["/usr/local/bin/php", "-r", installed_php],
+                input=failed_restart.stdout, capture_output=True,
+                text=True, timeout=40, check=False)
+            try:
+                installed_diagnostic = json.loads(installed_result.stdout)
+            except (TypeError, ValueError):
+                installed_diagnostic = None
+            expected_codes = {
+                "engine-start-no-live-pid": "ENGINE_START_NO_LIVE_PID",
+                "engine-start-stability-unverified": "ENGINE_START_STABILITY_UNVERIFIED",
+            }
+            physical_cause = original_status_error.verify_saved_start_failure_reply(
+                failure_lines[-1].split("=", 1)[1].encode("ascii"),
+                failed_wal["detail"]["id"], reader=lambda: failed_wal)
+            native_installed_php_valid = (
+                installed_result.returncode == 0 and
+                isinstance(installed_diagnostic, dict) and
+                set(installed_diagnostic) == {"cause", "terminal"} and
+                installed_diagnostic["cause"] == physical_cause and
+                isinstance(installed_diagnostic["terminal"], dict) and
+                installed_diagnostic["terminal"].get("code") == expected_codes.get(physical_cause) and
+                installed_diagnostic["terminal"].get("operation_id") == failed_wal["detail"]["id"] and
+                installed_diagnostic["terminal"].get("log_ref") ==
+                    json.loads(failure_lines[-1].split("=", 1)[1])["log_ref"])
+            require(native_installed_php_valid,
+                    "S14_NATIVE_INSTALLED_PHP_RESTART_D16_REFUSED:php_rc=" +
+                    str(installed_result.returncode))
+            print("S14_NATIVE_INSTALLED_PHP_RESTART_D16=PASS", flush=True)
+
             print("S12_NATIVE_PUBLIC_RESTART_TEST_ONLY_FRESH_SIGKILL=PASS", flush=True)
             aborted = failed_wal["detail"]["id"]
             require(aborted not in (restart_id, public_id, candidate_id) and
