@@ -12,7 +12,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  pinned-curl-archive-preflight:
+    name: Exact signed private curl archive availability
+    if: >-
+      ${{ github.event_name == 'push' && github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced && github.ref == format('refs/heads/ci/native/s14-browser/{0}', github.sha) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Restore prior qualified source archive, never use a replacement
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+      - name: Exact signed archived package SHA must match frozen policy
+        shell: bash
+        env:
+          PIN_CACHE_HIT: ${{ steps.curl-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$PIN_CACHE_HIT" != true ]; then
+            echo 'S14_BROWSER=BLOCKED_PINNED_SIGNED_ARCHIVE_NOT_ACCESSIBLE_FOR_BRANCH' >&2
+            exit 2
+          fi
+          python3 - <<'PY'
+          import hashlib,json,re
+          from pathlib import Path
+          lock=json.loads(Path('compatibility.json').read_text())['private_curl_impersonate']
+          cache=Path('.ci-private-curl-cache')
+          assert lock['selection']=='pinned' and cache.is_dir() and not cache.is_symlink()
+          entries=list(cache.rglob('*'))
+          assert all(not p.is_symlink() and (p.is_dir() or p.is_file()) for p in entries)
+          files=[p for p in entries if p.is_file()]
+          assert len(files)==1
+          relative=files[0].relative_to(cache).as_posix()
+          assert re.fullmatch(r'([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg',relative)
+          assert hashlib.sha256(files[0].read_bytes()).hexdigest()==lock['source_pkg_sha256']
+          print('S14_BROWSER_QUALIFIED_PINNED_CURL_CACHE=PASS')
+          PY
+
   installed-physical-start-dialog:
+    needs: pinned-curl-archive-preflight
     if: >-
       ${{ github.event_name == 'push' && github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced && github.ref == format('refs/heads/ci/native/s14-browser/{0}', github.sha) }}
     runs-on: ubuntu-latest
@@ -29,6 +72,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - name: Restore exact approved private package into this isolated guest only
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+          fail-on-cache-miss: true
       - name: Exact source and test-only browser boundary
         shell: bash
         run: |
@@ -92,6 +141,7 @@ jobs:
             fi
             export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_CURL_CI_CACHE=1
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1 ZAPRET2_G04_DISPOSABLE_NATIVE=1
             export ZAPRET2_G04_RUNTIME_NATIVE=1 ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1 ZAPRET2_S14_BROWSER_NATIVE=1
