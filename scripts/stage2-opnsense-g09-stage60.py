@@ -225,10 +225,19 @@ def execute():
     head = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "G09_REQUIRES_EXACT_HEAD")
     g08 = module("stage2-opnsense-g08-prestart-lab.py")
-    g08.module("stage2-opnsense-g05-wan-save.py").main()
+    # Reuse the qualified G08 pre-first-Start composition. Plain G05.main()
+    # performs S06/S07 followups and may leave an "ipset" generated output;
+    # plain G03.main() expects a pristine template root and then exercises
+    # a five-list ordinary Start/Restart, invalidating G09's STOPPED baseline.
+    g05 = g08.module("stage2-opnsense-g05-wan-save.py")
+    g03 = g08.module("stage2-opnsense-g03-first-install.py")
+    g05.main(prestart_lab=True)
     need(not g08.ENGINE.exists() and not g08.JOURNAL.exists(),
          "G09_NOT_COLD_NO_ENGINE")
-    g08.module("stage2-opnsense-g03-first-install.py").main()
+    g08.actual_g03_upstream_install_without_ordinary_start(g03)
+    need(g08.ENGINE.is_file() and not g08.ENGINE.is_symlink() and
+         not g08.PID.exists() and not g08.JOURNAL.exists(),
+         "G09_UPSTREAM_NOT_STILL_STOPPED")
     saved = g08.CONFIG.read_bytes()
     config = ET.fromstring(saved).find("./OPNsense/Zapret")
     need(config is not None and config.findtext("general/waninterface") == "wan" and
