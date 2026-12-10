@@ -5,6 +5,7 @@ Test-only: no intercepts for mutating HTTP; no second lifecycle writer/lock.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -131,6 +132,78 @@ def native_watcher():
           candidate['detail']['id'], flush=True)
 
 
+
+def install_test_only_php_trace():
+    """Instrument only a disposable guest with read-only, bounded PHP input metadata.
+
+    This is NOT a native product acceptance witness. Never change FD9,
+    Config, backend request, output, or application error handling.
+    """
+    need(sys.platform.startswith('freebsd') and os.geteuid() == 0 and
+         os.environ.get('GITHUB_ACTIONS') == 'true' and
+         os.environ.get('ZAPRET2_S14_BROWSER_NATIVE') == '1' and
+         Path('/root/s14-browser-preimage.sha256').is_file(),
+         'S14_PHP_TRACE_DISPOSABLE_ROOT_REQUIRED')
+    rel='mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php'
+    installed=Path('/usr/local/opnsense')/rel
+    tracked=Path('src/opnsense')/rel
+    need(tracked.is_file() and not tracked.is_symlink() and
+         installed.is_file() and not installed.is_symlink() and
+         installed.stat().st_uid == 0 and installed.stat().st_nlink == 1 and
+         installed.read_bytes() == tracked.read_bytes(),
+         'S14_PHP_TRACE_INSTALLED_EXACT_SOURCE_REQUIRED')
+    before=installed.read_bytes()
+    original=before.decode('utf-8')
+    exception_anchor="""        } catch (\\Throwable $exception) {
+            // A lost/failed configd transport cannot prove physical state"""
+    exception_add="""        } catch (\\Throwable $exception) {
+            if ($action === 'start' && !headers_sent()) {
+                header('X-S14-Trace: ' . base64_encode('{"mode":"backend-exception"}'));
+            }
+            // A lost/failed configd transport cannot prove physical state"""
+    raw_anchor="        // S11-C: fixed physical Start failures only after a verified rollback."
+    raw_add=r"""        if ($action === 'start' && !headers_sent()) {
+            // Test-only metadata: NOT raw stdout, secrets, config or argv.
+            $s14 = [
+                'mode' => 'raw', 'len' => strlen($raw),
+                'lines' => substr_count($raw, "\n"),
+                'start_refusals' => substr_count($raw, 'zapret-api-lifecycle-v1:start:refused:'),
+                'diagnostic_lines' => substr_count($raw, 'zapret-api-lifecycle-diagnostic-v1='),
+                'before_lines' => substr_count($raw, 'zapret-api-lifecycle-before-v1:start:'),
+                'boot_lines' => substr_count($raw, 'native-common-boot='),
+                'execute_error' => trim($raw) === 'Execute error',
+                'parsed_cause' => self::physicalStartFailureCause($action, $raw) !== null,
+                'parsed_typed' => self::physicalStartFailureDiagnostic($action, $raw) !== null,
+            ];
+            header('X-S14-Trace: ' . base64_encode(json_encode($s14, JSON_THROW_ON_ERROR)));
+        }
+        // S11-C: fixed physical Start failures only after a verified rollback."""
+    need(original.count(exception_anchor)==1 and original.count(raw_anchor)==1,
+         'S14_PHP_TRACE_SOURCE_ANCHOR_CHANGED')
+    amended=original.replace(exception_anchor,exception_add).replace(raw_anchor,raw_add).encode('utf-8')
+    temp=installed.with_name('.s14-trace-servicecontroller-ci.php')
+    need(not temp.exists() and not temp.is_symlink(),'S14_PHP_TRACE_TEMP_NOT_CLEAN')
+    old=installed.stat()
+    fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        os.fchown(fd,old.st_uid,old.st_gid)
+        os.fchmod(fd,stat.S_IMODE(old.st_mode))
+        with os.fdopen(fd,'wb',closefd=False) as handle:
+            handle.write(amended)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        os.close(fd)
+    syntax=subprocess.run(['/usr/local/bin/php','-l',str(temp)],capture_output=True,timeout=30)
+    need(syntax.returncode==0,'S14_PHP_TRACE_NATIVE_SYNTAX_REFUSED')
+    os.replace(temp,installed)
+    dirfd=os.open(installed.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(dirfd)
+    finally: os.close(dirfd)
+    need(installed.read_bytes()==amended,'S14_PHP_TRACE_ATOMIC_IMAGE_REFUSED')
+    print('S14_DIAGNOSTIC_ONLY_INSTALLED_PHP_TRACE=READY',flush=True)
+
+
 def actual_browser(locale):
     from playwright.sync_api import sync_playwright
     need(locale in ('en','ru') and os.environ.get('GITHUB_ACTIONS') == 'true' and
@@ -184,6 +257,33 @@ def actual_browser(locale):
                     page.locator('#zapretServiceControl').click(timeout=15000)
                 result=reply.value
                 need(400 <= result.status < 600,'S14_BROWSER_PHYSICAL_START_HTTP_NOT_REFUSED')
+                # Read only one explicitly test-only bounded header from the
+                # same real HTTP request; no additional mutating dispatch.
+                trace_header=result.headers.get('x-s14-trace')
+                if trace_header:
+                    try:
+                        summary=json.loads(base64.b64decode(
+                            trace_header,validate=True).decode('ascii'))
+                        mode=summary.get('mode') if isinstance(summary,dict) else None
+                        if mode == 'raw':
+                            keys=('mode','len','lines','start_refusals',
+                                  'diagnostic_lines','before_lines','boot_lines',
+                                  'execute_error','parsed_cause','parsed_typed')
+                            need(set(summary)==set(keys) and
+                                 all(type(summary[k]) is int and 0<=summary[k]<=8192
+                                     for k in ('len','lines','start_refusals',
+                                               'diagnostic_lines','before_lines','boot_lines')) and
+                                 all(type(summary[k]) is bool
+                                     for k in ('execute_error','parsed_cause','parsed_typed')),
+                                 'S14_PHP_TRACE_UNTRUSTED_STRUCTURE')
+                        elif mode != 'backend-exception':
+                            raise ValueError('S14_PHP_TRACE_UNKNOWN_MODE')
+                        print('S14_BROWSER_PHP_BOUNDARY_SCOPE=' +
+                              json.dumps(summary,sort_keys=True),flush=True)
+                    except (ValueError,TypeError):
+                        print('S14_BROWSER_PHP_BOUNDARY_SCOPE=INVALID',flush=True)
+                else:
+                    print('S14_BROWSER_PHP_BOUNDARY_SCOPE=UNAVAILABLE',flush=True)
                 payload=result.json()
                 msg=payload.get('errorMessage') if isinstance(payload,dict) else None
                 if not isinstance(msg,str) or '\nZapret2 diagnostic: ' not in msg:
@@ -269,7 +369,8 @@ def actual_browser(locale):
 
 
 def main():
-    modes={'--native-watch':native_watcher,'--browser-en':lambda:actual_browser('en'),
+    modes={'--guest-instrument':install_test_only_php_trace,
+           '--native-watch':native_watcher,'--browser-en':lambda:actual_browser('en'),
            '--browser-ru':lambda:actual_browser('ru')}
     if sys.argv[1:] not in ([item] for item in modes):
         print('S14_BROWSER=REFUSED_INVALID_MODE',file=sys.stderr)

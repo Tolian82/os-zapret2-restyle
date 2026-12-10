@@ -1,4 +1,4 @@
-name: S14.4 signed curl rotation trial and installed Chromium D16 RU EN
+name: S14.4 diagnostic-only installed PHP stdout boundary on genuine Start
 
 on:
   push:
@@ -51,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        locale: [en, ru]
+        locale: [en]
     name: Installed physical Start D16 / ${{ matrix.locale }}
     timeout-minutes: 55
     steps:
@@ -138,6 +138,9 @@ jobs:
             # operation. No later Config write is allowed in either locale.
             /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-browser-prepare
             install -m 0700 scripts/test-tz6v5-s14-browser-physical.py /root/s14-browser-physical.py
+            # Source-exact disposable guest overlay only: PHP response metadata.
+            # Not a real product-acceptance PASS; functional code is unchanged.
+            /usr/local/bin/python3 /root/s14-browser-physical.py --guest-instrument
             echo S14_BROWSER_INSTALLED_BOUND_AUTO_STOPPED_READY=PASS
       - name: Loopback-only authenticated SSH tunnel
         shell: bash
