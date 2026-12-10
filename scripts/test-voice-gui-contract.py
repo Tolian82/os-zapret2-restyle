@@ -22,6 +22,52 @@ def check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
 
+def test_apply_failure_notification(view: str, strategies_view: str) -> None:
+    node = shutil.which("node")
+    check(node is not None, "Node required for actual Apply diagnostic renderer")
+    for page, source in (("voice", view), ("strategies", strategies_view)):
+        match = re.search(r"^( +)function localizeApplyFailure\(receipt, page, russian\) \{.*?^\1\}",
+                          source, re.MULTILINE | re.DOTALL)
+        check(match is not None, "Apply diagnostic formatter missing: " + page)
+        check(("localizeApplyFailure(reply, 'voice', isRussian)" if page == "voice" else
+               "localizeApplyFailure(data, 'strategies', isRussian)") in source,
+              "Apply diagnostic is not consumed by real handler: " + page)
+        script = match.group(0) + "\nconst page = " + repr(page) + ";\n" + r"""
+const id='a'.repeat(32), ref='original-shared-apply-journal:'+id+':'+ 'd'.repeat(64);
+for (const [stage,code,excerpt] of [
+    ['D16','ENGINE_START_NO_LIVE_PID','bind (DIVERT4): Address already in use'],
+    ['D16','ENGINE_START_STABILITY_UNVERIFIED',null],
+    ['D17','IPFW_ATTACH_FAILED','ipfw: getsockopt(IP_FW_XADD): Invalid argument']]) {
+    const d={schema:1,action:page==='voice'?'voice-apply':'apply',operation_id:id,code,stage,exit_status:70,
+      runtime_before:'UNKNOWN',runtime_after:'UNKNOWN',active_generation:null,verification:'uncertain',
+      stderr_excerpt:excerpt,log_ref:ref};
+    const receipt={result:'failed',applied:false,requires_review:true,lifecycle_result:d};
+    for (const ru of [true,false]) {
+        const out=localizeApplyFailure(receipt,page,ru);
+        if (!out || !out.includes(ref) || !out.includes(stage+' / '+code) ||
+            !out.includes(ru?'Диагностика:':'Diagnostic:') ||
+            (excerpt===null ? out.includes('stderr:') : !out.includes(excerpt))) throw Error('diagnostic lost');
+        for (const bad of [{...receipt,requires_review:false}, {...receipt,applied:true},
+            {...receipt,lifecycle_result:{...d,stderr_excerpt:'private.example'}},
+            {...receipt,lifecycle_result:{...d,runtime_after:'RUNNING'}},
+            {...receipt,lifecycle_result:{...d,log_ref:ref.replace(id,'b'.repeat(32))}}]) {
+            if (localizeApplyFailure(bad,page,ru)!==null) throw Error('forged diagnostic');
+        }
+        const restored={...receipt,lifecycle_result:{...d,runtime_before:'STOPPED',runtime_after:'STOPPED',verification:'verified'}};
+        const restoredText=localizeApplyFailure(restored,page,ru);
+        if (page==='strategies') {
+            if (!restoredText || !restoredText.includes(ref) || !restoredText.includes(ru?'служба остановлена':'service stopped')) throw Error('linked Saved Start diagnostic lost');
+            for (const bad of [{runtime_before:'UNKNOWN'},{runtime_after:'RUNNING'},{verification:'uncertain'}]) {
+                if (localizeApplyFailure({...restored,lifecycle_result:{...restored.lifecycle_result,...bad}},page,ru)!==null) throw Error('false restored diagnostic');
+            }
+        } else if (restoredText!==null) throw Error('foreign linked Saved Start diagnostic');
+        if (localizeApplyFailure(receipt,page==='voice'?'strategies':'voice',ru)!==null) throw Error('foreign page');
+    }
+}
+"""
+        subprocess.run([node, "-e", script], check=True, timeout=10)
+
+
 def main() -> None:
     model = ET.parse(MODEL).getroot()
     form = ET.parse(FORM).getroot()
@@ -29,6 +75,7 @@ def main() -> None:
     controller = CONTROLLER.read_text(encoding="utf-8")
     view = VIEW.read_text(encoding="utf-8")
     strategies_view = STRATEGIES_VIEW.read_text(encoding="utf-8")
+    test_apply_failure_notification(view, strategies_view)
     # Hide only the redundant third-column help content for Exclude IPSet.
     # Preserve the original native td and its striped background in RU/EN.
     check("row.addClass('zapret-exclude-ipset-inline-help-only')" in strategies_view and
@@ -243,14 +290,15 @@ if (!helpRu.includes('другие Lua-действия') ||
             "const enText=text;\n" + status_helper.group(0) + "\n"
             + """function eq(a,b){if(a!==b)throw Error(JSON.stringify([a,b]));}
 for(const [locale,words] of [
- [ruText,['частично','проверенным файлам','остались объекты IPFW']],
- [enText,['partially running','not verified','IPFW kernel objects remain']]
+ [ruText,['частично','проверенным файлам','остались объекты IPFW','согласованность сохранённых настроек и службы']],
+ [enText,['partially running','not verified','IPFW kernel objects remain','saved settings and runtime']]
 ]) {
   text=locale;
   const states=[
     ['interrupted','common-runtime-partial'],
     ['interrupted','common-runtime-unverified-release'],
-    ['foreign-or-modified-rules','common-stopped-with-kernel-objects']
+    ['foreign-or-modified-rules','common-stopped-with-kernel-objects'],
+    ['inspection-error','managed-learning-owner-pair-required']
   ];
   states.forEach(([state,condition],i) => {
     const description=localizeVoiceInspectionDetail(state,condition,false);
@@ -263,6 +311,10 @@ for(const [locale,words] of [
   eq(localizeVoiceInspectionDetail('interrupted','common-stopped-with-kernel-objects',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','common-runtime-partial',false),'');
   eq(localizeVoiceInspectionDetail('interrupted','untrusted PRIVATE CONFIG',false),'');
+  for(const state of ['ready','stopped','interrupted','foreign-or-modified-rules']) {
+    eq(localizeVoiceInspectionDetail(state,'managed-learning-owner-pair-required',false),'');
+  }
+  eq(localizeVoiceInspectionDetail('inspection-error','untrusted PRIVATE CONFIG',false),'');
   eq(localizeVoiceInspectionDetail('foreign-or-modified-rules','<img onerror=alert(1)>',false),'');
 }
 """

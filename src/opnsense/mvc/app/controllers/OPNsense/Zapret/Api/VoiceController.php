@@ -432,6 +432,11 @@ class VoiceController extends ApiControllerBase
             $output = trim((string)$backend->configdpRun(
                 'zapret shared_apply', ['voice', $encoded], false, 600
             ));
+            $diagnostic = SharedApplyEnvelope::failureFromReceipt($output, 'voice');
+            if ($diagnostic !== null) {
+                return ['result' => 'failed', 'applied' => false, 'requires_review' => true,
+                    'reason' => 'physical-activation-failed', 'lifecycle_result' => $diagnostic];
+            }
             if (preg_match('/^preflight-rejected=(root-gate|bootstrap|model|decode|candidate|candidate-plan|candidate-validation|candidate-xml|candidate-size|workspace|render|runtime-build|seal|bundle-verify|config-preflight|runtime-preflight|bound-auto-required)$/D', $output, $match)) {
                 // The one FD9 worker explicitly attests failure before the
                 // shared transaction. Do not classify this as an unknown
@@ -532,9 +537,18 @@ class VoiceController extends ApiControllerBase
             return ['state' => 'inspection-error', 'can_activate' => false,
                     'remedy' => 'invalid-status'];
         }
+        // Require the original read-only refusal envelope for this detail.
+        // An Inspect response never grants activation authority.
+        if (($payload['condition'] ?? null) === 'managed-learning-owner-pair-required' &&
+            ($payload['state'] !== 'inspection-error' ||
+             ($payload['source'] ?? null) !== 'native-common' ||
+             $payload['can_activate'] !== false)) {
+            return ['state' => 'inspection-error', 'can_activate' => false,
+                    'remedy' => 'invalid-status'];
+        }
         $result = [
             'state' => $payload['state'],
-            'can_activate' => $payload['can_activate'] === true,
+            'can_activate' => false,
             'condition' => (string)($payload['condition'] ?? ''),
             'service' => (string)($payload['service'] ?? ''),
             'rule_count' => (int)($payload['rule_count'] ?? 0),

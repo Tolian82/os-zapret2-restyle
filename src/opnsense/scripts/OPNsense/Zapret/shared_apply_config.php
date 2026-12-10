@@ -419,7 +419,7 @@ final class SharedApplyConfigWorker
         return $trace;
     }
 
-    private static function firstEnabledTrace($trace): string
+    private static function firstEnabledTrace($trace, bool $stoppedDiagnostic = false): string
     {
         if (!is_resource($trace) || !@rewind($trace)) {
             return '';
@@ -435,6 +435,9 @@ final class SharedApplyConfigWorker
             if (preg_match('/\AS10_FIRST_TRACE=D(?:0[3-9]|[12][0-9]|30)\z/D', $line) ||
                 preg_match('/\AS10_MANAGED_TRACE=M(?:0[1-9]|1[0-4]):[1-9][0-9]{0,4}\z/D', $line) ||
                 preg_match('/\AS13_STOPPED_TRACE=(?:[A-Z]{2}[0-9]{2}|[A-Z]{2}L[1-9][0-9]{0,4})\z/D', $line) ||
+                ($stoppedDiagnostic && substr_count($raw, 'S13_STOPPED_DIAGNOSTIC=') === 1 &&
+                 (preg_match('/\AS13_STOPPED_DIAGNOSTIC=SX2[12]:(?:1|70):(?:-|hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|divert4-permission-denied|divert4-operation-not-permitted)\z/D', $line) ||
+                preg_match('/\AS13_STOPPED_DIAGNOSTIC=SX23:1:(?:-|invalid-argument|operation-not-permitted|permission-denied|no-buffer-space|out-of-memory|file-exists|no-such-process)\z/D', $line))) ||
                 preg_match('/\AS13_RUNNING_TRACE=(?:PH0[1-3]|PY0[1-6]|SH(?:0[1-3]|1[4-9]|20)|(?:PL|GL|WL|NL|RL|FL|EL|BL)L[1-9][0-9]{0,4})\z/D', $line)) {
                 $safe .= $line . "\n";
             }
@@ -464,11 +467,15 @@ final class SharedApplyConfigWorker
             throw new \RuntimeException('Original saved Start result identity mismatch');
         }
         $running = $rc === 0 && $reply === ['result'=>'saved-start-committed', 'id'=>$id];
+        $baseKeys = ['result', 'id', 'stage', 'activation_exit_status', 'cause'];
+        $enriched = array_keys($reply) === array_merge($baseKeys, ['stderr_excerpt', 'log_ref']);
+        $stderr = null;
+        $logRef = null;
         if ($running) {
             $code = 'TERMINAL_RUNNING_CONFIRMED';
             $stage = 'before-after-state';
         } elseif ($rc === 70 &&
-            array_keys($reply) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
+            (array_keys($reply) === $baseKeys || $enriched) &&
             $reply['result'] === 'saved-start-restored-failure') {
             $stage = $reply['stage'];
             $cause = $reply['cause'];
@@ -483,6 +490,22 @@ final class SharedApplyConfigWorker
                 $code = 'IPFW_ATTACH_FAILED';
             } else {
                 throw new \RuntimeException('Original saved Start result cause mismatch');
+            }
+            if ($enriched) {
+                $stderr = $reply['stderr_excerpt'];
+                $logRef = $reply['log_ref'];
+                $engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+                    'out of memory', 'bind (DIVERT4): Address already in use',
+                    'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+                $ipfw = array_map(static function ($text) {
+                    return 'ipfw: getsockopt(IP_FW_XADD): ' . $text;
+                }, ['Invalid argument', 'Operation not permitted', 'Permission denied',
+                    'No buffer space available', 'Cannot allocate memory', 'File exists', 'No such process']);
+                if (($stderr !== null && !in_array($stderr, $stage === 'D16' ? $engine : $ipfw, true)) ||
+                    !is_string($logRef) || !preg_match('/\Aoriginal-shared-apply-journal:' . $id .
+                        ':[a-f0-9]{64}\z/D', $logRef)) {
+                    throw new \RuntimeException('Original saved Start diagnostic mismatch');
+                }
             }
         } else {
             throw new \RuntimeException('Original saved Start result outcome mismatch');
@@ -500,9 +523,27 @@ final class SharedApplyConfigWorker
             'runtime_after' => $running ? 'RUNNING' : 'STOPPED',
             'active_generation' => $running ? $id : null,
             'verification' => 'verified',
-            'stderr_excerpt' => null,
-            'log_ref' => null,
+            'stderr_excerpt' => $stderr,
+            'log_ref' => $logRef,
         ];
+    }
+
+    private static function savedStartJoinedFailure(string $output, string $id): bool
+    {
+        if (strlen($output) > 512) {
+            return false;
+        }
+        $failure = json_decode($output, true, 12);
+        if (!is_array($failure) ||
+            $output !== json_encode($failure, JSON_UNESCAPED_SLASHES) . "\n") {
+            return false;
+        }
+        try {
+            self::savedStartLifecycleResult($failure, $id, 70);
+            return true;
+        } catch (\RuntimeException $error) {
+            return false;
+        }
     }
 
     /** Preserve only the exact Remove context across the joined FD4 child.
@@ -576,7 +617,8 @@ final class SharedApplyConfigWorker
                         $baseDigest === null || !preg_match('/^[a-f0-9]{64}$/D', $baseDigest))
                     : ($runtimeMode !== null || $whileP2Held !== null || $baseDigest !== null)) ||
             ($queueStream !== null && (!is_resource($queueStream) ||
-                !in_array($mode, ['begin-bound-found-save-locked',
+                !in_array($mode, ['write-managed-handoff-locked', 'begin-managed-config-save-locked',
+                    'confirm-managed-config-save-locked', 'begin-bound-found-save-locked',
                     'finish-bound-found-locked', 'recover-bound-found-locked', 'recover-found-locked',
                     'confirm-found-save-locked',
                     'finish-ordinary-restore-locked', 'recover-managed-config-locked',
@@ -661,7 +703,9 @@ final class SharedApplyConfigWorker
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
-                            @fwrite(STDERR, self::firstEnabledTrace($trace));
+                            @fwrite(STDERR, self::firstEnabledTrace($trace,
+                                $mode === 'write-stopped-bound-handoff-locked' &&
+                                !$failed && $code === 69 && $output === ''));
                             @fclose($trace);
                             $trace = false;
                         }
@@ -670,22 +714,8 @@ final class SharedApplyConfigWorker
                         if ($failed) { @fwrite(STDERR, "S10_FIRST_TRACE=D32\n"); }
                         if ($output === '') { @fwrite(STDERR, "S10_FIRST_TRACE=D33\n"); }
                     }
-                    $savedStartFailure = false;
-                    if (!$failed && $savedStartExecute && $code === 70 && strlen($output) <= 256) {
-                        $failure = json_decode($output, true, 12);
-                        if (is_array($failure) &&
-                            array_keys($failure) === ['result', 'id', 'stage', 'activation_exit_status', 'cause'] &&
-                            $failure['result'] === 'saved-start-restored-failure' &&
-                            $failure['id'] === $id &&
-                            (($failure['stage'] === 'D16' &&
-                              in_array($failure['activation_exit_status'], [1, 70], true) &&
-                              in_array($failure['cause'], ['no-live-pid', 'stability-unverified'], true)) ||
-                             ($failure['stage'] === 'D17' && $failure['activation_exit_status'] === 1 &&
-                              $failure['cause'] === 'rule-add-rejected')) &&
-                            $output === json_encode($failure, JSON_UNESCAPED_SLASHES) . "\n") {
-                            $savedStartFailure = true;
-                        }
-                    }
+                    $savedStartFailure = !$failed && $savedStartExecute && $code === 70 &&
+                        self::savedStartJoinedFailure($output, $id);
                     if ($failed || ($code !== 0 && !$savedStartFailure) || $output === '') {
                         throw new \RuntimeException('Original locked operation outcome uncertain after join');
                     }
@@ -1140,6 +1170,56 @@ final class SharedApplyConfigWorker
         return hash('sha256', implode("\0", [
             $plan['page'], $base, $candidate, $planSha, implode(',', $plan['changed_fields']),
         ]));
+    }
+
+    /** Reuse the sole original Config writer for managed Apply.
+     * A future qualified learning caller must retain its borrowed P2a
+     * stream across write, begin, native save and fresh-lock confirm.
+     * This adapter is not admission: the current native argv route does
+     * not accept a queue for managed-apply, and the original child must
+     * independently authorize every physical checkpoint.
+     */
+    private static function persistManagedApply(array $plan, string $planSha,
+        string $id, object $config, callable $factory, callable $joined, $queueStream = null): array
+    {
+        $modelPlan = self::managedModelPlan($plan);
+        if ($queueStream !== null) {
+            $fields = $modelPlan['changed_fields'] ?? null;
+            $candidate = $modelPlan['candidate'] ?? null;
+            if (!is_resource($queueStream) || ($modelPlan['result'] ?? null) !== 'prepared' ||
+                ($modelPlan['page'] ?? null) !== 'strategies' || !is_array($candidate) ||
+                ($candidate['general']['enabled'] ?? null) !== '1' ||
+                VoiceModelValues::text($candidate['hostlist']['mode'] ?? '') !== 'auto' ||
+                !is_array($fields) || !array_is_list($fields) || $fields === [] || count($fields) > 2 ||
+                !is_string($modelPlan['dependencies'] ?? null) ||
+                !preg_match('/^[a-f0-9]{64}$/D', $modelPlan['dependencies']) ||
+                hash_equals($modelPlan['dependencies'], VoiceSettingsSnapshot::digest($candidate))) {
+                throw new \RuntimeException('Unqualified managed learning Config plan');
+            }
+            $seen = [];
+            foreach ($fields as $field) {
+                if (!in_array($field, ['hostlist.youtubedomains', 'hostlist.userdomains'], true) ||
+                    isset($seen[$field])) {
+                    throw new \RuntimeException('Unqualified managed learning Config field');
+                }
+                $seen[$field] = true;
+            }
+        }
+        return SharedConfigCommit::persist($modelPlan, $plan['page'], $config, $factory,
+            static function (string $base, string $candidate) use ($plan, $planSha, $id, $joined, $queueStream): bool {
+                $witness = self::configSaveWitness($plan, $planSha, $base, $candidate);
+                if ($joined('write-managed-handoff-locked', $witness, $queueStream)
+                    !== ['result'=>'managed-writing', 'id'=>$id]) {
+                    throw new \RuntimeException('Original managed write outcome uncertain');
+                }
+                return $joined('begin-managed-config-save-locked', $witness, $queueStream)
+                    === ['result'=>'managed-config-saving', 'id'=>$id];
+            },
+            static function (string $snapshot) use ($plan, $planSha, $id, $joined, $queueStream): bool {
+                $witness = self::configSaveWitness($plan, $planSha, $plan['dependencies'], $snapshot);
+                return $joined('confirm-managed-config-save-locked', $witness, $queueStream)
+                    === ['result'=>'committed', 'id'=>$id];
+            });
     }
 
     /** Original Config lock across one unchanged STOPPED Remove trial.
@@ -1868,7 +1948,7 @@ final class SharedApplyConfigWorker
             $firstDisabled = $action === 'first-disabled-apply';
             $firstEnabled = $action === 'first-enabled-apply';
             $attest = static function (string $mode, string $base, string $candidate, string $phase)
-                use ($config, $id, $plan, $planSha, $managedApply, $firstDisabled, $firstEnabled, $runningBound, $stoppedBound, $queueStream): bool {
+                use ($config, $id, $plan, $planSha, $firstDisabled, $firstEnabled, $runningBound, $stoppedBound, $queueStream): bool {
                 // Hash the same parsed plan bytes and native Model snapshots on both sides of FD4.
                 if ($mode === 'confirm-managed-config-save-locked') {
                     self::requireReadableConfig();
@@ -1909,11 +1989,6 @@ final class SharedApplyConfigWorker
                         $config, $id, 'recover-first-config-locked',
                         hash('sha256', $digest . "\0" . $candidate), null, null, $queueStream)
                         === ['result'=>'original-first-config-committed', 'id'=>$id];
-                }
-                if ($managedApply && $mode === 'begin-managed-config-save-locked' &&
-                    self::originalLockedFileEvidence($config, $id, 'write-managed-handoff-locked', $digest)
-                        !== ['result'=>'managed-writing', 'id'=>$id]) {
-                    throw new \RuntimeException('Original managed write outcome uncertain');
                 }
                 return self::originalLockedFileEvidence($config, $id, $mode, $digest) ===
                     ['result'=>$phase, 'id'=>$id];
@@ -1970,12 +2045,18 @@ final class SharedApplyConfigWorker
                 }
                 return 0;
             }
-            $managed = $action === 'managed-save' || $managedApply || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
+            $managed = $action === 'managed-save' || $firstDisabled || $firstEnabled || $runningBound || $stoppedBound;
             if ($firstEnabled) { @fwrite(STDERR, "S10_FIRST_TRACE=D00\n"); }
             if ($stoppedBound) { @fwrite(STDERR, "S13_STOPPED_TRACE=PH00\n"); }
             $modelPlan = $runningBound ? self::runningBoundModelPlan($plan)
-                : (($managedApply || $stoppedBound) ? self::managedModelPlan($plan) : $plan);
-            $result = SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
+                : ($stoppedBound ? self::managedModelPlan($plan) : $plan);
+            $result = $managedApply ? self::persistManagedApply($plan, $planSha, $id, $config, $factory,
+                static function (string $mode, string $witness, $borrowed) use ($config, $id): array {
+                    if ($mode === 'confirm-managed-config-save-locked') {
+                        self::requireReadableConfig();
+                    }
+                    return self::originalLockedFileEvidence($config, $id, $mode, $witness, null, null, $borrowed);
+                }, $queueStream) : SharedConfigCommit::persist($modelPlan, $page, $config, $factory,
                 $managed
                     ? static fn(string $base, string $candidate): bool => $attest(
                         'begin-managed-config-save-locked', $base, $candidate, 'managed-config-saving')

@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
+import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
 import subprocess
 
 from auto_detect_fd import OwnerToken, _START, _owner_snapshot
@@ -32,7 +37,7 @@ from shared_apply_operation import (
     SharedApplyOperation, SharedOperationError, DEFAULT_ROOT,
 )
 from shared_apply_seal import (
-    WORK, SharedBundleError, verify_seal, _release_hash,
+    WORK, SharedBundleError, verify_seal, _release_hash, _release_difference_counts,
 )
 from voice_ipfw_adapter import require_lifecycle_lock
 from voice_live_inspect import (
@@ -97,8 +102,49 @@ def _full_prior_tree(previous_work: Path, active: Path,
     expected = seal["sha256"]["release"]
     active_digest = _release_hash(active, owner_uid)
     if active_digest != expected:
+        # Diagnostic only. Failure to collect metadata never changes the refusal.
+        try:
+            counts = _release_difference_counts(previous_work / "release", active,
+                                                owner_uid, expected, active_digest)
+            print("PREVIOUS_TREE_DIAG " + json.dumps(counts, sort_keys=True), file=sys.stderr)
+        except (OSError, ValueError, RuntimeError):
+            try:
+                print("PREVIOUS_TREE_DIAG unavailable", file=sys.stderr)
+            except OSError:
+                pass
         raise PreviousPhysicalRefused("PREVIOUS_FULL_ACTIVE_TREE_CHANGED")
     return active_digest
+
+
+def _prepared_prior_tree(record: dict, previous_work: Path, active: Path,
+                         owner_uid: int, learning_preview=None) -> tuple[str, str]:
+    """Keep the old immutable seal distinct from an ACK-projected live tree.
+
+    Only the original native pre-Config caller supplies the projector. A
+    read-only projection is not a locked CAS/Restart witness; the existing
+    final locked equality check deliberately continues to refuse this delta.
+    """
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
+
+    try:
+        digest = _full_prior_tree(previous_work, active, owner_uid)
+        return digest, digest
+    except PreviousPhysicalRefused as exc:
+        if (str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED" or
+                not callable(learning_preview) or not _prepared_preview_scope(record) or
+                previous_work.name != record["previous"]["id"]):
+            raise
+    seal = verify_seal(previous_work, owner=owner_uid)
+    observed = _release_hash(active, owner_uid)
+    try:
+        projected = learning_preview(record)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_NOT_ATTESTED") from exc
+    if (type(projected) is not str or projected != observed or
+            verify_seal(previous_work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != observed):
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_CHANGED")
+    return seal["sha256"]["release"], observed
 
 
 def _recovery_prior_tree(record: dict, previous_work: Path, active: Path,
@@ -240,7 +286,8 @@ def _attest_previous_physical(*, generation: str,
                              parent: Path, journal_root: Path, owner_uid: int,
                              active: Path, child_pidfile: Path,
                              monitor_pidfile: Path,
-                             runner=subprocess.run, argv_reader=None
+                             runner=subprocess.run, argv_reader=None,
+                             learning_preview=None
                              ) -> CompletePriorPreimage:
     """Read-only original FD9 preimage; never a physical phase grant."""
     try:
@@ -272,7 +319,7 @@ def _attest_previous_physical(*, generation: str,
             # A stopped old owner requires the existing immutable native
             # epoch/P2c retirement attestation. A missing owner is NOT cold.
             raise PreviousPhysicalRefused("PREVIOUS_RUNNING_OWNER_REQUIRED")
-        original_hash = _full_prior_tree(prior_work, active, owner_uid)
+        original_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         first = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
@@ -280,19 +327,19 @@ def _attest_previous_physical(*, generation: str,
         if store.read() != before:
             raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_JOURNAL_RACED")
         saved_again = _attest_saved_wan(**args)
-        again_hash = _full_prior_tree(prior_work, active, owner_uid)
+        again_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         second = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
             runner=runner, argv_reader=argv_reader)
-        if (saved != saved_again or original_hash != again_hash or
+        if (saved != saved_again or original_tree != again_tree or
                 first != second or store.read() != before):
             raise PreviousPhysicalRefused("PREVIOUS_NATIVE_PREIMAGE_CHANGED")
         return CompletePriorPreimage(
             generation=generation, root_sha256=saved.root_sha256,
             previous_generation=previous["id"],
-            old_release_sha256=original_hash,
-            active_release_sha256=again_hash,
+            old_release_sha256=original_tree[0],
+            active_release_sha256=again_tree[1],
             saved_config_base_sha256=saved.config_base_sha256,
             resolved_wan_device=saved.verified_wan_device,
             prior_pid=first.pid, prior_birth=first.started,
@@ -315,11 +362,12 @@ def attest_previous_physical_under_fd9(*, generation: str,
         require_lifecycle_lock()
     except (OSError, RuntimeError, ValueError):
         raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_FD9_REQUIRED") from None
+    from auto_detect_original_lock_handoff import preview_native_prepared_learning_tree
     return _attest_previous_physical(
         generation=generation, native=native, effective=effective,
         enabled=enabled, parent=WORK, journal_root=DEFAULT_ROOT, owner_uid=0,
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
-        monitor_pidfile=MONITOR_PID)
+        monitor_pidfile=MONITOR_PID, learning_preview=preview_native_prepared_learning_tree)
 
 
 def _running_executable_identity(pid: int, expected_sha256: str, *,
@@ -411,11 +459,13 @@ class LockedRunningPredecessor:
     physical_transition_allowed: bool = False
     executable_identity: tuple | None = None
     managed_preimages: tuple | None = None
+    learning_single_edit: LearningSingleEditPreimage | None = None
 
 
 def attest_bound_running_predecessor_under_fd9(
         record: dict, *, preimage: CompletePriorPreimage,
-        config_fd: int, config_digest: str) -> LockedRunningPredecessor:
+        config_fd: int, config_digest: str,
+        queue_fd: int | None = None) -> LockedRunningPredecessor:
     """Recheck the earlier running preimage under the original Config lock.
 
     Private ordinary PREPARED only. Never call the earlier PHP preflight
@@ -423,7 +473,8 @@ def attest_bound_running_predecessor_under_fd9(
     Legacy unpinned predecessors remain outside this qualified scope.
     """
     import sys
-    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
+        _prepared_preview_scope, prepared_learning_observation_locked)
     from auto_detect_owner import attest_prepared_ordinary_learning_predecessor
     from auto_detect_minute import inspect_inert_release
     from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
@@ -445,6 +496,10 @@ def attest_bound_running_predecessor_under_fd9(
             raise PreviousPhysicalRefused("BOUND_RUNNING_PREPARED_REQUIRED")
         detail, prior = record["detail"], record["previous"]
         pin, old_pin = record["manifest"], record["previous_manifest"]
+        learning_locked = queue_fd is not None
+        if learning_locked and (type(queue_fd) is not int or queue_fd < 3 or
+                queue_fd in (9, config_fd) or not _prepared_preview_scope(record)):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_LOCK_SCOPE")
         if (pin["schema"] not in (1, 2) or old_pin["schema"] not in (1, 2) or
                 prior["id"] == detail["id"] or
                 config_digest != detail["base"] or config_digest != prior["candidate"] or
@@ -452,7 +507,7 @@ def attest_bound_running_predecessor_under_fd9(
                 preimage.previous_generation != prior["id"] or
                 preimage.root_sha256 != pin["root_sha256"] or
                 preimage.saved_config_base_sha256 != config_digest or
-                preimage.old_release_sha256 != preimage.active_release_sha256 or
+                (preimage.old_release_sha256 != preimage.active_release_sha256 and not learning_locked) or
                 preimage.authorization != "NONE" or preimage.physical_transition_allowed or
                 preimage.promotion_allowed or preimage.final_fd9_recheck_required is not True):
             raise PreviousPhysicalRefused("BOUND_RUNNING_PREIMAGE_CHANGED")
@@ -477,7 +532,16 @@ def attest_bound_running_predecessor_under_fd9(
                     service["target_mode"] not in ("all", "list", "auto") or
                     learning != (service["target_mode"] == "auto")):
                 raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_MODE_CHANGED")
-            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            if learning_locked:
+                with prepared_learning_observation_locked(record, queue_fd=queue_fd,
+                                                           config_fd=config_fd) as (acked, _):
+                    sealed, tree = _prepared_prior_tree(record, work, COMMON_ACTIVE, 0,
+                                                         learning_preview=lambda _: acked)
+                    if (sealed != preimage.old_release_sha256 or acked != tree or
+                            tree != preimage.active_release_sha256):
+                        raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_TREE_CHANGED")
+            else:
+                tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             running = _running_native(release, owner_uid=0,
                                       child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
             if tree != preimage.active_release_sha256 or running != expected:

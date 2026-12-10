@@ -81,14 +81,17 @@ class ServiceController extends ApiMutableServiceControllerBase
     /**
      * Only native PHP typed D16/D17 RESTORED/STOPPED followed by original
      * FD9 re-attestation may produce one of these bounded fixed markers.
-     * Restart's only other stdout is its one verified old Stop receipt.
+     * Bound Auto Restart may prefix its original verified Stop receipt with
+     * exactly one canonical continuation acknowledgement; no other output.
      */
     private static function physicalStartFailureCause(string $action, string $raw): ?string
     {
         if (!in_array($action, ['start', 'restart'], true) || strlen($raw) > 256) {
             return null;
         }
-        $stop = $action === 'restart' ? 'native-common-stopped=[a-f0-9]{32}\n' : '';
+        $stop = $action === 'restart'
+            ? '(?:native-common-stop-continuation=qualified\n)?native-common-stopped=[a-f0-9]{32}\n'
+            : '';
         $marker = preg_quote('zapret-api-lifecycle-v1:' . $action . ':refused:', '/');
         $matches = [];
         if (preg_match('/\A' . $stop . $marker .
@@ -97,6 +100,62 @@ class ServiceController extends ApiMutableServiceControllerBase
             return null;
         }
         return $matches[1];
+    }
+
+    /** A second line is accepted only with the exact original refusal and canonical receipt. */
+    private static function physicalStartFailureDiagnostic(string $action, string $raw): ?array
+    {
+        if (strlen($raw) > 1400 || !preg_match('/\A(.+?[^\r\n])\nzapret-api-lifecycle-diagnostic-v1=([^\r\n]+)\n?\z/sD', $raw, $matches) ||
+            strlen($matches[2]) > 1024) {
+            return null;
+        }
+        $cause = self::physicalStartFailureCause($action, $matches[1]);
+        $codes = [
+            'engine-start-no-live-pid' => ['D16', 'no-live-pid', 'ENGINE_START_NO_LIVE_PID'],
+            'engine-start-stability-unverified' => ['D16', 'stability-unverified', 'ENGINE_START_STABILITY_UNVERIFIED'],
+            'ipfw-attach-failed' => ['D17', 'rule-add-rejected', 'IPFW_ATTACH_FAILED'],
+        ];
+        if ($cause === null || !isset($codes[$cause])) {
+            return null;
+        }
+        [$stage, $nativeCause, $code] = $codes[$cause];
+        $reply = json_decode($matches[2], true);
+        if (!is_array($reply)) {
+            return null;
+        }
+        $id = $reply['id'] ?? null;
+        $rc = $reply['activation_exit_status'] ?? null;
+        $excerpt = $reply['stderr_excerpt'] ?? null;
+        $ref = $reply['log_ref'] ?? null;
+        $engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+            'out of memory', 'bind (DIVERT4): Address already in use',
+            'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+        $ipfw = array_map(static function ($text) {
+            return 'ipfw: getsockopt(IP_FW_XADD): ' . $text;
+        }, ['Invalid argument', 'Operation not permitted', 'Permission denied',
+            'No buffer space available', 'Cannot allocate memory', 'File exists', 'No such process']);
+        if (!is_string($id) || !preg_match('/\A[a-f0-9]{32}\z/D', $id) ||
+            !in_array($rc, $stage === 'D16' ? [1, 70] : [1], true) ||
+            ($excerpt !== null && !in_array($excerpt, $stage === 'D16' ? $engine : $ipfw, true)) ||
+            !is_string($ref) || !preg_match('/\Aoriginal-shared-apply-journal:' . $id . ':[a-f0-9]{64}\z/D', $ref)) {
+            return null;
+        }
+        $terminal = [
+            'schema' => 1, 'action' => 'start', 'operation_id' => $id,
+            'code' => $code, 'stage' => $stage, 'exit_status' => 70,
+            'runtime_before' => 'STOPPED', 'runtime_after' => 'STOPPED',
+            'active_generation' => null, 'verification' => 'verified',
+            'stderr_excerpt' => $excerpt, 'log_ref' => $ref,
+        ];
+        $expected = [
+            'result' => 'saved-start-restored-failure', 'id' => $id, 'stage' => $stage,
+            'activation_exit_status' => $rc, 'cause' => $nativeCause,
+            'stderr_excerpt' => $excerpt, 'log_ref' => $ref, 'lifecycle_result' => $terminal,
+        ];
+        if (json_encode($expected, JSON_UNESCAPED_SLASHES) !== $matches[2]) {
+            return null;
+        }
+        return ['cause' => $cause, 'terminal' => $terminal];
     }
 
     private function verifiedLifecycleAction(string $action): array
@@ -152,21 +211,22 @@ class ServiceController extends ApiMutableServiceControllerBase
         }
         // S11-C: fixed physical Start failures only after a verified rollback.
         // Restart failure means terminal STOPPED, never restored RUNNING.
-        $physicalCause = self::physicalStartFailureCause($action, $raw);
+        $diagnostic = self::physicalStartFailureDiagnostic($action, $raw);
+        $physicalCause = $diagnostic !== null ? $diagnostic['cause'] : self::physicalStartFailureCause($action, $raw);
         if (!$isStop && $physicalCause !== null) {
             $texts = [
                 'engine-start-no-live-pid' =>
-                    'engine process exited before readiness. Configuration preserved; service stopped.',
+                    'no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
                 'engine-start-stability-unverified' =>
                     'engine stability was not verified. Configuration preserved; service stopped.',
                 'ipfw-attach-failed' =>
                     'IPFW rejected the rule. Configuration preserved; service stopped.',
             ];
-            throw new UserException(
-                ($isStart ? 'Zapret2 Start failed: ' : 'Zapret2 Restart failed: ') .
-                    $texts[$physicalCause],
-                gettext('Service operation failed')
-            );
+            $message = ($isStart ? 'Zapret2 Start failed: ' : 'Zapret2 Restart failed: ') . $texts[$physicalCause];
+            if ($diagnostic !== null) {
+                $message .= "\nZapret2 diagnostic: " . json_encode($diagnostic['terminal'], JSON_UNESCAPED_SLASHES);
+            }
+            throw new UserException($message, gettext('Service operation failed'));
         }
         // The GUI WAN preflight may become stale before FD9 acquisition.
         // Allow only the fixed same-action native refusal, never raw stderr.

@@ -74,6 +74,19 @@ launcher_stop()
     fi
     return 1
 }
+launcher_capture_stderr()
+{
+    # Read only the current attempt's inode; no stderr bytes reach shell.
+    LAUNCHER_STDERR_CODE=
+    _launcher_excerpt=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/engine_start_diagnostics.py" \
+        excerpt "${_launcher_once_log}" "${_launcher_once_log_token}" 2>/dev/null) || return 0
+    case "$_launcher_excerpt" in
+        hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+        divert4-permission-denied|divert4-operation-not-permitted)
+            LAUNCHER_STDERR_CODE="$_launcher_excerpt" ;;
+    esac
+}
+
 launcher_start_once()
 {
     _launcher_once_bin="$1"
@@ -83,6 +96,8 @@ launcher_start_once()
     _launcher_once_stability="${5:-5}"
     # Readiness is all this launcher can attest; no native wait(2) rc.
     LAUNCHER_FAILURE_STAGE=
+    LAUNCHER_STDERR_CODE=
+    _launcher_once_log_token=
     _launcher_once_daemon="${LAUNCHER_DAEMON_BIN:-/usr/sbin/daemon}"
     _launcher_once_argv=$(mktemp /tmp/zapret-launcher-argv.XXXXXX) ||
         return 1
@@ -122,16 +137,21 @@ launcher_start_once()
         rm -f "${_launcher_once_argv}"
         return 1
     }
-    : > "${_launcher_once_log}" || {
-        rm -f "${_launcher_once_argv}"
-        return 1
-    }
-
     launcher_stop "${_launcher_once_pidfile}" 1 || {
         rm -f "${_launcher_once_argv}"
         common_error "previous engine graceful Stop unconfirmed"
         return 1
     }
+
+    # Create fresh private stdout/stderr inodes only AFTER old Stop. The
+    # old daemon's still-open output fd cannot write into this attempt.
+    _launcher_once_log_token=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/engine_start_diagnostics.py" \
+        prepare "${_launcher_once_log}" 2>/dev/null) || {
+        rm -f "${_launcher_once_argv}"
+        common_error "engine log streams could not be prepared"
+        return 1
+    }
+    _launcher_once_stderr="${_launcher_once_log%.log}.stderr.log"
 
     set -- "${_launcher_once_bin}"
     while IFS= read -r _launcher_once_argument ||
@@ -142,8 +162,8 @@ launcher_start_once()
 
     "${_launcher_once_daemon}" \
         -p "${_launcher_once_pidfile}" \
-        -o "${_launcher_once_log}" \
-        -f "$@" 9>&- || {
+        -m 2 -o "${_launcher_once_stderr}" \
+        "$@" </dev/null >>"${_launcher_once_log}" 2>&1 9>&- || {
             rm -f "${_launcher_once_argv}"
             common_error "failed to launch dvtws2"
             return 1
@@ -160,6 +180,7 @@ launcher_start_once()
 
     launcher_is_running "${_launcher_once_pidfile}" || {
         LAUNCHER_FAILURE_STAGE=no-live-pid
+        launcher_capture_stderr
         common_error "dvtws2 did not create a live PID"
         return 1
     }
@@ -168,7 +189,8 @@ launcher_start_once()
     while [ "${_launcher_once_stable}" -lt "${_launcher_once_stability}" ]; do
         launcher_is_running "${_launcher_once_pidfile}" || {
             LAUNCHER_FAILURE_STAGE=stability-unverified
-            common_error "dvtws2 exited during startup stability window"
+            launcher_capture_stderr
+            common_error "dvtws2 readiness became unverified during startup stability window"
             launcher_stop "${_launcher_once_pidfile}" 1
             return 1
         }

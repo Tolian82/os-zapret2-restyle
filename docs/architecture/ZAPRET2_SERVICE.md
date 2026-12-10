@@ -182,10 +182,20 @@ Primary files:
 ```text
 /var/log/zapret2/setup.log
 /var/log/zapret2/dvtws2.log
+/var/log/zapret2/dvtws2.stderr.log
 /var/log/zapret2/supervisor.log
 /var/db/zapret2-restyle/setup.status
 /var/run/zapret2-execution.status
 ```
+
+S14 launcher: `dvtws2.log` retains stdout (and daemon-parent diagnostics), while
+`dvtws2.stderr.log` receives only the daemon child stderr stream. Both private
+0600 log files are replaced with new inodes after original Stop and before the
+next launch. No change to Auto producer/debug rotation or supervisor log.
+The D16 reader inspects at most 4096 bytes of one stable current stderr inode
+and emits only a finite upstream message code; raw stream files are not the
+bounded WAL event store and retain the original per-launch lifetime.
+
 
 The GUI reports setup failure after polling observes completion. The restored release
 and service state remain visible when automatic rollback succeeds.

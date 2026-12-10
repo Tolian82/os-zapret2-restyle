@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
@@ -119,6 +120,58 @@ shared_apply_status_observe_service() {
             JOIN_RC="70" if bad != "unknown" else "69",
             BAD=bad, OLD=OLD, NEW=NEW, _service_receipt_action="start")
         require(rc == 70 and not out, "UNCERTAIN_FAILURE_CLAIMED_" + bad)
+    # Extended PHP output goes only to the same-FD9 readback adapter.
+    # The real reader/validator is exercised with a real temporary WAL by
+    # the saved-start coordinator fixture; here double only that boundary.
+    with tempfile.TemporaryDirectory() as tmp:
+        runtime = Path(tmp) / 'runtime'
+        runtime.write_text('''#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = "$BACKEND_DIR/status_error_original.py" ] &&
+[ "$2" = verify-saved-start-receipt ] && [ "$3" = "$NEW" ] || exit 69
+input=$(cat) || exit 69
+[ "$input" = "$EXPECTED" ] && [ "$BAD" != wal ] || exit 69
+printf '%s\\n' "$MARKER"
+''')
+        runtime.chmod(0o700)
+        for stage, activation, cause, code, marker in (variants[0], variants[-1]):
+            base = json.loads(receipt(stage, activation, cause, code))
+            terminal = base.pop('lifecycle_result')
+            excerpt = ('bind (DIVERT4): Address already in use' if stage == 'D16'
+                       else 'ipfw: getsockopt(IP_FW_XADD): Invalid argument')
+            ref = 'original-shared-apply-journal:' + NEW + ':' + 'd'*64
+            row = {**base, 'stderr_excerpt':excerpt, 'log_ref':ref, 'lifecycle_result':{
+                **terminal, 'stderr_excerpt':excerpt, 'log_ref':ref}}
+            expected = json.dumps(row, separators=(',', ':'))
+            for verb in ('start', 'restart'):
+                for bad in ('none', 'wal', 'status'):
+                    rc, out, err = execute(helper + "\n" + public + "\n" + harness +
+                        '\nshared_apply_saved_start_public_service "$OLD"\n',
+                        REPLY=expected, EXPECTED=expected, JOIN_RC="70", BAD=bad,
+                        OLD=OLD, NEW=NEW, MARKER=marker, _service_receipt_action=verb,
+                        BACKEND_DIR=tmp, PYTHON_RUNTIME=str(runtime))
+                    require(rc == 70 and not err and out == (
+                        "zapret-api-lifecycle-v1:" + verb + ":refused:" + marker + "\n" +
+                        "zapret-api-lifecycle-diagnostic-v1=" + expected + "\n"
+                        if bad == 'none' else ''), "S14_EXTENDED_REPLY_OR_REPROOF")
+    # The existing saved-start-id branch must not lose rc70 diagnostics
+    # in command substitution, nor misclassify a failed Apply as committed.
+    route = extract(source, '            _shared_auto_start_rc=0\n',
+                    '            ;;\n        prepared-id=*)')
+    frame = 'zapret-api-apply-diagnostic-v1={"operation_id":"' + NEW + '"}'
+    route_harness = r'''
+shared_apply_saved_start_public_service() { printf '%s\n' "$REPLY"; return "$JOIN_RC"; }
+route() {
+    _shared_auto_start_old="$OLD"
+    _shared_auto_start_id="$NEW"
+''' + route + '\n}\nroute\n'
+    for rc, reply, expected_rc, expected in (
+        (70, frame, 70, frame + '\n'), (70, '', 70, ''),
+        (69, frame, 69, ''), (0, 'native-common-boot=' + NEW, 0,
+                               'apply-decision=START\napplied-id=' + NEW + '\n'),
+        (0, frame, 70, ''),
+    ):
+        got, out, err = execute(route_harness, REPLY=reply, JOIN_RC=str(rc), OLD=OLD, NEW=NEW)
+        require((got, out, err) == (expected_rc, expected, ''), 'S14_LINKED_APPLY_FRAME_LOST')
     print("S11C_TYPED_PHYSICAL_FAILURE_SOURCE=PASS")
 
 

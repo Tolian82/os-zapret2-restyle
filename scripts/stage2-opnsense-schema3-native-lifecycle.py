@@ -190,7 +190,92 @@ def render_changed_auto_exit(original: bytes, *, after_save: bool) -> bytes:
     return source.replace(anchor, replacement).encode("utf-8")
 
 
+def s14_public_restart_failure_receipt(lines, restored_wal, *, validator):
+    """Match the exact original refusal plus authenticated optional D16 receipt.
+
+    The canonical original FD9 service prints a refusal and then, if the
+    original WAL contains its typed event, the PHP reply after the refusal.
+    Both terminal lines must agree with the original read-only WAL validator.
+    No unchecked JSON payload or post-failure success can be admitted.
+    """
+    refusal_prefix = "zapret-api-lifecycle-v1:restart:refused:"
+    diagnostic_prefix = "zapret-api-lifecycle-diagnostic-v1="
+    allowed = frozenset(("engine-start-no-live-pid",
+                         "engine-start-stability-unverified",
+                         "ipfw-attach-failed"))
+    if (type(lines) is not list or not lines or
+            not all(type(line) is str for line in lines) or
+            type(restored_wal) is not dict):
+        return False
+    if type(restored_wal.get("saved_start_failure")) is not dict:
+        return (not any(line.startswith(diagnostic_prefix) for line in lines)
+                and lines[-1] in {refusal_prefix + marker for marker in allowed}
+                and lines.count(lines[-1]) == 1)
+    if (len(lines) < 2 or not lines[-1].startswith(diagnostic_prefix) or
+            sum(line.startswith(diagnostic_prefix) for line in lines) != 1):
+        return False
+    payload = lines[-1][len(diagnostic_prefix):]
+    if not 0 < len(payload) <= 1024 or not payload.isascii():
+        return False
+    try:
+        # Original validator reconstructs the exact JSON from the existing
+        # restored WAL, checks its event and typed lifecycle projection,
+        # and requires a canonical one-line wire reply. Never accept a raw
+        # response solely because it parses as JSON.
+        marker = validator(payload.encode("ascii"),
+                           restored_wal["detail"]["id"],
+                           reader=lambda: restored_wal)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError):
+        return False
+    return (marker in allowed and lines[-2] == refusal_prefix + marker and
+            lines.count(refusal_prefix + marker) == 1 and
+            sum(line.startswith(refusal_prefix) for line in lines) == 1)
+
+
 def self_test() -> None:
+    # Native late-Start error must retain BOTH canonical refusal and
+    # finite authenticated diagnostic (not just last-line comparison).
+    sample_id = "a" * 32
+    sample_wal = {"detail": {"id": sample_id}, "saved_start_failure": {
+        "schema": 1, "code": "ENGINE_START_UNVERIFIED",
+        "cause": "no-live-pid", "operation_id": sample_id}}
+    sample_payload = '{"result":"saved-start-restored-failure"}'
+    valid_last = "zapret-api-lifecycle-diagnostic-v1=" + sample_payload
+    valid_refusal = "zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"
+    valid_lines = ["native-common-stopped=" + sample_id,
+                   valid_refusal, valid_last]
+    def source_validator(raw, operation, *, reader):
+        if (raw != sample_payload.encode("ascii") or
+                operation != sample_id or reader() != sample_wal):
+            raise ValueError("S14_RESTART_SOURCE_DIAGNOSTIC_REFUSED")
+        return "engine-start-no-live-pid"
+    require(s14_public_restart_failure_receipt(
+                valid_lines, sample_wal, validator=source_validator),
+            "S14_RESTART_SOURCE_EXTENDED_RECEIPT_VALID")
+    invalid_receipts = (
+        valid_lines[:-1],
+        [valid_lines[0], valid_last, valid_refusal],
+        valid_lines + [valid_last],
+        [valid_lines[0], valid_refusal,
+         valid_last.replace("saved-start-restored-failure", "wrong")],
+        [valid_lines[0], valid_refusal.replace("no-live-pid",
+                                            "stability-unverified"), valid_last],
+        [valid_lines[0], valid_refusal, valid_last + " "],
+        [valid_lines[0], valid_refusal, valid_last + "x" * 1100],
+        [valid_lines[0], valid_refusal, valid_last + "\\u0430"],
+    )
+    for bad in invalid_receipts:
+        require(not s14_public_restart_failure_receipt(
+                    bad, sample_wal, validator=source_validator),
+                "S14_RESTART_SOURCE_EXTENDED_RECEIPT_FALSE_ACCEPT")
+    require(s14_public_restart_failure_receipt(
+                [valid_lines[0], valid_refusal], {"detail": {"id": sample_id}},
+                validator=source_validator) and
+            not s14_public_restart_failure_receipt(
+                [valid_lines[0], valid_refusal, valid_last],
+                {"detail": {"id": sample_id}}, validator=source_validator),
+            "S14_RESTART_SOURCE_LEGACY_RECEIPT_MISMATCH")
+    print("S14_RESTART_TYPED_TERMINAL_SOURCE=PASS", flush=True)
     for label in ("before", "after"):
         script = render_reboot_observer(label)
         require(subprocess.run(["/bin/sh", "-n"], input=script, capture_output=True,
@@ -975,6 +1060,11 @@ def prepare_private_wan_assignment() -> tuple[str, str]:
     addr = command("/sbin/ifconfig", device, "inet",
                    "192.0.2.10", "netmask", "255.255.255.255", "up", timeout=15)
     require(addr.returncode == 0, "S13_WAN_FIXTURE_PRIVATE_ADDRESS_REFUSED")
+    # Keep the qualified IPv4 path and add a real static IPv6 address on
+    # the same disposable device; do not modify any existing interface.
+    addr6 = command("/sbin/ifconfig", device, "inet6",
+                    "2001:db8::10", "prefixlen", "128", "alias", timeout=15)
+    require(addr6.returncode == 0, "S14_WAN_FIXTURE_IPV6_ADDRESS_REFUSED")
     # Native Config API, not a raw write to config.xml. This only creates
     # a guest network fixture; backup=false avoids a config-event reload.
     # No production plugin code, GUI model override or second owner.
@@ -1002,6 +1092,8 @@ try {
     $entry->addChild('enable', '1');
     $entry->addChild('ipaddr', '192.0.2.10');
     $entry->addChild('subnet', '32');
+    $entry->addChild('ipaddrv6', '2001:db8::10');
+    $entry->addChild('subnetv6', '128');
     $c->save('Disposable S13 WAN test assignment', false);
     echo $name, "\n";
 } finally {
@@ -1025,6 +1117,7 @@ try {
     zapret = after.find("./OPNsense/Zapret")
     require(entry is not None and entry.findtext("if") == device and
             entry.findtext("ipaddr") == "192.0.2.10" and entry.findtext("subnet") == "32" and
+            entry.findtext("ipaddrv6") == "2001:db8::10" and entry.findtext("subnetv6") == "128" and
             [image(child) for child in interfaces if child.tag != logical] ==
             [image(child) for child in original_interfaces] and
             zapret is not None and image(zapret) == image(original_zapret) and
@@ -1045,6 +1138,275 @@ echo "accepted\n";
                 "S13_WAN_FIXTURE_NATIVE_MODEL_REFUSED:rc=" + str(reply.returncode))
     print("S13_NATIVE_WAN_ASSIGNED_OPT_FIXTURE=PASS", flush=True)
     return logical, device
+
+
+def verify_static_ipv6_reload(generation: str, logical: str, device: str, running_image) -> None:
+    """One read-only public check on the existing disposable assigned OPT."""
+    native_root()
+    require(re.fullmatch(r"[a-f0-9]{32}", generation) is not None and
+            re.fullmatch(r"opt[1-9][0-9]*", logical) is not None and
+            re.fullmatch(r"lo[1-9][0-9]*", device) is not None,
+            "S14_WAN_RELOAD_FIXTURE_IDENTITY")
+    entry = ET.fromstring(CONFIG.read_bytes()).find("./interfaces/" + logical)
+    require(entry is not None and entry.findtext("if") == device and
+            entry.findtext("ipaddrv6") == "2001:db8::10",
+            "S14_WAN_RELOAD_STATIC_IPV6_NOT_SAVED")
+    addresses = command("/sbin/ifconfig", device, timeout=15)
+    require(addresses.returncode == 0 and any(
+            row.split()[:2] == ["inet6", "2001:db8::10"] and
+            "tentative" not in row.split() and "duplicated" not in row.split()
+            for row in addresses.stdout.splitlines()),
+            "S14_WAN_RELOAD_STATIC_IPV6_NOT_PRESENT")
+    g07 = module("stage2-opnsense-g07-native-lifecycle.py")
+    s04 = module("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, SERVICE.parent / "backend")
+    def image():
+        return running_image(), s04.snapshot()
+    before = image()
+    reply = command(str(SERVICE), "reload", "--check", "--json", timeout=180)
+    after = image()
+    require(after == before, "S14_WAN_RELOAD_CHECK_MUTATED_STATE")
+    require(g07.reload_result(reply, generation, check=True),
+            "S14_WAN_RELOAD_CHECK_NOT_ELIGIBLE:rc=" + str(reply.returncode))
+    print("S14_NATIVE_STATIC_IPV6_RELOAD_CHECK=PASS", flush=True)
+
+
+def focused_static_ipv6_wan(head: str, logical: str, device: str, apply, kernel) -> dict:
+    """Use the original clean-install and Apply fixture, without unrelated cases."""
+    native_root()
+    require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+            "S14_WAN_RELOAD_REUSABLE_GUEST_FORBIDDEN")
+    foreign = reusable_config_projection()
+    fields = managed_list_seed()
+    fields["general"] = {"waninterface": logical, "enabled": "1"}
+    fields["hostlist"]["mode"] = "list"
+    apply("STATIC_IPV6_WAN_FIRST_ON", fields, True, "list",
+          stop_after=False, wan=logical, device=device)
+    generation = committed_id()
+
+    def owner_image():
+        pid = check_process(True)
+        monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+        require(monitor.is_file() and not monitor.is_symlink(), "S14_WAN_RELOAD_MONITOR_MISSING")
+        ident = monitor.read_text().strip()
+        require(ident.isascii() and ident.isdecimal() and int(ident) > 1 and int(ident) != pid,
+                "S14_WAN_RELOAD_MONITOR_INVALID")
+        births = []
+        for value in (str(pid), ident):
+            reply = command("/bin/ps", "-ww", "-p", value, "-o", "lstart=", "-o", "command=", timeout=10)
+            require(reply.returncode == 0 and reply.stdout.strip(), "S14_WAN_RELOAD_BIRTH_UNREADABLE")
+            births.append(reply.stdout)
+        return (pid, ident, tuple(births), committed_id(),
+                config_identity(CONFIG.lstat()), config_identity(JOURNAL.lstat()))
+
+    verify_static_ipv6_reload(generation, logical, device, owner_image)
+    saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    service_action("stop")
+    check_process(False)
+    kernel(False)
+    require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal and
+            reusable_config_projection() == foreign and committed_id() == generation,
+            "S14_WAN_RELOAD_FINAL_STOP_DRIFT")
+    print("S14_NATIVE_STATIC_IPV6_WAN_FINAL_STOPPED=PASS", flush=True)
+    return {"status": "PASS_S14_STATIC_IPV6_WAN_RELOAD_CHECK", "source_sha": head,
+            "generation": generation, "static_ipv6_reload_check": True,
+            "terminal_stopped": True, "foreign_config_preserved": True,
+            "foreign_ipfw_preserved": True, "actual_power_reboot": False}
+
+
+def known_reload_receipt(reply, generation: str, decision: str, reason: str) -> bool:
+    """Independent expected public receipt, never accept an action permit."""
+    rc = 0 if decision == "RELOAD_SAFE" else 2
+    qualified = decision != "REFUSE"
+    code = decision if qualified else "RELOAD_CHECK_UNAVAILABLE"
+    if reply.returncode != rc or reply.stderr.strip() or reply.stdout.count("\n") != 1:
+        return False
+    try:
+        row = json.loads(reply.stdout)
+    except (ValueError, TypeError):
+        return False
+    return (type(row) is dict and row.get("schema") == 1 and
+            row.get("action") == "reload-check" and row.get("decision") == decision and
+            row.get("code") == code and row.get("reason") == reason and
+            row.get("runtime_state") == "RUNNING" and row.get("runtime_verification") == "verified" and
+            row.get("verification") == ("verified" if qualified else "refused") and
+            row.get("semantic_diff_verified") is qualified and row.get("authorization") == "NONE" and
+            row.get("physical_transition_allowed") is False and
+            row.get("active_generation") == (generation if qualified else None) and
+            row.get("lifecycle_result") == {"schema": 1, "action": "reload", "operation_id": None,
+                "code": code, "stage": "preflight", "exit_status": rc,
+                "runtime_before": "RUNNING", "runtime_after": "RUNNING",
+                "active_generation": generation if qualified else None,
+                "verification": "verified" if qualified else "refused",
+                "stderr_excerpt": None, "log_ref": None})
+
+
+def known_stock_save_result(reply) -> str:
+    """Bounded fixture receipt; arbitrary PHP stderr stays private."""
+    if (reply.returncode == 0 and reply.stdout == "S14_STOCK_SAVE=PASS\n" and
+            not reply.stderr):
+        return "PASS"
+    stages = ("BOOTSTRAP", "ARGUMENTS", "CONFIG_LOCK", "MODEL", "PREIMAGE_YOUTUBE",
+              "PREIMAGE_USER", "PREIMAGE_ENABLED", "PREIMAGE_WAN", "PREIMAGE_MODE",
+              "PREIMAGE_AUTORESTART", "SET_YOUTUBE", "SET_USER", "VALIDATION",
+              "SERIALIZE", "SAVE", "UNLOCK")
+    if reply.returncode == 70 and not reply.stdout:
+        markers = [line for line in reply.stderr.splitlines() if line.startswith("S14_STOCK_SAVE=")]
+        if len(markers) == 1:
+            for stage in stages:
+                if markers[0] == "S14_STOCK_SAVE=REFUSED:" + stage:
+                    return stage
+    return "UNCONFIRMED"
+
+
+def focused_known_reload(head: str, apply, kernel) -> dict:
+    """Dedicated clean ZFS guest only; stock model save, no fault overlay.
+
+    Intentionally create and restore only the two finite fixture fields using
+    the existing native Config lock/save under original FD9. No production
+    writer is added and no foreign setting or interface is edited. On any
+    failed attestation preserve evidence; do not retry, purge or repair.
+    """
+    require(reusable_auto_context("s14-known-reload-check") == head,
+            "S14_KNOWN_RELOAD_CONTEXT_REFUSED")
+    foreign = reusable_config_projection()
+    fields = managed_list_seed()
+    fields["general"] = {"waninterface": "lo0", "enabled": "1"}
+    fields["hostlist"]["mode"] = "list"
+    apply("KNOWN_RELOAD_FIRST_ON", fields, True, "list", stop_after=False)
+    generation = committed_id()
+    active, inactive = MANAGED_LIST_CASES
+    args = (ACTIVE / "dvtws.args").read_text()
+    require("--hostlist=" + str(ACTIVE / "managed" / active[0]) in args and
+            str(ACTIVE / "managed" / inactive[0]) not in args and all(
+                (ACTIVE / "managed" / case[0]).read_text().splitlines() == [case[2]]
+                for case in MANAGED_LIST_CASES), "S14_KNOWN_RELOAD_FIXTURE_UNQUALIFIED")
+    s04 = module("tz6v5-s04c-opnsense-native-inventory.py")
+    s04.ROOTS = (*s04.ROOTS, SERVICE.parent / "backend", PRODUCERS)
+    pid = check_process(True)
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    require(monitor.is_file() and not monitor.is_symlink(), "S14_KNOWN_RELOAD_MONITOR_MISSING")
+    ident = monitor.read_text().strip()
+    require(ident.isascii() and ident.isdecimal() and int(ident) > 1 and int(ident) != pid,
+            "S14_KNOWN_RELOAD_MONITOR_INVALID")
+    def image():
+        births = []
+        for value in (str(pid), ident):
+            reply = command("/bin/ps", "-ww", "-p", value, "-o", "lstart=", "-o", "command=", timeout=10)
+            require(reply.returncode == 0 and reply.stdout.strip(), "S14_KNOWN_RELOAD_BIRTH_UNREADABLE")
+            births.append(reply.stdout)
+        return s04.snapshot(), tuple(births), committed_id()
+    def without_config(snapshot):
+        return ({k: v for k, v in snapshot[0].items() if k != "config"}, *snapshot[1:])
+    original = image()
+    model = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+    require(model is not None, "S14_KNOWN_RELOAD_MODEL_MISSING")
+    names = (active[1], inactive[1])
+    base, changed = (active[2], inactive[2]), (active[3], inactive[3])
+    def model_image(values):
+        root = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
+        require(root is not None and all(root.findtext("hostlist/" + k) == v
+                    for k, v in zip(names, values)), "S14_KNOWN_RELOAD_SAVE_READBACK")
+        for k in names:
+            root.find("hostlist/" + k).text = ""
+        return ET.tostring(root, encoding="utf-8")
+    structural = model_image(base)
+    # Exact finite fixture transition, stock native Config::save. Existing
+    # lifecycle lock acquired without creating a file; release before check.
+    php = r"""$stage = 'BOOTSTRAP';
+try {
+  require_once('script/load_phalcon.php');
+  $stage = 'ARGUMENTS';
+  if ($argc !== 5) { throw new \RuntimeException('fixture arguments'); }
+  $stage = 'CONFIG_LOCK';
+  $c = \OPNsense\Core\Config::getInstance();
+  $c->lock();
+  try {
+    $stage = 'MODEL';
+    $m = new \OPNsense\Zapret\Zapret();
+    // getNodes() returns selected-option dictionaries for list fields.
+    // The stock scalar accessor is the original saved value.
+    foreach ([
+        ['PREIMAGE_YOUTUBE', 'hostlist.youtubedomains', $argv[1]],
+        ['PREIMAGE_USER', 'hostlist.userdomains', $argv[2]],
+        ['PREIMAGE_ENABLED', 'general.enabled', '1'],
+        ['PREIMAGE_WAN', 'general.waninterface', 'lo0'],
+        ['PREIMAGE_MODE', 'hostlist.mode', 'list'],
+        ['PREIMAGE_AUTORESTART', 'general.autorestart', 'off'],
+    ] as [$stage, $ref, $expected]) {
+      $node = $m->getNodeByReference($ref);
+      if ($node === null || $node->getValue() !== $expected) {
+        throw new \RuntimeException('fixture preimage refused');
+      }
+    }
+    $stage = 'SET_YOUTUBE';
+    if ($m->setNodeByReference('hostlist.youtubedomains', $argv[3]) !== true) {
+      throw new \RuntimeException('fixture setter refused');
+    }
+    $stage = 'SET_USER';
+    if ($m->setNodeByReference('hostlist.userdomains', $argv[4]) !== true) {
+      throw new \RuntimeException('fixture setter refused');
+    }
+    $stage = 'VALIDATION';
+    if (count($m->performValidation(false)) !== 0) {
+      throw new \RuntimeException('fixture validation refused');
+    }
+    $stage = 'SERIALIZE';
+    if (!$m->serializeToConfig(false, true)) {
+      throw new \RuntimeException('fixture serialization refused');
+    }
+    $stage = 'SAVE';
+    $c->save(['description'=>'S14 dedicated known HOSTLIST test']);
+    $stage = 'UNLOCK';
+  } finally { $c->unlock(); }
+} catch (\Throwable $e) {
+  // Only an enumerated stage, never the exception message or Config values.
+  fwrite(STDERR, 'S14_STOCK_SAVE=REFUSED:' . $stage . "\n");
+  exit(70);
+}
+echo "S14_STOCK_SAVE=PASS\n";"""
+    def save(before, after):
+        require(model_image(before) == structural and
+                reusable_config_projection() == foreign and
+                without_config(image()) == without_config(original), "S14_KNOWN_RELOAD_PRE_SAVE_DRIFT")
+        reply = command("/bin/sh", "-c",
+            'set -eu; exec 9</var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9; exec "$@"',
+            "s14-test-save", "/usr/local/bin/php", "-r", php, "--", *before, *after, timeout=60)
+        result = known_stock_save_result(reply)
+        require(result == "PASS", "S14_KNOWN_RELOAD_STOCK_SAVE_REFUSED:stage=" + result +
+                ":rc=" + str(reply.returncode))
+        require(model_image(after) == structural and reusable_config_projection() == foreign and
+                without_config(image()) == without_config(original), "S14_KNOWN_RELOAD_SAVE_DRIFT")
+    def check(decision, reason, label):
+        before = image()
+        reply = command(str(SERVICE), "reload", "--check", "--json", timeout=180)
+        require(image() == before, "S14_KNOWN_RELOAD_CHECK_MUTATED:" + label)
+        require(known_reload_receipt(reply, generation, decision, reason),
+                "S14_KNOWN_RELOAD_WRONG_DECISION:" + label + ":rc=" + str(reply.returncode))
+        print("S14_NATIVE_KNOWN_RELOAD_" + label + "=PASS", flush=True)
+    check("RELOAD_SAFE", "committed-reread-eligible", "BASELINE")
+    single, both, unused = (changed[0], base[1]), changed, (base[0], changed[1])
+    save(base, single)
+    check("RELOAD_SAFE", "candidate-reload-eligible", "SINGLE")
+    save(single, both)
+    check("RESTART_REQUIRED", "candidate-restart-required", "MULTI")
+    save(both, unused)
+    check("REFUSE", "committed-reread-unverified", "INACTIVE")
+    save(unused, base)
+    check("RELOAD_SAFE", "committed-reread-eligible", "RESTORED")
+    saved, wal = CONFIG.read_bytes(), JOURNAL.read_bytes()
+    service_action("stop")
+    check_process(False)
+    kernel(False)
+    require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal and
+            reusable_config_projection() == foreign and committed_id() == generation,
+            "S14_KNOWN_RELOAD_FINAL_STOP_DRIFT")
+    print("S14_NATIVE_KNOWN_RELOAD_STOPPED=PASS", flush=True)
+    return {"status": "PASS_S14_KNOWN_HOSTLIST_RELOAD_CHECK", "source_sha": head,
+            "generation": generation, "single_reload_safe": True, "multi_restart_required": True,
+            "inactive_refused": True, "original_model_restored": True, "readonly_check": True,
+            "foreign_config_preserved": True, "foreign_ipfw_preserved": True, "terminal_stopped": True,
+            "actual_power_reboot": False, "disposable_fault_injection": False}
 
 
 def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
@@ -1388,7 +1750,7 @@ def native_list_remove_trial(mode: str, prior: dict, *, recovery: bool = False,
 
 def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
                         reusable: bool = False, remove_trial: bool = False,
-                        remove_recovery: bool = False) -> dict:
+                        remove_recovery: bool = False, wan_only: bool = False, known_only: bool = False) -> dict:
     """Genuine clean installed original schema1 first ON/OFF + STOPPED deltas.
 
     No Zapret Config editing, synthetic WAL, engine substitutes, or direct IPFW writes.
@@ -1399,8 +1761,12 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
     sys.path.insert(0, str(backend))
     from shared_apply_seal import verify_seal, _release_hash, WORK
     from voice_live_inspect import _ipfw_kernel_confirmed_absent
+    require(not wan_only or not any((reusable, first_on, remove_trial, remove_recovery)),
+            "S14_WAN_RELOAD_MODE_CONFLICT")
     require((not reusable or not first_on) and (not remove_trial or reusable) and
             (not remove_recovery or not any((reusable, first_on, remove_trial))), "NCE_LIST_MODE_CONFLICT")
+    require(not known_only or (reusable and not any((first_on, remove_trial, remove_recovery, wan_only))),
+            "S14_KNOWN_RELOAD_MODE_CONFLICT")
     if reusable:
         foreign_config = reusable_config_projection()
         node = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
@@ -1529,6 +1895,10 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             kernel(False)
             require(CONFIG.read_bytes() == saved and JOURNAL.read_bytes() == wal,
                     "S13_STOPPED_LIST_" + label + "_STOP_CHANGED_OWNER")
+    if known_only:
+        return focused_known_reload(head, apply, kernel)
+    if wan_only:
+        return focused_static_ipv6_wan(head, temporary_wan, temporary_device, apply, kernel)
     if remove_recovery:
         # Dedicated disposable guest, no TNAS reusable fault route.
         foreign_config = reusable_config_projection()
@@ -1921,6 +2291,8 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             results.append({"case":label,"generation":previous["detail"]["id"],
                             "pid":pid,"decision":"RESTART"})
             print("S13_NATIVE_" + label + "=PASS", flush=True)
+            if label == "RUNNING_WAN_CHANGE":
+                verify_static_ipv6_reload(previous["detail"]["id"], wan, device, running_image)
 
     # Establish one explicit Strategies-owned HOSTLIST selector. Use
     # reserved example domains, no Voice-owned IPSET edit or network probe.
@@ -2703,6 +3075,7 @@ def stopped_list_matrix(head: str, baseline: str, *, first_on: bool = False,
             "running_structural_restart":True,"running_disable":True,
             "running_managed_reload":True,"running_managed_save_only":True,
             "running_multi_inactive_save_only":True,
+            "static_ipv6_reload_check":True,
             "running_early_exit_restored":True,"running_restored_retry":True,
             "running_old_generation":running_old_id,
             "running_aborted_generation":failed_id,"running_aborted_pid":failed_pid,
@@ -2816,7 +3189,8 @@ def reusable_auto_context(suite="s13-auto-lifecycle"):
     remain separate gates. Never use this as a manual root test entrypoint.
     """
     require(suite in ("s13-auto-lifecycle", "s13-list-lifecycle", "s13-auto-no-change",
-                      "s13-auto-running-diagnostic", "s13-auto-running-change", "s13-list-remove"),
+                      "s13-auto-running-diagnostic", "s13-auto-running-change", "s13-list-remove",
+                      "s14-known-reload-check"),
             "NCE_REUSABLE_MODE_CONFLICT")
     head = native_root()
     root = Path("/root/zapret2-ci-tools/universal-v1")
@@ -4377,7 +4751,23 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             running_auto_reusable: bool = False, running_auto_recovery_fault: bool = False,
             running_auto_recovery_late: bool = False, running_auto_recovery_retry: bool = False,
             running_auto_recovery_reboot: bool = False, reusable_remove: bool = False,
-            remove_recovery: bool = False, remove_http: bool = False) -> dict:
+            remove_recovery: bool = False, remove_http: bool = False,
+            wan_only: bool = False, known_only: bool = False) -> dict:
+    require(not known_only or not any((crash, start_preflight, start_physical, stopped_p2c,
+            stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
+            retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
+            running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
+            running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot,
+            reusable_remove, remove_recovery, remove_http, wan_only)), "S14_KNOWN_RELOAD_MODE_CONFLICT")
+    require(not wan_only or not any((crash, start_preflight, start_physical, stopped_p2c,
+            stopped_list, first_on, reusable_auto, auto_no_change, reusable_list, retired_disable,
+            retired_enable, retired_enable_saved, retired_auto_change, retired_auto_change_recovery,
+            running_auto_change, running_auto_diagnostic, running_auto_reusable, running_auto_recovery_fault,
+            running_auto_recovery_late, running_auto_recovery_retry, running_auto_recovery_reboot,
+            reusable_remove, remove_recovery, remove_http)), "S14_WAN_RELOAD_MODE_CONFLICT")
+    if wan_only:
+        require(not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
+                "S14_WAN_RELOAD_REUSABLE_GUEST_FORBIDDEN")
     require(sum((reusable_remove, remove_recovery, remove_http)) <= 1, "NCE_REMOVE_MODE_CONFLICT")
     remove_mode = os.environ.get("ZAPRET2_S13_REMOVE_MODE","list")
     require(remove_mode in ("list","auto") and (not remove_http or remove_mode == "auto"),
@@ -4417,7 +4807,8 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
              not any((crash, start_preflight, start_physical,
                       stopped_p2c, stopped_list, first_on, retired_disable, retired_enable, retired_auto_change))),
             "NCE_REUSABLE_MODE_CONFLICT")
-    head = (reusable_auto_context("s13-list-remove") if reusable_remove else
+    head = (reusable_auto_context("s14-known-reload-check") if known_only else
+            reusable_auto_context("s13-list-remove") if reusable_remove else
             reusable_auto_context("s13-auto-running-diagnostic") if running_auto_diagnostic else
             reusable_auto_context("s13-auto-running-change") if running_auto_reusable else
             reusable_auto_context("s13-list-lifecycle") if reusable_list else
@@ -4482,8 +4873,12 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
         return stopped_list_matrix(head, saved, remove_recovery=True)
     if reusable_remove:
         return stopped_list_matrix(head, saved, reusable=True, remove_trial=True)
+    if known_only:
+        return stopped_list_matrix(head, saved, reusable=True, known_only=True)
     if reusable_list:
         return stopped_list_matrix(head, saved, reusable=True)
+    if wan_only:
+        return stopped_list_matrix(head, saved, wan_only=True)
     if stopped_list or first_on:
         return stopped_list_matrix(head, saved, first_on=first_on)
     if start_physical or auto_no_change or retired_disable or retired_enable or retired_auto_change or running_auto_change:
@@ -5307,7 +5702,27 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                 stop_watcher.set()
                 watcher.join(timeout=8)
             after_failure = json.loads(JOURNAL.read_bytes())
-            if after_failure != {**prepared, "phase": "restored"}:
+            # Current original FD9 restored Start now saves a typed bounded
+            # failure event in this SAME journal. Validate the product's own
+            # canonical event rather than requiring it to have disappeared.
+            import shared_apply_operation as original_saved_start
+            valid_saved_failure = False
+            if type(after_failure.get("saved_start_failure")) is dict:
+                try:
+                    original_saved_start._validate_saved_start_failure(after_failure)
+                except original_saved_start.SharedOperationError:
+                    pass
+                else:
+                    event = after_failure["saved_start_failure"]
+                    valid_saved_failure = (
+                        event["code"] == "ENGINE_START_UNVERIFIED"
+                        and event["cause"] in ("no-live-pid", "stability-unverified")
+                        and event["operation_id"] == failed_generation)
+            expected_restored = {**prepared, "phase": "restored"}
+            saved_restored_exact = valid_saved_failure and {
+                key: value for key, value in after_failure.items()
+                if key != "saved_start_failure"} == expected_restored
+            if not saved_restored_exact:
                 # Disposable-VM read-only refusal evidence. Never include
                 # native file contents, domains, Config values or full argv.
                 def file_shape(path: Path) -> dict:
@@ -5358,30 +5773,98 @@ print('S11_NATIVE_BOUND_DUAL_ROOT_READBACK=PASS')
                         "verification": "verified", "stderr_excerpt": None,
                         "log_ref": None}
 
-            expected_failure = any(failed.stdout == json.dumps({
-                "result": "saved-start-restored-failure", "id": failed_generation,
-                "stage": "D16", "activation_exit_status": rc, "cause": cause,
-                "lifecycle_result": canonical_start_result(
-                    failed_generation, 70, code, "D16")},
-                separators=(",", ":")) + "\n"
-                for rc in (1, 70) for cause, code in (
-                    ("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
-                    ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")))
-            require(not watcher.is_alive() and not watcher_errors and
-                    len(terminated_test_pid) == 1 and terminated_test_pid[0] != first_pid and
-                    failed.returncode == 70 and expected_failure and
-                    after_failure == {**prepared, "phase": "restored"} and
-                    CONFIG.read_bytes() == config_image and
-                    config_identity(CONFIG.lstat()) == config_identity_before and
-                    old_ready.read_bytes() == old_ready_bytes and
-                    {name: (PRODUCERS / name).stat().st_ino
-                     for name in idle_inodes} == idle_inodes and
-                    not (EPOCHS / failed_generation).exists() and
-                    not any((PRODUCERS / ("learning-" + failed_generation + "-" +
-                             str(row["native_number"]) + ".txt")).exists()
-                            for row in learning) and
-                    g04_runtime.owned_rules() == stopped_rules and
-                    foreign_rules() == foreign_before,
+            # The shipped PHP contract allows a bounded diagnostic pair
+            # (stderr_excerpt, log_ref) following the original five fields.
+            # Accept no other keys, codes, stages or opaque diagnostic values.
+            try:
+                received = json.loads(failed.stdout)
+            except (TypeError, ValueError):
+                received = None
+            receipt_keys = tuple(received) if type(received) is dict else ()
+            base_keys = ("result", "id", "stage",
+                         "activation_exit_status", "cause")
+            plain_keys = base_keys + ("lifecycle_result",)
+            enriched_keys = base_keys + ("stderr_excerpt", "log_ref",
+                                         "lifecycle_result")
+            enriched = receipt_keys == enriched_keys
+            known_keys = receipt_keys in (plain_keys, enriched_keys)
+            excerpt = None
+            log_ref = None
+            diagnostic_ok = known_keys and not enriched
+            if enriched:
+                from engine_start_diagnostics import ENGINE_STDERR_EXCERPTS
+                excerpt, log_ref = received["stderr_excerpt"], received["log_ref"]
+                diagnostic_ok = (
+                    (excerpt is None or
+                     type(excerpt) is str and
+                     excerpt in ENGINE_STDERR_EXCERPTS.values()) and
+                    type(log_ref) is str and
+                    re.fullmatch("original-shared-apply-journal:" +
+                                 re.escape(failed_generation) +
+                                 ":[a-f0-9]{64}", log_ref) is not None)
+            stdout_canonical = (
+                type(received) is dict and
+                failed.stdout == json.dumps(received, ensure_ascii=False,
+                                             separators=(",", ":")) + "\n")
+            expected_failure = False
+            if diagnostic_ok and stdout_canonical:
+                for activation_rc in (1, 70):
+                    for cause, code in (
+                            ("no-live-pid", "ENGINE_START_NO_LIVE_PID"),
+                            ("stability-unverified", "ENGINE_START_STABILITY_UNVERIFIED")):
+                        expected = {
+                            "result": "saved-start-restored-failure",
+                            "id": failed_generation, "stage": "D16",
+                            "activation_exit_status": activation_rc,
+                            "cause": cause,
+                        }
+                        canonical = canonical_start_result(
+                            failed_generation, 70, code, "D16")
+                        if enriched:
+                            expected["stderr_excerpt"] = excerpt
+                            expected["log_ref"] = log_ref
+                            canonical["stderr_excerpt"] = excerpt
+                            canonical["log_ref"] = log_ref
+                        expected["lifecycle_result"] = canonical
+                        if received == expected:
+                            expected_failure = True
+                            break
+                    if expected_failure:
+                        break
+            original_rollback_checks = {
+                "watcher_finished": not watcher.is_alive(),
+                "watcher_errors_empty": not watcher_errors,
+                "one_new_pid_terminated": (len(terminated_test_pid) == 1 and
+                    terminated_test_pid[0] != first_pid),
+                "exit_rc70": failed.returncode == 70,
+                "receipt_strict": expected_failure,
+                "restored_wal_typed_event": saved_restored_exact,
+                "config_bytes": CONFIG.read_bytes() == config_image,
+                "config_identity": (
+                    config_identity(CONFIG.lstat()) == config_identity_before),
+                "old_retired_ready": old_ready.read_bytes() == old_ready_bytes,
+                "idle_producer_inodes": {
+                    name: (PRODUCERS / name).stat().st_ino for name in idle_inodes
+                } == idle_inodes,
+                "failed_epoch_absent": not (EPOCHS / failed_generation).exists(),
+                "failed_learning_absent": not any(
+                    (PRODUCERS / ("learning-" + failed_generation + "-" +
+                     str(row["native_number"]) + ".txt")).exists()
+                    for row in learning),
+                "owned_ipfw_same": g04_runtime.owned_rules() == stopped_rules,
+                "foreign_ipfw_same": foreign_rules() == foreign_before,
+            }
+            if not all(original_rollback_checks.values()):
+                print("S14_NATIVE_EARLY_EXIT_PREDICATES=" +
+                      json.dumps({
+                          "checks": original_rollback_checks,
+                          "receipt_known_keys": known_keys,
+                          "receipt_enriched": enriched,
+                          "diagnostic_ok": diagnostic_ok,
+                          "stdout_canonical": stdout_canonical,
+                          "receipt_field_count": len(receipt_keys),
+                      }, sort_keys=True), flush=True)
+            require(all(original_rollback_checks.values()),
                     "S11_NATIVE_EARLY_EXIT_PRISTINE_ROLLBACK_REFUSED:rc=" +
                     str(failed.returncode) + ":" + failed.stderr[-700:] +
                     ":phase=" + after_failure.get("phase", "unknown") +
@@ -6167,21 +6650,67 @@ print(json.dumps(out, separators=(",", ":"), sort_keys=True))
                 watcher.join(timeout=8)
             failed_wal = json.loads(JOURNAL.read_bytes())
             failure_lines = failed_restart.stdout.splitlines()
-            rollback_good = (
-                    not watcher.is_alive() and not watcher_errors and
+            # The original FD9 restored journal may carry the strictly typed
+            # D16 event. Reuse product validation and compare EVERY other
+            # field to the exact observed activating WAL before claiming GO.
+            prior_activating = (observed_restart_wal[0]
+                                if len(observed_restart_wal) == 1 else None)
+            expected_restored = ({**prior_activating, "phase": "restored"}
+                                 if prior_activating is not None else None)
+            old_restored_exact = (
+                expected_restored is not None and failed_wal == expected_restored)
+            typed_restored_exact = False
+            if (expected_restored is not None and
+                    type(failed_wal.get("saved_start_failure")) is dict):
+                import shared_apply_operation as original_saved_start
+                try:
+                    original_saved_start._validate_saved_start_failure(failed_wal)
+                except original_saved_start.SharedOperationError:
+                    pass
+                else:
+                    event = failed_wal["saved_start_failure"]
+                    typed_restored_exact = (
+                        event["code"] == "ENGINE_START_UNVERIFIED" and
+                        event["cause"] in ("no-live-pid", "stability-unverified") and
+                        event["operation_id"] == failed_wal["detail"]["id"] and
+                        {key: value for key, value in failed_wal.items()
+                         if key != "saved_start_failure"} == expected_restored)
+            # Read-only original product verifier; never duplicate the
+            # WAL's authority in the canary fixture or ignore trailing JSON.
+            import status_error_original as original_status_error
+            require(Path(original_status_error.__file__).resolve() ==
+                    (SERVICE.parent / "backend" / "status_error_original.py").resolve(),
+                    "S12_NATIVE_RESTART_ORIGINAL_DIAG_VERIFIER_UNQUALIFIED")
+            native_public_failure_valid = s14_public_restart_failure_receipt(
+                failure_lines, failed_wal,
+                validator=original_status_error.verify_saved_start_failure_reply)
+            failure_predicates = {
+                "watcher_finished": not watcher.is_alive(),
+                "watcher_errors_empty": not watcher_errors,
+                "one_exact_new_pid": (
                     len(terminated_test_pid) == len(observed_restart_wal) == 1 and
-                    terminated_test_pid[0] != restart_pid and
-                    failed_restart.returncode == 70 and
-                    failure_lines.count("native-common-stopped=" + restart_id) == 1 and
-                    failure_lines[-1:] in (
-                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-no-live-pid"],
-                        ["zapret-api-lifecycle-v1:restart:refused:engine-start-stability-unverified"],
-                        ["zapret-api-lifecycle-v1:restart:refused:ipfw-attach-failed"]) and
-                    not any(line.startswith(("native-common-boot=",
-                                             "zapret-api-lifecycle-before-v1:restart:",
-                                             "zapret-api-lifecycle-v1:restart:running"))
-                            for line in failure_lines) and
-                    failed_wal == {**observed_restart_wal[0], "phase": "restored"})
+                    terminated_test_pid[0] != restart_pid),
+                "exit_rc70": failed_restart.returncode == 70,
+                "one_original_stop_receipt": (
+                    failure_lines.count("native-common-stopped=" + restart_id) == 1),
+                "typed_public_refusal": native_public_failure_valid,
+                "no_false_success": not any(line.startswith((
+                    "native-common-boot=",
+                    "zapret-api-lifecycle-before-v1:restart:",
+                    "zapret-api-lifecycle-v1:restart:running"))
+                    for line in failure_lines),
+                "wal_original_restored_exact": old_restored_exact or typed_restored_exact,
+            }
+            rollback_good = all(failure_predicates.values())
+            if not rollback_good:
+                print("S12_NATIVE_PUBLIC_RESTART_FAILURE_PREDICATES=" +
+                      json.dumps({
+                          "checks": failure_predicates,
+                          "wal_typed_failure_present": "saved_start_failure" in failed_wal,
+                          "wal_typed_failure_valid_exact": typed_restored_exact,
+                          "wal_old_restored_exact": old_restored_exact,
+                          "receipt_line_count": len(failure_lines),
+                      }, sort_keys=True), flush=True)
             if not rollback_good:
                 # No automatic recovery/retry for an uncertain WAL. This
                 # diagnostic reports only fixed codes and metadata counts.
@@ -6533,7 +7062,7 @@ def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
+    if sys.argv[1:] not in (["--native"], ["--native-crash"], ["--native-start-preflight"], ["--native-start-physical"], ["--native-stopped-p2c"], ["--native-stopped-list"], ["--native-static-ipv6-wan"], ["--native-first-on-list"], ["--native-reusable-auto"], ["--native-auto-no-change"], ["--native-reusable-list"], ["--native-known-reload-check"], ["--native-reusable-remove"], ["--native-remove-recovery"], ["--native-remove-http"], ["--native-retired-disable"], ["--native-retired-enable"], ["--native-retired-enable-saved"], ["--native-retired-auto-change"], ["--native-retired-auto-change-recovery"], ["--native-running-auto-change"], ["--native-reusable-running-auto-diagnostic"], ["--native-reusable-running-auto-change"], ["--native-running-auto-recovery-prepared"], ["--native-running-auto-recovery-late"], ["--native-running-auto-recovery-retry"], ["--native-running-auto-recovery-reboot-prepare"], ["--native-running-auto-recovery-reboot-verify"]):
         print("TZ6V4_SCHEMA3_NATIVE=REFUSED_INVALID_COMMAND", file=sys.stderr)
         return 2
     try:
@@ -6546,10 +7075,12 @@ def main() -> int:
                          start_physical=sys.argv[1:] == ["--native-start-physical"],
                          stopped_p2c=sys.argv[1:] == ["--native-stopped-p2c"],
                          stopped_list=sys.argv[1:] == ["--native-stopped-list"],
+                         wan_only=sys.argv[1:] == ["--native-static-ipv6-wan"],
                           first_on=sys.argv[1:] == ["--native-first-on-list"],
                           reusable_auto=sys.argv[1:] == ["--native-reusable-auto"],
                          auto_no_change=sys.argv[1:] == ["--native-auto-no-change"],
                          reusable_list=sys.argv[1:] == ["--native-reusable-list"],
+                         known_only=sys.argv[1:] == ["--native-known-reload-check"],
                          reusable_remove=sys.argv[1:] == ["--native-reusable-remove"],
                          remove_recovery=sys.argv[1:] == ["--native-remove-recovery"],
                          remove_http=sys.argv[1:] == ["--native-remove-http"],

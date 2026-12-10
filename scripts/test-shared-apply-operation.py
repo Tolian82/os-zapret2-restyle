@@ -30,6 +30,133 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_managed_learning_config_terminal_keeps_both_original_owners(self):
+        import copy
+        import os
+        import stat
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import (
+            MANAGED_WRITING, MANAGED_CONFIG_SAVING, _managed_learning_intent,
+            _managed_config_ready, _managed_learning_terminal_pair, _validate_record,
+        )
+        prior = dict(id="a"*32,page="strategies",base="b"*64,
+                     candidate="c"*64,changed_fields=[])
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],
+                      candidate="e"*64,changed_fields=["hostlist.youtubedomains"])
+        def manifest(owner, seal):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=seal)
+        prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail,"1"*64),previous_manifest=manifest(prior,"2"*64))
+        mode = stat.S_IFREG | 0o600
+        def identity(inode, ctime=1, mtime=1, size=7, filemode=mode, links=1):
+            return [1,inode,ctime,mtime,size,filemode,os.geteuid(),os.getegid(),links]
+        edit = LearningSingleEditPreimage(prior["id"],prior["candidate"],"2"*64,
+            detail["id"],detail["candidate"],"1"*64,"3"*64,"4"*64,
+            (("managed/hostlist-youtube.txt","5"*64),("managed/hostlist-user.txt","6"*64)),
+            (("user","7"*64),("youtube","8"*64)),"hostlist-youtube.txt","5"*64,"9"*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row = _managed_learning_intent(prepared,edit,running_sha256="0"*64,
+                    epoch_sha256="a"*64,ack_anchor=(2,"b"*64))
+        token = ".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        installed = dict(prepared,phase=MANAGED_WRITING,managed=row)
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            parent=Path(folder)
+            store=SharedApplyOperation(parent/"journal")
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            pins=stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            store._persist_record(installed)
+            def checkpoint(saved, attest, **kw):
+                return store._checkpoint_managed_config(store.read(),saved=saved,attest=attest,
+                            shared_work_parent=parent,**kw)
+            # Original generic PHP/CLI transport still cannot enter this scope.
+            self.assertFalse(_managed_config_ready(installed))
+            with self.assertRaises(SharedOperationError):
+                checkpoint(False,lambda:True)
+            for saved, attest in ((False,lambda:False),(True,lambda:True)):
+                with self.assertRaises(SharedOperationError):
+                    checkpoint(saved,attest,managed_learning=True)
+                self.assertEqual(store.read(),installed)
+            pending=checkpoint(False,lambda:store.read()==installed,managed_learning=True)
+            self.assertEqual(pending,dict(installed,phase=MANAGED_CONFIG_SAVING))
+            self.assertIsNone(committed_owner(pending))
+            self.assertFalse(store.advisory()["safe_to_mutate"])
+            with self.assertRaises(SharedOperationError):
+                checkpoint(True,lambda:True)
+            with self.assertRaises(SharedOperationError):
+                checkpoint(True,lambda:False,managed_learning=True)
+            self.assertEqual(store.read(),pending)
+            terminal=checkpoint(True,lambda:store.read()==pending,managed_learning=True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(terminal["phase"],"committed")
+            self.assertNotIn("managed",terminal)
+            self.assertEqual(terminal["managed_learning_terminal"],row)
+            logical, physical, observed_edit, anchor = _managed_learning_terminal_pair(terminal)
+            self.assertEqual(logical,(detail,prepared["manifest"]))
+            self.assertEqual(physical,(prior,prepared["previous_manifest"]))
+            self.assertEqual(observed_edit,edit)
+            self.assertEqual(anchor,(2,"b"*64))
+            self.assertGreaterEqual(pins.call_count,4)
+            # Unconverted legacy readers/actuators must refuse, never guess
+            # a physical owner from the newly committed Config identity.
+            with self.assertRaises(SharedOperationError):
+                committed_owner(terminal)
+            # Public read-only Inspect must report the existing paired-owner
+            # refusal, without weakening the native owner's mutation fence.
+            from contextlib import redirect_stdout
+            from io import StringIO
+            import voice_live_inspect as inspector
+            expected_inspection = dict(state="inspection-error", can_activate=False,
+                remedy="manual-inspection", source="native-common",
+                condition="managed-learning-owner-pair-required")
+            original_bytes = (store.root / "operation.json").read_bytes()
+            output = StringIO()
+            with patch.object(inspector, "SharedApplyOperation", return_value=store), \
+                    patch.object(inspector, "examine_shared", side_effect=AssertionError("unqualified runtime observation")), \
+                    redirect_stdout(output):
+                self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+            self.assertEqual(json.loads(output.getvalue()), expected_inspection)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
+            with self.assertRaises(SharedOperationError):
+                native_committed_owner_witness(store.root)
+            with self.assertRaises(SharedOperationError):
+                store.advance("prepared",dict(detail,id="f"*32,base=detail["candidate"]))
+            self.assertEqual(store.read(),terminal)
+            self.assertFalse(store.advisory()["safe_to_mutate"])
+            for action in (None,"common-apply","strategy-lab-native","strategy-lab-launch",
+                           "common-existing-unbound-auto","common-recover-saved"):
+                self.assertFalse(native_lifecycle_gate(action,root=store.root)["safe_to_mutate"])
+            self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+            for mutate in (
+                lambda x:x.update(phase="restored"),
+                lambda x:x.update(first_running_sha256="1"*64),
+                lambda x:x["managed_learning_terminal"].pop("installed"),
+                lambda x:x["managed_learning_terminal"]["learning"].update(ack_sequence=True),
+                lambda x:x["previous_manifest"].update(generation=detail["id"]),
+                lambda x:x["detail"].update(base="0"*64),
+            ):
+                bad=copy.deepcopy(terminal)
+                mutate(bad)
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(bad)
+                # Even a corrupted in-memory receipt must not be given the
+                # more specific validated-pair explanation by Inspect.
+                output = StringIO()
+                with patch.object(inspector, "SharedApplyOperation") as read, redirect_stdout(output):
+                    read.return_value.read.return_value = bad
+                    self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    state="inspection-error", can_activate=False,
+                    remedy="manual-inspection", error="SharedOperationError"))
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
+
+
     def test_voice_detached_refusal_diagnostics_allowlist(self):
         import neutral_schema3_saved_wan_preimage as native
         from shared_apply_operation import _voice_detached_refusal_code

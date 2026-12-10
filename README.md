@@ -379,6 +379,7 @@ The Web GUI uses the same authoritative backend available to administrators:
 /var/run/zapret2-restyle/strategy-lab/
 /var/log/zapret2/strategy-lab/
 /var/log/zapret2/dvtws2.log
+/var/log/zapret2/dvtws2.stderr.log
 /var/log/zapret2/supervisor.log
 ```
 

@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - scripts/stage2-opnsense-g07-native-lifecycle.py
+  push:
+    branches: ['ci/native/s14-default-policy/**', 'ci/native/s14-batch-restore/**', 'ci/native/s14-ack-reload/**']
   workflow_dispatch:
 
 permissions:
@@ -16,6 +18,7 @@ concurrency:
 
 jobs:
   fast-g07:
+    if: github.event_name != 'push' || (github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced)
     name: Focused G07 lifecycle status source contract
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -29,9 +32,29 @@ jobs:
       - name: G07 strict five-status source gate
         run: |
           set -eu
-          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            case "$GITHUB_REF" in
+              "refs/heads/ci/native/s14-default-policy/$GITHUB_SHA"|"refs/heads/ci/native/s14-batch-restore/$GITHUB_SHA"|"refs/heads/ci/native/s14-ack-reload/$GITHUB_SHA") ;;
+              *) exit 2 ;;
+            esac
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py scripts/stage5-native-protected-update.py
           python3.13 -m py_compile scripts/stage2-opnsense-g07-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-g07-native-lifecycle.py --self-test
+          case "$GITHUB_REF" in
+            refs/heads/ci/native/s14-ack-reload/*)
+              python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/reload_check_runtime.py \
+                src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py \
+                src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py \
+                scripts/test-tz6v5-s05f1-reload-check.py
+              sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+              php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+              python3.13 scripts/test-tz6v5-s05f1-reload-check.py
+              python3.13 -m pip install idna jinja2
+              PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py OriginalSharedGeneration.test_s14_running_minute_uses_real_live_preview
+              PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-effective-known.py ;;
+          esac
 
   native-g07:
     needs: fast-g07
@@ -42,6 +65,31 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Fast host VM and archive prerequisites (diagnostic only)
+        if: startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') || startsWith(github.ref, 'refs/heads/ci/native/s14-default-policy/') || startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/')
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          probe_archive() {
+            local label="$1" target="$2" stats='' rc=0
+            printf 'G07_ARCHIVE_%s_HOST_PROBE_BEGIN\n' "$label"
+            stats=$(curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 \
+              --output /dev/null --write-out 'http=%{http_code} connect=%{time_connect} total=%{time_total}' "$target") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf 'G07_ARCHIVE_%s_HOST_PROBE=REFUSED curl_rc=%s %s\n' "$label" "$rc" "$stats" >&2
+              return "$rc"
+            fi
+            printf 'G07_ARCHIVE_%s_HOST_PROBE=PASS %s\n' "$label" "$stats"
+          }
+          probe_archive VM_IMAGE https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst
+          probe_archive PKG_CATALOGUE https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg
+          echo G07_ARCHIVE_HOST_PREFLIGHT=PASS
       - name: One G04-installed real package and original-FD9 lifecycle guest
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -54,8 +102,33 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            # Reuse the qualified signed archive context for all three
+            # independent disposable S14 profiles. The stock pkg path lacks
+            # gmake in this image; do not make a second mirror/fallback.
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') || startsWith(github.ref, 'refs/heads/ci/native/s14-default-policy/') || startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/') }}" in
+              true)
+                export GITHUB_ACTIONS=true
+                archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+                trap 'rm -rf "$archive_dir"' 0
+                archive_rc=0
+                archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+                printf '%s\n' "$archive_log"
+                archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+                if [ "$archive_rc" -ne 78 ] ||
+                   [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+                   [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+                   [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+                   [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+                  echo G07_ARCHIVE_HANDOFF_REFUSED >&2
+                  exit 1
+                fi
+                export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+                unset archive_log archive_rc archive_marker
+                echo G07_ARCHIVE_HANDOFF=PASS ;;
+              *)
+                pkg update -f
+                pkg install -y git ca_root_nss jq gmake pkgconf luajit ;;
+            esac
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
@@ -65,5 +138,31 @@ jobs:
             export ZAPRET2_G07_NATIVE_LIFECYCLE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            # G04 must see the exact disposable profile BEFORE upstream setup.
+            # Only the existing released-tag cache is seeded; real engine
+            # installation and the separate destructive guest gates are intact.
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true) export ZAPRET2_S14_ACK_RELOAD_DISPOSABLE=1 ;;
+            esac
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-default-policy/') }}" in
+              true) export ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE=1 ;;
+            esac
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/') }}" in
+              true) export ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE=1 ;;
+            esac
             /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
-            /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-ack-reload/') }}" in
+              true)
+                /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-ack-reload
+                exit 0 ;;
+            esac
+            case "${{ startsWith(github.ref, 'refs/heads/ci/native/s14-batch-restore/') }}" in
+              true)
+                /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-batch-restore
+                exit 0 ;;
+            esac
+            case "${{ github.event_name == 'push' }}" in
+              true)
+                /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run-negative-policy ;;
+              *) /usr/local/bin/python3 scripts/stage2-opnsense-g07-native-lifecycle.py run ;;
+            esac

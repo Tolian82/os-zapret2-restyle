@@ -207,6 +207,35 @@ namespace {
         }
     }
 
+    $pair = $inspect(['state'=>'inspection-error', 'can_activate'=>false,
+        'remedy'=>'manual-inspection', 'source'=>'native-common',
+        'condition'=>'managed-learning-owner-pair-required']);
+    verify($pair['state'] === 'inspection-error' &&
+        $pair['condition'] === 'managed-learning-owner-pair-required' &&
+        $pair['can_activate'] === false && !isset($pair['profiles']),
+        'paired-owner refusal must remain read-only through the original API');
+
+    // The original inspector has no activation authority. Contradictory
+    // paired-owner diagnostics must not be forwarded as a valid explanation.
+    $pairPayload = ['state'=>'inspection-error', 'can_activate'=>false,
+        'remedy'=>'manual-inspection', 'source'=>'native-common',
+        'condition'=>'managed-learning-owner-pair-required'];
+    foreach ([['can_activate'=>true], ['source'=>'old-ledger'],
+              ['source'=>null], ['state'=>'interrupted']] as $invalidPair) {
+        $answer = $inspect(array_replace($pairPayload, $invalidPair));
+        verify($answer['state'] === 'inspection-error' &&
+            $answer['can_activate'] === false &&
+            ($answer['condition'] ?? '') !== 'managed-learning-owner-pair-required' &&
+            !isset($answer['profiles']),
+            'unqualified paired-owner diagnostic must fail closed');
+    }
+
+    // No read-only status envelope may grant an activation permission.
+    $contradictory = $native;
+    $contradictory['can_activate'] = true;
+    verify($inspect($contradictory)['can_activate'] === false,
+        'read-only runtime status must not authorize activation');
+
     $pending = ['state'=>'interrupted', 'can_activate'=>false,
                 'condition'=>'shared-apply-activating'];
     verify(!isset($inspect($pending)['profiles']),

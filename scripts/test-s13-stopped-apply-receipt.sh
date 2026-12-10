@@ -97,4 +97,45 @@ for CASE in prepared activating activated config-saved refused foreign already-c
     [ "$rc" = 70 ] && [ ! -s "$ROOT/out" ] &&
         [ "$(cat "$LOG")" = "$EXPECT" ] || fail "recovery-$CASE"
 done
+# Real stopped-bound physical failure branch, with inert actuator observations.
+# Retain the old fixed trace; send only finite stderr and the activation rc.
+{
+    printf '%s\n' 'stopped_physical_failure() {'
+    awk '/^        shared-apply-stopped-bound-physical\)$/ { route=1 }
+        route && /# These are finite observations from the original/ { capture=1 }
+        capture { print }
+        capture && /^                    return 70$/ { exit }' "$SOURCE"
+    printf '%s\n' '}'
+} > "$ROOT/stopped-physical.sh"
+sh -n "$ROOT/stopped-physical.sh"
+. "$ROOT/stopped-physical.sh"
+for CASE in d16 d17 unsafe disabled; do
+    APPLY_ACTIVATION_STEP=D16
+    _stopped_activation_rc=70
+    APPLY_EARLY_ENGINE_FAILURE=no-live-pid
+    APPLY_IPFW_ATTACH_FAILURE=
+    APPLY_EARLY_ENGINE_STDERR_CODE=divert4-operation-not-permitted
+    APPLY_IPFW_ATTACH_STDERR_CODE=
+    ENABLED=1
+    EXPECT=$(printf 'S13_STOPPED_TRACE=SX21\nS13_STOPPED_DIAGNOSTIC=SX21:70:divert4-operation-not-permitted')
+    case "$CASE" in
+        d17)
+            APPLY_ACTIVATION_STEP=D17
+            _stopped_activation_rc=1
+            APPLY_EARLY_ENGINE_FAILURE=
+            APPLY_IPFW_ATTACH_FAILURE=rule-add-rejected
+            APPLY_IPFW_ATTACH_STDERR_CODE=invalid-argument
+            EXPECT=$(printf 'S13_STOPPED_TRACE=SX23\nS13_STOPPED_DIAGNOSTIC=SX23:1:invalid-argument') ;;
+        unsafe)
+            APPLY_EARLY_ENGINE_STDERR_CODE=private.example
+            EXPECT=$(printf 'S13_STOPPED_TRACE=SX21\nS13_STOPPED_DIAGNOSTIC=SX21:70:-') ;;
+        disabled)
+            ENABLED=0
+            EXPECT=S13_STOPPED_TRACE=SX21 ;;
+    esac
+    rc=0
+    stopped_physical_failure physical "$NEW" ignored "$ENABLED" > "$ROOT/out" 2> "$ROOT/err" || rc=$?
+    [ "$rc" = 70 ] && [ ! -s "$ROOT/out" ] &&
+        [ "$(cat "$ROOT/err")" = "$EXPECT" ] || fail "physical-diagnostic-$CASE"
+done
 echo S13_STOPPED_APPLY_RECEIPT_SOURCE=PASS

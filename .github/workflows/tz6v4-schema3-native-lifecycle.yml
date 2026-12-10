@@ -65,8 +65,9 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
   push:
-    branches: [draft/tz6v5-s10-integration-repair]
+    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**', 'ci/native/s14-force/**']
     paths:
+      - .github/workflows/tz6v4-schema3-native-lifecycle.yml
       - scripts/build-curl-impersonate.sh
       - scripts/stage2-opnsense-native-private-source.py
       - scripts/test-native-curl-ci-route.py
@@ -134,6 +135,13 @@ concurrency:
 
 jobs:
   source:
+    if: >-
+      ${{ !(startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') ||
+            startsWith(github.ref, 'refs/heads/ci/native/s14-force/')) ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       (github.ref == format('refs/heads/ci/native/s14-wan/{0}', github.sha) ||
+        github.ref == format('refs/heads/ci/native/s14-force/{0}', github.sha))) }}
     name: Fail-closed canary syntax, source and non-FreeBSD refusal
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -144,7 +152,36 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: |
+      - name: Focused qualified S14 WAN/force source preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        run: |
+          set -eu
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-force/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3.13 -m pip install idna
+          if [[ "$GITHUB_REF" == refs/heads/ci/native/s14-force/* ]]; then
+            python3.13 scripts/test-tz6v5-s12-force-intent.py & p1=$!
+            python3.13 scripts/test-tz6v5-s12-graceful-stop.py & p2=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p3=$!
+          else
+            python3.13 scripts/test-nce-list-lifecycle-source.py & p1=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
+            python3.13 scripts/test-tz6v5-s05f1-reload-check.py & p3=$!
+          fi
+          rc=0
+          for pid in "$p1" "$p2" "$p3"; do wait "$pid" || rc=1; done
+          test "$rc" = 0
+          rc=0
+          mode=--native-static-ipv6-wan
+          [[ "$GITHUB_REF" != refs/heads/ci/native/s14-force/* ]] || mode=--native-start-physical
+          refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py "$mode" 2>&1) || rc=$?
+          test "$rc" = 2
+          test "$refusal" = 'TZ6V4_SCHEMA3_NATIVE=REFUSED:NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL'
+      - if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        run: |
           set -eu
           sh -n scripts/build-curl-impersonate.sh
           python3.13 scripts/test-native-curl-ci-route.py
@@ -284,6 +321,7 @@ jobs:
           done
 
   native:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -338,7 +376,7 @@ jobs:
     needs: source
     name: Native first schema1 and changed STOPPED All/List Apply matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 85
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && 30 || 85 }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -350,6 +388,35 @@ jobs:
         with:
           path: .ci-private-curl-cache
           key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+      - name: S14 qualified WAN/force archive and virtualization preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-force/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          probe_archive() {
+            local label="$1" target="$2" stats='' rc=0
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE_BEGIN\n' "$label"
+            stats=$(curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 \
+              --output /dev/null --write-out 'http=%{http_code} connect=%{time_connect} total=%{time_total}' "$target") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=REFUSED curl_rc=%s %s\n' "$label" "$rc" "$stats" >&2
+              return "$rc"
+            fi
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=PASS %s\n' "$label" "$stats"
+          }
+          probe_archive VM_IMAGE https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst
+          probe_archive PKG_CATALOGUE https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg
+          echo S14_WAN_ARCHIVE_HOST_PREFLIGHT=PASS
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -363,8 +430,31 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             /bin/df -T /conf /var/db /usr/local/etc
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}' = true ]; then
+              # Same signed archive catalogue preflight used by accepted
+              # S14 G07; no retry/fallback to the known-missing gmake mirror.
+              export GITHUB_ACTIONS=true
+              archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+              trap 'rm -rf "$archive_dir"' 0
+              archive_rc=0
+              archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+              printf '%s\n' "$archive_log"
+              archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+              if [ "$archive_rc" -ne 78 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+                 [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+                echo S14_WAN_ARCHIVE_HANDOFF_REFUSED >&2
+                exit 1
+              fi
+              export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+              unset archive_log archive_rc archive_marker
+              echo S14_WAN_ARCHIVE_HANDOFF=PASS
+            else
+              pkg update -f
+              pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            fi
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
@@ -378,7 +468,11 @@ jobs:
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             # Keep the qualified first-OFF path for PR/manual regression;
             # draft push qualifies the distinct first-ON durable transaction.
-            if [ '${{ github.event_name }}' = push ]; then
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan
+            elif [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
+            elif [ '${{ github.event_name }}' = push ]; then
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-first-on-list
             else
               /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list

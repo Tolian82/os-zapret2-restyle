@@ -1445,6 +1445,43 @@ shared_apply_callback_refusal_log()
     return 0
 }
 
+# Read-only positive admission after completed Auto ACK: the sealed old
+# HOSTLIST is NOT byte-for-byte identical to its original P1/ACK postimage.
+# This is only the existing original FD9 operator Stop, not another writer,
+# a shell-supplied digest, Restart, Force, callback or Remove authorization.
+shared_apply_stop_acked_tree_guard_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "$_shared_stop_operator" = 1 ] &&
+    [ "$_shared_stop_remove" = 0 ] &&
+    [ "$_shared_stop_force" = 0 ] &&
+    [ -z "$_shared_stop_pending_auto" ] &&
+    [ "$_shared_stop_bound" = 1 ] &&
+    [ "$_shared_stop_page" = strategies ] || return 69
+    case "$1:$_shared_stop_resume" in
+        before:0)
+            preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"
+            ;;
+        before:1)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-continuation=qualified ]
+            ;;
+        before:2)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-finalization "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-finalization=qualified ]
+            ;;
+        before:3|after:0|after:1|after:2|after:3)
+            [ "$1" != after ] || [ "$_shared_stop_cleanup" = 1 ] || return 69
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-cleanup=inspect ]
+            ;;
+        *) return 69 ;;
+    esac
+}
+
 shared_apply_stop_service()
 {
     _shared_callback_point=MONITOR
@@ -1638,7 +1675,13 @@ shared_apply_stop_service()
     # Check the entire installed tree, not merely the managed IPFW manifest.
     # Cleanup retry already passed the native full-tree/owner inspect gate;
     # resume rechecks that gate before and after the original IPFW action.
-    if [ "$_shared_stop_resume" != 3 ]; then
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # The exact phase-specific FD9/P2a/Config/ACK projection replaces
+        # the INCORRECT old literal equality, not the integrity requirement.
+        shared_apply_stop_acked_tree_guard_service before || return 69
+    elif [ "$_shared_stop_resume" != 3 ]; then
         atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
     fi
     _shared_stop_engine=0
@@ -1898,7 +1941,13 @@ shared_apply_stop_service()
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
     # The native cleanup-resume gate just re-attested the full projected
     # tree, original exited owner and empty kernel under the same FD9.
-    if [ "$_shared_stop_resume" != 3 ]; then
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # AFTER original IPFW cleanup, re-prove the same post-ACK tree,
+        # exact exited PID/epoch, journal and empty owned kernel.
+        shared_apply_stop_acked_tree_guard_service after || return 70
+    elif [ "$_shared_stop_resume" != 3 ]; then
         atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
     fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
@@ -2764,7 +2813,11 @@ shared_apply_activate_and_commit_service()
                 no-live-pid|stability-unverified)
                     "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
                         record-early-start "$_shared_apply_id" \
-                        "$APPLY_EARLY_ENGINE_FAILURE" >/dev/null || return 70
+                        "$APPLY_EARLY_ENGINE_FAILURE" \
+                        ${APPLY_EARLY_ENGINE_STDERR_CODE:+"$APPLY_EARLY_ENGINE_STDERR_CODE"} >/dev/null || return 70
+                    "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                        ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" \
+                        "$APPLY_EARLY_ENGINE_FAILURE" || return 70
                     ;;
             esac
             # Emit the private marker only after the SAME original FD9
@@ -2773,8 +2826,10 @@ shared_apply_activate_and_commit_service()
             if [ "${APPLY_IPFW_ATTACH_FAILURE:-}" = rule-add-rejected ] &&
                [ -z "${APPLY_EARLY_ENGINE_FAILURE:-}" ]; then
                 "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
-                    record-ipfw-attach "$_shared_apply_id" rule-add-rejected >/dev/null || return 70
-                printf '%s\n' 'ipfw-attach-failure=rule-add-rejected'
+                    record-ipfw-attach "$_shared_apply_id" rule-add-rejected \
+                    ${APPLY_IPFW_ATTACH_STDERR_CODE:+"$APPLY_IPFW_ATTACH_STDERR_CODE"} >/dev/null || return 70
+                "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                    ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" rule-add-rejected || return 70
             fi
         fi
         printf '%s\n' 'shared-apply-guard=activate' >&2
@@ -3434,8 +3489,15 @@ shared_apply_run_service()
                 [ "$_shared_auto_start_old" != "$_shared_auto_start_id" ] || return 69
             extra_resources_block_pending_start_service || return 69
             wan_first_service require || return $?
+            _shared_auto_start_rc=0
             _shared_auto_start_reply=$(shared_apply_saved_start_public_service \
-                "$_shared_auto_start_old" "$_shared_auto_start_id") || return $?
+                "$_shared_auto_start_old" "$_shared_auto_start_id") || _shared_auto_start_rc=$?
+            if [ "$_shared_auto_start_rc" -ne 0 ]; then
+                case "$_shared_auto_start_rc:$_shared_auto_start_reply" in
+                    70:zapret-api-apply-diagnostic-v1=*) printf '%s\n' "$_shared_auto_start_reply" ;;
+                esac
+                return "$_shared_auto_start_rc"
+            fi
             [ "$_shared_auto_start_reply" = "native-common-boot=$_shared_auto_start_id" ] || return 70
             printf 'apply-decision=START\napplied-id=%s\n' "$_shared_auto_start_id"
             return 0
@@ -3964,8 +4026,8 @@ EOF_AUTO_RECOVERY
     [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf 'native-common-boot=%s\n' "$_running_resume_new"
 }
-# S11-C: only the five canonical PHP typed outcome shapes are evidence.
-# No stderr/configd parsing, guessing of codes, or second physical action.
+# S11-C/S14: exact canonical PHP typed outcomes, with current WAL evidence
+# for extended diagnostics. No raw stderr or second physical action.
 shared_apply_saved_start_failure_code_service()
 {
     [ "$#" -eq 2 ] || return 69
@@ -3988,6 +4050,14 @@ shared_apply_saved_start_failure_code_service()
             return 0
         fi
     done
+    # Extended PHP receipt: re-read the original WAL under the same FD9.
+    # The reader accepts only the exact canonical payload and current event.
+    case "$_s11_failure_reply" in
+        *'"log_ref":"original-shared-apply-journal:'*)
+            printf '%s' "$_s11_failure_reply" | "$PYTHON_RUNTIME" \
+                "$BACKEND_DIR/status_error_original.py" verify-saved-start-receipt "$_s11_failure_id"
+            return $? ;;
+    esac
     return 69
 }
 shared_apply_saved_start_public_service()
@@ -4039,8 +4109,23 @@ shared_apply_saved_start_public_service()
             case "${_service_receipt_action:-}" in
                 start|restart)
                     printf 'zapret-api-lifecycle-v1:%s:refused:%s\n' \
-                        "$_service_receipt_action" "$_s11_public_cause" ;;
-                *) printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
+                        "$_service_receipt_action" "$_s11_public_cause"
+                    # Only the already WAL-verified extended receipt can match.
+                    case "$_s11_public_reply" in
+                        *'"log_ref":"original-shared-apply-journal:'*)
+                            printf 'zapret-api-lifecycle-diagnostic-v1=%s\n' "$_s11_public_reply" ;;
+                    esac ;;
+                *)
+                    # Only the detached Strategies Apply caller supplies a
+                    # second ID. Boot, Lab, force and CLI keep their output.
+                    if [ "$#" -eq 2 ] && [ -z "${_service_receipt_action:-}" ]; then
+                        case "$_s11_public_reply" in
+                            *'"log_ref":"original-shared-apply-journal:'*)
+                                printf '%s' "$_s11_public_reply" | "$PYTHON_RUNTIME" \
+                                    "$BACKEND_DIR/status_error_original.py" project-saved-start-apply-receipt "$_s11_public_new" || return 70 ;;
+                        esac
+                    fi
+                    printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
             esac
         fi
         return 70
@@ -4495,6 +4580,19 @@ shared_apply_original_source_gate()
             fi
         fi
         return 0
+    fi
+    if [ "$_shared_original_gate_rc" -eq 70 ] && [ "${3:-}" = --first-inert-apply ]; then
+        _first_inert_cause=
+        case "$_shared_original_gate_output" in
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_NO_LIVE_PID) _first_inert_cause=no-live-pid ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_STABILITY_UNVERIFIED) _first_inert_cause=stability-unverified ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_IPFW_ATTACH_FAILED) _first_inert_cause=rule-add-rejected ;;
+        esac
+        if [ -n "$_first_inert_cause" ]; then
+            "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                ordinary-apply-failure "$1" strategies "$_first_inert_cause" || return 70
+            return 70
+        fi
     fi
     case "$_shared_original_gate_output" in
         ORIGINAL_SOURCE_GATE_REFUSAL=*)
@@ -6201,9 +6299,32 @@ service_dispatch()
                 # its rc before another command; it is NOT dvtws2's exit code.
                 case "${APPLY_ACTIVATION_STEP:-}:${_s11_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
                     D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
-                        printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                divert4-permission-denied|divert4-operation-not-permitted)
+                                    printf 'saved-start-physical=failed:D16:%s:%s:stderr=%s\n' \
+                                        "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                *) printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                            esac
+                        else
+                            printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE"
+                        fi ;;
                     D17:1::rule-add-rejected)
-                        printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                        # Only this joined saved Start parser accepts the
+                        # optional diagnostic; other resource/changed routes
+                        # retain their original exact protocol.
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|\
+                                no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    printf 'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=%s\n' \
+                                        "$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                *) printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                            esac
+                        else
+                            printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected
+                        fi ;;
                     *) printf '%s\n' saved-start-physical=failed ;;
                 esac
                 # Preserve the existing joined coordinator's failure rc.
@@ -6354,13 +6475,15 @@ service_dispatch()
             if [ "$_stopped_activation_rc" -ne 0 ]; then
                     # These are finite observations from the original
                     # actuator, not engine exit codes or recovery authority.
+                    _stopped_diag_marker=
+                    _stopped_diag_code=-
                     case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
                         D16:1:no-live-pid:|D16:70:no-live-pid:)
-                            printf '%s\n' S13_STOPPED_TRACE=SX21 >&2 ;;
+                            _stopped_diag_marker=SX21 ;;
                         D16:1:stability-unverified:|D16:70:stability-unverified:)
-                            printf '%s\n' S13_STOPPED_TRACE=SX22 >&2 ;;
+                            _stopped_diag_marker=SX22 ;;
                         D17:1::rule-add-rejected)
-                            printf '%s\n' S13_STOPPED_TRACE=SX23 >&2 ;;
+                            _stopped_diag_marker=SX23 ;;
                         *)
                             case "$APPLY_ACTIVATION_STEP" in
                                 D14|D15|D16|D17|D18|D19|D20)
@@ -6368,6 +6491,27 @@ service_dispatch()
                                 *) printf '%s\n' S13_STOPPED_TRACE=SX00 >&2 ;;
                             esac ;;
                     esac
+                    if [ -n "$_stopped_diag_marker" ]; then
+                        printf 'S13_STOPPED_TRACE=%s\n' "$_stopped_diag_marker" >&2
+                        case "$_stopped_diag_marker" in
+                            SX21|SX22)
+                                case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                    hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                    divert4-permission-denied|divert4-operation-not-permitted)
+                                        _stopped_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                esac ;;
+                            SX23)
+                                case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                    invalid-argument|operation-not-permitted|permission-denied|\
+                                    no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                        _stopped_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                esac ;;
+                        esac
+                        if [ "$4" = 1 ]; then
+                            printf 'S13_STOPPED_DIAGNOSTIC=%s:%s:%s\n' \
+                                "$_stopped_diag_marker" "$_stopped_activation_rc" "$_stopped_diag_code" >&2
+                        fi
+                    fi
                     return 70
             fi
             printf '%s\n' S13_STOPPED_TRACE=SH03 >&2
@@ -6413,13 +6557,34 @@ service_dispatch()
             else
                 set -- "/var/db/zapret2/shared-work/$1/release" 1 "$1"
             fi
-            apply_runtime_activate "$@" >/dev/null 4<&- || {
-                    case "$APPLY_ACTIVATION_STEP" in
-                        D14|D15|D16|D17|D18|D19|D20)
-                            printf '%s\n' "S10_FIRST_TRACE=$APPLY_ACTIVATION_STEP" >&2 ;;
+            _first_enabled_rc=0
+            apply_runtime_activate "$@" >/dev/null 4<&- || _first_enabled_rc=$?
+            if [ "$_first_enabled_rc" -ne 0 ]; then
+                case "$APPLY_ACTIVATION_STEP" in
+                    D14|D15|D16|D17|D18|D19|D20)
+                        printf '%s\n' "S10_FIRST_TRACE=$APPLY_ACTIVATION_STEP" >&2 ;;
+                esac
+                # Only first inert physical failure. Auto retains its own
+                # original recovery scope. Never forward raw engine stderr.
+                if [ "$#" -eq 3 ]; then
+                    _first_diag_code=-
+                    case "${APPLY_ACTIVATION_STEP:-}:$_first_enabled_rc:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                        D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|divert4-permission-denied|divert4-operation-not-permitted)
+                                    _first_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D16:%s:%s:%s\n' "$_first_enabled_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$_first_diag_code" >&2 ;;
+                        D17:1::rule-add-rejected)
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    _first_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D17:1:rule-add-rejected:%s\n' "$_first_diag_code" >&2 ;;
                     esac
-                    return 70
-                }
+                fi
+                return 70
+            fi
             printf '%s\n' S10_FIRST_TRACE=D20 >&2
             [ "$APPLY_PHASE" = activated ] &&
             [ "$APPLY_NEW_RUNNING" = 1 ] && [ "$APPLY_OLD_RUNNING" = 0 ] &&
@@ -7294,6 +7459,36 @@ EOF_FIRST
     )
 }
 
+# Existing CLI rc remains unchanged. This is only the configd stdout
+# boundary, not a lifecycle owner, journal reader or recovery dispatcher.
+service_shared_apply_transport()
+{
+    _apply_transport_rc=0
+    _apply_transport_output=$(service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@") ||
+        _apply_transport_rc=$?
+    case "$_apply_transport_rc" in
+        0)
+            [ -z "$_apply_transport_output" ] || printf '%s\n' "$_apply_transport_output"
+            return $? ;;
+        70)
+            # PHP still validates the entire exact schema and page.
+            # Refuse mixed, multiline, oversized or non-diagnostic output.
+            case "$_apply_transport_output" in
+                *'
+'*) ;;
+                zapret-api-apply-diagnostic-v1=*)
+                    if [ "${#_apply_transport_output}" -le 1024 ]; then
+                        printf '%s\n' "$_apply_transport_output"
+                    fi ;;
+                ipfw-attach-failure=rule-add-rejected)
+                    printf '%s\n' "$_apply_transport_output" ;;
+            esac ;;
+        75) echo "ERROR: another zapret lifecycle operation is already running" >&2 ;;
+    esac
+    return "$_apply_transport_rc"
+}
+
+
 case "${1:-}" in
     pkg-update-continue)
         # Explicit root recovery; a verified package staging tree is allowed.
@@ -7365,6 +7560,13 @@ case "${1:-}" in
         fi
         exit "${_service_status}"
         ;;
+    shared-apply-run|shared-apply-wan)
+        # configd script_output uses errors:no for these two actions so
+        # qualified rc70 failure stdout can reach the same-request API.
+        # Never pass success-looking partial stdout from a failed command.
+        service_shared_apply_transport "$@"
+        exit $?
+        ;;
     runtime-failure)
         # A callback from the previous supervisor can arrive while stop or
         # reconfigure already owns the runtime. Do not queue stale cleanup
@@ -7377,7 +7579,7 @@ case "${1:-}" in
         }
         exit "${_service_status}"
         ;;
-    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-run|shared-apply-wan|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
+    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
         service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
         _service_status=$?
         if [ "${_service_status}" -eq 75 ]; then

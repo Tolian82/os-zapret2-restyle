@@ -68,6 +68,7 @@ apply_runtime_original_launcher_once()
     # This attempt may refuse before reaching launcher_start_once(), which
     # normally resets the reason. Never attribute an older attempt's failure.
     LAUNCHER_FAILURE_STAGE=
+    LAUNCHER_STDERR_CODE=
     [ "$#" -eq 5 ] || [ "$#" -eq 7 ] || [ "$#" -eq 8 ] || return 64
     if [ "$#" -eq 8 ]; then
         [ "$8" = --inherited-queue ] || return 64
@@ -475,6 +476,8 @@ apply_runtime_restore()
 apply_runtime_abort_after_launcher_failure()
 {
     _apply_failed_stage="${LAUNCHER_FAILURE_STAGE:-}"
+    _apply_failed_stderr="${LAUNCHER_STDERR_CODE:-}"
+    APPLY_EARLY_ENGINE_STDERR_CODE=
     if apply_runtime_abort "$1"; then
         # A successfully returned abort cannot erase a failed engine Start.
         _apply_failed_rc=70
@@ -483,7 +486,8 @@ apply_runtime_abort_after_launcher_failure()
     fi
     case "$_apply_failed_stage" in
         no-live-pid|stability-unverified)
-            APPLY_EARLY_ENGINE_FAILURE="$_apply_failed_stage" ;;
+            APPLY_EARLY_ENGINE_FAILURE="$_apply_failed_stage"
+            APPLY_EARLY_ENGINE_STDERR_CODE="$_apply_failed_stderr" ;;
     esac
     return "$_apply_failed_rc"
 }
@@ -503,7 +507,9 @@ apply_runtime_activate()
 {
     APPLY_ACTIVATION_STEP=D14
     APPLY_EARLY_ENGINE_FAILURE=
+    APPLY_EARLY_ENGINE_STDERR_CODE=
     APPLY_IPFW_ATTACH_FAILURE=
+    APPLY_IPFW_ATTACH_STDERR_CODE=
     [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 64
     if [ "$#" -eq 5 ]; then
         [ "$5" = --inherited-queue ] || return 64
@@ -652,6 +658,8 @@ apply_runtime_activate()
             APPLY_IPFW_INSTALLED=1
         else
             _apply_ipfw_rejected_add=0
+            # Capture before verify/rollback can overwrite the adapter globals.
+            _apply_ipfw_stderr_code="${FIREWALL_SHARED_ATTACH_STDERR_CODE:-}"
             [ "${FIREWALL_SHARED_ATTACH_CAUSE:-}" = rule-add-rejected ] &&
                 _apply_ipfw_rejected_add=1
             firewall_shared_runtime verify "$APPLY_CANDIDATE" "$APPLY_OLD" || {
@@ -666,6 +674,7 @@ apply_runtime_activate()
             if [ "$_apply_ipfw_abort_rc" -eq 1 ] &&
                [ "$_apply_ipfw_rejected_add" -eq 1 ]; then
                 APPLY_IPFW_ATTACH_FAILURE=rule-add-rejected
+                APPLY_IPFW_ATTACH_STDERR_CODE="$_apply_ipfw_stderr_code"
             fi
             return "$_apply_ipfw_abort_rc"
         fi

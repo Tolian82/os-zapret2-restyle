@@ -383,10 +383,28 @@ class IPFWAdapterTests(unittest.TestCase):
         with self.assertRaises(IPFWRuleAddRejected) as caught:
             adapter.add_rule(19000, VOICE)
         self.assertNotIn(secret, str(caught.exception))
+        self.assertIsNone(caught.exception.stderr_code)
         with self.assertRaisesRegex(IPFWAdapterError, "command failed"):
             adapter.delete_rule(19000)
         with self.assertRaisesRegex(IPFWAdapterError, "command failed"):
             adapter.list_rules(19000, 19010)
+
+        from voice_ipfw_adapter import IPFW_ADD_STDERR_EXCERPTS
+        for code, excerpt in IPFW_ADD_STDERR_EXCERPTS.items():
+            for stdout, stderr, expected in (
+                ("", excerpt + "\n", code), ("", excerpt, code),
+                (excerpt, "", None), ("", excerpt + " private.example\n", None),
+                ("", "private.example\n" + excerpt, None),
+                ("", excerpt + "\n\n", None), ("", excerpt + "\x1b[0m", None),
+            ):
+                def result(argv, **kwargs):
+                    return subprocess.CompletedProcess(argv, 71, stdout=stdout, stderr=stderr)
+                real = FreeBSDIPFWAdapter(19000, 19010, allow_mutations=True, runner=result)
+                with self.subTest(code=code, expected=expected), \
+                        self.assertRaises(IPFWRuleAddRejected) as caught:
+                    real.add_rule(19000, VOICE)
+                self.assertEqual(expected, caught.exception.stderr_code)
+                self.assertEqual("IPFW rule add command refused", str(caught.exception))
 
     def test_actual_cli_empty_verify_uses_only_exact_absent_kernel_proof(self):
         import io
@@ -434,9 +452,9 @@ class IPFWAdapterTests(unittest.TestCase):
         argv = ["voice_ipfw_adapter.py", "shared", "install",
                 "/test/native-prev", "/test/native-next"]
 
-        def rejected(*_):
+        def rejected(*_, code=None):
             try:
-                raise IPFWRuleAddRejected("IPFW rule add command refused")
+                raise IPFWRuleAddRejected("IPFW rule add command refused", stderr_code=code)
             except IPFWRuleAddRejected as original:
                 raise VoiceFirewallError(
                     "Voice IPFW activation failed; previous owned state restored"
@@ -458,6 +476,12 @@ class IPFWAdapterTests(unittest.TestCase):
         self.assertEqual(1, rc)
         self.assertEqual("ipfw-attach-failure=rule-add-rejected\n", out)
         self.assertEqual("ERROR: IPFW_ATTACH_FAILED\n", err)
+        rc, out, err = run(lambda *_: rejected(code="invalid-argument"))
+        self.assertEqual((1, "ipfw-attach-failure=rule-add-rejected:stderr=invalid-argument\n",
+                          "ERROR: IPFW_ATTACH_FAILED\n"), (rc, out, err))
+        rc, out, err = run(lambda *_: rejected(code="invalid-argument secret"))
+        self.assertEqual((1, "ipfw-attach-failure=rule-add-rejected\n",
+                          "ERROR: IPFW_ATTACH_FAILED\n"), (rc, out, err))
         for failure in (
             VoiceFirewallError("Voice IPFW activation failed; previous owned state restored"),
             VoiceFirewallError("Voice IPFW activation failed; rollback incomplete; appliance inspection required"),

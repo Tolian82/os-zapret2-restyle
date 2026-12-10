@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S14 observational eligibility for the current committed explicit reread.
+"""S14 observational eligibility for committed reread and known-list changes.
 
 Use the existing inventory, sealed source, native owner and semantic readers.
 No authorization or mutation. Uncompiled Config drift is not a candidate.
@@ -18,7 +18,7 @@ from reload_check_admission import observe_native_stopped
 
 
 def project_preflight(report: dict, pair=None) -> dict:
-    """Only a real stable committed observation can qualify an explicit reread.
+    """Only a real stable observation can qualify reread or a candidate.
 
     This is distinct from unchanged GUI Apply, which remains NO_CHANGE.
     Caller-supplied CLI arguments never select a path, generation or pair.
@@ -28,7 +28,8 @@ def project_preflight(report: dict, pair=None) -> dict:
     stopped = runtime == "STOPPED" and status["verification"] == "verified"
     if pair is not None:
         from reload_check_runtime import RunningObservation
-        from neutral_effective_diff import plan, EffectiveDecision
+        from neutral_effective_diff import plan, EffectiveDecision, EffectiveSnapshot
+        from neutral_shared_apply_source_gate import _ordinary_effective_decision
         if (type(pair) is not tuple or len(pair) != 2 or
                 any(type(item) is not RunningObservation for item in pair) or
                 pair[0] != pair[1] or
@@ -36,20 +37,35 @@ def project_preflight(report: dict, pair=None) -> dict:
             raise ValueError("RELOAD_OBSERVATION_PAIR_UNQUALIFIED")
         first, second = pair
         if (first.authorization != "NONE" or first.physical_transition_allowed is not False or
-                first.model.matches is not True or first.model.enabled is not True or
+                first.model.enabled is not True or
                 first.effective.external_ref_count != 0 or
                 not re.fullmatch(r"[0-9a-f]{32}", first.generation)):
             raise ValueError("RELOAD_OBSERVATION_PAIR_UNQUALIFIED")
-        # Two complete independently read sealed-source witnesses, each tied
-        # to actual identical active tree and saved model. Not a prospective
-        # changed GUI candidate. The existing Apply planner still owns that.
-        decision = plan(first.effective, second.effective)
-        if decision != EffectiveDecision("NO_CHANGE", (), ()):
+        if first.model.matches is True and first.candidate is None:
+            if plan(first.effective, second.effective) != EffectiveDecision("NO_CHANGE", (), ()):
+                raise ValueError("RELOAD_OBSERVATION_DIFF_UNQUALIFIED")
+            code, reason = "RELOAD_SAFE", "committed-reread-eligible"
+        elif first.model.matches is False and type(first.candidate) is EffectiveSnapshot:
+            candidate = first.candidate
+            if (first.restored or candidate.external_ref_count != 0 or
+                    candidate.structural_sha256 != first.effective.structural_sha256 or
+                    candidate.argv_sha256 != first.effective.argv_sha256 or
+                    tuple(k for k, _ in candidate.linked) != tuple(k for k, _ in first.effective.linked) or
+                    tuple(k for k, _ in candidate.unlinked) != tuple(k for k, _ in first.effective.unlinked)):
+                raise ValueError("RELOAD_OBSERVATION_DIFF_UNQUALIFIED")
+            decision = _ordinary_effective_decision((first.effective, True), (candidate, True))
+            if decision.kind == "RELOAD_SAFE_CANDIDATE":
+                code, reason = "RELOAD_SAFE", "candidate-reload-eligible"
+            elif decision.kind == "RESTART_REQUIRED":
+                code, reason = "RESTART_REQUIRED", "candidate-restart-required"
+            else:
+                raise ValueError("RELOAD_OBSERVATION_DIFF_UNQUALIFIED")
+        else:
             raise ValueError("RELOAD_OBSERVATION_DIFF_UNQUALIFIED")
         return {
             "schema": 1, "action": "reload-check",
-            "decision": "RELOAD_SAFE", "code": "RELOAD_SAFE",
-            "reason": "committed-reread-eligible", "runtime_state": "RUNNING",
+            "decision": code, "code": code,
+            "reason": reason, "runtime_state": "RUNNING",
             "runtime_verification": "verified", "verification": "verified",
             "semantic_diff_verified": True, "active_generation": first.generation,
             "authorization": "NONE", "physical_transition_allowed": False,

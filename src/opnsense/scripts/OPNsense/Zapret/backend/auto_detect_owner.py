@@ -509,14 +509,38 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                  pending_auto_retirement_record: dict | None = None,
                  bound_staged_record: dict | None = None,
                  argv_reader=None,
-                 learning_schema3: bool = False) -> GenerationProof | LearningGenerationProof:
+                 learning_schema3: bool = False,
+                 managed_learning: bool = False,
+                 managed_terminal_record: dict | None = None,
+                 managed_learning_saved: bool = False,
+                 managed_learning_recover_base: bool = False) -> GenerationProof | LearningGenerationProof:
+    if (type(managed_learning_saved) is not bool or
+            type(managed_learning_recover_base) is not bool or
+            (managed_learning_saved and managed_learning_recover_base) or
+            ((managed_learning_saved or managed_learning_recover_base) and not managed_learning) or
+            type(managed_learning) is not bool or (managed_learning and (
+            pending_ordinary_record is None or pending_auto_retirement_record is not None))):
+        raise GenerationRefused("invalid_managed_learning_owner_scope")
     if argv_reader is None:
         argv_reader = _freebsd_argv
     if type(learning_schema3) is not bool or (
             learning_schema3 and reviewed_operation is not None):
         raise GenerationRefused("unsupported_learning_reviewed_owner")
     record = SharedApplyOperation(journal, owner=owner_uid).read()
-    if pending_auto_retirement_record is not None:
+    if managed_terminal_record is not None:
+        # Private terminal observation only. The public ACK/Stop/Start
+        # callers remain fenced until they also prove Config and replay
+        # the same-epoch CAS boundary under the original locks.
+        from shared_apply_operation import _managed_learning_terminal_pair
+        from neutral_root_stage import verify_original_operation_pins
+        if (not learning_schema3 or managed_learning or
+                any(v is not None for v in (pending_found_record, pending_ordinary_record,
+                    pending_auto_retirement_record, bound_staged_record, reviewed_operation,
+                    epoch_finalizing_operation)) or record != managed_terminal_record):
+            raise GenerationRefused("unqualified_managed_learning_terminal_scope")
+        _, (owner, _), _, _ = _managed_learning_terminal_pair(record)
+        verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+    elif pending_auto_retirement_record is not None:
         # Private warm recovery only: the real WAL remains nonterminal.
         # Neither the public worker nor the ACK attesters pass this scope.
         from shared_apply_operation import RUNNING_AUTO_RETIRING, _validate_record
@@ -533,13 +557,25 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
         if (pending_found_record is not None or bound_staged_record is not None or
                 reviewed_operation is not None or epoch_finalizing_operation is not None or
                 not learning_schema3 or type(pending_ordinary_record) is not dict or
-                record != pending_ordinary_record or record["phase"] != "prepared" or
+                record != pending_ordinary_record or
+                record["phase"] != ("managed-config-saving" if
+                    managed_learning_saved or managed_learning_recover_base else
+                    "managed-writing" if managed_learning else "prepared") or
                 "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema") != 2 or
                 type(record.get("previous")) is not dict or
                 record["previous"]["id"] == record["detail"]["id"] or
                 record["previous"]["candidate"] != record["detail"]["base"]):
             raise GenerationRefused("unqualified_prepared_ordinary_predecessor")
+        if managed_learning:
+            from shared_apply_operation import _validate_record
+            from auto_detect_original_lock_handoff import _prepared_preview_scope
+            _validate_record(record)
+            if (not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
+                                             "phase": "prepared"}) or
+                    "learning" not in record["managed"] or
+                    (managed_learning_saved and "restore" in record["managed"])):
+                raise GenerationRefused("unqualified_managed_learning_predecessor")
         owner = record["previous"]
     elif bound_staged_record is not None:
         # Private read-only candidate inspection, never a terminal/ACK owner.
@@ -671,6 +707,10 @@ def _attest_core(*, journal: Path, work_root: Path, active: Path,
                 _secure_bytes(work / "release" / ORIGIN_FILE,
                               MAX_MAP, owner_uid) != source_bytes):
             raise GenerationRefused("learning_source_changed_during_owner_read")
+        if managed_terminal_record is not None:
+            verify_original_operation_pins(record=record, parent=work_root, owner_uid=owner_uid)
+            if SharedApplyOperation(journal, owner=owner_uid).read() != record:
+                raise GenerationRefused("managed_learning_terminal_owner_changed")
         return LearningGenerationProof(
             token, owner["id"], owner["id"], owner["candidate"],
             hashlib.sha256(sealed_argv).hexdigest(),
@@ -792,8 +832,121 @@ def attest_prepared_ordinary_learning_predecessor(record: dict, config_fd: int) 
     return _attest_prepared_learning_predecessor(record, config_fd, ordinary=True)
 
 
+def _observe_managed_config_image(detail: dict, binding: dict, config_fd: int) -> tuple:
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    # The PHP plan witness alone does not attest bytes in its held
+    # Config descriptor. Reuse the canonical XML model projection
+    # and phase-selected immutable seal; never open a second Config.
+    from config_projection_opnsense import xml_snapshot
+    from shared_apply_seal import FILES, SEAL
+    image = WORK / detail["id"]
+    seal = _secure_bytes(image / SEAL, 1024, 0)
+    if hashlib.sha256(seal).hexdigest() != binding["seal_sha256"]:
+        raise GenerationRefused("managed_learning_config_seal_changed")
+    expected = _secure_bytes(image / "candidate.xml", FILES["candidate.xml"], 0)
+    if hashlib.sha256(expected).hexdigest() != json.loads(seal)["sha256"]["candidate.xml"]:
+        raise GenerationRefused("managed_learning_config_sealed_image_changed")
+    info = os.fstat(config_fd)
+    if not 0 < info.st_size <= FILES["candidate.xml"]:
+        raise GenerationRefused("managed_learning_config_size_refused")
+    def pin(st):
+        return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    raw = os.pread(config_fd, info.st_size + 1, 0)
+    if (len(raw) != info.st_size or pin(os.fstat(config_fd)) != pin(info) or
+            xml_snapshot(raw) != xml_snapshot(expected)):
+        raise GenerationRefused("managed_learning_config_image_changed")
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    return pin(info), hashlib.sha256(raw).hexdigest()
+
+
+def attest_managed_learning_terminal(record: dict, config_fd: int) -> tuple[LearningGenerationProof, str]:
+    """Original held Config and physical RUNNING epoch, observation only.
+
+    Callers still need their own complete P2a/P1/ACK and active-tree proof.
+    No public worker, recovery, signal or Config mutation is authorized.
+    """
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_epoch_receipts import EpochReceipts, ReceiptRefused, _canonical
+    from neutral_root_stage import verify_original_operation_pins
+    from shared_apply_operation import DEFAULT_ROOT, _managed_learning_terminal_pair
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9):
+        raise GenerationRefused("managed_learning_terminal_fd9_fd4_required")
+    try:
+        logical, physical, _, _ = _managed_learning_terminal_pair(record)
+        store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+        epoch_sha = record["managed_learning_terminal"]["learning"]["epoch_sha256"]
+        receipts = EpochReceipts(owner_uid=0)
+        def observe():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise GenerationRefused("managed_learning_terminal_journal_changed")
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            config = _observe_managed_config_image(*logical, config_fd)
+            proof = _attest_core(journal=DEFAULT_ROOT, work_root=WORK, active=COMMON_ACTIVE,
+                child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID, runner=subprocess.run,
+                owner_uid=0, learning_schema3=True, managed_terminal_record=record)
+            if (type(proof) is not LearningGenerationProof or
+                    (proof.operation_id, proof.generation, proof.owner_candidate_sha256) !=
+                    (physical[0]["id"], physical[0]["id"], physical[0]["candidate"])):
+                raise GenerationRefused("managed_learning_terminal_physical_owner_changed")
+            epoch = receipts.verify_learning_stopped_epoch(proof, workspace=WORK / proof.operation_id)
+            if hashlib.sha256(_canonical(epoch)).hexdigest() != epoch_sha:
+                raise GenerationRefused("managed_learning_terminal_epoch_changed")
+            if (_observe_managed_config_image(*logical, config_fd) != config or
+                    store.read() != record):
+                raise GenerationRefused("managed_learning_terminal_observation_changed")
+            return proof, epoch, config
+        first = observe()
+        if observe() != first:
+            raise GenerationRefused("managed_learning_terminal_observation_changed")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        if store.read() != record or _observe_managed_config_image(*logical, config_fd) != first[2]:
+            raise GenerationRefused("managed_learning_terminal_observation_changed")
+        return first[0], epoch_sha
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError,
+            subprocess.SubprocessError, ReceiptRefused) as exc:
+        raise GenerationRefused("managed_learning_terminal_not_attested") from exc
+
+
+def attest_managed_learning_predecessor(record: dict, config_fd: int, *,
+                                        saved: bool = False, recover_base: bool = False) -> tuple[LearningGenerationProof, str]:
+    """Private in-flight CAS predecessor, including the saved Config image.
+
+    The explicit scope selects the logical XML image, never the physical owner.
+    Recovering a saved base requires the real Config-saving WAL, not a phase rewrite.
+    Observation alone grants neither Config save nor public ACK authority.
+    """
+    from shared_apply_operation import _validate_record
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
+    _validate_record(record)
+    if (type(saved) is not bool or type(recover_base) is not bool or
+            (saved and recover_base) or
+            record.get("phase") != ("managed-config-saving" if saved or recover_base else "managed-writing") or
+            "learning" not in record.get("managed", {}) or
+            (saved and "restore" in record["managed"]) or
+            not _prepared_preview_scope({**{k:v for k,v in record.items() if k != "managed"},
+                                         "phase": "prepared"})):
+        raise GenerationRefused("unqualified_managed_learning_predecessor")
+    proof, epoch = _attest_prepared_learning_predecessor(record, config_fd,
+        ordinary=True, managed_learning=True,
+        **({"managed_learning_saved": True} if saved else
+           {"managed_learning_recover_base": True} if recover_base else {}))
+    if epoch != record["managed"]["learning"]["epoch_sha256"]:
+        raise GenerationRefused("managed_learning_epoch_changed")
+    return proof, epoch
+
+
 def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
-                                          ordinary: bool) -> tuple[LearningGenerationProof, str]:
+                                          ordinary: bool, managed_learning: bool = False,
+                                          managed_learning_saved: bool = False,
+                                          managed_learning_recover_base: bool = False) -> tuple[LearningGenerationProof, str]:
     """Read original PREPARED's running learning predecessor and immutable epoch.
 
     The caller has native FD9 and inherited Config FD4; no P2a queue lock,
@@ -809,17 +962,41 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(record) is not dict or type(config_fd) is not int or config_fd < 3 or
             config_fd == 9 or type(ordinary) is not bool or
+            type(managed_learning_saved) is not bool or type(managed_learning) is not bool or
+            type(managed_learning_recover_base) is not bool or
+            (managed_learning_saved and managed_learning_recover_base) or
+            ((managed_learning_saved or managed_learning_recover_base) and (not managed_learning or not ordinary)) or
+            (managed_learning and record.get("phase") !=
+                ("managed-config-saving" if managed_learning_saved or managed_learning_recover_base else "managed-writing")) or
             ordinary == ("found" in record)):
         raise GenerationRefused("native_prepared_ordinary_fd9_fd4_required" if ordinary else
                                 "native_prepared_found_fd9_fd4_required")
     try:
+        config_image = None
+
+        def observe_managed_config():
+            owner_key, pin_key = (("detail", "manifest") if managed_learning_saved else
+                                  ("previous", "previous_manifest"))
+            return _observe_managed_config_image(record[owner_key], record[pin_key], config_fd)
+
         def attest():
+            nonlocal config_image
             require_lifecycle_lock()
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             if ordinary:
                 from neutral_root_stage import verify_original_operation_pins
                 verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             scope = {"pending_ordinary_record" if ordinary else "pending_found_record": record}
+            if managed_learning:
+                observed = observe_managed_config()
+                if config_image is not None and observed != config_image:
+                    raise GenerationRefused("managed_learning_config_observation_changed")
+                config_image = observed
+                scope["managed_learning"] = True
+                if managed_learning_saved:
+                    scope["managed_learning_saved"] = True
+                if managed_learning_recover_base:
+                    scope["managed_learning_recover_base"] = True
             return _attest_core(
                 journal=Path("/var/db/zapret2/shared-apply"), work_root=WORK,
                 active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
@@ -845,6 +1022,8 @@ def _attest_prepared_learning_predecessor(record: dict, config_fd: int, *,
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
             if SharedApplyOperation(Path("/var/db/zapret2/shared-apply"), owner=0).read() != record:
                 raise GenerationRefused("prepared_ordinary_learning_journal_changed")
+        if managed_learning and observe_managed_config() != config_image:
+            raise GenerationRefused("managed_learning_config_observation_changed")
         return proof, hashlib.sha256(_canonical(first)).hexdigest()
     except (OSError, ValueError, TypeError, KeyError, RuntimeError,
             subprocess.SubprocessError, ReceiptRefused) as exc:
