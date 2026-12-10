@@ -44,6 +44,13 @@ def native_watcher():
          ENGINE.is_file() and not ENGINE.is_symlink(),
          'S14_BROWSER_STOPPED_BOUND_AUTO_PREIMAGE_REFUSED')
     original_config = hashlib.sha256(CONFIG.read_bytes()).digest()
+    pinned_config = Path('/root/s14-browser-preimage.sha256')
+    need(pinned_config.is_file() and not pinned_config.is_symlink() and
+         pinned_config.stat().st_uid == 0 and
+         stat.S_IMODE(pinned_config.stat().st_mode) == 0o600 and
+         pinned_config.read_text(encoding='ascii') ==
+            hashlib.sha256(CONFIG.read_bytes()).hexdigest() + '\n',
+         'S14_BROWSER_EXTERNAL_CONFIG_DRIFT_AFTER_SEAL')
     status = subprocess.run([str(SERVICE), 'status'], capture_output=True, timeout=30)
     need(status.returncode == 1 and b'not running' in status.stdout,
          'S14_BROWSER_REAL_STOPPED_STATUS_REQUIRED')
@@ -179,6 +186,27 @@ def actual_browser(locale):
                 need(400 <= result.status < 600,'S14_BROWSER_PHYSICAL_START_HTTP_NOT_REFUSED')
                 payload=result.json()
                 msg=payload.get('errorMessage') if isinstance(payload,dict) else None
+                if not isinstance(msg,str) or '\nZapret2 diagnostic: ' not in msg:
+                    fixed = {
+                        'Zapret2 Start was not confirmed. Check the service status and log.':'UNCONFIRMED_START',
+                        'Saved WAN preflight is unavailable':'WAN_PREFLIGHT_UNKNOWN',
+                        'Select a WAN interface':'WAN_MISSING',
+                        'Selected WAN interface is not assigned or unavailable':'WAN_INVALID',
+                        'Zapret2 Start refused: original lifecycle lock is busy.':'FD9_BUSY',
+                        'Zapret2 Start refused: engine is not installed.':'ENGINE_MISSING',
+                    }
+                    category = fixed.get(msg, 'UNKNOWN')
+                    if isinstance(msg,str) and msg.startswith('Zapret2 Start failed:'):
+                        category = ('TYPED_WITHOUT_DIAGNOSTIC' if msg in (
+                            'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.',
+                            'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.'
+                        ) else 'UNEXPECTED_PHYSICAL_CAUSE')
+                    print('S14_BROWSER_HTTP_DIAGNOSTIC_SCOPE=' + json.dumps({
+                        'http_status':result.status,'category':category,
+                        'has_error_title':bool(payload.get('errorTitle')) if isinstance(payload,dict) else False,
+                        'response_keys':sorted(k for k in payload if k in ('errorTitle','errorMessage','status','response')) if isinstance(payload,dict) else [],
+                        'mutating_start_requests':actions.count('start'),
+                    },sort_keys=True),flush=True)
                 need(isinstance(msg,str) and '\nZapret2 diagnostic: ' in msg,
                      'S14_BROWSER_ORIGINAL_PHP_DIAGNOSTIC_NOT_HTTP')
                 prefix,raw=msg.split('\nZapret2 diagnostic: ',1)
@@ -215,6 +243,19 @@ def actual_browser(locale):
             output,err=watcher.communicate(timeout=190)
         except subprocess.TimeoutExpired:
             raise RuntimeError('S14_BROWSER_ORIGINAL_WATCHER_TIMEOUT') from None
+        # Always expose finite, safely redacted watcher outcome even when
+        # Chromium rejects the HTTP response before cross-checking the WAL.
+        guest_lines=output.splitlines()
+        guest_refusals=[line.split(':',1)[1] for line in guest_lines
+            if re.fullmatch('S14_BROWSER=REFUSED:[A-Z0-9_]{5,100}',line)]
+        print('S14_BROWSER_GUEST_FAILURE_SCOPE=' + json.dumps({
+            'watcher_rc':watcher.returncode,
+            'wal_verified_receipt':len(guest_lines)==1 and
+                guest_lines[0].startswith('S14_BROWSER_NATIVE_ORIGINAL_D16_RESTORED=PASS:') and
+                re.fullmatch('[a-f0-9]{32}',guest_lines[0].split(':')[-1]) is not None,
+            'guest_refusal_code':guest_refusals[-1] if guest_refusals else None,
+            'guest_lines_count':len(guest_lines)
+        },sort_keys=True),flush=True)
     need(observed is not None and watcher.returncode==0 and
          output.splitlines()==['S14_BROWSER_NATIVE_ORIGINAL_D16_RESTORED=PASS:'+observed],
          'S14_BROWSER_PHP_GUI_AND_WAL_CAUSE_NOT_SAME_OPERATION')
