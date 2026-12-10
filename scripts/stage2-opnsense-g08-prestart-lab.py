@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -30,6 +31,47 @@ TARGET = "yandex.ru"
 OWNED = re.compile(r"^19(?:0[0-9]{2}|1(?:0[0-9]|[12][0-9]|3[01]))\s")
 JOB = re.compile(r"job\.[A-Za-z0-9]{4,40}\Z")
 TIMEOUT_SECONDS = 440
+
+# One disposable guest; only the original Lab 19100..19131 may be active.
+S14_LAB_RANGE = frozenset(range(19100, 19132))
+
+
+def s14_lab_rule_numbers(rows):
+    observed = set()
+    for row in rows:
+        first = row.split(None, 1)
+        if (len(first) != 2 or not first[0].isascii() or
+                not first[0].isdecimal() or len(first[0]) > 5):
+            raise ValueError("S14_LAB_NATIVE_IPFW_ROW_UNQUALIFIED")
+        number = int(first[0])
+        if not 0 <= number <= 65535:
+            raise ValueError("S14_LAB_NATIVE_IPFW_NUMBER_UNQUALIFIED")
+        observed.add(number)
+    return observed
+
+
+def s14_observe_active_lab_rules(stop_event, state):
+    """Read-only /sbin/ipfw list; no FD9, firewall write, or process signals."""
+    while not stop_event.is_set():
+        try:
+            result = command("/sbin/ipfw", "-q", "list", timeout=8)
+            # ipfw may be physically unloaded before original Lab starts.
+            if result.returncode != 0 and not result.stdout.strip():
+                stop_event.wait(0.12)
+                continue
+            if result.returncode != 0:
+                state["inspection_failed"] = True
+                return
+            numbers = s14_lab_rule_numbers(result.stdout.splitlines())
+            state["samples"] += 1
+            state["seen_lab"].update(numbers & S14_LAB_RANGE)
+            if numbers - S14_LAB_RANGE - {65535}:
+                state["foreign_rule_seen"] = True
+                return
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            state["inspection_failed"] = True
+            return
+        stop_event.wait(0.12)
 
 
 class Refusal(RuntimeError):
@@ -187,6 +229,24 @@ def run_job(web, mode, language, saved, foreign):
          == "idle", "G08_PREVIOUS_JOB_STILL_ACTIVE")
     job = None
     finished = False
+    witness_enabled = os.environ.get("ZAPRET2_S14_LAB_IPFW_ACTIVE_WITNESS") == "1"
+    if witness_enabled:
+        need(os.environ.get("GITHUB_ACTIONS") == "true" and
+             os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+             os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
+             os.geteuid() == 0 and os.uname().sysname == "FreeBSD" and
+             Path("/usr/local/opnsense").is_dir(),
+             "S14_LAB_RANGE_DISPOSABLE_ONLY")
+        before_rules = observed_rules()
+        before_numbers = s14_lab_rule_numbers(before_rules or [])
+        need(before_numbers <= {65535}, "S14_LAB_RANGE_INITIAL_IPFW_NOT_PRISTINE")
+        witness_state = {"samples": 0, "seen_lab": set(),
+                         "foreign_rule_seen": False, "inspection_failed": False}
+        witness_stop = threading.Event()
+        witness_thread = threading.Thread(
+            target=s14_observe_active_lab_rules, args=(witness_stop, witness_state),
+            name="s14-readonly-native-ipfw", daemon=True)
+        witness_thread.start()
     try:
         started = web.api("POST", LAB_PATH + "start", {
             "target": TARGET, "mode": mode, "language": language,
@@ -201,6 +261,9 @@ def run_job(web, mode, language, saved, foreign):
         report = poll(web, job, mode, language)
         finished = True
     finally:
+        if witness_enabled:
+            witness_stop.set()
+            witness_thread.join(timeout=12)
         if job is not None and not finished:
             try:
                 web.api("POST", LAB_PATH + "cancel", {"job_id": job})
@@ -211,10 +274,42 @@ def run_job(web, mode, language, saved, foreign):
     need(web.api("POST", LAB_PATH + "status", {"job_id": "@active"}).get("status")
          == "idle", "G08_JOB_ACTIVE_POINTER_NOT_RELEASED")
     stopped_truth(web, saved, foreign)
+    if witness_enabled:
+        observed_at_least_one = bool(witness_state["seen_lab"])
+        positive = (
+            not witness_thread.is_alive() and
+            witness_state["samples"] > 0 and observed_at_least_one and
+            not witness_state["foreign_rule_seen"] and
+            not witness_state["inspection_failed"])
+        print("S14_NATIVE_LAB_ACTIVE_RANGE_READONLY=" +
+              json.dumps({
+                  "mode": mode,
+                  "observed_active_lab_rule": observed_at_least_one,
+                  "observed_numbers": sorted(witness_state["seen_lab"]),
+                  "samples": witness_state["samples"],
+                  "foreign_rule_seen": witness_state["foreign_rule_seen"],
+                  "inspection_failed": witness_state["inspection_failed"],
+                  "thread_finished": not witness_thread.is_alive(),
+                  "initial_no_foreign": before_numbers <= {65535},
+                  "after_stopped": True,
+              }, sort_keys=True), flush=True)
+        need(positive, "S14_NATIVE_LAB_ACTIVE_RANGE_NOT_PROVEN_" + mode.upper())
+        print("S14_NATIVE_LAB_ACTIVE_RANGE_" + mode.upper() + "=PASS", flush=True)
     return report
 
 
 def self_test():
+    # Parser boundary: native default policy can expose the orphan counter
+    # at 65535. Never treat 19099, 19132, 19140 or 65534 as Lab-owned.
+    need(s14_lab_rule_numbers([
+        "19100 count ip from any to any", "19131 count ip from any to any",
+        "65535 allow ip from any to any",
+        "65535 count ip from any to any not // orphaned dynamic states counter",
+    ]) == {19100, 19131, 65535}, "S14_LAB_RANGE_SELF_TEST_VALID")
+    for n in (18999, 19000, 19099, 19132, 19139, 19140, 19200, 65534):
+        need(n not in S14_LAB_RANGE, "S14_LAB_RANGE_SELF_TEST_FOREIGN")
+    need(min(S14_LAB_RANGE) == 19100 and max(S14_LAB_RANGE) == 19131,
+         "S14_LAB_RANGE_SELF_TEST_LIMITS")
     known = {"job_id": "job.Abc123", "state": "completed",
              "outcome": "TARGET_ACCESSIBLE", "current_stage": "99",
              "initial_service_state": "STOPPED", "mode": "standard",

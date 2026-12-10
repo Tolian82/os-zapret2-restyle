@@ -1,0 +1,82 @@
+name: S14 native Lab active IPFW scoped read-only witness
+
+on:
+  push:
+    branches: ['ci/native/s14-lab-range/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s14-lab-range-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced
+    name: G08 actual Source and S14 numeric range static preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exact-SHA scope and finite parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-lab-range/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --check HEAD^ HEAD
+          git diff --quiet HEAD^ HEAD -- src/
+          python3.13 -m py_compile scripts/stage2-opnsense-g08-prestart-lab.py
+          python3.13 scripts/stage2-opnsense-g08-prestart-lab.py --self-test
+          sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/firewall.sh
+
+  native:
+    needs: source
+    name: OPNsense 26.7 original Standard RU and Extended EN Lab 19100..19131
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Exact-SHA narrow native admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-lab-range/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet "$GITHUB_SHA^" "$GITHUB_SHA" -- src/
+      - name: Real disposable OPNsense 26.7 G05 G03 and active Lab range witness
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_G05_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G03_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G08_NATIVE_PRESTART=1
+            export ZAPRET2_S14_LAB_IPFW_ACTIVE_WITNESS=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py run
