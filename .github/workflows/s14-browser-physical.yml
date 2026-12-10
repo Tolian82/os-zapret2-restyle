@@ -16,6 +16,11 @@ jobs:
     if: >-
       ${{ github.event_name == 'push' && github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced && github.ref == format('refs/heads/ci/native/s14-browser/{0}', github.sha) }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        locale: [en, ru]
+    name: Installed physical Start D16 / ${{ matrix.locale }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v6
@@ -91,19 +96,17 @@ jobs:
             export ZAPRET2_G04_RUNTIME_NATIVE=1 ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1 ZAPRET2_S14_BROWSER_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}" ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-browser-prepare
+            export ZAPRET2_S14_BROWSER_LOCALE="${{ matrix.locale }}"
             test -s stage5-browser-wan-ci.pub
             grep -Eq '^ssh-ed25519 [A-Za-z0-9+/=]+' stage5-browser-wan-ci.pub
             install -d -m 0700 /root/.ssh
             cat stage5-browser-wan-ci.pub >> /root/.ssh/authorized_keys
             chmod 0600 /root/.ssh/authorized_keys
+            # This key and P3 user preference precede the FIRST sealed Auto
+            # operation. No later Config write is allowed in either locale.
+            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-browser-prepare
             install -m 0700 scripts/test-tz6v5-s14-browser-physical.py /root/s14-browser-physical.py
             echo S14_BROWSER_INSTALLED_BOUND_AUTO_STOPPED_READY=PASS
-      - name: Genuine root browser locale English on disposable OPNsense
-        shell: opnsense {0}
-        run: |
-          set -eu
-          GITHUB_ACTIONS=true ZAPRET2_P3_NATIVE_LOCALE=1 /usr/local/bin/php scripts/p3-native-profile-locale.php en_US
       - name: Loopback-only authenticated SSH tunnel
         shell: bash
         run: |
@@ -114,23 +117,12 @@ jobs:
             -o UserKnownHostsFile="$RUNNER_TEMP/zapret2-browser-ssh/known_hosts" \
             -L 127.0.0.1:18443:127.0.0.1:443 root@127.0.0.1
           curl -kfsS --max-time 20 -o /dev/null https://127.0.0.1:18443/index.php
-      - name: English real Chromium button, installed HTTP D16, WAL rollback
+      - name: Real Chromium ${{ matrix.locale }} button, installed HTTP D16, original WAL rollback
         env:
           ZAPRET2_S14_BROWSER_NATIVE: '1'
-        run: python3.13 scripts/test-tz6v5-s14-browser-physical.py --browser-en
-      - name: Genuine root browser locale Russian on same disposable OPNsense
-        shell: opnsense {0}
-        run: |
-          set -eu
-          GITHUB_ACTIONS=true ZAPRET2_P3_NATIVE_LOCALE=1 /usr/local/bin/php scripts/p3-native-profile-locale.php ru_RU
-      - name: Russian real Chromium button, installed HTTP D16, WAL rollback
-        env:
-          ZAPRET2_S14_BROWSER_NATIVE: '1'
-        run: python3.13 scripts/test-tz6v5-s14-browser-physical.py --browser-ru
+        run: python3.13 scripts/test-tz6v5-s14-browser-physical.py --browser-${{ matrix.locale }}
       - name: Publish only redacted GUI result
         uses: actions/upload-artifact@v7
         with:
-          name: s14-physical-browser-ru-en-${{ github.sha }}
-          path: |
-            dist/s14-browser-physical-en.json
-            dist/s14-browser-physical-ru.json
+          name: s14-physical-browser-${{ matrix.locale }}-${{ github.sha }}
+          path: dist/s14-browser-physical-${{ matrix.locale }}.json
