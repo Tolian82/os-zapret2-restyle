@@ -34,13 +34,14 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --check HEAD^ HEAD
           git diff --quiet HEAD^ HEAD -- src/
-          python3.13 -m py_compile scripts/stage2-opnsense-g08-prestart-lab.py
+          python3.13 -m py_compile scripts/stage2-opnsense-g08-prestart-lab.py scripts/stage2-opnsense-g09-stage60.py
           python3.13 scripts/stage2-opnsense-g08-prestart-lab.py --self-test
+          python3.13 scripts/stage2-opnsense-g09-stage60.py --self-test
           sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/firewall.sh
 
   native:
     needs: source
-    name: OPNsense 26.7 original Standard RU and Extended EN Lab 19100..19131
+    name: OPNsense 26.7 real G09 Stage50/60 active Lab 19100..19131
     runs-on: ubuntu-latest
     timeout-minutes: 85
     steps:
@@ -94,7 +95,17 @@ jobs:
             export ZAPRET2_G05_DISPOSABLE_NATIVE=1
             export ZAPRET2_G03_DISPOSABLE_NATIVE=1
             export ZAPRET2_G08_NATIVE_PRESTART=1
+            export ZAPRET2_G09_NATIVE_STAGE60=1
             export ZAPRET2_S14_LAB_IPFW_ACTIVE_WITNESS=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-g08-prestart-lab.py run
+            # Existing G09 Stage50/60, real native negative control and
+            # original Stage90/99; no traffic manipulation or engine probe.
+            export STRATEGY_LAB_SINGLE_CANDIDATE_TIMEOUT=1
+            export STRATEGY_LAB_EXPANSION_CANDIDATE_TIMEOUT=1
+            export STRATEGY_LAB_CANDIDATE_TERMINATION_RESERVE=1
+            export STRATEGY_LAB_CANDIDATE_CLEANUP_RESERVE=2
+            export STRATEGY_LAB_STAGE60_TIMEOUT=110
+            export STRATEGY_LAB_STANDARD_BUDGET=240
+            STRATEGY_LAB_TEST_PYTHON=/usr/local/bin/python3 sh scripts/test-strategy-lab-stage60-model-c-production.sh
+            /usr/local/bin/python3 scripts/stage2-opnsense-g09-stage60.py run
