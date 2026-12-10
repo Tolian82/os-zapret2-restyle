@@ -4855,6 +4855,23 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
             CONFIG.read_bytes() == config_before_upstream and
             not JOURNAL.exists() and not PID.exists(),
             "CANARY_UPSTREAM_SETUP_CHANGED_ORIGINAL_COLD_OWNER")
+    if browser_prepare:
+        # P3 intentionally changes the root user's language via stock Config.
+        # It MUST run before the first sealed Auto candidate, never between
+        # the original Stop and a new GUI Start (S10 detects Config drift).
+        locale = os.environ.get("ZAPRET2_S14_BROWSER_LOCALE")
+        require(locale in ("en", "ru"), "S14_BROWSER_LOCALE_SCOPE_REFUSED")
+        language = {"en": "en_US", "ru": "ru_RU"}[locale]
+        selected = command(
+            "/usr/bin/env", "GITHUB_ACTIONS=true",
+            "ZAPRET2_P3_NATIVE_LOCALE=1", "/usr/local/bin/php",
+            str(HERE / "p3-native-profile-locale.php"), language, timeout=40)
+        require(selected.returncode == 0 and
+                selected.stdout.splitlines() == ["PASS_P3_DISPOSABLE_ROOT_LOCALE=" + language] and
+                not JOURNAL.exists() and not PID.exists() and
+                hashlib.sha256(ENGINE.read_bytes()).hexdigest() == engine_sha,
+                "S14_BROWSER_PRESEAL_LOCALE_REFUSED:rc=" + str(selected.returncode))
+        print("S14_BROWSER_NATIVE_PRESEAL_LOCALE_" + locale.upper() + "=PASS", flush=True)
     before = ET.fromstring(CONFIG.read_bytes()).find("./OPNsense/Zapret")
     require(before is not None and
             before.findtext("general/enabled") == "0" and
@@ -4979,6 +4996,14 @@ def execute(*, crash: bool = False, start_preflight: bool = False,
                 JOURNAL.read_bytes() == original_journal and
                 not g04_runtime.owned_rules(),
                 "S14_BROWSER_STOPPED_ORIGINAL_OWNER_CHANGED")
+        # Ephemeral test-only read-back pins the entire Config image;
+        # authenticated root locale/UI MUST NOT mutate it after sealing.
+        witness = Path("/root/s14-browser-preimage.sha256")
+        require(not witness.exists() and not witness.is_symlink(),
+                "S14_BROWSER_CONFIG_WITNESS_ALREADY_PRESENT")
+        witness.write_text(hashlib.sha256(CONFIG.read_bytes()).hexdigest() + "\n",
+                           encoding="ascii")
+        witness.chmod(0o600)
         print("S14_BROWSER_FIRST_AUTO_STOP_CONFIRMED=PASS", flush=True)
         return {"status": "PASS_S14_BROWSER_BOUND_AUTO_STOPPED_READY",
                 "source_sha": head, "physical_first_owner": True,
