@@ -153,6 +153,65 @@ namespace {
             }
         }
     }
+    // Real original bound Auto Stop emits its qualified continuation BEFORE
+    // the old-epoch Stop seal. Restart's typed D16 MUST survive this prefix
+    // through the original installed PHP consumer; unknown shapes fail closed.
+    $continuation = "native-common-stop-continuation=qualified\nnative-common-stopped={$id}\n";
+    $reason = $prefix . "restart:refused:engine-start-no-live-pid\n";
+    $op = str_repeat('c', 32);
+    $journalRef = 'original-shared-apply-journal:' . $op . ':' . str_repeat('e', 64);
+    $terminal = [
+        'schema'=>1, 'action'=>'start', 'operation_id'=>$op, 'code'=>'ENGINE_START_NO_LIVE_PID',
+        'stage'=>'D16', 'exit_status'=>70, 'runtime_before'=>'STOPPED',
+        'runtime_after'=>'STOPPED', 'active_generation'=>null, 'verification'=>'verified',
+        'stderr_excerpt'=>null, 'log_ref'=>$journalRef
+    ];
+    $joined = [
+        'result'=>'saved-start-restored-failure', 'id'=>$op, 'stage'=>'D16',
+        'activation_exit_status'=>70, 'cause'=>'no-live-pid',
+        'stderr_excerpt'=>null, 'log_ref'=>$journalRef, 'lifecycle_result'=>$terminal
+    ];
+    $diagnosticLine = 'zapret-api-lifecycle-diagnostic-v1=' .
+        json_encode($joined, JSON_UNESCAPED_SLASHES) . "\n";
+    $extended = $continuation . $reason . $diagnosticLine;
+    if ($method->invoke(null, 'restart', $continuation . $reason) !== 'engine-start-no-live-pid' ||
+        $diagnosticMethod->invoke(null, 'restart', $extended) !==
+            ['cause'=>'engine-start-no-live-pid', 'terminal'=>$terminal]) {
+        throw new \RuntimeException('S14_RESTART_NATIVE_CONTINUATION_LOST');
+    }
+    \OPNsense\Core\Backend::$raw = $extended;
+    try {
+        $action->invoke($controller, 'restart');
+        throw new \RuntimeException('S14_RESTART_NATIVE_CONTINUATION_FALSE_SUCCESS');
+    } catch (\OPNsense\Base\UserException $exc) {
+        $expected = "Zapret2 Restart failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.\n" .
+            'Zapret2 diagnostic: ' . json_encode($terminal, JSON_UNESCAPED_SLASHES);
+        if ($exc->getMessage() !== $expected) {
+            throw new \RuntimeException('S14_RESTART_NATIVE_CONTINUATION_CAUSE_LOST');
+        }
+    }
+    foreach ([
+        "native-common-stop-continuation=unqualified\nnative-common-stopped={$id}\n",
+        "native-common-stop-continuation=qualified\nnative-common-stop-continuation=qualified\nnative-common-stopped={$id}\n",
+        "native-common-stopped={$id}\nnative-common-stop-continuation=qualified\n",
+        "native-common-stop-force=killed\nnative-common-stopped={$id}\n",
+        "native-common-stop-continuation=qualified\nnative-common-stopped=" . str_repeat('g',32) . "\n",
+    ] as $invalidPrefix) {
+        if ($method->invoke(null, 'restart', $invalidPrefix . $reason) !== null ||
+            $diagnosticMethod->invoke(null, 'restart', $invalidPrefix . $reason . $diagnosticLine) !== null) {
+            throw new \RuntimeException('S14_RESTART_CONTINUATION_UNTRUSTED_PREFIX_ACCEPTED');
+        }
+    }
+    foreach ([
+        $extended . "SECRET",
+        str_replace('"code":"ENGINE_START_NO_LIVE_PID"', '"code":"TERMINAL_RUNNING_CONFIRMED"', $extended),
+        str_replace($journalRef, 'original-shared-apply-journal:' . str_repeat('f', 32) . ':' . str_repeat('e', 64), $extended)
+    ] as $invalidDiagnostic) {
+        if ($diagnosticMethod->invoke(null, 'restart', $invalidDiagnostic) !== null) {
+            throw new \RuntimeException('S14_RESTART_CONTINUATION_INVALID_DIAGNOSTIC_ACCEPTED');
+        }
+    }
+    echo "S14_PHP_RESTART_TYPED_CONTINUATION=PASS\n";
     echo "S14_PHP_JOINED_DIAGNOSTIC=PASS\n";
     echo "S14_PHP_READINESS_DIAGNOSTIC=PASS\n";
     echo "S11C_PHP_FIXED_PHYSICAL_FAILURE=PASS\n";

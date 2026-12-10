@@ -81,14 +81,17 @@ class ServiceController extends ApiMutableServiceControllerBase
     /**
      * Only native PHP typed D16/D17 RESTORED/STOPPED followed by original
      * FD9 re-attestation may produce one of these bounded fixed markers.
-     * Restart's only other stdout is its one verified old Stop receipt.
+     * Bound Auto Restart may prefix its original verified Stop receipt with
+     * exactly one canonical continuation acknowledgement; no other output.
      */
     private static function physicalStartFailureCause(string $action, string $raw): ?string
     {
         if (!in_array($action, ['start', 'restart'], true) || strlen($raw) > 256) {
             return null;
         }
-        $stop = $action === 'restart' ? 'native-common-stopped=[a-f0-9]{32}\n' : '';
+        $stop = $action === 'restart'
+            ? '(?:native-common-stop-continuation=qualified\n)?native-common-stopped=[a-f0-9]{32}\n'
+            : '';
         $marker = preg_quote('zapret-api-lifecycle-v1:' . $action . ':refused:', '/');
         $matches = [];
         if (preg_match('/\A' . $stop . $marker .
