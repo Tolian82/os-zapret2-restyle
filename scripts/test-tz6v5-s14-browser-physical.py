@@ -164,7 +164,25 @@ def install_test_only_php_trace():
     raw_anchor="        // S11-C: fixed physical Start failures only after a verified rollback."
     raw_add=r"""        if ($action === 'start' && !headers_sent()) {
             // Test-only metadata: NOT raw stdout, secrets, config or argv.
+            $s14LineKinds = [];
+            foreach (explode("\n", rtrim($raw, "\n")) as $s14Line) {
+                if (preg_match('/\Azapret-api-lifecycle-v1:start:refused:(engine-start-no-live-pid|engine-start-stability-unverified)\z/D', $s14Line)) {
+                    $s14Kind = 'physical-refusal';
+                } elseif (str_starts_with($s14Line, 'zapret-api-lifecycle-diagnostic-v1=')) {
+                    $s14Kind = 'typed-diagnostic';
+                } elseif (preg_match('/\A[a-z0-9_-]+(?:=[a-z0-9_-]+)?\z/D', $s14Line)) {
+                    $s14Kind = 'fixed-lowercase-token';
+                } elseif (preg_match('/\A(?:[a-z0-9_-]+)=([a-f0-9]{32}|[a-f0-9]{64})\z/D', $s14Line)) {
+                    $s14Kind = 'fixed-hex-token';
+                } elseif ($s14Line === '') {
+                    $s14Kind = 'empty';
+                } else {
+                    $s14Kind = 'other';
+                }
+                $s14LineKinds[] = [$s14Kind, strlen($s14Line)];
+            }
             $s14 = [
+                'line_kinds' => $s14LineKinds,
                 'mode' => 'raw', 'len' => strlen($raw),
                 'lines' => substr_count($raw, "\n"),
                 'start_refusals' => substr_count($raw, 'zapret-api-lifecycle-v1:start:refused:'),
@@ -268,13 +286,22 @@ def actual_browser(locale):
                         if mode == 'raw':
                             keys=('mode','len','lines','start_refusals',
                                   'diagnostic_lines','before_lines','boot_lines',
-                                  'execute_error','parsed_cause','parsed_typed')
+                                  'execute_error','parsed_cause','parsed_typed',
+                                  'line_kinds')
                             need(set(summary)==set(keys) and
                                  all(type(summary[k]) is int and 0<=summary[k]<=8192
                                      for k in ('len','lines','start_refusals',
                                                'diagnostic_lines','before_lines','boot_lines')) and
                                  all(type(summary[k]) is bool
-                                     for k in ('execute_error','parsed_cause','parsed_typed')),
+                                     for k in ('execute_error','parsed_cause','parsed_typed')) and
+                                 isinstance(summary['line_kinds'],list) and
+                                 len(summary['line_kinds'])<=8 and
+                                 all(isinstance(item,list) and len(item)==2 and
+                                     item[0] in ('physical-refusal','typed-diagnostic',
+                                                 'fixed-lowercase-token','fixed-hex-token',
+                                                 'empty','other') and
+                                     type(item[1]) is int and 0<=item[1]<=1024
+                                     for item in summary['line_kinds']),
                                  'S14_PHP_TRACE_UNTRUSTED_STRUCTURE')
                         elif mode != 'backend-exception':
                             raise ValueError('S14_PHP_TRACE_UNKNOWN_MODE')
