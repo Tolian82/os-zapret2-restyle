@@ -6,6 +6,7 @@ on:
       - 'ci/native/s14/**'
     paths:
       - 'scripts/stage2-opnsense-s14-template-isolation.py'
+      - 'scripts/stage2-opnsense-s14-template-hook-context.py'
       - '.github/workflows/s14-template-isolation.yml'
 
 permissions:
@@ -17,7 +18,7 @@ concurrency:
 
 jobs:
   fast:
-    name: Template isolation script preflight
+    name: Original hook section preflight
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -28,18 +29,18 @@ jobs:
       - name: Source and Python preflight, no guest changes
         run: |
           set -eu
-          python3.13 -m py_compile scripts/stage2-opnsense-s14-template-isolation.py
-          python3.13 scripts/stage2-opnsense-s14-template-isolation.py --self-test
+          python3.13 -m py_compile scripts/stage2-opnsense-s14-template-isolation.py scripts/stage2-opnsense-s14-template-hook-context.py
+          python3.13 scripts/stage2-opnsense-s14-template-hook-context.py --self-test
           sh -n pkg/+POST_INSTALL
 
   native:
     needs: fast
-    name: Stock OPNsense template engine with exact R3 files (not pkg)
+    name: Original configd reload and configure_plugins template section (not pkg)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - name: Disposable OPNsense 26.7 exact template evaluation
+      - name: Disposable OPNsense 26.7 original hook section
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: '26.7'
@@ -53,4 +54,4 @@ jobs:
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             export GITHUB_ACTIONS=true
             export ZAPRET2_S14_TEMPLATE_ISOLATION=1
-            /usr/local/bin/python3 scripts/stage2-opnsense-s14-template-isolation.py
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-template-hook-context.py
