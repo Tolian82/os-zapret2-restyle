@@ -526,16 +526,21 @@ def _build_fault_native():
     return SETUP_BUILD_FAULT_RC
 
 
-def _make_fault_wrapper(script):
-    # A private PATH entry only for this one disposable subprocess. The
-    # real native make executes clean, then the fixture refuses the build.
-    return ("#!/bin/sh\nset -eu\n"
-            'if [ "$#" -eq 3 ] && [ "$1" = -C ] && '
-            f'[ "$2" = {shlex.quote(str(ROOT))} ] && [ "$3" = clean ]; then\n'
-            '    exec /usr/bin/make "$@"\nfi\n'
-            '[ "$#" -eq 2 ] && [ "$1" = -C ] && '
-            f'[ "$2" = {shlex.quote(str(ROOT))} ] || exit 69\n'
-            f'exec /usr/local/bin/python3 {shlex.quote(str(script))} --rollback-build-fault\n')
+def _render_setup_build_fault(original, script, python):
+    # Use the existing SETUP_SCRIPT test seam, not PATH or a replacement
+    # of /usr/bin/make. Only the exact second command is substituted;
+    # the real clean and the original setup/rollback locks remain intact.
+    anchor = ('    /usr/bin/make -C "${ZAPRET_DIR}" clean >/dev/null 2>&1 || true\n'
+              '    /usr/bin/make -C "${ZAPRET_DIR}"\n')
+    need(original.count(anchor) == 1 and
+         original.count('    /usr/bin/make -C "${ZAPRET_DIR}"\n') == 1 and
+         '--rollback-build-fault' not in original and
+         script.is_absolute() and python.is_absolute(),
+         "G03_SETUP_FAULT_SOURCE_UNQUALIFIED")
+    replacement = anchor.splitlines(keepends=True)[0] + (
+        '    ' + shlex.quote(str(python)) + ' ' + shlex.quote(str(script)) +
+        ' --rollback-build-fault\n')
+    return original.replace(anchor, replacement)
 
 
 def _setup_binary_snapshot():
@@ -571,16 +576,31 @@ def verify_setup_build_rollback(cfg, first, commit):
     config = cfg.read_bytes()
     kernel = run(["/sbin/ipfw", "list"], timeout=15)
     module = run(["/sbin/kldstat", "-n", "ipfw"], timeout=15)
+    installed_setup = LAUNCHER.with_name("setup.sh")
+    repository_setup = Path(__file__).resolve().parents[1] / (
+        "src/opnsense/scripts/OPNsense/Zapret/setup.sh")
+    need(installed_setup.is_file() and not installed_setup.is_symlink() and
+         installed_setup.lstat().st_uid == 0 and installed_setup.lstat().st_nlink == 1 and
+         repository_setup.is_file() and not repository_setup.is_symlink() and
+         installed_setup.read_bytes() == repository_setup.read_bytes(),
+         "G03_SETUP_FAULT_INSTALLED_SOURCE_MISMATCH")
+    original = installed_setup.read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="g03-build-fault-") as temporary:
-        wrapper = Path(temporary) / "make"
-        wrapper.write_text(_make_fault_wrapper(Path(__file__).resolve()), encoding="ascii")
-        wrapper.chmod(0o700)
-        # Enter the real installed Setup transaction normally: it obtains
-        # setup.lock then the original FD9. No lock or caller impersonation.
+        fixture = Path(temporary) / "setup.sh"
+        fixture.write_text(_render_setup_build_fault(original, Path(__file__).resolve(),
+                           Path(sys.executable).resolve()), encoding="utf-8")
+        fixture.chmod(0o700)
+        need(run(["/bin/sh", "-n", str(fixture)]).returncode == 0,
+             "G03_SETUP_FAULT_OVERLAY_INVALID")
+        # Enter the real installed transaction normally. Its existing
+        # SETUP_SCRIPT seam selects a private copy for this invocation only;
+        # the installed backend and system make are never modified.
         failed = subprocess.run([str(LAUNCHER.with_name("setup_transaction.sh")), "install", RELEASE],
-            env={**os.environ, "PATH": temporary + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            env={**os.environ, "SETUP_SCRIPT": str(fixture),
                  "G03_FAULT_COMMIT": commit, "G03_FAULT_ENGINE_SHA": binaries["dvtws2"][1]},
             capture_output=True, text=True, timeout=300, check=False)
+    need(installed_setup.read_bytes() == repository_setup.read_bytes(),
+         "G03_SETUP_FAULT_INSTALLED_SOURCE_CHANGED")
     need(failed.returncode == SETUP_BUILD_FAULT_RC and
          failed.stdout.splitlines().count(SETUP_BUILD_FAULT_MARKER) == 1,
          "G03_SETUP_ROLLBACK_FAULT_NOT_REACHED")
@@ -636,10 +656,39 @@ def _rollback_fault_self_test():
             pass
         else:
             raise Refusal("G03_SETUP_FAULT_FALSE_CLEAN_WITNESS")
-        wrapper = Path(tmp) / "make"
-        wrapper.write_text(_make_fault_wrapper(Path(__file__).resolve()))
-        need(run(["/bin/sh", "-n", str(wrapper)]).returncode == 0,
-             "G03_SETUP_FAULT_WRAPPER_INVALID")
+        # Exact source projection and real clean ordering, with a portable
+        # fixture Makefile; no native rollback or FD9 claim from this test.
+        original = (Path(__file__).resolve().parents[1] /
+                    "src/opnsense/scripts/OPNsense/Zapret/setup.sh").read_text()
+        worker = Path(tmp) / "fault worker.py"
+        worker.write_text("import sys\nfrom pathlib import Path\n"
+                          f"assert not Path({str(engine)!r}).exists()\n"
+                          "assert sys.argv[1:] == ['--rollback-build-fault']\n"
+                          f"print({SETUP_BUILD_FAULT_MARKER!r})\n"
+                          f"sys.exit({SETUP_BUILD_FAULT_RC})\n")
+        python = Path(sys.executable).resolve()
+        overlay = _render_setup_build_fault(original, worker, python)
+        need(subprocess.run(["/bin/sh", "-n"], input=overlay, text=True,
+                            capture_output=True).returncode == 0,
+             "G03_SETUP_FAULT_OVERLAY_INVALID")
+        for invalid in (overlay, original.replace('/usr/bin/make -C', 'make -C'),
+                        original + original):
+            try:
+                _render_setup_build_fault(invalid, worker, python)
+            except Refusal:
+                pass
+            else:
+                raise Refusal("G03_SETUP_FAULT_UNQUALIFIED_SOURCE_ACCEPTED")
+        (root / "Makefile").write_text("all:\n\t@touch build-ran\n"
+                                      "clean:\n\t@rm -f binaries/my/dvtws2\n")
+        start = overlay.index('    /usr/bin/make -C "${ZAPRET_DIR}" clean')
+        fragment = overlay[start:].splitlines(keepends=True)[:2]
+        trial = subprocess.run(["/bin/sh", "-ec", "".join(fragment)],
+            env={**os.environ, "ZAPRET_DIR": str(root)}, capture_output=True, text=True)
+        need(trial.returncode == SETUP_BUILD_FAULT_RC and
+             trial.stdout.splitlines() == [SETUP_BUILD_FAULT_MARKER] and
+             not engine.exists() and not (root / "build-ran").exists(),
+             "G03_SETUP_FAULT_CLEAN_ORDER_REFUSED")
     print("G03_SETUP_ROLLBACK_SOURCE=PASS", flush=True)
 
 def main():

@@ -145,13 +145,14 @@ jobs:
             import subprocess
             for command, seconds in (
                 (["pkg", "update", "-f"], 150),
-                (["pkg", "install", "-y", "git", "ca_root_nss", "gmake",
+                (["pkg", "install", "-y", "git", "ca_root_nss",
                   "pkgconf", "luajit"], 180),
             ):
                 subprocess.run(command, timeout=seconds, check=True)
             PY
           run: |
             set -eu
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             /usr/local/bin/python3 - <<'PY'
             import os
             import sys

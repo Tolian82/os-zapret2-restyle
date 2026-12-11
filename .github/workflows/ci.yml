@@ -587,6 +587,7 @@ jobs:
       - name: S10c2b3a original FD9 preseal and postseal native parity
         run: |
           set -euo pipefail
+          python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6'
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-s10-first-restored-archive.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-managed-inode-barrier.py

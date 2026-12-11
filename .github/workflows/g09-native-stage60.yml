@@ -64,6 +64,8 @@ jobs:
             export ZAPRET2_NATIVE_BUILD_CI=1
             export ZAPRET2_G05_DISPOSABLE_NATIVE=1
             export ZAPRET2_G03_DISPOSABLE_NATIVE=1
+            # G09 composes the existing G08 pre-first-Start fixture.
+            export ZAPRET2_G08_NATIVE_PRESTART=1
             export ZAPRET2_G09_NATIVE_STAGE60=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"

@@ -503,6 +503,40 @@ class OriginalFd9SourceGate(unittest.TestCase):
         store = Mock(read=Mock(return_value=record))
         with ExitStack() as stack:
             stack.enter_context(patch.object(gate.sys,"platform","freebsd15"))
+            # Portable fixture files belong to the runner, not native root.
+            # Keep real seal/read/ACK/preimage verifiers and their owner
+            # checks; translate only the native UID on these fixture paths.
+            real_seal, real_read = gate.verify_seal, gate._read
+            real_observe = origin.observe_retired_managed_postimages
+            real_edit = gate._observe_learning_single_edit
+            def fixture_path(path):
+                self.assertTrue(Path(path).is_relative_to(old.root))
+            def fixture_seal(path, *, owner):
+                self.assertEqual(owner, 0)
+                fixture_path(path)
+                return real_seal(path, owner=uid)
+            def fixture_read(path, owner_uid, limit, **kwargs):
+                self.assertEqual(owner_uid, 0)
+                fixture_path(path)
+                return real_read(path, uid, limit, **kwargs)
+            def fixture_observe(previous, active, tree, *, owner):
+                self.assertEqual(owner, 0)
+                fixture_path(previous); fixture_path(active)
+                return real_observe(previous, active, tree, owner=uid)
+            def fixture_edit(**kwargs):
+                self.assertEqual(kwargs["owner_uid"], 0)
+                for key in ("previous", "successor", "active"):
+                    fixture_path(kwargs[key])
+                with patch.object(gate.os, "geteuid", return_value=uid), \
+                        patch.object(gate, "verify_seal", real_seal), \
+                        patch.object(gate, "_read", real_read), \
+                        patch.object(origin, "observe_retired_managed_postimages", real_observe):
+                    return real_edit(**dict(kwargs, owner_uid=uid))
+            stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(gate, "verify_seal", side_effect=fixture_seal))
+            stack.enter_context(patch.object(gate, "_read", side_effect=fixture_read))
+            stack.enter_context(patch.object(origin, "observe_retired_managed_postimages", side_effect=fixture_observe))
+            stack.enter_context(patch.object(gate, "_observe_learning_single_edit", side_effect=fixture_edit))
             stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
             stack.enter_context(patch("shared_apply_operation.SharedApplyOperation",return_value=store))
             stack.enter_context(patch("shared_apply_seal.WORK",old.work.parent))
@@ -1087,6 +1121,32 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch("shared_apply_seal.WORK",parent))
                 stack.enter_context(patch("neutral_schema3_previous_physical.COMMON_ACTIVE",live))
                 stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",lock))
+                # Exercise the actual flock and inode checks on a test-owned
+                # lock; native callers must still request UID 0.
+                import shared_apply_seal as seal_module
+                from auto_detect_destination_commit import exclusive_destination_lock
+                real_seal = gate.verify_seal
+                real_acked = seal_module._project_acked_learning_tree
+                real_managed = seal_module._project_managed_learning_tree
+                def fixture_lock(path, owner_uid, **kwargs):
+                    self.assertEqual((path, owner_uid), (lock, 0))
+                    return exclusive_destination_lock(path, uid, **kwargs)
+                def fixture_seal(path, *, owner):
+                    self.assertIn(owner, (0, uid))
+                    self.assertTrue(Path(path).is_relative_to(parent))
+                    return real_seal(path, owner=uid)
+                def fixture_projection(fn):
+                    def project(work, active, evidence, *, owner, **kwargs):
+                        self.assertEqual((work, active, owner), (old.work, live, 0))
+                        return fn(work, active, evidence, owner=uid, **kwargs)
+                    return project
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                    side_effect=fixture_lock))
+                stack.enter_context(patch.object(gate, "verify_seal", side_effect=fixture_seal))
+                stack.enter_context(patch.object(seal_module, "_project_acked_learning_tree",
+                    side_effect=fixture_projection(real_acked)))
+                stack.enter_context(patch.object(seal_module, "_project_managed_learning_tree",
+                    side_effect=fixture_projection(real_managed)))
                 stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
                 stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
                 stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
@@ -1125,7 +1185,16 @@ class OriginalFd9SourceGate(unittest.TestCase):
                         def pre_save(**changes):
                             args = dict(operation=detail["id"], witness_sha256=witness,
                                         config_fd=4, queue_fd=3)
-                            with patch.object(gate.sys, "platform", "freebsd"):
+                            # The public native admission is mocked only for
+                            # this call; actual fixture-owner readback stays real.
+                            from auto_detect_destination_commit import _attest_bound_managed_installed_locked
+                            def fixture_installed(*args, **kwargs):
+                                with patch.object(gate.os, "geteuid", return_value=uid):
+                                    return _attest_bound_managed_installed_locked(*args, **kwargs)
+                            with patch.object(gate.sys, "platform", "freebsd"), \
+                                    patch.object(gate.os, "geteuid", return_value=0), \
+                                    patch("auto_detect_destination_commit._attest_bound_managed_installed_locked",
+                                          side_effect=fixture_installed):
                                 return gate.native_attest_managed_learning_config_fd9(**dict(args, **changes))
                         self.assertEqual(pre_save(), result)
                         # Identical installed bytes do not prove the same ACK prefix.

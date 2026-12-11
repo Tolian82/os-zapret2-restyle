@@ -67,6 +67,10 @@ preflight_shared_apply_journal() {
     [ "$2" = "$ID" ] && [ "$3" = voice ] || return 69
     [ "$START_WITNESS" != refused ] || return 69
     printf '%s\n' "$START_WITNESS"
+  elif [ "$1" = common-bound-inert-stop ]; then
+    [ "$2" = "$ID" ] && [ "$3" = voice ] || return 69
+    [ -n "${INERT_WITNESS:-}" ] || return 69
+    printf '%s\n' "$INERT_WITNESS"
   else
     [ "$GUARD" -eq 0 ]
   fi
@@ -212,9 +216,23 @@ for witness in bound-start=running bound-start=stopped refused 'unexpected'; do
   else
     [ "$rc" -eq 69 ] && [ ! -s "$ROOT/output" ] || fail "bound Start false success: $witness"
   fi
-  [ "$(cat "$LOG")" = 'guard:common-apply
-guard:common-bound-start' ] || fail "bound Start reached mutation: $witness"
+  expected='guard:common-apply guard:common-bound-start '
+  case "$witness" in
+    bound-start=running|bound-start=stopped) expected="${expected}guard:common-bound-inert-stop " ;;
+  esac
+  [ "$(tr '\n' ' ' < "$LOG")" = "$expected" ] || fail "bound Start reached mutation: $witness"
 done
+# Only the separately attested inert RUNNING owner may clear its original
+# delayed-exit diagnostic. Refused or mismatching evidence must not clear it.
+for inert in bound-inert-stop=running bound-inert-stop=stopped unexpected; do
+  reset; GUARD=1; START_WITNESS=bound-start=running; INERT_WITNESS="$inert"
+  shared_apply_boot_service "committed $ID voice" start > "$ROOT/output" || fail "verified running bound Start refused"
+  grep -Fqx "native-common-boot=$ID" "$ROOT/output" || fail "bound Start receipt missing"
+  expected='guard:common-apply guard:common-bound-start guard:common-bound-inert-stop '
+  [ "$inert" != bound-inert-stop=running ] || expected="${expected}original-exit-cleared "
+  [ "$(tr '\n' ' ' < "$LOG")" = "$expected" ] || fail "unexpected bound Start exit receipt action: $inert"
+done
+INERT_WITNESS=
 reset
 if shared_apply_boot_service "restored $ID voice"; then fail "foreign owner booted"; fi
 if shared_apply_boot_service "committed /tmp/x voice"; then fail "path injection booted"; fi
@@ -300,6 +318,11 @@ MOCK
 chmod 700 "$ROOT/lockf"
 LOCKF_BIN="$ROOT/lockf"
 LIFECYCLE_LOCK_FILE="$ROOT/owner.lock"
+# Use the actual bounded refusal diagnostic on a test-owned log.
+SUPERVISOR_LOG="$ROOT/supervisor.log"
+: > "$SUPERVISOR_LOG"
+sed -n '/^shared_apply_callback_refusal_log()$/,/^}$/p' "$SOURCE" > "$ROOT/callback-log.sh"
+. "$ROOT/callback-log.sh"
 shared_apply_pending_found_service() { :; }
 shared_apply_has_record_service() { [ "$HAS_RECORD" = 1 ]; }
 shared_apply_inspect_service() { [ "$OWNER_OK" = 1 ] || return 69; echo "$OWNER"; }
@@ -588,11 +611,20 @@ echo 'PASS: FIRST_BASE recovery only with disabled saved WAN; no legacy Start'
 
 # The original FD9 wrapper delegates compatibility names only after the
 # common journal preflight; owner/marker checks now live in their real adapter.
+COMPAT_GUARD_OK=1
+preflight_shared_apply_journal() {
+    echo shared-guard >> "$LOG"
+    [ "$#" -eq 1 ] && [ "$1" = common-apply ] && [ "$COMPAT_GUARD_OK" = 1 ]
+}
 for compat_action in telegram-voice-enable telegram-voice-disable; do
     HAS_RECORD=1 OWNER_OK=1 OWNER="committed $ID voice"
     check_route 0 "$compat_action"
     [ "$(tr '\n' ' ' < "$LOG")" = "shared-guard legacy:$compat_action " ] ||
         fail "compatibility command skipped original FD9 preflight"
+    COMPAT_GUARD_OK=0
+    check_route 69 "$compat_action"
+    [ "$(cat "$LOG")" = shared-guard ] || fail "refused compatibility command reached dispatch"
+    COMPAT_GUARD_OK=1
 done
 
 # Exercise the real new compatibility adapter with only the native PHP
@@ -713,12 +745,26 @@ mkdir -p "$ACTIVE_DIR" "$BACKUP_ROOT"
 PRISTINE_STAGE="$ROOT/.live.stage.$CURRENT"
 PRISTINE_PARKED="$ROOT/.live.old.$CURRENT"
 PRISTINE_BACKUP="$BACKUP_ROOT/live-$CURRENT"
+# The preceding Telegram fixture replaces the shared journal preflight.
+# Restore the original recovery-specific fixture, including its negative gate.
+preflight_shared_apply_journal() {
+  case "$1" in common-recover-activating|common-recover-activated) ;;
+    *) return 69 ;; esac
+  [ "$GUARD" = 0 ]
+}
+mkdir -p "$ROOT/work-old/release" "$ROOT/work-new/release"
+shared_apply_workspace() {
+  case "$1" in "$OLD") echo "$ROOT/work-old" ;; "$CURRENT") echo "$ROOT/work-new" ;; *) return 69 ;; esac
+}
 CHILD_PIDFILE="$ROOT/child"
 SUPERVISOR_MONITOR_PIDFILE="$ROOT/supervisor"
 atomic_verify_tree() {
   echo compare >> "$LOG"
-  if [ "$2" = "$PRISTINE_STAGE" ]; then [ "$STAGE_OK" = 0 ]
-  else [ "$TREE_OK" = 0 ]; fi
+  if [ "$2" = "$PRISTINE_STAGE" ]; then
+    [ "$1" = "$ROOT/work-new/release" ] && [ "$STAGE_OK" = 0 ]
+  else
+    [ "$1" = "$ROOT/work-old/release" ] && [ "$2" = "$ACTIVE_DIR" ] && [ "$TREE_OK" = 0 ]
+  fi
 }
 atomic_remove_tree() {
   echo stage-remove >> "$LOG"
@@ -752,6 +798,12 @@ reset_pristine
 pristine_check 0 "activating $CURRENT voice $OLD voice"
 grep -Fqx "recovered-pristine-id=$CURRENT" "$ROOT/pristine-output" || fail "pristine receipt missing"
 grep -Fq terminal-restore "$LOG" || fail "pristine terminal phase omitted"
+reset_pristine; GUARD=1
+pristine_check 69 "activating $CURRENT voice $OLD voice"
+[ ! -s "$LOG" ] || fail "refused recovery guard reached mutation"
+reset_pristine; SEAL=1
+pristine_check 69 "activating $CURRENT voice $OLD voice"
+! grep -Eq 'stage-remove|terminal-restore|bound-pristine' "$LOG" || fail "refused seal reached mutation"
 reset_pristine; TREE_OK=1
 pristine_check 69 "activating $CURRENT voice $OLD voice"
 ! grep -Fq terminal-restore "$LOG" || fail "altered installed runtime finalized"
