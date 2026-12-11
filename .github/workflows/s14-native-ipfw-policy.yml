@@ -1,0 +1,65 @@
+name: S14 native installed IPFW policy interlock
+
+on:
+  push:
+    branches:
+      - 'ci/native/s14/**'
+    paths:
+      - 'scripts/stage2-opnsense-s14-ipfw-policy.py'
+      - '.github/workflows/s14-native-ipfw-policy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fast-ipfw:
+    name: S14 installed-policy source interlock
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Actual source shell function guard, no host IPFW changes
+        run: |
+          set -eu
+          python3.13 -m py_compile scripts/stage2-opnsense-s14-ipfw-policy.py
+          python3.13 scripts/stage2-opnsense-s14-ipfw-policy.py --self-test
+
+  native-ipfw:
+    needs: fast-ipfw
+    name: S14 disposable OPNsense installed firewall and HTTPS lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+      - name: Native installed package with policy-response injection, real Start/Stop
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_S14_IPFW_NATIVE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-ipfw-policy.py run
