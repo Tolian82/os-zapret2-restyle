@@ -12,8 +12,8 @@ launcher_is_running() { [ "$PROCESS" = 1 ]; }
 supervisor_is_running() { [ "$MONITOR" = 1 ]; }
 supervisor_pidfile_read() { echo 24680; }
 common_process_matches() { [ "$SURVIVING_MONITOR" = 1 ]; }
-launcher_stop() { [ "$SURVIVING_ENGINE" = 1 ] || PROCESS=0; }
-supervisor_stop() { MONITOR=0; }
+launcher_stop() { [ "$STOP_LAUNCHER_FAIL" = 0 ] || return 1; [ "$SURVIVING_ENGINE" = 1 ] || PROCESS=0; }
+supervisor_stop() { [ "$STOP_SUPERVISOR_FAIL" = 0 ] || return 1; MONITOR=0; }
 launcher_start_once() {
     LAUNCH_CALLS=$((LAUNCH_CALLS + 1))
     # Fail the replacement once, not the later restoration launch.
@@ -74,7 +74,47 @@ atomic_verify_tree() {
     cmp -s "$1/dvtws.args" "$2/dvtws.args"
 }
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")/../src/opnsense/scripts/OPNsense/Zapret/backend" && pwd)
+. "$BASE/orchestrator.sh"
 . "$BASE/apply_runtime.sh"
+# Verify the actual common pair including the ordinary Stop stage boundary.
+(
+    EVENTS="$ROOT/stop-order"
+    orchestrator_stage() {
+        printf 'stage%s\n' "$2" >> "$EVENTS"
+        [ "$FAIL_PAIR" != "stage$2" ]
+    }
+    supervisor_stop() {
+        [ "$#" -eq 2 ] && [ "$1:$2" = daemon:monitor ] || fail "wrong supervisor identity"
+        printf '%s\n' supervisor >> "$EVENTS"
+        [ "$FAIL_PAIR" != supervisor ]
+    }
+    launcher_stop() {
+        [ "$#" -eq 2 ] && [ "$1:$2" = child:5 ] || fail "wrong child identity or timeout"
+        printf '%s\n' launcher >> "$EVENTS"
+        [ "$FAIL_PAIR" != launcher ]
+    }
+    for FAIL_PAIR in none stage1 supervisor stage2 launcher; do
+        : > "$EVENTS"
+        rc=0
+        orchestrator_stop_processes daemon monitor child 5 stage || rc=$?
+        case "$FAIL_PAIR" in
+            none) expected='stage1 supervisor stage2 launcher'; want=0 ;;
+            stage1) expected='stage1'; want=1 ;;
+            supervisor) expected='stage1 supervisor'; want=1 ;;
+            stage2) expected='stage1 supervisor stage2'; want=1 ;;
+            launcher) expected='stage1 supervisor stage2 launcher'; want=1 ;;
+        esac
+        [ "$rc" = "$want" ] && [ "$(paste -sd ' ' "$EVENTS")" = "$expected" ] ||
+            fail "ordinary Stop order/rc: $FAIL_PAIR"
+    done
+    : > "$EVENTS"; FAIL_PAIR=none
+    orchestrator_stop_processes daemon monitor child 5 || fail "unstaged Stop"
+    [ "$(paste -sd ' ' "$EVENTS")" = 'supervisor launcher' ] || fail "unstaged Stop order"
+    : > "$EVENTS"; rc=0
+    orchestrator_stop_processes daemon monitor child || rc=$?
+    [ "$rc" = 64 ] && [ ! -s "$EVENTS" ] || fail "invalid Stop pair arity"
+)
+echo 'S13_ORDINARY_STOP_PAIR_ORDER=PASS'
 # Exercise the real service entrypoint header: mocks must never silently
 # supply SERVICE_SCRIPT when production leaves it unset (the owner-live _19
 # failure). Do not source the full CLI dispatcher or touch any real runtime.
@@ -117,6 +157,7 @@ for name in one two off; do
 done
 PROCESS=0 MONITOR=0 FW=empty FW_STAGE=0 FAIL_LAUNCH=0 FAIL_FW=0 FAIL_STAGE_CHECK=0 FW_PREPARE=0
 SURVIVING_MONITOR=0 SURVIVING_ENGINE=0 ORPHAN_AFTER_STOP=0 LAUNCH_CALLS=0
+STOP_SUPERVISOR_FAIL=0 STOP_LAUNCHER_FAIL=0
 apply_runtime_clear
 apply_runtime_activate "$ROOT/one" 1 || fail "first activation"
 [ "$APPLY_PHASE" = activated ] && [ "$PROCESS" = 1 ] &&
@@ -163,6 +204,33 @@ for failure in monitor engine orphan; do
     [ "$PROCESS" = 1 ] && [ "$MONITOR" = 1 ] ||
         fail "$failure did not restore original ON service"
 done
+# An aborted replacement must not restore IPFW/tree or launch the old
+# engine until the existing Stop and process census have succeeded.
+for failure in supervisor launcher monitor engine orphan; do
+    apply_runtime_activate "$ROOT/two" 1 || fail "rollback $failure setup"
+    _before_launches=$LAUNCH_CALLS
+    _before_backup=$APPLY_BACKUP
+    case "$failure" in
+        supervisor) STOP_SUPERVISOR_FAIL=1 ;;
+        launcher) STOP_LAUNCHER_FAIL=1 ;;
+        monitor) SURVIVING_MONITOR=1 ;;
+        engine) SURVIVING_ENGINE=1 ;;
+        orphan) ORPHAN_AFTER_STOP=1 ;;
+    esac
+    if apply_runtime_restore; then
+        fail "$failure allowed unsafe rollback"
+    else
+        [ "$?" -eq 70 ] || fail "$failure unexpected restore status"
+    fi
+    [ "$APPLY_PHASE" = activated ] && [ "$APPLY_BACKUP" = "$_before_backup" ] &&
+    [ -d "$APPLY_BACKUP" ] && [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = two ] &&
+    [ "$FW" = active ] && [ "$FW_STAGE" = 1 ] &&
+    [ "$LAUNCH_CALLS" -eq "$_before_launches" ] || fail "$failure modified rollback evidence"
+    STOP_SUPERVISOR_FAIL=0 STOP_LAUNCHER_FAIL=0 SURVIVING_MONITOR=0 SURVIVING_ENGINE=0 ORPHAN_AFTER_STOP=0
+    apply_runtime_restore || fail "$failure safe recovery after fault cleared"
+    [ "$APPLY_PHASE" = idle ] && [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = one ] &&
+    [ "$PROCESS" = 1 ] && [ "$MONITOR" = 1 ] && [ "$FW_STAGE" = 0 ] || fail "$failure recovery result"
+done
 apply_runtime_activate "$ROOT/two" 1 || fail "ON edit"
 [ "$FW_STAGE" = 1 ] || fail "precommit IPFW tables prematurely removed"
 apply_runtime_restore || fail "failed Config save rollback"
@@ -180,6 +248,68 @@ FAIL_STAGE_CHECK=0
 apply_runtime_activate "$ROOT/off" 0 || fail "global OFF"
 [ "$PROCESS" = 0 ] && [ "$MONITOR" = 0 ] && [ "$FW" = empty ] || fail "OFF was not clean"
 apply_runtime_commit || fail "OFF commit"
+# SAVE_ONLY uses the same atomic tree and existing transaction but neither
+# success nor pre-Config rollback may call a process or IPFW actuator.
+old_launches="$LAUNCH_CALLS"
+STOP_SUPERVISOR_FAIL=1; STOP_LAUNCHER_FAIL=1; FW_PREPARE=0
+APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/two" 0 \
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa || fail "SAVE_ONLY activation"
+[ "$APPLY_SAVE_ONLY:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 1:0:0:0 ] &&
+    [ "$PROCESS:$MONITOR:$FW:$FW_STAGE:$FW_PREPARE" = 0:0:empty:0:0 ] ||
+    fail "SAVE_ONLY called physical actuator"
+apply_runtime_attest_activated || fail "SAVE_ONLY activated attestation"
+apply_runtime_restore || fail "SAVE_ONLY rollback called Stop"
+[ "$(cat "$ACTIVE_DIR/voice-plan.json")" = off ] || fail "SAVE_ONLY rollback tree drift"
+APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/two" 0 \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb \
+    bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb || fail "SAVE_ONLY commit setup"
+apply_runtime_commit || fail "SAVE_ONLY commit"
+[ "$LAUNCH_CALLS" = "$old_launches" ] &&
+    [ "$PROCESS:$MONITOR:$FW:$FW_STAGE:$FW_PREPARE" = 0:0:empty:0:0 ] &&
+    [ "$APPLY_SAVE_ONLY:$APPLY_PHASE" = 0:idle ] || fail "SAVE_ONLY physical state drift"
+STOP_SUPERVISOR_FAIL=0; STOP_LAUNCHER_FAIL=0
+echo 'S13_SAVE_ONLY_ORIGINAL_RUNTIME=PASS'
+# A retired Auto predecessor's P2a belongs to the original parent.
+# Exercise the exact shell preflight: no independent queue acquisition.
+(
+    ACTIVE_DIR="$ROOT/retired-active"; BACKUP_ROOT="$ROOT/retired-backup"
+    cp -R "$ROOT/one" "$ACTIVE_DIR"
+    printf '{}\n' > "$ACTIVE_DIR/auto-detect-generation.json"
+    PYTHON_RUNTIME="$ROOT/retired-ready"
+    BACKEND_DIR="$BASE"
+    cat > "$PYTHON_RUNTIME" <<'STUB'
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$2" = --retired-ready ] && [ "$3" = --inherited-queue ] &&
+    ( : <&3 ) 2>/dev/null || exit 69
+printf '%s\n' auto-detect-retire=ready
+STUB
+    chmod 700 "$PYTHON_RUNTIME"
+    # This is just an inherited descriptor witness for source tests;
+    # the real native proof uses the existing locked original P2a inode.
+    : > "$ROOT/retired-fd"
+    exec 3< "$ROOT/retired-fd"
+    STOP_SUPERVISOR_FAIL=1; STOP_LAUNCHER_FAIL=1; FW_PREPARE=0
+    before_launches="$LAUNCH_CALLS"
+    if APPLY_EXPECT_STOPPED=1 apply_runtime_activate "$ROOT/off" 0 \
+        cccccccccccccccccccccccccccccccc \
+        cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc --inherited-queue; then
+        fail "inherited disabled activation without SAVE_ONLY"
+    fi
+    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired preimage changed"
+    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/off" 0 \
+        dddddddddddddddddddddddddddddddd \
+        dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd --inherited-queue ||
+        fail "retired SAVE_ONLY lost original queue"
+    [ "$APPLY_SAVE_ONLY:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 1:0:0:0 ] &&
+        [ "$LAUNCH_CALLS:$FW_PREPARE" = "$before_launches:0" ] &&
+        [ ! -e "$ACTIVE_DIR/auto-detect-generation.json" ] ||
+        fail "retired SAVE_ONLY physical mutation"
+    apply_runtime_restore || fail "retired SAVE_ONLY rollback"
+    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired map not restored"
+    exec 3<&-
+)
+echo 'S13_RETIRED_SAVE_ONLY_INHERITED_P2A_SOURCE=PASS'
 apply_runtime_activate "$ROOT/two" 1 || fail "OFF to ON"
 apply_runtime_commit || fail "OFF to ON commit"
 MONITOR=0

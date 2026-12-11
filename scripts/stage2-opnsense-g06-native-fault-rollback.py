@@ -2,9 +2,10 @@
 """G06 S2: deterministic post-activation rollback to genuine Voice-only.
 
 One disposable OPNsense 26.7 guest after real G04 fresh pkg/upstream v1.0.7.
-Reuse the existing G05 private COPY of installed native service; fail exactly
-after genuine common process/IPFW activation, before native Config::save.
-No production script patch, extra daemon/FD9 or direct kernel/Config edits.
+Reuse the qualified S13 disposable PHP overlay on the actual bound lineage.
+Exit the original worker after durable ACTIVATED, before native Config::save,
+restore the exact installed PHP bytes, then use ordinary Start to reconcile.
+No production source change, extra daemon/FD9 or direct kernel/Config edits.
 """
 from __future__ import annotations
 
@@ -14,10 +15,8 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
-import tempfile
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -58,8 +57,21 @@ def strategies_envelope(ordinary: str, telegram_baseline: str) -> str:
 
 
 def self_test():
-    g05 = load("stage2-opnsense-g05-wan-rollback.py")
-    g05.self_test()
+    canary = load("stage2-opnsense-schema3-native-lifecycle.py")
+    php = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
+    original = php.read_bytes()
+    overlay = canary.render_running_activated_exit(original)
+    need(overlay.count(b"S13_DISPOSABLE_EXIT_AFTER_ACTIVATED") == 1 and
+         overlay.count(b"exit(86);") == original.count(b"exit(86);") + 1,
+         "G06_FAULT_EXACT_BOUND_PHP_SEAM_REQUIRED")
+    for damaged in (overlay, original.replace(b"write-running-bound-handoff-locked",
+                                             b"invalid-bound-handoff")):
+        try:
+            canary.render_running_activated_exit(damaged)
+        except canary.Refused:
+            pass
+        else:
+            raise AssertionError("unsafe bound PHP overlay admitted")
     envelope = strategies_envelope("--filter-tcp=65431", "192.0.2.42/32")
     decoded = json.loads(base64.urlsafe_b64decode(
         envelope + "=" * (-len(envelope) % 4)))
@@ -83,10 +95,16 @@ def execute():
          os.environ.get("ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK") == "1" and
          os.environ.get(OPTIN) == "1" and
          os.geteuid() == 0 and os.uname().sysname == "FreeBSD" and
-         Path("/usr/local/opnsense").is_dir(),
+         Path("/usr/local/opnsense").is_dir() and
+         os.environ.get("ZAPRET2_STAGE2_REAL_CLEAN_INSTALL") == "1" and
+         os.environ.get("ZAPRET2_G04_DISPOSABLE_NATIVE") == "1" and
+         os.environ.get("ZAPRET2_G04_RUNTIME_NATIVE") == "1" and
+         re.fullmatch(r"[a-f0-9]{40}", os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")) and
+         not os.path.lexists("/root/zapret2-ci-tools/universal-v1"),
          "G06_FAULT_DISPOSABLE_ROOT_GUEST_REQUIRED")
     g06 = load("stage2-opnsense-g06-native-shared-voice.py")
     g05 = load("stage2-opnsense-g05-wan-rollback.py")
+    canary = load("stage2-opnsense-schema3-native-lifecycle.py")
     voice = load("stage2-opnsense-real-native-voice-http.py")
     boot = load("stage2-opnsense-real-native-boot-syshook.py")
 
@@ -101,15 +119,17 @@ def execute():
          z.findtext("voice/telegram/enabled") == "0",
          "G06_FAULT_G04_EMPTY_NATIVE_CONFIG_MISSING")
     engine_sha = hashlib.sha256(g06.ENGINE.read_bytes()).hexdigest()
-    owned, foreign = g06.rule_sets()
-    need(not owned and not g06.PID.exists() and
-         not any(g06.LAB.match(row) for row in foreign),
+    cold_rules = g06.prestart_rule_sets()
+    need(not os.path.lexists(g06.PID) and not os.path.lexists(g06.JOURNAL),
          "G06_FAULT_OLD_NATIVE_OWNER_NOT_COLD")
     https = voice.GuestHttps()
     voice.login(https)
     # Create the old single committed native owner by the UNMODIFIED
     # authenticated HTTPS worker. No separate Engine/IPFW setup.
-    g06.strategies(https, "", first=True)
+    g06.strategies(https, "", first=True, target_mode="all")
+    g06.require_all_target_mode()
+    foreign = g06.first_foreign_rules(cold_rules)
+    g06.running(engine_sha, foreign, voice=0, ordinary=0, page="strategies")
     g06.voice(https, True)
     before = g06.running(engine_sha, foreign, voice=1, ordinary=0, page="voice")
     xml_before = g06.CONFIG.read_bytes()
@@ -121,40 +141,68 @@ def execute():
     original_journal = json.loads(g06.JOURNAL.read_text())
     need(original_journal.get("phase") == "committed" and
          original_journal.get("detail", {}).get("id") == before["id"] and
-         original_journal.get("detail", {}).get("page") == "voice",
+         original_journal.get("detail", {}).get("page") == "voice" and
+         original_journal.get("manifest", {}).get("schema") == 1,
          "G06_FAULT_ORIGINAL_VOICE_OWNER_UNTRUSTED")
     need(g06.ORDINARY and "--filter-tcp=65431" in g06.ORDINARY,
          "G06_FAULT_NEW_ORDINARY_PROFILE_MISSING")
 
-    source = SERVICE.read_text()
-    service_info = SERVICE.lstat()
-    need(stat.S_ISREG(service_info.st_mode) and
-         service_info.st_uid == 0 and not SERVICE.is_symlink(),
-         "G06_FAULT_PRODUCTION_SERVICE_NOT_TRUSTED")
-    # Exactly the already accepted G05 source-anchored private-copy seam;
-    # it refuses if the underlying lifecycle or save ordering changed.
-    modified = g05.fault_copy(source)
-    need(modified != source and
-         modified.count("g05-activated-before-config-save") == 1,
-         "G06_FAULT_PRIVATE_COPY_NOT_WITNESSED")
-
-    with tempfile.TemporaryDirectory(prefix="g06-fault-", dir="/root") as directory:
-        root = Path(directory)
-        private_service = root / "service-instrumented.sh"
-        marker = root / "after-real-activation"
-        private_service.write_text(modified, encoding="utf-8")
-        private_service.chmod(0o700)
-        env = dict(os.environ, G05_FAULT_MARKER=str(marker))
+    php_path = SERVICE.with_name("shared_apply_config.php")
+    php_repo = HERE.parent / "src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php"
+    need(php_path.is_file() and not php_path.is_symlink() and
+         php_path.stat().st_uid == 0 and php_path.stat().st_nlink == 1 and
+         php_repo.is_file() and not php_repo.is_symlink() and
+         php_path.read_bytes() == php_repo.read_bytes(),
+         "G06_FAULT_INSTALLED_PHP_NOT_EXACT")
+    original_php = php_path.read_bytes()
+    overlay = canary.render_running_activated_exit(original_php)
+    canary._install_disposable_retirement_overlay(php_path, overlay, original_php)
+    try:
+        lint = g06.run("/usr/local/bin/php", "-l", str(php_path), timeout=20)
+        need(lint.returncode == 0, "G06_FAULT_BOUND_PHP_OVERLAY_LINT")
         result = subprocess.run(
-            [str(private_service), "shared-apply-run", "strategies",
+            [str(SERVICE), "shared-apply-run", "strategies",
              strategies_envelope(g06.ORDINARY, baseline)],
-            capture_output=True, text=True, timeout=500,
-            check=False, env=env)
-        need(result.returncode == 69 and
-             "applied-id=" not in result.stdout and
-             marker.is_file() and
-             marker.read_text() == "g05-activated-before-config-save\n",
-             "G06_FAULT_DID_NOT_REJECT_AFTER_REAL_ACTIVATION")
+            capture_output=True, text=True, timeout=500, check=False,
+            env=canary.owner_service_environment())
+    finally:
+        canary._install_disposable_retirement_overlay(php_path, original_php, overlay)
+    pending = json.loads(g06.JOURNAL.read_bytes())
+    pending_id = pending.get("detail", {}).get("id", "")
+    need(result.returncode != 0 and
+         not any(line.startswith(("apply-decision=", "applied-id="))
+                 for line in result.stdout.splitlines()) and
+         pending.get("phase") == "activated" and
+         pending.get("previous") == original_journal["detail"] and
+         pending.get("previous_manifest") == original_journal["manifest"] and
+         pending.get("detail", {}).get("page") == "strategies" and
+         pending.get("detail", {}).get("base") == original_journal["detail"]["candidate"] and
+         pending.get("detail", {}).get("candidate") != pending["detail"]["base"] and
+         pending.get("detail", {}).get("changed_fields") == ["strategy.trafficargs"] and
+         re.fullmatch(r"[a-f0-9]{32}", pending_id) and pending_id != before["id"] and
+         g06.CONFIG.read_bytes() == xml_before and php_path.read_bytes() == original_php,
+         "G06_FAULT_ACTIVATED_WAL_OR_CONFIG_NOT_ATTESTED")
+    need(g06.PID.is_file() and not g06.PID.is_symlink(),
+         "G06_FAULT_NEW_PHYSICAL_PID_MISSING")
+    trial_pid_text = g06.PID.read_text().strip()
+    need(trial_pid_text.isdecimal() and int(trial_pid_text) > 1 and
+         int(trial_pid_text) != before["pid"], "G06_FAULT_NEW_PID_NOT_ROTATED")
+    trial_pid = int(trial_pid_text)
+    census = g06.output("/bin/ps", "-axww", "-o", "pid=", "-o", "command=")
+    engines = [row.strip().split(None, 1) for row in census.splitlines() if row.strip()]
+    engines = [row for row in engines if len(row) == 2 and
+               (row[1] == str(g06.ENGINE) or row[1].startswith(str(g06.ENGINE) + " "))]
+    trial_rules, trial_foreign = g06.rule_sets()
+    g06.check_rules(trial_rules, voice=1, ordinary=1)
+    need(len(engines) == 1 and engines[0][0] == trial_pid_text and
+         "--filter-tcp=65431" in engines[0][1].split() and trial_foreign == foreign,
+         "G06_FAULT_NEW_PHYSICAL_OWNER_NOT_ATTESTED")
+    print("G06_FAULT_ACTIVATED_EVIDENCE=PASS", flush=True)
+
+    # Reuse the same ordinary Start recovery as the S13 canary. Do not replay
+    # Config save, invoke a private restore or manually repair the journal.
+    recovered = g06.run(str(SERVICE), "start", timeout=180)
+    need(recovered.returncode == 0, "G06_FAULT_ORDINARY_START_RECOVERY_REFUSED")
 
     # The prior persisted Config remains BYTE-IDENTICAL. The native journal
     # truthfully says RESTORED(previous=old Voice-only committed owner).
@@ -163,7 +211,10 @@ def execute():
     record = json.loads(g06.JOURNAL.read_text())
     previous_id = g05.restored_predecessor(
         record, original_journal["detail"], page="voice")
-    need(previous_id == before["id"],
+    need(previous_id == before["id"] and
+         record.get("detail") == pending["detail"] and
+         record.get("previous_manifest") == original_journal["manifest"] and
+         "running_predecessor" not in record,
          "G06_FAULT_JOURNAL_LOST_VOICE_ONLY_OWNER")
     # Reuse every original G06 real PID/manifest/IPv4 IPFW/foreign witness.
     # Adapt ONLY its read-only journal classification for RESTORED, as in G05.
@@ -179,7 +230,7 @@ def execute():
     finally:
         g06.owner = old_owner_reader
     need(after["id"] == before["id"] and after["pid"] != before["pid"] and
-         after["rules"] == before["rules"] and
+         after["pid"] != trial_pid and after["rules"] == before["rules"] and
          g06.CONFIG.read_bytes() == xml_before,
          "G06_FAULT_PREVIOUS_VOICE_ONLY_PID_IPFW_NOT_RESTORED")
 
@@ -209,7 +260,9 @@ def execute():
     return {
         "status": "PASS_G06_REAL_POST_ACTIVATION_VOICE_ONLY_ROLLBACK",
         "source_sha": os.environ["ZAPRET2_NATIVE_PROJECT_SHA"],
-        "instrumentation": "reused exact G05 private service fault copy",
+        "instrumentation": "reused S13 exact disposable PHP ACTIVATED worker exit; ordinary Start reconciliation",
+        "original_start_recovery": True,
+        "installed_php_overlay_restored": True,
         "native_real_engine_sha256": engine_sha,
         "post_activation_pre_config_save_refusal": True,
         "terminal_restored_previous_voice_owner": True,
@@ -218,7 +271,7 @@ def execute():
         "two_followup_unmodified_https_apply": True,
         "final_native_stop_and_foreign_ipfw_clean": True,
         "original_fd9_shared_lifecycle": True,
-        "production_script_modified": False,
+        "production_source_modified": False,
         "unmodified_https_fault_tested": False,
         "owner_live_tested": False,
     }

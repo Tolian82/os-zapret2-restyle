@@ -625,7 +625,8 @@ def _installed_release_marker(path: Path, owner: int) -> tuple[str, tuple, str |
 
 
 def observe_installed_engine_identity(*, runtime: Path, state_dir: Path,
-                                      git: str, owner_uid: int) -> dict:
+                                      git: str, owner_uid: int,
+                                      _recheck_lock=None) -> dict:
     """Observe original setup marker, Git tag/HEAD and ELF under one context.
 
     Detached read-only evidence. The original marker does NOT bind the ELF
@@ -654,7 +655,7 @@ def observe_installed_engine_identity(*, runtime: Path, state_dir: Path,
                 continue
             raise TransactionError("INSTALLED_ENGINE_SETUP_UNFINISHED")
 
-    try:
+    def read_pass():
         assert_quiescent_setup()
         before = tuple(_engine_identity_stat(path, owner_uid, directory=True)
                        for path in dirs)
@@ -673,15 +674,58 @@ def observe_installed_engine_identity(*, runtime: Path, state_dir: Path,
         if (bound_commit is not None and
                 (bound_commit != head or bound_digest != digest)):
             raise TransactionError("INSTALLED_ENGINE_BOUND_RECORD_MISMATCH")
+        # Preserve the same short-circuit proof and public refusal. Fixed
+        # internal causes distinguish the exact failed re-attestation for
+        # disposable native CI without leaking paths, tags, bytes or hashes.
         if (head != _commit_sha("HEAD", runtime=runtime, git=git)
-                or head != _commit_sha("refs/tags/" + release, runtime=runtime, git=git)
-                or (release, marker_id, bound_commit, bound_digest) !=
-                    _installed_release_marker(marker, owner_uid)
-                or engine_id != _engine_identity_stat(engine, owner_uid)
-                or before != tuple(_engine_identity_stat(path, owner_uid, directory=True)
-                                   for path in dirs)):
-            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED")
+                or head != _commit_sha("refs/tags/" + release, runtime=runtime, git=git)):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_GIT_IDENTITY_CHANGED")
+        if (release, marker_id, bound_commit, bound_digest) != _installed_release_marker(marker, owner_uid):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_MARKER_IDENTITY_CHANGED")
+        if engine_id != _engine_identity_stat(engine, owner_uid):
+            raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                "INSTALLED_ENGINE_FILE_IDENTITY_CHANGED")
+        after = tuple(_engine_identity_stat(path, owner_uid, directory=True) for path in dirs)
         assert_quiescent_setup()
+        return before, after, (release, marker_id, bound_commit, bound_digest,
+                               head, engine_id, digest)
+
+    def directory_refusal(before, after):
+        labels = ("INSTALLED_ENGINE_RUNTIME_DIR_CHANGED", "INSTALLED_ENGINE_GIT_DIR_CHANGED",
+                  "INSTALLED_ENGINE_BINARIES_DIR_CHANGED", "INSTALLED_ENGINE_MY_DIR_CHANGED",
+                  "INSTALLED_ENGINE_STATE_DIR_CHANGED")
+        changed = next(label for label, old, new in zip(labels, before, after) if old != new)
+        raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(changed)
+
+    try:
+        before, after, proof = read_pass()
+        if before != after:
+            # The runtime root also contains ordinary mutable service files.
+            # Never ignore directory drift or accept a second physical action.
+            # Under the original native FD9 only, permit ONE fresh, complete
+            # read after size/time metadata churn of that same root directory.
+            # Preserve dev/inode/mode/uid/gid/nlink and all other directory
+            # identities. Every engine/marker/Git proof must match the first
+            # pass, and the entire second observation must be stable.
+            def root_anchor(identity):
+                return (*identity[:5], identity[8])
+
+            if (_recheck_lock is None or before[1:] != after[1:] or
+                    root_anchor(before[0]) != root_anchor(after[0])):
+                directory_refusal(before, after)
+            _recheck_lock()
+            second_before, second_after, second_proof = read_pass()
+            if second_before != after:
+                directory_refusal(after, second_before)
+            if second_before != second_after:
+                directory_refusal(second_before, second_after)
+            if second_proof != proof:
+                raise TransactionError("INSTALLED_ENGINE_IDENTITY_CHANGED") from TransactionError(
+                    "INSTALLED_ENGINE_RECHECK_PROOF_CHANGED")
+            _recheck_lock()
+        release, marker_id, bound_commit, bound_digest, head, engine_id, digest = proof
     except (OSError, ValueError, subprocess.SubprocessError, EngineABIError):
         raise TransactionError("INSTALLED_ENGINE_IDENTITY_UNQUALIFIED") from None
     return {"release": release, "commit": head, "engine_sha256": digest,
@@ -704,7 +748,8 @@ def native_installed_engine_identity() -> dict:
     receipt = observe_installed_engine_identity(
         runtime=Path("/usr/local/etc/zapret2"),
         state_dir=Path("/var/db/zapret2-restyle"),
-        git="/usr/local/bin/git", owner_uid=0)
+        git="/usr/local/bin/git", owner_uid=0,
+        _recheck_lock=require_lifecycle_lock)
     require_lifecycle_lock()
     return receipt
 
@@ -717,7 +762,11 @@ def native_bound_engine_for_s10_readback() -> dict:
     provenance producer, journal or authority. An old one-line marker stays
     useful for display but must not qualify S08d/S10 effective compilation.
     """
-    receipt = native_installed_engine_identity()
+    return _qualified_bound_engine_receipt(native_installed_engine_identity())
+
+
+def _qualified_bound_engine_receipt(receipt: dict) -> dict:
+    """Original pure S10 validation; no FD9 acquisition or authority."""
     if (type(receipt) is not dict or
             set(receipt) != {"release", "commit", "engine_sha256",
                              "record_schema", "status",

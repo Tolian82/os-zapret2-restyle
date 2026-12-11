@@ -20,6 +20,19 @@ final class VoiceApplyCandidate
 {
     private const SERVICES = ['telegram', 'discord', 'x', 'sip', 'custom'];
 
+    private static function candidateIpSet(
+        string $saved, string $submitted, string $normalized, bool $enabled
+    ): string {
+        // The form can change line endings even on an untouched textarea.
+        // Keep the saved bytes for an unchanged OFF draft or a canonical no-op.
+        $savedText = str_replace(["\r\n", "\r"], "\n", $saved);
+        if ($savedText === $normalized ||
+            (!$enabled && $savedText === str_replace(["\r\n", "\r"], "\n", $submitted))) {
+            return $saved;
+        }
+        return $normalized;
+    }
+
     public static function prepare(array $previous, array $submitted, $snapshot): array
     {
         VoiceSettingsSnapshot::requireFresh($previous, $snapshot);
@@ -59,18 +72,16 @@ final class VoiceApplyCandidate
         foreach (self::SERVICES as $service) {
             $record = $next['voice'][$service];
             $active = $record['enabled'] === '1';
-            if (!$active) {
-                // OFF preserves drafts verbatim, even when they do not yet
-                // meet native STUN syntax. Other shared pages must not
-                // silently lose those settings.
-                continue;
-            }
             $name = $service . 'ips';
-            // Reuse the one read-only native Python batch preview; no PHP IP parser.
             $normalized = $checked['normalized'][$service];
-            $next['hostlist'][$name] = $normalized;
-            $enabled[] = $service;
-            $targetCounts[$service] = count(explode("\n", $normalized));
+            $next['hostlist'][$name] = self::candidateIpSet(
+                VoiceModelValues::text($previous['hostlist'][$name] ?? ''),
+                $next['hostlist'][$name], $normalized, $active
+            );
+            if ($active) {
+                $enabled[] = $service;
+                $targetCounts[$service] = count(explode("\n", $normalized));
+            }
         }
         $changed = [];
         foreach (['voice', 'hostlist'] as $group) {

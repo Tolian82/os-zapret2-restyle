@@ -175,6 +175,31 @@ def _owned_known(owned: Mapping[str, bytes] | None) -> dict[str, str] | None:
     return result
 
 
+def compile_known_hostlists(youtube: bytes, user: bytes,
+                            owned_known: Mapping[str, bytes] | None
+                            ) -> tuple[dict[str, bytes], tuple[str, ...], tuple[str, ...], bool]:
+    """The original known-list byte composition, with no I/O or authority.
+
+    Callers must attest the native template input and existing P1 snapshot.
+    Returning these bytes does not prove source identity, unchanged native
+    references or permission to write or signal a running generation.
+    """
+    youtube, _ = _canonical_domain(youtube, "youtube")
+    user, _ = _canonical_domain(user, "user")
+    manual = {"youtube": youtube.decode("utf-8"), "user": user.decode("utf-8")}
+    owned = _owned_known(owned_known)
+    effective = dict(manual)
+    if owned is not None:
+        try:
+            effective = compose_known(manual, owned)
+        except (EffectiveKnownRefused, ValueError, TypeError) as exc:
+            raise ResourceCompileError("INVALID_EFFECTIVE_KNOWN") from None
+    return ({name: effective[name].encode("utf-8") for name in KNOWN_HOSTLISTS},
+            tuple(name for name in KNOWN_HOSTLISTS if not manual[name]),
+            tuple(name for name in KNOWN_HOSTLISTS if not effective[name]),
+            owned is not None)
+
+
 def compile_resources(requested: RequestedConfig, targets: TargetProjection,
                       storage: OriginalStorage, prepared: Mapping[str, bytes],
                       owned_known: Mapping[str, bytes] | None, *,
@@ -241,20 +266,9 @@ def compile_resources(requested: RequestedConfig, targets: TargetProjection,
     if not linked.issubset({(source.kind, source.name) for source in registry}):
         raise ResourceCompileError("UNKNOWN_LINKED_SOURCE")
 
-    youtube, _ = _canonical_domain(prepared["hostlist.youtube"], "youtube")
-    user, _ = _canonical_domain(prepared["hostlist.user"], "user")
-    manual = {"youtube": youtube.decode("utf-8"), "user": user.decode("utf-8")}
-    owned = _owned_known(owned_known)
-    known_effective = dict(manual)
-    if owned is not None:
-        try:
-            known_effective = compose_known(manual, owned)
-        except (EffectiveKnownRefused, ValueError, TypeError) as exc:
-            raise ResourceCompileError("INVALID_EFFECTIVE_KNOWN") from None
-    out = {
-        "hostlist.youtube": known_effective["youtube"].encode("utf-8"),
-        "hostlist.user": known_effective["user"].encode("utf-8"),
-    }
+    known, manual_empty, effective_empty, owned_supplied = compile_known_hostlists(
+        prepared["hostlist.youtube"], prepared["hostlist.user"], owned_known)
+    out = {"hostlist." + name: content for name, content in known.items()}
     for source in registry:
         if source.kind == "IPSET" and mapped[source.storage_key].provider == "managed":
             out[source.storage_key], _ = _canonical_ipset(
@@ -330,9 +344,8 @@ def compile_resources(requested: RequestedConfig, targets: TargetProjection,
          ExclusionRecord("IPSET", bool(exclude_ipset), exclude_ip_count,
                          _sha(exclude_ipset))),
         voice_records, voice_hash,
-        "SNAPSHOT_SUPPLIED_NO_AUTHORITY" if owned is not None else "NO_OWNED_SNAPSHOT_SUPPLIED",
-        tuple(n for n in KNOWN_HOSTLISTS if not manual[n]),
-        tuple(n for n in KNOWN_HOSTLISTS if not known_effective[n]))
+        "SNAPSHOT_SUPPLIED_NO_AUTHORITY" if owned_supplied else "NO_OWNED_SNAPSHOT_SUPPLIED",
+        manual_empty, effective_empty)
 
 
 

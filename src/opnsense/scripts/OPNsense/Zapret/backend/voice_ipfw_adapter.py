@@ -24,12 +24,12 @@ import subprocess
 import sys
 from typing import Callable, Sequence
 
-from ipset_policy import IPSetError, parse_ipset
+from ipset_policy import IPSetError, MAX_MANIFEST_BYTES, parse_ipset
 
 from voice_firewall_transaction import (
     SERVICES, TABLE_PREFIX, VoiceFirewallError,
     prepare_desired, apply_transaction, rollback_uncommitted,
-    cleanup_committed, verify_prior_state, checked_transition_range,
+    cleanup_committed, verify_prior_state, checked_transition_range, verify_staged_state,
 )
 
 MAX_IPFW_OUTPUT = 2 * 1024 * 1024
@@ -54,9 +54,35 @@ class IPFWAdapterError(VoiceFirewallError):
     pass
 
 
+# Exact, fixed FreeBSD rule-add errno lines only. Never copy unknown native
+# text, paths, rule tokens, addresses or multiline output to the receipt.
+IPFW_ADD_STDERR_EXCERPTS = {
+    "invalid-argument": "ipfw: getsockopt(IP_FW_XADD): Invalid argument",
+    "operation-not-permitted": "ipfw: getsockopt(IP_FW_XADD): Operation not permitted",
+    "permission-denied": "ipfw: getsockopt(IP_FW_XADD): Permission denied",
+    "no-buffer-space": "ipfw: getsockopt(IP_FW_XADD): No buffer space available",
+    "out-of-memory": "ipfw: getsockopt(IP_FW_XADD): Cannot allocate memory",
+    "file-exists": "ipfw: getsockopt(IP_FW_XADD): File exists",
+    "no-such-process": "ipfw: getsockopt(IP_FW_XADD): No such process",
+}
+
+
+def _ipfw_add_stderr_code(stderr: str) -> str | None:
+    if type(stderr) is not str:
+        return None
+    for code, excerpt in IPFW_ADD_STDERR_EXCERPTS.items():
+        if stderr == excerpt or stderr == excerpt + "\n":
+            return code
+    return None
+
+
 class IPFWRuleAddRejected(IPFWAdapterError):
     """An admitted native IPFW rule-add command returned nonzero."""
-    pass
+
+    def __init__(self, message: str, *, stderr_code: str | None = None):
+        super().__init__(message)
+        self.stderr_code = (stderr_code if type(stderr_code) is str and
+                            stderr_code in IPFW_ADD_STDERR_EXCERPTS else None)
 
 
 def require_lifecycle_lock() -> None:
@@ -216,9 +242,11 @@ class FreeBSDIPFWAdapter:
                 ):
                     return None
             # Distinguish only a real rejected native rule-add command.
-            # Never forward child stderr, argv, addresses or an inferred engine rc.
+            # Only an exact allowlisted line from this command's stderr can
+            # produce a finite diagnostic code; never forward native output.
             if modifying and len(args) >= 3 and args[:2] == ("-qf", "add"):
-                raise IPFWRuleAddRejected("IPFW rule add command refused")
+                raise IPFWRuleAddRejected("IPFW rule add command refused",
+                    stderr_code=_ipfw_add_stderr_code(result.stderr))
             raise IPFWAdapterError("IPFW command failed: operation not completed")
         return result.stdout
 
@@ -610,8 +638,9 @@ def shared_release_manifest(release: Path) -> dict:
     def read(name: str) -> bytes:
         path = release / name
         info = path.lstat()
+        maximum = MAX_MANIFEST_BYTES if name == "ipset-manifest.json" else 1_048_576
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or \
-           info.st_uid != release.stat().st_uid or info.st_size > 1_048_576 or \
+           info.st_uid != release.stat().st_uid or info.st_size > maximum or \
            path.resolve() != path:
             raise IPFWAdapterError("unsafe shared firewall artifact")
         return path.read_bytes()
@@ -731,11 +760,7 @@ def shared_firewall_action(adapter, action: str, previous: dict, desired: dict) 
         # The new rules are installed but old IPSET contents MUST survive in
         # stage tables until the native Config save succeeds. Final verify
         # intentionally rejects these uncommitted rollback artifacts.
-        from voice_firewall_transaction import plan_postcommit_cleanup
-        plan_postcommit_cleanup(adapter, previous, desired)
-        for name in desired["tables"]:
-            if adapter.get_table(name + "_stage") is None:
-                raise IPFWAdapterError("missing shared IPFW rollback stage table")
+        verify_staged_state(adapter, previous, desired)
     elif action == "verify":
         actions[action](adapter, desired, desired)
     elif action in actions:
@@ -814,7 +839,23 @@ def main(argv: list[str]) -> int:
                 raise IPFWAdapterError("legacy preflight cannot adopt a native release")
             shared_firewall_action(adapter, "verify", previous, previous)
         else:
-            shared_firewall_action(adapter, argv[2], previous, desired)
+            try:
+                shared_firewall_action(adapter, argv[2], previous, desired)
+            except VoiceFirewallError:
+                # The original SAVE_ONLY preflight and native stopped
+                # observer already admit a proved absent IPFW kernel.
+                # Apply's final empty verification must use the SAME proof,
+                # not unconditionally fail on ENOPROTOOPT after installing
+                # a tree. Only read-only verify of an explicitly empty
+                # desired image qualifies; no write, nonempty or legacy
+                # path can acquire this fallback.
+                if (argv[2] != "verify" or wanted_path is not None or
+                        native_prior is None or prior_legacy):
+                    raise
+                from voice_live_inspect import _ipfw_kernel_confirmed_absent
+                if not _ipfw_kernel_confirmed_absent():
+                    raise
+                require_lifecycle_lock()
     except Exception as error:
         # The original reversible install must have verified rollback.
         # Foreign owners, preflight failures and partial restoration never
@@ -822,7 +863,11 @@ def main(argv: list[str]) -> int:
         if (type(error) is VoiceFirewallError and
                 str(error) == "Voice IPFW activation failed; previous owned state restored" and
                 isinstance(error.__cause__, IPFWRuleAddRejected)):
-            print("ipfw-attach-failure=rule-add-rejected")
+            marker = "ipfw-attach-failure=rule-add-rejected"
+            code = error.__cause__.stderr_code
+            if type(code) is str and code in IPFW_ADD_STDERR_EXCERPTS:
+                marker += ":stderr=" + code
+            print(marker)
             print("ERROR: IPFW_ATTACH_FAILED", file=sys.stderr)
             return 1
         print(f"ERROR: {error}", file=sys.stderr)

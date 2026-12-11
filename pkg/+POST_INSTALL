@@ -211,7 +211,18 @@ fi
 template_output=$("${CONFIGCTL}" template reload OPNsense/Zapret 2>&1)
 template_result=$?
 if [ "${template_result}" -ne 0 ] || [ "${template_output}" != "OK" ]; then
-    printf '%s\n' "${template_output}" >&2
+    # Native template.reload returns OK/ERR. Never print its untrusted
+    # output: configd may include saved configuration or arbitrary errors.
+    # This is diagnostic only; the original strict failure remains.
+    case "${template_output}" in
+        OK) _zapret_template_reply=unexpected-rc ;;
+        ERR) _zapret_template_reply=engine-err ;;
+        *"Execute error"*) _zapret_template_reply=execute-error ;;
+        '') _zapret_template_reply=empty ;;
+        *) _zapret_template_reply=other ;;
+    esac
+    printf 'zapret-pkg-postinstall-template-rc=%s\n' "${template_result}" >&2
+    printf 'zapret-pkg-postinstall-template-reply=%s\n' "${_zapret_template_reply}" >&2
     echo "ERROR: OPNsense Zapret template could not be rendered after plugin installation" >&2
     exit 1
 fi

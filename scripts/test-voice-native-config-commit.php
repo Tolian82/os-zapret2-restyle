@@ -100,6 +100,144 @@ namespace {
     $strategyPlan = SettingsApply::prepareStrategies($prior, [
         'strategy'=>['trafficargs'=>'--filter-tcp=80'],
     ], '91.108.0.0/16');
+    $guarded = new FakeConfig($prior);
+    foreach ([$strategyPlan, SettingsApply::prepareStrategies($prior, [], '91.108.0.0/16')] as $guardedPlan) {
+        $calls = 0;
+        try {
+            SharedConfigCommit::persist($guardedPlan, 'strategies', $guarded, static fn()=>new FakeModel(),
+                static function (string $base, string $candidate) use ($guarded, $guardedPlan, &$calls): bool {
+                    $calls++;
+                    verify($guarded->locks === 1 && $guarded->saves === 0,
+                        'ordinary journal witness must precede save under Config lock');
+                    verify($base === VoiceSettingsSnapshot::digest($guarded->disk) &&
+                        $candidate === VoiceSettingsSnapshot::digest($guardedPlan['candidate']),
+                        'ordinary journal witness did not receive exact locked model digests');
+                    return false;
+                }
+            );
+            verify(false, 'ordinary Config writer bypassed a refused journal witness');
+        } catch (\RuntimeException $error) {
+            verify(get_class($error) === \RuntimeException::class &&
+                str_contains($error->getMessage(), 'witness refused'), 'refusal wrongly classified as post-save');
+        }
+        verify($calls === 1 && $guarded->saves === 0 && $guarded->locks === 0 &&
+            $guarded->disk === $prior && FakeModel::$state === $prior,
+            'refused ordinary journal witness mutated original Config');
+    }
+    foreach ([true, false] as $confirmSucceeds) {
+        $managedConfig = new FakeConfig($prior);
+        $checkpoints = [];
+        try {
+            SharedConfigCommit::persist($strategyPlan, 'strategies', $managedConfig,
+                static fn()=>new FakeModel(),
+                static function (string $base, string $candidate) use ($managedConfig, $strategyPlan, &$checkpoints): bool {
+                    verify($managedConfig->locks === 1 && $managedConfig->saves === 0,
+                        'managed intent must precede native Config save');
+                    verify($base === VoiceSettingsSnapshot::digest($managedConfig->disk) &&
+                        $candidate === VoiceSettingsSnapshot::digest($strategyPlan['candidate']),
+                        'managed save intent digests changed');
+                    $checkpoints[] = 'saving';
+                    return true;
+                },
+                static function (string $snapshot) use ($managedConfig, $confirmSucceeds, &$checkpoints): bool {
+                    verify($managedConfig->locks === 1 && $managedConfig->saves === 1 &&
+                        $snapshot === VoiceSettingsSnapshot::digest($managedConfig->disk),
+                        'managed publication requires fresh locked Config readback');
+                    $checkpoints[] = 'confirmed';
+                    return $confirmSucceeds;
+                }
+            );
+            verify($confirmSucceeds, 'managed Config confirmation refusal returned success');
+        } catch (\OPNsense\Zapret\Native\SharedConfigSaveUncertain $error) {
+            verify(!$confirmSucceeds, 'unexpected managed Config uncertainty');
+        }
+        verify($checkpoints === ['saving', 'confirmed'] &&
+            $managedConfig->saves === 1 && $managedConfig->locks === 0,
+            'managed Config checkpoints must share the original single writer');
+    }
+    // Use the original managed Apply adapter and Config writer together.
+    // The borrowed queue descriptor stays the same across all three child
+    // calls, including the fresh Config lock after native save unlocks it.
+    $managedPersist = new \ReflectionMethod(\OPNsense\Zapret\Native\SharedApplyConfigWorker::class,
+        'persistManagedApply');
+    $autoBase = state();
+    $autoBase['hostlist']['mode'] = ['list'=>['selected'=>0], 'auto'=>['selected'=>1]];
+    $autoPlan = SettingsApply::prepareStrategies($autoBase,
+        ['hostlist'=>['userdomains'=>"manual.example"]], '91.108.0.0/16');
+    $autoPlan['page'] = 'strategies';
+    $legacyPlan = $strategyPlan + ['page'=>'strategies'];
+    $id = str_repeat('a',32);
+    $planSha = str_repeat('b',64);
+    $queue = tmpfile();
+    verify(is_resource($queue) && flock($queue, LOCK_EX), 'borrowed queue fixture');
+    foreach ([['legacy',$prior,$legacyPlan,null], ['auto',$autoBase,$autoPlan,$queue]] as [$kind,$base,$p,$q]) {
+        $expectedWitness = hash('sha256', implode("\0", ['strategies',$p['dependencies'],
+            VoiceSettingsSnapshot::digest($p['candidate']),$planSha,implode(',',$p['changed_fields'])]));
+        foreach (['success','write-refused','begin-refused','confirm-refused','save-failed','saved-drift'] as $fault) {
+            $fixture = new FakeConfig($base);
+            $fixture->saveFails = $fault === 'save-failed';
+            $fixture->raceAfterSave = $fault === 'saved-drift';
+            $steps = [];
+            $transport = static function(string $mode,string $witness,$borrowed) use (
+                &$steps,$fixture,$id,$q,$fault,$expectedWitness): array {
+                verify($fixture->locks === 1 && $borrowed === $q && $witness === $expectedWitness,
+                    'managed adapter lost locked witness or original queue');
+                $steps[] = $mode;
+                $stage = match ($mode) {
+                    'write-managed-handoff-locked'=>'write',
+                    'begin-managed-config-save-locked'=>'begin',
+                    'confirm-managed-config-save-locked'=>'confirm',
+                    default=>throw new \RuntimeException('foreign managed child mode')};
+                verify($fixture->saves === ($stage === 'confirm' ? 1 : 0), 'managed stage crossed save boundary');
+                $receipt = ['result'=>match($stage) {'write'=>'managed-writing','begin'=>'managed-config-saving',
+                    'confirm'=>'committed'},'id'=>$id];
+                if ($fault === $stage.'-refused') {
+                    // Even a shaped receipt with one foreign field is not a grant.
+                    $receipt['unexpected'] = true;
+                }
+                return $receipt;
+            };
+            try {
+                $receipt = $managedPersist->invoke(null,$p,$planSha,$id,$fixture,
+                    static fn()=>new FakeModel(),$transport,$q);
+                verify($fault==='success' && $receipt['result']==='saved' && $receipt['saved']===true,
+                    'managed adapter returned unexpected success');
+            } catch (\OPNsense\Zapret\Native\SharedConfigSaveUncertain $error) {
+                verify(in_array($fault,['confirm-refused','save-failed','saved-drift'],true), 'unexpected uncertainty');
+            } catch (\RuntimeException $error) {
+                verify(in_array($fault,['write-refused','begin-refused'],true), 'unexpected before-save refusal: '.$error->getMessage());
+            }
+            $attempted = !in_array($fault,['write-refused','begin-refused'],true);
+            $expectedSteps = ['write-managed-handoff-locked'];
+            if ($fault!=='write-refused') $expectedSteps[]='begin-managed-config-save-locked';
+            if (in_array($fault,['success','confirm-refused'],true)) $expectedSteps[]='confirm-managed-config-save-locked';
+            verify($steps===$expectedSteps && $fixture->saves===($attempted?1:0) && $fixture->locks===0,
+                'managed adapter ordering or save count changed');
+            if (!$attempted) verify($fixture->disk===$base,'refused adapter modified Config');
+        }
+    }
+    $badAuto = $autoPlan;
+    $badAuto['changed_fields'][]='general.enabled';
+    foreach ([$legacyPlan,$badAuto,array_replace($autoPlan,['changed_fields'=>[]]),
+        array_replace($autoPlan,['changed_fields'=>['hostlist.userdomains','hostlist.userdomains']]),
+        array_replace($autoPlan,['changed_fields'=>[['hostlist.userdomains']]])] as $bad) {
+        $fixture = new FakeConfig($autoBase);
+        $calls=0;
+        try {
+            $managedPersist->invoke(null,$bad,$planSha,$id,$fixture,static fn()=>new FakeModel(),
+                static function() use (&$calls):array { ++$calls; return []; },$queue);
+            verify(false,'foreign learning Config plan admitted');
+        } catch (\RuntimeException | \InvalidArgumentException $expected) {}
+        verify($calls===0 && $fixture->saves===0 && $fixture->locks===0,'foreign plan reached child');
+    }
+    fclose($queue);
+    // The production parent still must not admit a borrowed queue before
+    // original terminal consumers and recovery have been integrated.
+    verify(\OPNsense\Zapret\Native\SharedApplyConfigWorker::main(
+        ['shared_apply_config.php','managed-apply',$id,'strategies','--queue-fd=3'])===64,
+        'managed learning parent admitted prematurely');
+    echo "S14_MANAGED_CONFIG_ADAPTER=PASS\n";
+
     $config->disk['strategylab']['enablequic'] = '0';
     $result = SharedConfigCommit::persist(
         $strategyPlan,'strategies',$config,static fn()=>new FakeModel()
@@ -165,6 +303,45 @@ namespace {
         $voiceConfig->disk['hostlist']['mode'] === $options['hostlist']['mode'],
         'Voice ON changed foreign InterfaceField/OptionField or did not persist');
 
+    // G06 posts the original /32 again while disabling the last Voice service.
+    // The enabled form has already saved the Python parser's bare host.
+    $voiceOn = $voiceConfig->disk;
+    $voiceOn['hostlist']['telegramips'] = '192.0.2.42';
+    $voiceOn['hostlist']['sipips'] = "2001:0db8::7/128\r\n192.0.2.5/32";
+    $voiceOn['voice']['sip']['args'] = 'unfinished draft';
+    $offFields = ['voice' => array_diff_key($voiceOn['voice'], ['waninterface' => true])];
+    foreach (array_keys($offFields['voice']) as $service) {
+        $key = $service . 'ips';
+        $offFields['hostlist'][$key] = $voiceOn['hostlist'][$key];
+    }
+    $offFields['voice']['telegram']['enabled'] = '0';
+    $offFields['hostlist']['telegramips'] = '192.0.2.42/32';
+    $offPlan = SettingsApply::prepareVoice($voiceOn, $offFields, VoiceSettingsSnapshot::digest($voiceOn));
+    FakeModel::$state = $voiceOn;
+    $offReceipt = \OPNsense\Zapret\Native\SharedApplyConfigWorker::preflight(
+        $offPlan, $voiceOn, 'voice', new FakeModel()
+    );
+    verify($offReceipt['fields'] === ['voice.telegram.enabled'] && $offPlan['enabled_services'] === [],
+        'equivalent /32 or an untouched OFF list introduced an extra change');
+    $offConfig = new FakeConfig($voiceOn);
+    SharedConfigCommit::persist($offPlan, 'voice', $offConfig, static fn()=>new FakeModel());
+    $expectedOff = $voiceOn;
+    $expectedOff['voice']['telegram']['enabled'] = '0';
+    verify($offConfig->disk === $expectedOff && $offConfig->saves === 1,
+        'last Voice OFF must preserve the saved addresses and inactive drafts');
+
+    $offFields['hostlist']['customips'] = "2001:0db8::8/128\r\n2001:db8::8\r\n";
+    $offFields['hostlist']['sipips'] = str_replace("\r\n", "\n", $expectedOff['hostlist']['sipips']);
+    $editPlan = SettingsApply::prepareVoice($expectedOff, $offFields, VoiceSettingsSnapshot::digest($expectedOff));
+    SharedConfigCommit::persist($editPlan, 'voice', $offConfig, static fn()=>new FakeModel());
+    verify($editPlan['changed_fields'] === ['hostlist.customips'] && $editPlan['enabled_services'] === [] &&
+        $offConfig->disk['hostlist']['customips'] === '2001:db8::8' && $offConfig->saves === 2,
+        'an edited OFF IPSET must pass the native writer in canonical form');
+    $offFields['hostlist']['customips'] = '::/0';
+    $invalidOff = SettingsApply::prepareVoice($offConfig->disk, $offFields, VoiceSettingsSnapshot::digest($offConfig->disk));
+    verify($invalidOff['result'] === 'failed' && isset($invalidOff['validations']['zapret.hostlist.customips']),
+        'OFF must still reject full-family input');
+
     $noChange=SettingsApply::prepareStrategies(
         $config->disk, [], $config->disk['hostlist']['telegramips']
     );
@@ -212,7 +389,14 @@ namespace {
     $orig = new FakeConfig($config->disk);
     $sequence = [];
     $p2Held = false;
-    $withP2 = static function (callable $scope) use (&$sequence, &$p2Held, $orig): string {
+    $observedDigests = [];
+    $originalBase = VoiceSettingsSnapshot::digest($orig->disk);
+    $withP2 = static function (callable $scope, string $observedDigest) use (
+        &$sequence, &$p2Held, &$observedDigests, $orig
+    ): string {
+        verify(hash_equals(VoiceSettingsSnapshot::digest($orig->disk), $observedDigest),
+               'Found transport did not pass fresh locked Config digest');
+        $observedDigests[] = $observedDigest;
         verify($orig->locks === 1 && !$p2Held,
                'P2 attempted before Config lock or still held at relock');
         $p2Held = true;
@@ -249,6 +433,9 @@ namespace {
         'p2-lock','before-config-save','found-config-saving','p2-unlock',
         'p2-lock','after-config-save','found-config-saved','p2-unlock'
     ], 'original Config->P2 lock order or durable phase order changed');
+    verify($observedDigests === [$originalBase, VoiceSettingsSnapshot::digest($orig->disk)] &&
+        $observedDigests[0] !== $observedDigests[1],
+        'Found pre-save and readback Config identities were conflated');
 
     // Found-only edit must still pass through one sealed nonterminal WAL,
     // but it must not manufacture a new native XML revision.

@@ -75,6 +75,48 @@ def fixture(*services, tcp="443", udp="596-599", auto_rst=False,
         plan, tcp, udp, auto_rst_tcp=tcp if auto_rst else None)
 
 class VoiceFirewallTransactionTests(unittest.TestCase):
+    def test_original_stop_cleanup_exact_prefix_replay(self):
+        old = fixture(("telegram", "1.2.3.4"), ("discord", "2.3.4.5"),
+                      auto_rst=True, maximum=19099)
+        numbers = sorted(old["rules"])
+        self.assertGreater(len(numbers), 1)
+        foreign = {19132: ["allow", "ip", "from", "any", "to", "any"],
+                   19139: ["allow", "ip", "from", "any", "to", "any"],
+                   19140: ["allow", "ip", "from", "any", "to", "any"],
+                   65534: ["allow", "ip", "from", "any", "to", "any"]}
+        for cut in range(len(numbers) + 1):
+            with self.subTest(cut=cut):
+                rules = {n: old["rules"][n] for n in numbers[cut:]}
+                live = FakeIPFW({**rules, **foreign}, old["tables"])
+                transaction.plan_original_stop_cleanup(live, old)
+                self.assertEqual(live.ops, [])
+                transaction.resume_original_stop_cleanup(live, old)
+                self.assertEqual(live.rules, foreign)
+                self.assertEqual(live.tables, {})
+                transaction.resume_original_stop_cleanup(live, old)
+                self.assertEqual(live.rules, foreign)
+        # Crash after first obsolete table removal.
+        tables = dict(old["tables"])
+        del tables["zapret2_voice_telegram"]
+        live = FakeIPFW(foreign, tables)
+        transaction.resume_original_stop_cleanup(live, old)
+        self.assertEqual((live.rules, live.tables), (foreign, {}))
+        # Foreign objects, skipped rule, missing active table, non-prefix
+        # table deletion: no mutation whatsoever.
+        cases = [
+            FakeIPFW({n: old["rules"][n] for n in numbers[:-1]}, old["tables"]),
+            FakeIPFW({**old["rules"], 19098: ["deny", "ip"]}, old["tables"]),
+            FakeIPFW(old["rules"], tables),
+            FakeIPFW({}, {"zapret2_voice_telegram": old["tables"]["zapret2_voice_telegram"]}),
+            FakeIPFW({}, {**old["tables"], "zapret2_voice_custom_stage": []}),
+        ]
+        for live in cases:
+            before = (deepcopy(live.rules), deepcopy(live.tables))
+            with self.assertRaises(transaction.VoiceFirewallError):
+                transaction.resume_original_stop_cleanup(live, old)
+            self.assertEqual((live.rules, live.tables), before)
+            self.assertEqual(live.ops, [])
+
     def test_sealed_19010_to_19099_upgrade_and_rollback_no_foreign_sweep(self):
         # Only the explicitly approved old/new range pair is eligible.
         # The preflight reads the WHOLE new allocation, rejecting unexpected
@@ -203,7 +245,7 @@ class VoiceFirewallTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(AdapterFirewallError, "staging"):
             shared_firewall_action(live, "verify-staged", previous, desired)
         del live.tables[key]
-        with self.assertRaisesRegex(IPFWAdapterError, "missing shared IPFW rollback"):
+        with self.assertRaisesRegex(AdapterFirewallError, "missing shared IPFW rollback"):
             shared_firewall_action(live, "verify-staged", previous, desired)
         clean = FakeIPFW(previous["rules"], previous["tables"])
         shared_firewall_action(clean, "install", previous, desired)
@@ -211,6 +253,30 @@ class VoiceFirewallTransactionTests(unittest.TestCase):
         shared_firewall_action(clean, "commit", previous, desired)
         shared_firewall_action(clean, "verify", previous, desired)
 
+
+    def test_precommit_retired_voice_table_must_survive_until_config_save(self):
+        previous = fixture(("telegram", "91.108.0.0/16"),
+                           ("discord", "203.0.113.0/24"))
+        desired = fixture(("telegram", "91.108.13.10"))
+        retired = "zapret2_voice_discord"
+        live = FakeIPFW(previous["rules"], previous["tables"])
+        shared_firewall_action(live, "install", previous, desired)
+        shared_firewall_action(live, "verify-staged", previous, desired)
+        del live.tables[retired]
+        before = (deepcopy(live.rules), deepcopy(live.tables), list(live.ops))
+        for action in ("verify-staged", "rollback"):
+            with self.assertRaisesRegex(AdapterFirewallError, "missing shared IPFW rollback retired"):
+                shared_firewall_action(live, action, previous, desired)
+            self.assertEqual((live.rules, live.tables, live.ops), before)
+        # Partial cleanup after commit remains retryable; it must NOT be
+        # mistaken for a reversible pre-Config image.
+        shared_firewall_action(live, "verify-cleanup", previous, desired)
+        shared_firewall_action(live, "commit", previous, desired)
+        shared_firewall_action(live, "verify", previous, desired)
+        clean = FakeIPFW(previous["rules"], previous["tables"])
+        shared_firewall_action(clean, "install", previous, desired)
+        shared_firewall_action(clean, "rollback", previous, desired)
+        self.assertEqual((clean.rules, clean.tables), (previous["rules"], previous["tables"]))
 
     def test_rejected_native_rule_add_retains_first_typed_cause_after_rollback(self):
         from voice_ipfw_adapter import IPFWRuleAddRejected

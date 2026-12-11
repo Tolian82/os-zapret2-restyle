@@ -153,3 +153,105 @@ def read_saved(*, config: Path = CONFIG, registry: Path = REGISTRY_SOURCE,
         return project(xml_snapshot(raw), registered_ids(registry_raw))
     except (OSError, ValueError, ET.ParseError) as exc:
         raise NativeProjectionError("UNQUALIFIED_SAVED_CONFIG") from exc
+
+
+def cold_saved_config_identity(raw: bytes, schema: bytes, *,
+                               pristine_zero_version: bool = False) -> str:
+    """Strict full Config identity across one boot of the SAME model schema.
+
+    This is only an identity, not ownership or recovery authority. Ignore
+    root revision metadata and validated Zapret BaseModel root metadata;
+    preserve every other subtree, leaf value, mixed text and element order.
+    No Config writer or dependency on the current live rendered file.
+    """
+    import hashlib
+    for data, limit in ((raw, MAX_CONFIG), (schema, 65536)):
+        if (type(data) is not bytes or not 0 < len(data) <= limit or
+                b'\x00' in data or b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper()):
+            raise NativeProjectionError('COLD_CONFIG_XML_INPUT')
+    try:
+        for data in (raw, schema):
+            text = data.decode('utf-8-sig')
+            declaration = re.match(r'<\?xml\s+([^?]*)\?>', text)
+            if declaration:
+                encoding = re.search(r'''\bencoding\s*=\s*(['"])([^'"]+)\1''', declaration[1])
+                if encoding and encoding[2].lower() not in ('utf-8', 'utf8'):
+                    raise NativeProjectionError('COLD_CONFIG_XML_ENCODING')
+        # Preserve internal comments and processing instructions too. Do not
+        # drop arbitrary foreign nodes merely because the model ignores them.
+        class StrictTree(ET.TreeBuilder):
+            def start_ns(self, prefix, uri):
+                # ElementTree can discard unused prefix declarations while
+                # they still affect QName-valued foreign text/attributes.
+                # Refuse that unqualified syntax instead of equating it.
+                raise NativeProjectionError('COLD_CONFIG_NAMESPACE_UNQUALIFIED')
+
+        parser = ET.XMLParser(target=StrictTree(insert_comments=True, insert_pis=True))
+        root = ET.fromstring(raw.decode('utf-8'), parser=parser)
+        declared = ET.fromstring(schema.decode('utf-8'))
+    except (ET.ParseError, UnicodeError) as error:
+        raise NativeProjectionError('COLD_CONFIG_XML_PARSE') from error
+    if (root.tag != 'opnsense' or declared.tag != 'model' or
+            len(declared.findall('version')) != 1 or
+            len(declared.findall('description')) != 1 or
+            len(declared.findall('mount')) != 1 or
+            declared.findtext('mount') != '//OPNsense/Zapret'):
+        raise NativeProjectionError('COLD_CONFIG_SCHEMA_SCOPE')
+    version, description = declared.findtext('version'), declared.findtext('description')
+    if (not version or not re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){2}', version) or
+            description != 'Zapret2 DPI Bypass Configuration'):
+        raise NativeProjectionError('COLD_CONFIG_SCHEMA_METADATA')
+    parents = root.findall('OPNsense')
+    models = parents[0].findall('Zapret') if len(parents) == 1 else []
+    revisions = root.findall('revision')
+    if len(models) != 1 or len(revisions) > 1:
+        raise NativeProjectionError('COLD_CONFIG_UNIQUE_SCOPE')
+    target = models[0]
+    attrs = target.attrib
+    # OPNsense BaseModel initializes a new mount at 0.0.0 and serializes
+    # that value until the default migration. The exception requires a
+    # separately qualified pristine owner or authenticated transferred
+    # saved recovery image, with exact current schema and no migrations.
+    versions = {version}
+    if pristine_zero_version is True and version == '2.0.0':
+        versions.add('0.0.0')
+    if (attrs.get('version', version) not in versions or
+            attrs.get('description', description) != description or
+            ('persisted_at' in attrs and
+             (not re.fullmatch(r'[0-9]{9,12}\.[0-9]{2}', attrs['persisted_at']) or
+              int(attrs['persisted_at'].split('.')[0]) <= 946684800))):
+        raise NativeProjectionError('COLD_CONFIG_MODEL_METADATA')
+    for key in ('version', 'description', 'persisted_at'):
+        attrs.pop(key, None)
+    for revision in revisions:
+        # Do not discard non-metadata mixed text outside the revision node.
+        if (revision.tail or '').strip(' \t\r\n'):
+            raise NativeProjectionError('COLD_CONFIG_REVISION_TAIL')
+        root.remove(revision)
+
+    def canon(node, preserve=False):
+        # Only serialization whitespace between children is ignored. A
+        # whitespace-only leaf is still a value and mixed content is kept.
+        space = node.get('{http://www.w3.org/XML/1998/namespace}space')
+        if space not in (None, 'default', 'preserve'):
+            raise NativeProjectionError('COLD_CONFIG_XML_SPACE')
+        if space is not None:
+            preserve = space == 'preserve'
+        if (not preserve and len(node) and not (node.text or '').strip(' \t\r\n') and
+                not any((child.tail or '').strip(' \t\r\n') for child in node)):
+            node.text = None
+            for child in node:
+                child.tail = None
+        ordered = sorted(node.attrib.items())
+        node.attrib.clear()
+        node.attrib.update(ordered)
+        for child in node:
+            canon(child, preserve)
+
+    try:
+        canon(root)
+        canonical = ET.tostring(root, encoding='utf-8')
+    except (RecursionError, ValueError, UnicodeError) as error:
+        raise NativeProjectionError('COLD_CONFIG_CANONICALIZATION') from error
+    # Pin the complete installed model declaration, not just its version.
+    return hashlib.sha256(b'zapret-cold-config-v1\0' + hashlib.sha256(schema).digest() + canonical).hexdigest()

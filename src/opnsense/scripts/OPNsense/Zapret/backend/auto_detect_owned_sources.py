@@ -136,6 +136,33 @@ def read_owned(root: Path = OWNED_ROOT, *, owner_uid: int = 0) -> dict | None:
     return owned
 
 
+def observe_owned_readonly(root: Path = OWNED_ROOT, lock: Path = AUTO_LOCK,
+                           *, owner_uid: int = 0) -> dict[str, bytes] | None:
+    """Detached P1 observation only, never initialize or authorize a writer.
+
+    Absence follows original compose_stage; repeat the entire owner, journal
+    and Config observation at the caller. A present owned root requires the
+    SAME existing destination lock, opened without creation or write access.
+    """
+    root, lock = Path(root), Path(lock)
+    def present(path):
+        return path.exists() or path.is_symlink()
+    if not present(root) and not present(lock):
+        if present(lock.parent):
+            parent = lock.parent.lstat()
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid or
+                    parent.st_mode & 0o022):
+                raise OwnedSourcesRefused('unqualified_source_absence')
+        if read_owned(root, owner_uid=owner_uid) is not None or present(root) or present(lock):
+            raise OwnedSourcesRefused('unqualified_source_absence')
+        return None
+    with exclusive_destination_lock(lock, owner_uid, existing_only=True):
+        owned = read_owned(root, owner_uid=owner_uid)
+        if read_owned(root, owner_uid=owner_uid) != owned:
+            raise OwnedSourcesRefused('owned_sources_changed_during_read')
+        return None if owned is None else {name: owned[name].encode('utf-8') for name in KNOWN_HOSTLISTS}
+
+
 def bootstrap_empty(root: Path, *, original_config_sha256: str,
                     owner_uid: int = 0, authorized_clean_start: bool = False,
                     initial_final: Path | None = None) -> None:

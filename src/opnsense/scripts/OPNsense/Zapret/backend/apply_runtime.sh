@@ -13,6 +13,7 @@ apply_runtime_clear()
     APPLY_OLD_RUNNING=0
     APPLY_NEW_RUNNING=0
     APPLY_IPFW_INSTALLED=0
+    APPLY_SAVE_ONLY=0
 }
 
 # #1052 P2 original FD9's single launcher boundary. A producer is
@@ -64,7 +65,14 @@ apply_runtime_observer_preflight()
 
 apply_runtime_original_launcher_once()
 {
-    [ "$#" -eq 5 ] || [ "$#" -eq 7 ] || return 64
+    # This attempt may refuse before reaching launcher_start_once(), which
+    # normally resets the reason. Never attribute an older attempt's failure.
+    LAUNCHER_FAILURE_STAGE=
+    LAUNCHER_STDERR_CODE=
+    [ "$#" -eq 5 ] || [ "$#" -eq 7 ] || [ "$#" -eq 8 ] || return 64
+    if [ "$#" -eq 8 ]; then
+        [ "$8" = --inherited-queue ] || return 64
+    fi
     apply_runtime_observer_preflight "$ACTIVE_DIR" || return 69
     _apply_observer_witness=
     if /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' \
@@ -72,7 +80,7 @@ apply_runtime_original_launcher_once()
         # A real active observer MUST carry the independently attested native
         # Config candidate and original shared-work generation. An old-boot/
         # rollback caller with no such provenance refuses before launching.
-        [ "$#" -eq 7 ] || return 69
+        [ "$#" -eq 7 ] || [ "$#" -eq 8 ] || return 69
         case "$6" in ""|*[!a-f0-9]*) return 69 ;; esac
         case "$7" in ""|*[!a-f0-9]*) return 69 ;; esac
         [ "${#6}" -eq 32 ] && [ "${#7}" -eq 64 ] || return 69
@@ -81,6 +89,7 @@ apply_runtime_original_launcher_once()
         # capture carries all N native identities, not a single raw inode.
         case "$_apply_native_schema" in
             2)
+                [ "$#" -eq 7 ] || return 69
                 _apply_producer=$("$PYTHON_RUNTIME" \
                     "$BACKEND_DIR/auto_detect_post_drop.py" prepare) || return 69
                 [ "$_apply_producer" = original-fd9-producer=prepared ] || return 69
@@ -92,15 +101,29 @@ apply_runtime_original_launcher_once()
                 [ "$_apply_observer_seed" = original-fd9-pretraffic=sealed ] || return 69
                 ;;
             3)
-                _apply_producer=$("$PYTHON_RUNTIME" \
-                    "$BACKEND_DIR/auto_detect_post_drop.py" prepare-learning "$ACTIVE_DIR") || return 69
-                [ "$_apply_producer" = original-fd9-learning-producer=prepared ] || return 69
-                _apply_observer_witness=$("$PYTHON_RUNTIME" \
-                    "$BACKEND_DIR/auto_detect_post_drop.py" capture-learning "$ACTIVE_DIR") || return 69
+                if [ "$#" -eq 8 ]; then
+                    # The original coordinator prepared the qualified producer
+                    # and holds P2a before Config. Never initialize or reacquire
+                    # worker.lock under the native Config lock.
+                    _apply_observer_witness=$("$PYTHON_RUNTIME" \
+                        "$BACKEND_DIR/auto_detect_post_drop.py" capture-learning "$ACTIVE_DIR" "$8") || return 69
+                else
+                    _apply_producer=$("$PYTHON_RUNTIME" \
+                        "$BACKEND_DIR/auto_detect_post_drop.py" prepare-learning "$ACTIVE_DIR") || return 69
+                    [ "$_apply_producer" = original-fd9-learning-producer=prepared ] || return 69
+                    _apply_observer_witness=$("$PYTHON_RUNTIME" \
+                        "$BACKEND_DIR/auto_detect_post_drop.py" capture-learning "$ACTIVE_DIR") || return 69
+                fi
                 case "$_apply_observer_witness" in "p2k8i3:$6:"*) ;; *) return 69 ;; esac
-                _apply_observer_seed=$("$PYTHON_RUNTIME" \
-                    "$BACKEND_DIR/auto_detect_post_drop.py" seal-learning-epoch \
-                    "$6" "$7" "$_apply_observer_witness") || return 69
+                if [ "$#" -eq 8 ]; then
+                    _apply_observer_seed=$("$PYTHON_RUNTIME" \
+                        "$BACKEND_DIR/auto_detect_post_drop.py" seal-learning-epoch \
+                        "$6" "$7" "$_apply_observer_witness" "$8") || return 69
+                else
+                    _apply_observer_seed=$("$PYTHON_RUNTIME" \
+                        "$BACKEND_DIR/auto_detect_post_drop.py" seal-learning-epoch \
+                        "$6" "$7" "$_apply_observer_witness") || return 69
+                fi
                 [ "$_apply_observer_seed" = original-fd9-learning-pretraffic=sealed ] || return 69
                 ;;
             *) return 69 ;;
@@ -109,7 +132,12 @@ apply_runtime_original_launcher_once()
         # An ordinary/preview release may never create an active epoch.
         [ "$#" -eq 5 ] || return 69
     fi
-    launcher_start_once "$1" "$2" "$3" "$4" "$5" || return 1
+    if [ "$#" -eq 8 ]; then
+        # The single original engine/daemon must never retain the P2a OFD.
+        launcher_start_once "$1" "$2" "$3" "$4" "$5" 3<&- || return 1
+    else
+        launcher_start_once "$1" "$2" "$3" "$4" "$5" || return 1
+    fi
     if [ -n "$_apply_observer_witness" ]; then
         _apply_observer_pid=$(common_pidfile_read "$CHILD_PIDFILE") || {
             launcher_stop "$CHILD_PIDFILE" 5
@@ -298,8 +326,11 @@ apply_runtime_observer_retirement_preflight()
 # This read-only gate runs BEFORE the replacement Apply journal or tree swap.
 apply_runtime_observer_previous_preflight()
 {
-    [ "$#" -eq 0 ] || return 64
+    case "$#:${1:-}" in 0:|1:--inherited-queue) ;; *) return 64 ;; esac
     case "${_apply_engine:-}" in 0|1) ;; *) return 69 ;; esac
+    if [ "$#" -eq 1 ]; then
+        [ "$_apply_engine" = 0 ] && ( : <&3 ) 2>/dev/null || return 69
+    fi
     # TZ6v4: a RUNNING schema3 generation legitimately owns native
     # --hostlist-auto on learning profiles. Authenticate the existing exact
     # generation/argv and original PID-bound epoch BEFORE routing to the
@@ -326,7 +357,7 @@ apply_runtime_observer_previous_preflight()
         # process-free journal are rechecked, including the single prepared/
         # activating predecessor before ACTIVE_DIR is replaced.
         _apply_retired_ready=$("$PYTHON_RUNTIME" \
-            "$BACKEND_DIR/auto_detect_minute.py" --retired-ready) || return 69
+            "$BACKEND_DIR/auto_detect_minute.py" --retired-ready "$@") || return 69
         [ "$_apply_retired_ready" = auto-detect-retire=ready ] || return 69
         return 0
     fi
@@ -345,9 +376,23 @@ apply_runtime_observer_previous_preflight()
 # prepares pf/ipfw, or touches the durable Apply journal.
 apply_runtime_preflight()
 {
-    apply_runtime_probe "$@" || return $?
+    [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = --inherited-queue ]; } || return 64
+    apply_runtime_probe "$1" "$2" || return $?
     # Includes a stopped predecessor with retained old-generation data.
-    apply_runtime_observer_previous_preflight || return 69
+    apply_runtime_observer_previous_preflight ${3:+"$3"} || return 69
+    if [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ]; then
+        [ "$_apply_engine" = 0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+    fi
+    # The decision was made before PREPARED. If the read-only original
+    # probe no longer proves STOPPED, do not convert SAVE_ONLY into STOP
+    # or any other physical action. No install or signal has happened.
+    APPLY_SAVE_ONLY=0
+    if [ "${APPLY_EXPECT_SAVE_ONLY:-0}" = 1 ]; then
+        [ "$_apply_engine:$2" = 0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+        APPLY_SAVE_ONLY=1
+    fi
     # The actual engine activation still repeats all observations after
     # the durable "activating" record (an external actor may change IPFW).
     # Only this second phase is permitted to initialize firewall modules.
@@ -365,8 +410,34 @@ apply_runtime_preflight()
 apply_runtime_restore()
 {
     [ "${APPLY_PHASE:-idle}" != idle ] || return 69
-    supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE"
-    launcher_stop "$CHILD_PIDFILE" 5
+    # Same original Stop boundary as replacement Apply: retain the monitor
+    # PID even if its pidfile disappears, and prove the engine census empty
+    # before touching IPFW, the backup or the previous launcher.
+    _apply_restore_monitor_pid=
+    if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then
+        _apply_restore_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 70
+    fi
+    if [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
+        # SAVE_ONLY rollback may restore the old detached tree, never
+        # stop an unexpected process that appeared after our proof.
+        [ "$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 0:0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 70
+    else
+        orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+            "$CHILD_PIDFILE" 5 || return 70
+    fi
+    if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
+       launcher_is_running "$CHILD_PIDFILE" ||
+       { [ -n "$_apply_restore_monitor_pid" ] &&
+         common_process_matches "$_apply_restore_monitor_pid" "$SUPERVISOR_LOOP"; }; then
+        common_error "RESTORE_FAILED: engine or monitor survived stop"
+        return 70
+    fi
+    _apply_engine=0
+    apply_runtime_attest_engine_inventory || {
+        common_error "RESTORE_FAILED: orphan engine after stop"
+        return 70
+    }
     if [ "$APPLY_IPFW_INSTALLED" = 1 ]; then
         firewall_shared_runtime rollback "$APPLY_OLD" "$APPLY_NEW" || {
             common_error "RESTORE_FAILED: IPFW rollback"
@@ -405,6 +476,8 @@ apply_runtime_restore()
 apply_runtime_abort_after_launcher_failure()
 {
     _apply_failed_stage="${LAUNCHER_FAILURE_STAGE:-}"
+    _apply_failed_stderr="${LAUNCHER_STDERR_CODE:-}"
+    APPLY_EARLY_ENGINE_STDERR_CODE=
     if apply_runtime_abort "$1"; then
         # A successfully returned abort cannot erase a failed engine Start.
         _apply_failed_rc=70
@@ -413,7 +486,8 @@ apply_runtime_abort_after_launcher_failure()
     fi
     case "$_apply_failed_stage" in
         no-live-pid|stability-unverified)
-            APPLY_EARLY_ENGINE_FAILURE="$_apply_failed_stage" ;;
+            APPLY_EARLY_ENGINE_FAILURE="$_apply_failed_stage"
+            APPLY_EARLY_ENGINE_STDERR_CODE="$_apply_failed_stderr" ;;
     esac
     return "$_apply_failed_rc"
 }
@@ -431,9 +505,29 @@ apply_runtime_abort()
 
 apply_runtime_activate()
 {
+    APPLY_ACTIVATION_STEP=D14
     APPLY_EARLY_ENGINE_FAILURE=
+    APPLY_EARLY_ENGINE_STDERR_CODE=
     APPLY_IPFW_ATTACH_FAILURE=
-    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 64
+    APPLY_IPFW_ATTACH_STDERR_CODE=
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 64
+    if [ "$#" -eq 5 ]; then
+        [ "$5" = --inherited-queue ] || return 64
+        case "$2" in
+            1) ;;
+            0)
+                # Private disabled successor of a fully retired Auto owner.
+                # Only the stopped SAVE_ONLY actuator may borrow this
+                # descriptor; the read-only original retirement gate below
+                # proves the actual prior map and historical owner.
+                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] &&
+                    [ "${APPLY_EXPECT_SAVE_ONLY:-0}" = 1 ] &&
+                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] || return 69 ;;
+            *) return 64 ;;
+        esac
+        ( : <&3 ) 2>/dev/null || return 69
+    fi
     # The optional third argument is already recorded in the durable shared
     # Apply journal before this invocation. Keep normal boot/legacy callers
     # on their original 2-argument API and original PID layout.
@@ -441,11 +535,35 @@ apply_runtime_activate()
         case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
         [ "${#3}" -eq 32 ] || return 64
     fi
-    if [ "$#" -eq 4 ]; then
+    if [ "$#" -ge 4 ]; then
         case "$4" in ""|*[!a-f0-9]*) return 64 ;; esac
         [ "${#4}" -eq 64 ] || return 64
     fi
-    apply_runtime_preflight "$1" "$2" || return $?
+    apply_runtime_preflight "$1" "$2" ${5:+"$5"} || return $?
+    if [ "$#" -eq 5 ]; then
+        [ "$APPLY_OLD_RUNNING" = 0 ] || return 69
+        if [ "$2" = 1 ]; then
+            [ "$APPLY_NEW_RUNNING" = 1 ] || return 69
+            if [ "${APPLY_EXPECT_RETIRED_INERT_START:-0}" = 1 ]; then
+                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] && [ "$APPLY_SAVE_ONLY" = 0 ] &&
+                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                    [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                    ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto([=-]|[[:space:]]|$)' "$APPLY_CANDIDATE/dvtws.args" ||
+                    return 69
+            else
+                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" || return 69
+            fi
+        else
+            [ "$APPLY_NEW_RUNNING" = 0 ] && [ "$APPLY_SAVE_ONLY" = 1 ] &&
+                [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
+                ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
+                return 69
+        fi
+    fi
+    APPLY_ACTIVATION_STEP=D15
     if [ "$#" -ge 3 ]; then
         APPLY_BACKUP=$(atomic_install_tree "$APPLY_CANDIDATE" "$ACTIVE_DIR" "$BACKUP_ROOT" "$3") || {
             apply_runtime_clear
@@ -471,8 +589,8 @@ apply_runtime_activate()
             common_error "shared Apply: old monitor identity disappeared"
             return 70
         }
-        supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
-        launcher_stop "$CHILD_PIDFILE" 5 || return 70
+        orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+            "$CHILD_PIDFILE" 5 || return 70
         if common_process_matches "$_apply_old_monitor_pid" "$SUPERVISOR_LOOP" ||
            supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
            launcher_is_running "$CHILD_PIDFILE"; then
@@ -490,28 +608,48 @@ apply_runtime_activate()
             return 70
         }
     fi
+    APPLY_ACTIVATION_STEP=D16
     if [ "$APPLY_NEW_RUNNING" = 1 ]; then
         APPLY_NEW="$ACTIVE_DIR"
         if /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' \
             "$ACTIVE_DIR/dvtws.args"; then
             # Never synthesize a candidate digest from argv or an old owner.
-            [ "$#" -eq 4 ] || {
+            [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || {
                 apply_runtime_abort "original observer candidate unavailable"
                 return $?
             }
-            apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
-                "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" || {
-                apply_runtime_abort_after_launcher_failure "replacement observer failed"
-                return $?
-            }
+            if [ "$#" -eq 5 ]; then
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" "$5" || {
+                    apply_runtime_abort_after_launcher_failure "replacement observer failed"
+                    return $?
+                }
+            else
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" || {
+                    apply_runtime_abort_after_launcher_failure "replacement observer failed"
+                    return $?
+                }
+            fi
         else
-            apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
-                "$CHILD_PIDFILE" "$DVTWS_LOG" 5 || {
-                apply_runtime_abort_after_launcher_failure "replacement engine failed"
-                return $?
-            }
+            if [ "$#" -eq 5 ]; then
+                # Retired Auto history remains pinned in the caller, but the
+                # inert engine and supervisor must not inherit its P2a OFD.
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 3<&- || {
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    return $?
+                }
+            else
+                apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
+                    "$CHILD_PIDFILE" "$DVTWS_LOG" 5 || {
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    return $?
+                }
+            fi
         fi
     fi
+    APPLY_ACTIVATION_STEP=D17
     if [ "$APPLY_OLD_RUNNING" = 1 ] || [ "$APPLY_NEW_RUNNING" = 1 ]; then
         # The original firewall_shared_runtime() shell function captures
         # only the adapter's exact fixed refusal. Do not use $(...) here:
@@ -520,6 +658,8 @@ apply_runtime_activate()
             APPLY_IPFW_INSTALLED=1
         else
             _apply_ipfw_rejected_add=0
+            # Capture before verify/rollback can overwrite the adapter globals.
+            _apply_ipfw_stderr_code="${FIREWALL_SHARED_ATTACH_STDERR_CODE:-}"
             [ "${FIREWALL_SHARED_ATTACH_CAUSE:-}" = rule-add-rejected ] &&
                 _apply_ipfw_rejected_add=1
             firewall_shared_runtime verify "$APPLY_CANDIDATE" "$APPLY_OLD" || {
@@ -534,10 +674,12 @@ apply_runtime_activate()
             if [ "$_apply_ipfw_abort_rc" -eq 1 ] &&
                [ "$_apply_ipfw_rejected_add" -eq 1 ]; then
                 APPLY_IPFW_ATTACH_FAILURE=rule-add-rejected
+                APPLY_IPFW_ATTACH_STDERR_CODE="$_apply_ipfw_stderr_code"
             fi
             return "$_apply_ipfw_abort_rc"
         fi
     fi
+    APPLY_ACTIVATION_STEP=D18
     # Before native Config commit, the staged old IPFW table values are
     # intentional. Ordinary verify is only valid after commit or rollback.
     if [ "$APPLY_IPFW_INSTALLED" = 1 ]; then
@@ -551,15 +693,26 @@ apply_runtime_activate()
             return $?
         }
     fi
+    APPLY_ACTIVATION_STEP=D19
     if [ "$APPLY_NEW_RUNNING" = 1 ]; then
-        supervisor_start "$SUPERVISOR_LOOP" "$SUPERVISOR_DAEMON_PIDFILE" \
-            "$SUPERVISOR_MONITOR_PIDFILE" "$CHILD_PIDFILE" \
-            "$SERVICE_SCRIPT" "$DVTWS_BIN" "$SUPERVISOR_LOG" || {
-            apply_runtime_abort "replacement supervisor failed"
-            return $?
-        }
+        if [ "$#" -eq 5 ]; then
+            supervisor_start "$SUPERVISOR_LOOP" "$SUPERVISOR_DAEMON_PIDFILE" \
+                "$SUPERVISOR_MONITOR_PIDFILE" "$CHILD_PIDFILE" \
+                "$SERVICE_SCRIPT" "$DVTWS_BIN" "$SUPERVISOR_LOG" 3<&- || {
+                apply_runtime_abort "replacement supervisor failed"
+                return $?
+            }
+        else
+            supervisor_start "$SUPERVISOR_LOOP" "$SUPERVISOR_DAEMON_PIDFILE" \
+                "$SUPERVISOR_MONITOR_PIDFILE" "$CHILD_PIDFILE" \
+                "$SERVICE_SCRIPT" "$DVTWS_BIN" "$SUPERVISOR_LOG" || {
+                apply_runtime_abort "replacement supervisor failed"
+                return $?
+            }
+        fi
     fi
     APPLY_PHASE=activated
+    APPLY_ACTIVATION_STEP=D20
     # Not yet committed: previous tree and stage tables remain available.
 }
 
@@ -798,6 +951,10 @@ apply_runtime_attest_activated()
     [ -d "$APPLY_CANDIDATE" ] && [ ! -L "$APPLY_CANDIDATE" ] &&
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
     case "$APPLY_NEW_RUNNING" in 0|1) ;; *) return 70 ;; esac
+    if [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
+        [ "$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 0:0:0 ] &&
+            ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 70
+    fi
 
     # The atomic installer verifies its copy BEFORE the rename. A later
     # alteration of the live tree must not slip into persisted native Config.

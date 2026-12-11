@@ -15,6 +15,7 @@ import stat
 import sys
 
 MAX_BYTES = 320 * 1024
+MAX_LIST_BYTES = 1024 * 1024
 HASH = re.compile(r"[a-f0-9]{64}\Z", re.ASCII)
 # Match PHP's mkstemp name with or without its newer base32 prefix.
 NAME = re.compile(r"php(?:[0-9a-v]{13})?[A-Za-z0-9]{6}\Z", re.ASCII)
@@ -25,12 +26,13 @@ class UploadRefused(ValueError):
 
 
 def read_qualified(path: Path, length: int, digest: str, owner_uid: int,
-                   *, test_parent: Path | None = None) -> bytes:
+                   *, test_parent: Path | None = None, form_list: bool = False) -> bytes:
     """Read one pinned inode via O_NOFOLLOW/O_NONBLOCK, never a symlink/FIFO.
 
     The disposable test_parent override is not reachable from the CLI.
     """
-    if (type(length) is not int or length < 1 or length > MAX_BYTES or
+    maximum = MAX_LIST_BYTES if form_list else MAX_BYTES
+    if (type(length) is not int or length < 1 or length > maximum or
             type(owner_uid) is not int or owner_uid < 0 or
             not isinstance(digest, str) or not HASH.fullmatch(digest)):
         raise UploadRefused("metadata")
@@ -64,7 +66,14 @@ def read_qualified(path: Path, length: int, digest: str, owner_uid: int,
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             pinned = os.fstat(fd)
-            payload = os.read(fd, MAX_BYTES + 1)
+            # A bounded loop handles legitimate short regular-file reads.
+            chunks = bytearray()
+            while len(chunks) <= length:
+                chunk = os.read(fd, min(65536, length + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            payload = bytes(chunks)
             after = os.fstat(fd)
         finally:
             os.close(fd)
@@ -86,14 +95,15 @@ def read_qualified(path: Path, length: int, digest: str, owner_uid: int,
 
 def main(argv: list[str]) -> int:
     if (not sys.platform.startswith('freebsd') or os.geteuid() != 0 or
-            len(argv) != 4):
+            len(argv) not in (4, 5) or
+            (len(argv) == 5 and argv[4] != "form-list")):
         return 69
     try:
-        path, size, digest, uid = argv
+        path, size, digest, uid = argv[:4]
         if (not size.isascii() or not size.isdecimal() or
                 not uid.isascii() or not uid.isdecimal()):
             raise UploadRefused("metadata")
-        data = read_qualified(Path(path), int(size), digest, int(uid))
+        data = read_qualified(Path(path), int(size), digest, int(uid), form_list=len(argv) == 5)
     except UploadRefused as exc:
         # Report only the fixed failure code to the original PHP parent.
         print(str(exc))

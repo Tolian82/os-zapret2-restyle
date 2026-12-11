@@ -405,6 +405,91 @@ def report_native_process_attestation_mismatch():
     }, sort_keys=True), flush=True)
 
 
+def durable_history_fixture(action):
+    """Package-storage fixture, not evidence of physical Lab restoration.
+
+    Use the installed original DurableStore to seal representative records
+    under real FD9. Never call Start, mutate Config or fake a native owner.
+    The actual Lab lifecycle has its separate installed native acceptance.
+    """
+    driver = r'''
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, '/usr/local/opnsense/scripts/OPNsense/Zapret/backend')
+from voice_ipfw_adapter import require_lifecycle_lock
+from strategy_lab_durable import DurableStore, _bytes, native_capture_context
+require_lifecycle_lock()
+store = DurableStore()
+initial = {'schema':1, 'source':'zapret_service', 'state':'STOPPED',
+           'child_running':False, 'supervisor_running':False,
+           'runtime_args_hash':'missing', 'effective_config_hash':'a'*64,
+           'normal_firewall_hash':'empty', 'bound_auto':None,
+           **native_capture_context()}
+receipt = {'verified':True,'source':'zapret_service','initial_state':'STOPPED',
+           'final_state':'STOPPED','strategy_unchanged':True,
+           'temporary_runtime_clean':True}
+with tempfile.TemporaryDirectory(dir='/var/tmp') as folder:
+    paths = [Path(folder)/n for n in ('snapshot','final','receipt')]
+    for path, obj in zip(paths, (initial,initial,receipt)):
+        path.write_bytes(_bytes(obj))
+        path.chmod(0o600)
+    if sys.argv[1] == 'pending':
+        assert not store.pending()
+        store.capture('automated','job.G01hist',paths[0])
+        assert store.pending() == [('automated','job.G01hist')]
+    else:
+        assert sys.argv[1] == 'complete'
+        store.complete('automated','job.G01hist',paths[1],paths[2])
+        store.capture('circular','job.G01hist',paths[0])
+        store.complete('circular','job.G01hist',paths[1],paths[2])
+        assert not store.pending()
+'''
+    require_run(['/bin/sh', '-c',
+                 'exec 9>/var/run/zapret2-lifecycle.lock; /usr/bin/lockf -s -t 5 9 || exit $?; exec "$@"',
+                 'g01-lab-history', '/usr/local/bin/python3', '-c', driver, action])
+
+
+def durable_history_image():
+    base = STATE / 'strategy-lab'
+    need(base.is_dir() and not base.is_symlink(), 'G01_DURABLE_ROOT_MISSING')
+    image = {}
+    for path in sorted(base.rglob('*')):
+        need(not path.is_symlink() and path.lstat().st_uid == 0,
+             'G01_DURABLE_OWNER_DRIFT')
+        if path.is_file():
+            info = path.stat()
+            need(info.st_nlink == 1, 'G01_DURABLE_LINK_DRIFT')
+            image[str(path.relative_to(base))] = (
+                info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), path.read_bytes())
+    return image
+
+
+def verify_durable_package_history(pkgpath):
+    root = Path(__file__).resolve().parents[1]
+    service = '/usr/local/opnsense/scripts/OPNsense/Zapret/zapret_service.sh'
+    need(run([service, 'status']).returncode == 1, 'G01_LAB_HISTORY_STOPPED_REQUIRED')
+    durable_history_fixture('pending')
+    pending = durable_history_image()
+    for hook in ('+PRE_INSTALL', '+PRE_DEINSTALL'):
+        refusal = run(['/bin/sh', str(root/'pkg'/hook)])
+        need(refusal.returncode != 0 and
+             'pending or unverified Strategy Lab restoration' in refusal.stderr and
+             durable_history_image() == pending, 'G01_LAB_PENDING_HOOK_NOT_REFUSED')
+    need(run([service, 'strategy-lab-package-check']).returncode == 69,
+         'G01_LAB_PENDING_CHECK_NOT_REFUSED')
+    durable_history_fixture('complete')
+    history = durable_history_image()
+    need(len(history) == 6 and run([service, 'strategy-lab-package-check']).returncode == 0,
+         'G01_LAB_RESOLVED_HISTORY_REQUIRED')
+    # Genuine same-version replacement of the actual installed package;
+    # neither hook may erase or rewrite the unowned lifecycle history.
+    require_run(['/usr/sbin/pkg','add','-f',str(pkgpath)], timeout=180)
+    need(durable_history_image() == history and run([service,'status']).returncode == 1,
+         'G01_LAB_HISTORY_REPLACEMENT_DRIFT')
+    print('S13_LAB_DURABLE_PACKAGE_REPLACEMENT=PASS', flush=True)
+    return history
+
+
 def execute():
     preflight()
     seed()
@@ -489,11 +574,14 @@ def execute():
          "REMNANT_REAL_PACKAGE_ARCHIVE_MISSING")
     require_run(["/usr/sbin/pkg", "add", "-f", str(pkgpath)], timeout=180)
     attest_installed_purger()
+    history = verify_durable_package_history(pkgpath)
     require_run(["/bin/sh", "/usr/local/opnsense/scripts/firmware/remove.sh",
                  NAME], timeout=220)
     need(run(["/usr/sbin/pkg", "info", "-e", NAME]).returncode == 1,
          "REMNANT_PACKAGE_UNINSTALL_FAILED")
     attest_installed_purger()
+    need(durable_history_image() == history, "G01_LAB_HISTORY_UNINSTALL_DRIFT")
+    print("S13_LAB_DURABLE_NORMAL_UNINSTALL=PASS", flush=True)
     seed_after_normal_uninstall()
     second_saved = CONFIG.read_bytes()
     dry_uninstalled = require_run(["/bin/sh", str(PACKAGED_PURGER), "--dry-run"], "DRY RUN:")
@@ -513,6 +601,7 @@ def execute():
     need(any(sha(p.read_bytes()) == sha(second_saved) for p in all_backups),
          "SECOND_CONFIG_BACKUP_CHANGED_BYTES")
     need(not os.path.lexists(PACKAGED_PURGER), "POSTUNINSTALL_PURGE_SCRIPT_SURVIVED")
+    print("S13_LAB_DURABLE_EXPLICIT_PURGE=PASS", flush=True)
     print("G01_PHASE2_REAL_FIRMWARE_UNINSTALL_PERSISTENT_PURGE=PASS", flush=True)
     running_case = verify_running_purge_after_reinstall()
 

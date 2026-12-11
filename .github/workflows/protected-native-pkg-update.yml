@@ -39,6 +39,9 @@ jobs:
           set -eu
           python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/protected_pkg_update.py scripts/test-protected-pkg-update.py scripts/stage5-native-protected-update.py scripts/stage5-native-pkg-midextract.py scripts/test-stage5-native-pkg-midextract.py
           python3.13 scripts/test-protected-pkg-update.py -v
+          python3.13 -m pip install idna
+          python3.13 scripts/test-shared-apply-operation.py TestJournal.test_native_gate_uses_only_trusted_shared_apply_owner
+          sh scripts/test-shared-apply-execute.sh
           python3.13 scripts/test-stage5-native-pkg-midextract.py -v
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
           for hook in pkg/+PRE_INSTALL pkg/+PRE_DEINSTALL pkg/+POST_INSTALL pkg/+POST_DEINSTALL; do sh -n "$hook"; done
@@ -77,6 +80,8 @@ jobs:
             pkg install -y git ca_root_nss jq gmake pkgconf luajit
           run: |
             set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1

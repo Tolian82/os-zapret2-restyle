@@ -43,8 +43,9 @@ class AutoRestartNativePolicy(unittest.TestCase):
         self.assertEqual(cfg["auto_restart_tick"]["parameters"], "%s")
         self.assertIn("auto-restart-tick",
                       cfg["auto_restart_tick"]["command"])
-        # Restart is the normal common Stop + Boot transaction, which can
-        # legitimately exceed the minute worker's timeout on OPNsense.
+        # An enabled scheduled tick may now perform the same joined bound
+        # Strategies Stop -> saved Start as an operator's full Restart.
+        # It is not an Auto-detect minute worker.
         self.assertEqual(cfg["auto_restart_tick"]["timeout"], "600")
         self.assertEqual(cfg["auto_detect_minute"]["timeout"], "60")
         self.assertEqual(cfg["auto_detect_minute"]["parameters"], "")
@@ -78,8 +79,13 @@ class AutoRestartNativePolicy(unittest.TestCase):
         self.assertIn('case "$_auto_restart_status" in', restart)
         self.assertIn('stopped)', restart)
         self.assertNotIn('stopped:2)', restart)
-        self.assertIn('shared_apply_stop_service "$_auto_restart_owner"', service)
-        self.assertIn('shared_apply_boot_service "$_auto_restart_owner"', service)
+        self.assertIn('case "$_auto_restart_owner" in', restart)
+        self.assertIn('ordinary_service_owner_service terminal', restart)
+        self.assertIn('committed\\ *\\ strategies|committed\\ *\\ voice)', restart)
+        self.assertIn('shared_apply_restart_service "$_auto_restart_owner"', restart)
+        self.assertNotIn('shared_apply_stop_service ', restart)
+        self.assertNotIn('shared_apply_boot_service ', restart)
+        self.assertIn('[ "$(shared_apply_status_observe_service)" = ready ]', restart)
         self.assertIn("SharedApplyLifecycleLock::assertHeld();", php)
         self.assertIn("autoRestartPreference", php)
         # Stock OPNsense OptionField getNodes() is a UI choices map.

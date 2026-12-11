@@ -57,6 +57,108 @@ common_process_matches()
     return 1
 }
 
+# Graceful-only primitive shared by the original launcher and supervisor.
+# rc0 = stopped, rc1 = refusal/unverified, rc2 = observed TERM timeout.
+# rc2 is INTERNAL evidence, not authority for KILL or discarding a live PID.
+common_graceful_stop_pidfile()
+(
+    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 1
+    # Fixed bounded causes only; no raw process argv, PID or file path.
+    _gs_refuse() { common_error "graceful Stop refused: $1"; }
+    _gs_file="$1"; _gs_expected="$2"; _gs_limit="$3"
+    _gs_pinned="${4:-}"
+    _gs_birth="${5:-}"
+    if [ "$#" -eq 5 ]; then
+        [ -n "$_gs_pinned" ] && [ -n "$_gs_birth" ] || return 1
+    fi
+    _gs_ps="${COMMON_PS_BIN:-/bin/ps}"
+    case "$_gs_pinned" in '') ;; *[!0-9]*) return 1 ;; *) [ "$_gs_pinned" -gt 1 ] || return 1 ;; esac
+    case "$_gs_limit" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_gs_limit" -le 30 ] 2>/dev/null || return 1
+    [ ! -L "$_gs_file" ] || return 1
+    if [ ! -e "$_gs_file" ]; then
+        if [ -n "$_gs_pinned" ] && kill -0 "$_gs_pinned" 2>/dev/null; then
+            _gs_refuse pinned-pidfile-disappeared; return 1
+        fi
+        return 0
+    fi
+    [ -f "$_gs_file" ] || { _gs_refuse pidfile-not-regular; return 1; }
+    _gs_pid=$(common_pidfile_read "$_gs_file") || { _gs_refuse pidfile-unreadable; return 1; }
+    [ -z "$_gs_pinned" ] || [ "$_gs_pid" = "$_gs_pinned" ] || { _gs_refuse pinned-pid-changed; return 1; }
+    if kill -0 "$_gs_pid" 2>/dev/null; then
+        common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-command-unverified; return 1; }
+        _gs_before=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || { _gs_refuse identity-query-failed; return 1; }
+        [ -n "$_gs_before" ] || { _gs_refuse identity-empty; return 1; }
+        if [ -n "$_gs_birth" ]; then
+            _gs_observed_birth=$(printf '%s\n' "$_gs_before" |
+                awk 'NF >= 6 {print $1, $2, $3, $4, $5}')
+            [ "$_gs_observed_birth" = "$_gs_birth" ] || {
+                _gs_refuse pinned-birth-changed; return 1;
+            }
+        fi
+        [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || { _gs_refuse pidfile-changed-before-term; return 1; }
+        common_process_matches "$_gs_pid" "$_gs_expected" || { _gs_refuse owner-changed-before-term; return 1; }
+        [ "$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null)" = "$_gs_before" ] || { _gs_refuse identity-changed-before-term; return 1; }
+        _gs_term_sent=0
+        if kill -TERM "$_gs_pid" 2>/dev/null; then
+            _gs_term_sent=1
+        elif kill -0 "$_gs_pid" 2>/dev/null; then
+            _gs_refuse term-rejected; return 1
+        fi
+        _gs_wait=0
+        while kill -0 "$_gs_pid" 2>/dev/null; do
+            if [ "$_gs_wait" -ge "$_gs_limit" ]; then
+                # rc2 is an internal observation, NEVER a signal permit.
+                [ "$_gs_term_sent" = 1 ] && [ "$_gs_wait" -gt 0 ] || {
+                    _gs_refuse timeout-without-confirmed-term; return 1;
+                }
+                [ ! -L "$_gs_file" ] && [ -f "$_gs_file" ] &&
+                    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] || {
+                    _gs_refuse pidfile-changed-during-wait; return 1;
+                }
+                common_process_matches "$_gs_pid" "$_gs_expected" || {
+                    _gs_refuse owner-changed-during-wait; return 1;
+                }
+                _gs_after=$(LC_ALL=C "$_gs_ps" -p "$_gs_pid" -o lstart= -o command= 2>/dev/null) || {
+                    _gs_refuse identity-query-failed-after-term; return 1;
+                }
+                [ "$_gs_after" = "$_gs_before" ] || {
+                    _gs_refuse identity-changed-during-wait; return 1;
+                }
+                [ ! -L "$_gs_file" ] && [ -f "$_gs_file" ] &&
+                    [ "$(common_pidfile_read "$_gs_file")" = "$_gs_pid" ] &&
+                    kill -0 "$_gs_pid" 2>/dev/null || {
+                    _gs_refuse owner-raced-after-term; return 1;
+                }
+                common_error "graceful Stop timed out; process evidence retained"
+                return 2
+            fi
+            sleep 1 || { _gs_refuse wait-interrupted; return 1; }
+            _gs_wait=$((_gs_wait + 1))
+        done
+    fi
+    # daemon(8) may remove its own file. Never erase replacement evidence.
+    [ ! -L "$_gs_file" ] || return 1
+    [ -e "$_gs_file" ] || return 0
+    _gs_final_pid=$(common_pidfile_read "$_gs_file" 2>/dev/null) || {
+        # daemon(8) can remove the original monitor file after the first
+        # existence check but before the final read. Accept ONLY if the
+        # pinned process is already dead and the path is now truly absent.
+        # A replaced, unreadable or symlinked file must still be refused.
+        if [ ! -e "$_gs_file" ] && [ ! -L "$_gs_file" ] &&
+           ! kill -0 "$_gs_pid" 2>/dev/null; then
+            return 0
+        fi
+        _gs_refuse pidfile-changed-after-term
+        return 1
+    }
+    [ ! -L "$_gs_file" ] && [ "$_gs_final_pid" = "$_gs_pid" ] || {
+        _gs_refuse pidfile-changed-after-term; return 1;
+    }
+    if kill -0 "$_gs_pid" 2>/dev/null; then _gs_refuse pid-live-after-term; return 1; fi
+    rm -f "$_gs_file"
+)
+
 common_require_file()
 {
     _common_path="$1"
