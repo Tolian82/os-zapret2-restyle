@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Exact existing G05 source-anchored seam and G06 envelope
+      - name: Exact existing bound PHP seam and G06 envelope
         run: |
           set -eu
           python3.13 -m py_compile scripts/stage2-opnsense-g06-native-fault-rollback.py
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: One real G04 native pkg/engine and private existing FD9 fault seam
+      - name: One real pristine G04 native pkg/engine and existing bound FD9 fault seam
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
@@ -61,8 +61,10 @@ jobs:
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
             export ZAPRET2_G04_DISPOSABLE_NATIVE=1
             export ZAPRET2_G04_RUNTIME_NATIVE=1
+            # G04 pristine dependency uses the existing shared Voice opt-in.
+            export ZAPRET2_G06_SHARED_NATIVE=1
             export ZAPRET2_G06_FAULT_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py
+            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
             /usr/local/bin/python3 scripts/stage2-opnsense-g06-native-fault-rollback.py run

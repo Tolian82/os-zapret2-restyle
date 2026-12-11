@@ -16,6 +16,7 @@ require_once __DIR__ . '/VoiceSettingsPayload.php';
 require_once __DIR__ . '/SettingsApply.php';
 require_once __DIR__ . '/WanRequirement.php';
 require_once __DIR__ . '/SharedApplyEnvelope.php';
+require_once __DIR__ . '/SharedApplyListUpload.php';
 require_once __DIR__ . '/VoiceCandidateXml.php';
 require_once __DIR__ . '/VoiceDraftSelection.php';
 
@@ -45,6 +46,21 @@ class VoiceController extends ApiControllerBase
         }
     }
 
+    private function voiceHttpForm(string $action, ?array &$uploads = null): ?array
+    {
+        try {
+            [$fields, $uploads] = SharedApplyListUpload::fromHttp(
+                $this->request->getPost('zapret'), $_FILES,
+                $_POST['list_upload_manifest'] ?? null, 'voice'
+            );
+            return VoiceSettingsPayload::fromHttp(
+                $fields, $this->request->getPost('voice_form_manifest'), $action
+            );
+        } catch (\Throwable $error) {
+            return null;
+        }
+    }
+
     public function validateAction(): array
     {
         if (!$this->request->isPost()) {
@@ -52,7 +68,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('validate');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -64,6 +80,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $current = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $current);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException('Voice configuration baseline is missing. Reload the Voice page.');
@@ -142,7 +159,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('previewDraft');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -153,6 +170,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $saved = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $saved);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException(
@@ -231,7 +249,7 @@ class VoiceController extends ApiControllerBase
                 'zapret.voice.waninterface' => 'POST request required'
             ]];
         }
-        $fields = $this->request->getPost('zapret');
+        $fields = $this->voiceHttpForm('saveDraft');
         if (!is_array($fields)) {
             return ['result' => 'failed', 'validations' => [
                 'zapret.voice.waninterface' => 'Missing Voice form'
@@ -249,6 +267,7 @@ class VoiceController extends ApiControllerBase
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $current = $model->getNodes();
+            $fields = VoiceSettingsPayload::restoreHttpLists($fields, $current);
             $sync = $fields['sync'] ?? null;
             if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
                 throw new \InvalidArgumentException(
@@ -275,7 +294,24 @@ class VoiceController extends ApiControllerBase
             }
 
             if ($plan['changed_fields'] !== []) {
-                $model->setNodes($plan['candidate']);
+                // getNodes() contains native option dictionaries for the
+                // unchanged WAN and target mode. Like the original shared
+                // Apply and Strategies preflight, write only the approved
+                // scalar leaves, never feed the whole read tree to setNodes().
+                $target = SettingsApply::mergeForCommit($current, $plan, 'voice');
+                foreach ($plan['changed_fields'] as $reference) {
+                    $value = $target;
+                    foreach (explode('.', $reference) as $part) {
+                        if (!is_array($value) || !array_key_exists($part, $value)) {
+                            throw new \InvalidArgumentException('Incomplete Voice draft field');
+                        }
+                        $value = $value[$part];
+                    }
+                    if (!is_string($value) ||
+                        $model->setNodeByReference($reference, $value) !== true) {
+                        throw new \InvalidArgumentException('Voice draft field validation refused');
+                    }
+                }
                 $messages = $model->performValidation(false);
                 if (count($messages) > 0) {
                     $validations = [];
@@ -342,7 +378,7 @@ class VoiceController extends ApiControllerBase
         if (!$this->request->isPost()) {
             return $failed('POST request required');
         }
-        $post = $this->request->getPost('zapret');
+        $post = $this->voiceHttpForm('apply', $listUploads);
         if (!is_array($post)) {
             return $failed('Missing Voice form');
         }
@@ -360,17 +396,17 @@ class VoiceController extends ApiControllerBase
             if (!is_array($guard) || ($guard['busy'] ?? true) !== false) {
                 return $failed('Zapret lifecycle is busy; retry after diagnostics finish');
             }
-            $sync = $post['sync'] ?? null;
-            if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
-                return $failed('Voice configuration baseline is missing; reload this page');
-            }
-            $fields = $post;
-            unset($fields['sync']);
             $preflightStage = 'model';
             $config = Config::getInstance();
             $config->lock();
             try {
                 $current = (new \OPNsense\Zapret\Zapret())->getNodes();
+                $fields = VoiceSettingsPayload::restoreHttpLists($post, $current);
+                $sync = $fields['sync'] ?? null;
+                if (!is_array($sync) || array_keys($sync) !== ['snapshot']) {
+                    return $failed('Voice configuration baseline is missing; reload this page');
+                }
+                unset($fields['sync']);
                 // No Voice validator may mask the primary WAN requirement.
                 if (WanRequirement::missingBeforeActivation($current, $fields)) {
                     return $failed(gettext('Select a WAN interface'));
@@ -386,7 +422,9 @@ class VoiceController extends ApiControllerBase
                     (string)$config, $current, $plan, 'voice'
                 );
                 $preflightStage = 'envelope';
-                $encoded = SharedApplyEnvelope::encode('voice', $fields, $sync);
+                $encoded = SharedApplyEnvelope::encode('voice',
+                    SharedApplyListUpload::compact(SharedApplyEnvelope::compactStrategies($fields, $current),
+                        $fields, $listUploads, $current, 'voice'), $sync);
             } finally {
                 $config->unlock();
             }
@@ -394,7 +432,12 @@ class VoiceController extends ApiControllerBase
             $output = trim((string)$backend->configdpRun(
                 'zapret shared_apply', ['voice', $encoded], false, 600
             ));
-            if (preg_match('/^preflight-rejected=(root-gate|bootstrap|model|decode|candidate|candidate-plan|candidate-validation|candidate-xml|candidate-size|workspace|render|runtime-build|seal|bundle-verify|config-preflight|runtime-preflight)$/D', $output, $match)) {
+            $diagnostic = SharedApplyEnvelope::failureFromReceipt($output, 'voice');
+            if ($diagnostic !== null) {
+                return ['result' => 'failed', 'applied' => false, 'requires_review' => true,
+                    'reason' => 'physical-activation-failed', 'lifecycle_result' => $diagnostic];
+            }
+            if (preg_match('/^preflight-rejected=(root-gate|bootstrap|model|decode|candidate|candidate-plan|candidate-validation|candidate-xml|candidate-size|workspace|render|runtime-build|seal|bundle-verify|config-preflight|runtime-preflight|bound-auto-required)$/D', $output, $match)) {
                 // The one FD9 worker explicitly attests failure before the
                 // shared transaction. Do not classify this as an unknown
                 // post-activation result or freeze editable Voice settings.
@@ -413,13 +456,14 @@ class VoiceController extends ApiControllerBase
                     true
                 );
             }
-            // Persisted snapshot was rechecked in native Config after save.
+            // The native receipt confirms either commit or an exact unchanged owner.
+            $decision = SharedApplyEnvelope::decisionFromReceipt($output);
             return [
                 'result' => 'saved',
                 'applied' => true,
                 'change_count' => count($plan['changed_fields']),
                 'snapshot' => VoiceSettingsSnapshot::digest($plan['candidate']),
-            ];
+            ] + ($decision === null ? [] : ['apply_decision' => $decision]);
         } catch (\InvalidArgumentException $error) {
             if ($nativeApplyDispatched) {
                 return $failed(
@@ -493,9 +537,18 @@ class VoiceController extends ApiControllerBase
             return ['state' => 'inspection-error', 'can_activate' => false,
                     'remedy' => 'invalid-status'];
         }
+        // Require the original read-only refusal envelope for this detail.
+        // An Inspect response never grants activation authority.
+        if (($payload['condition'] ?? null) === 'managed-learning-owner-pair-required' &&
+            ($payload['state'] !== 'inspection-error' ||
+             ($payload['source'] ?? null) !== 'native-common' ||
+             $payload['can_activate'] !== false)) {
+            return ['state' => 'inspection-error', 'can_activate' => false,
+                    'remedy' => 'invalid-status'];
+        }
         $result = [
             'state' => $payload['state'],
-            'can_activate' => $payload['can_activate'] === true,
+            'can_activate' => false,
             'condition' => (string)($payload['condition'] ?? ''),
             'service' => (string)($payload['service'] ?? ''),
             'rule_count' => (int)($payload['rule_count'] ?? 0),

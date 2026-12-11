@@ -11,6 +11,8 @@ require_once __DIR__ . '/apply_settings.php';
 
 use OPNsense\Zapret\Api\SettingsApply;
 use OPNsense\Zapret\Api\SharedApplyEnvelope;
+use OPNsense\Zapret\Api\SharedApplyListUpload;
+use OPNsense\Zapret\Api\VoiceSettingsSnapshot;
 
 final class StrategyPreviewCandidate
 {
@@ -19,7 +21,7 @@ final class StrategyPreviewCandidate
 
     public static function produce(string $encoded): string
     {
-        $request = SharedApplyRequest::decode($encoded);
+        $request = SharedApplyRequest::decode($encoded, true);
         if ($request['page'] !== 'strategies') {
             throw new \InvalidArgumentException('Only Strategies preview is accepted');
         }
@@ -28,9 +30,12 @@ final class StrategyPreviewCandidate
         try {
             $model = new \OPNsense\Zapret\Zapret();
             $current = $model->getNodes();
-            $fields = SharedApplyEnvelope::expandStrategies($request['fields'], $current);
+            if (array_key_exists('preview_snapshot', $request['sync'])) {
+                VoiceSettingsSnapshot::requireFresh($current, $request['sync']['preview_snapshot']);
+            }
+            $fields = SharedApplyListUpload::expand($request['fields'], $current, 'strategies', true);
             $plan = SettingsApply::prepareStrategies(
-                $current, $fields, $request['sync']['telegramips_baseline']
+                $current, $fields, SharedApplyEnvelope::strategiesBaseline($request['sync'], $current)
             );
             if (($plan['result'] ?? null) !== 'prepared') {
                 throw new \InvalidArgumentException('Strategies preview candidate refused');

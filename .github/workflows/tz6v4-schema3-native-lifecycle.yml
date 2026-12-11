@@ -3,9 +3,58 @@ name: TZ6v4 schema3 real disposable OPNsense native lifecycle canary
 on:
   pull_request:
     paths:
+      - scripts/build-curl-impersonate.sh
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
+      - scripts/test-auto-detect-fd.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+      - scripts/test-auto-detect-original-lock-handoff.py
+      - scripts/test-auto-detect-original-lock-handoff.php
+      - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
+      - scripts/test-voice-firewall-transaction.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+      - scripts/test-tz6v5-s12-graceful-stop.py
+      - src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php
+      - src/opnsense/mvc/app/views/OPNsense/Zapret/general.volt
+      - scripts/test-tz6v5-s11-typed-physical-failure.py
+      - scripts/test-tz6v5-s11-typed-physical-failure.php
+      - scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+      - src/opnsense/scripts/OPNsense/Zapret/extra_resources_upstream_guard.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - scripts/test-extra-resources-upstream-guard.py
+      - scripts/test-shared-apply-stop.sh
+      - scripts/test-shared-apply-run.sh
       - scripts/stage2-opnsense-schema3-native-lifecycle.py
-      - .github/workflows/tz6v4-schema3-native-lifecycle.yml
+      - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-auto-detect-owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/test-tz6v5-s13-bound-lab-start.py
+      - scripts/test-tz6v5-s13-bound-lab-gate.py
+      - scripts/test-tz6v5-s13-bound-lab-native.py
+      - scripts/test-tz6v5-s13-lab-cleanup-native.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_cleanup_evidence.py
+      - scripts/test-strategy-lab-cleanup-evidence.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_semantic_witness.py
+      - src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
+      - scripts/test-tz6v5-s13-lab-semantic-witness.py
+      - scripts/test-tz6v5-s13-lab-semantic-jq.py
+      - scripts/test-strategy-lab-restoration-recovery.sh
       - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
+      - scripts/test-voice-common-apply-runtime.sh
+      - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-no-change.py
+      - scripts/test-tz6v5-s13-auto-restart-bound.py
+      - scripts/test-auto-restart-policy.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_origin_map.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
@@ -15,17 +64,84 @@ on:
       - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_learning_gc.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/voice_ipfw_adapter.py
       - src/opnsense/scripts/OPNsense/Zapret/backend/validator.sh
+  push:
+    branches: [draft/tz6v5-s10-integration-repair, 'ci/native/s14-wan/**', 'ci/native/s14-force/**']
+    paths:
+      - .github/workflows/tz6v4-schema3-native-lifecycle.yml
+      - scripts/build-curl-impersonate.sh
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
+      - scripts/test-auto-detect-fd.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+      - scripts/test-auto-detect-original-lock-handoff.py
+      - scripts/test-auto-detect-original-lock-handoff.php
+      - src/opnsense/scripts/OPNsense/Zapret/backend/voice_firewall_transaction.py
+      - scripts/test-voice-firewall-transaction.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+      - scripts/test-tz6v5-s12-graceful-stop.py
+      - src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php
+      - src/opnsense/mvc/app/views/OPNsense/Zapret/general.volt
+      - scripts/test-tz6v5-s11-typed-physical-failure.py
+      - scripts/test-tz6v5-s11-typed-physical-failure.php
+      - scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+      - src/opnsense/scripts/OPNsense/Zapret/extra_resources_upstream_guard.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_shared_apply_source_gate.py
+      - scripts/test-extra-resources-upstream-guard.py
+      - scripts/test-shared-apply-stop.sh
+      - scripts/test-shared-apply-run.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/test-tz6v5-s13-bound-lab-start.py
+      - scripts/test-tz6v5-s13-bound-lab-gate.py
+      - scripts/test-tz6v5-s13-bound-lab-native.py
+      - scripts/test-tz6v5-s13-lab-cleanup-native.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_cleanup_evidence.py
+      - scripts/test-strategy-lab-cleanup-evidence.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_semantic_witness.py
+      - src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
+      - scripts/test-tz6v5-s13-lab-semantic-witness.py
+      - scripts/test-tz6v5-s13-lab-semantic-jq.py
+      - scripts/test-strategy-lab-restoration-recovery.sh
+      - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+      - scripts/test-tz6v5-s11-original-fd9-before-after.py
+      - scripts/test-tz6v5-s11-saved-start-coordinator.py
+      - scripts/test-tz6v5-s13-restart-unchanged.py
+      - scripts/test-tz6v5-s13-no-change.py
+      - scripts/test-tz6v5-s13-auto-restart-bound.py
+      - scripts/test-auto-restart-policy.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_durable.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
+      - scripts/test-voice-common-apply-runtime.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_post_drop.py
+      - scripts/test-tz6v5-s11-linked-zero-reown.py
+      - scripts/test-auto-detect-owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_owner.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - scripts/stage2-opnsense-schema3-native-lifecycle.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/neutral_schema3_quiescent_preimage.py
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: tz6v4-schema3-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: tz6v4-schema3-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   source:
+    if: >-
+      ${{ !(startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') ||
+            startsWith(github.ref, 'refs/heads/ci/native/s14-force/')) ||
+      (github.event_name == 'push' && github.event.sender.id == 309637356 &&
+       github.event.created && !github.event.deleted && !github.event.forced &&
+       (github.ref == format('refs/heads/ci/native/s14-wan/{0}', github.sha) ||
+        github.ref == format('refs/heads/ci/native/s14-force/{0}', github.sha))) }}
     name: Fail-closed canary syntax, source and non-FreeBSD refusal
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -36,10 +152,156 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - run: |
+      - name: Focused qualified S14 WAN/force source preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        run: |
           set -eu
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-force/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3.13 -m pip install idna
+          if [[ "$GITHUB_REF" == refs/heads/ci/native/s14-force/* ]]; then
+            python3.13 scripts/test-tz6v5-s12-force-intent.py & p1=$!
+            python3.13 scripts/test-tz6v5-s12-graceful-stop.py & p2=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p3=$!
+          else
+            python3.13 scripts/test-nce-list-lifecycle-source.py & p1=$!
+            python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test & p2=$!
+            python3.13 scripts/test-tz6v5-s05f1-reload-check.py & p3=$!
+          fi
+          rc=0
+          for pid in "$p1" "$p2" "$p3"; do wait "$pid" || rc=1; done
+          test "$rc" = 0
+          rc=0
+          mode=--native-static-ipv6-wan
+          [[ "$GITHUB_REF" != refs/heads/ci/native/s14-force/* ]] || mode=--native-start-physical
+          refusal=$(python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py "$mode" 2>&1) || rc=$?
+          test "$rc" = 2
+          test "$refusal" = 'TZ6V4_SCHEMA3_NATIVE=REFUSED:NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL'
+      - if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        run: |
+          set -eu
+          sh -n scripts/build-curl-impersonate.sh
+          python3.13 scripts/test-native-curl-ci-route.py
+          # Parse the complete Stop/Start fixture before expensive source probes.
+          sh -n scripts/test-shared-apply-stop.sh
+          sh -n scripts/test-shared-apply-run.sh
+          # Match the native packaging boundary before provisioning FreeBSD.
+          for executable in src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh; do
+            test "$(git ls-files --stage -- "$executable" | cut -d' ' -f1)" = 100755 || {
+              echo "::error::Native executable Git mode must be 100755: $executable"
+              exit 1
+            }
+            test -x "$executable"
+          done
           python3.13 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py
           python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+          python3.13 scripts/test-nce-auto-lifecycle-source.py
+          python3.13 scripts/test-nce-list-lifecycle-source.py
+          python3.13 scripts/test-auto-detect-post-drop.py
+          python3.13 scripts/test-auto-detect-owner.py
+          php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+          python3.13 scripts/test-auto-detect-original-lock-handoff.py
+          python3.13 scripts/test-voice-firewall-transaction.py
+          python3.13 scripts/test-voice-ipfw-adapter.py
+          python3.13 scripts/test-voice-live-inspect.py
+          python3.13 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests \
+            OriginalQuiescentTests.test_first_inert_wan_uses_sealed_candidate_not_disabled_base \
+            OriginalQuiescentTests.test_running_inert_changed_wan_uses_sealed_candidate_and_original_locks \
+            OriginalQuiescentTests.test_first_learning_wan_uses_sealed_candidate_before_config_save
+          python3.13 scripts/test-tz6v5-s11-linked-zero-reown.py
+          python3.13 scripts/test-tz6v5-s11-saved-start-build.py
+          python3.13 scripts/test-tz6v5-s10b2b1-original-schema3-preimage.py GenuineNativePromotedS10b2b1.test_changed_auto_schedule_successor_requires_two_digests_and_exact_release GenuineNativePromotedS10b2b1.test_start_successor_preserves_generated_release_except_epoch_identity
+          python3.13 scripts/test-tz6v5-s11-saved-start-coordinator.py
+          python3.13 scripts/test-tz6v5-s12-graceful-stop.py
+          python3.13 scripts/test-tz6v5-s12-supervisor-pair.py
+          sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/common.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/launcher.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/supervisor.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
+          sh scripts/test-shared-apply-stop.sh
+          sh scripts/test-shared-apply-run.sh
+          sh scripts/test-s13-stopped-apply-receipt.sh
+          sh scripts/test-voice-common-apply-runtime.sh
+          sh scripts/test-voice-common-engine-census.sh
+          python3.13 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+          php -l src/opnsense/scripts/OPNsense/Zapret/shared_apply_config.php
+          php scripts/test-shared-apply-config.php
+          python3.13 scripts/test-protected-pkg-update.py -q
+          python3.13 scripts/test-auto-restart-policy.py
+          python3.13 scripts/test-tz6v5-s13-auto-restart-bound.py
+          python3.13 scripts/test-tz6v5-s13-restart-unchanged.py
+          python3.13 scripts/test-tz6v5-s13-no-change.py
+          python3.13 scripts/test-shared-apply-operation.py TestJournal.test_published_wal_inode_is_synced_after_rename_and_directory
+          python3.13 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+            OriginalFd9SourceGate.test_running_trace_only_complete_fixed_codes \
+            OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file \
+            OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
+            OriginalFd9SourceGate.test_s13_changed_wan_detached_gate_preserves_both_capture_pins \
+            OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
+            OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
+            OriginalFd9SourceGate.test_s13_first_inert_public_handoff_only_original_bound_coordinator \
+            OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
+            OriginalFd9SourceGate.test_s13_managed_found_preview_uses_original_p1_cas \
+            OriginalFd9SourceGate.test_s13_running_promotion_checkpoints_original_wal_before_any_stop \
+            OriginalFd9SourceGate.test_s13_running_apply_parent_retains_original_idle_queue \
+            OriginalFd9SourceGate.test_s13_running_idle_producer_pin_and_inherited_observation \
+            OriginalFd9SourceGate.test_s13_running_voice_page_lineage_keeps_original_wal_and_queue \
+            OriginalFd9SourceGate.test_s13_voice_structural_dispatch_requires_explicit_page_and_no_fallback \
+            OriginalFd9SourceGate.test_s13_running_cutover_real_observer_changed_and_unchanged_config \
+            OriginalFd9SourceGate.test_s13_running_cutover_joins_original_actuator_once \
+            OriginalFd9SourceGate.test_s13_running_config_commit_only_after_saved_proof \
+            OriginalFd9SourceGate.test_s13_running_recovery_keeps_original_running_owner \
+            OriginalFd9SourceGate.test_s13_running_recovery_dispatch_exact_receipt \
+            OriginalFd9SourceGate.test_s10_prepared_dispatch_joins_managed_route_without_lifecycle_fallback \
+            OriginalFd9SourceGate.test_s10_managed_handoff_joins_original_config_owner_and_refuses_drift
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SharedApplyEnvelope.php
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/SettingsController.php
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/VoiceController.php
+          php scripts/test-shared-apply-envelope.php
+          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-runtime.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-start.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-gate.py
+          python3.13 scripts/test-tz6v5-s13-bound-lab-native.py --self-test
+          python3.13 -m py_compile scripts/test-tz6v5-s13-lab-cleanup-native.py
+          python3.13 scripts/test-tz6v5-s13-lab-cleanup-native.py --self-test
+          if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
+              ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1 \
+              ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1 \
+              ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1 \
+              ZAPRET2_NATIVE_PROJECT_SHA=1111111111111111111111111111111111111111 \
+              python3.13 scripts/test-tz6v5-s13-lab-cleanup-native.py --native \
+              >/tmp/s13-native-census-refusal.log 2>&1; then
+            echo '::error::R3 native census accepted on Linux'
+            exit 1
+          fi
+          grep -F S13_NATIVE_LAB_CENSUS_DISPOSABLE_ONLY /tmp/s13-native-census-refusal.log
+          python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/strategy_lab_semantic_witness.py
+          python3.13 scripts/test-tz6v5-s13-lab-semantic-witness.py
+          python3.13 scripts/test-tz6v5-s13-lab-semantic-jq.py
+          sh scripts/test-strategy-lab-restoration-recovery.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+          python3.13 scripts/test-strategy-lab-durable.py -v
+          python3.13 scripts/test-auto-detect-learning-retirement.py
+          python3.13 scripts/test-auto-detect-minute.py
+          python3.13 scripts/test-strategy-lab-durable-bridge.py
+          PYTHONPATH=src/opnsense/scripts/OPNsense/Zapret/backend python3.13 scripts/test-strategy-lab-cleanup-evidence.py -v
+          sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/lifecycle.sh
+          python3.13 scripts/test-tz6v5-s11-original-fd9-before-after.py
+          python3.13 scripts/test-tz6v5-s11-native-probe-result.py
+          python3.13 scripts/test-tz6v5-s11-typed-physical-failure.py
+          php -l src/opnsense/mvc/app/controllers/OPNsense/Zapret/Api/ServiceController.php
+          php scripts/test-tz6v5-s11-typed-physical-failure.php
+          python3.13 scripts/test-tz6v5-s11-cli-early-args.py
+          python3.13 scripts/test-extra-resources-upstream-guard.py
+          python3.13 scripts/test-auto-detect-fd.py --self-test
+          sh scripts/test-auto-detect-fd9-launch.sh
+          sh -n src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh
           sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
           if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
               ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1 \
@@ -50,8 +312,16 @@ jobs:
             exit 1
           fi
           grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/tz6v4-native-refusal.log
+          for mode in prepare verify; do
+            if python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-running-auto-recovery-reboot-${mode} >/tmp/s13-reboot-linux-refusal.log 2>&1; then
+              echo '::error::S13 reboot mode accepted Linux'
+              exit 1
+            fi
+            grep -F NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL /tmp/s13-reboot-linux-refusal.log
+          done
 
   native:
+    if: ${{ !startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && !startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
     needs: source
     name: Native RUNNING schema3 unchanged/edited Apply + original FD9 Stop Boot Restart
     runs-on: ubuntu-latest
@@ -60,6 +330,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Restore exact signed curl archive cache
+        if: github.event_name == 'push'
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
       - name: Qualified one-use OPNsense 26.7 filesystem and real engine
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
@@ -72,10 +349,12 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            /bin/df -T /conf /var/db /usr/local/etc
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
+            if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
             export ZAPRET2_G04_DISPOSABLE_NATIVE=1
@@ -84,9 +363,149 @@ jobs:
             export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
+            /usr/local/bin/python3 scripts/test-tz6v5-s12-graceful-stop.py
+            /usr/local/bin/python3 scripts/test-tz6v5-s12-supervisor-pair.py
+            /usr/local/bin/python3 scripts/test-tz6v5-s11-linked-zero-reown.py -q
+            if [ '${{ github.event_name }}' = push ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
+            else
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native
+            fi
+
+  native-stopped-list:
+    needs: source
+    name: Native first schema1 and changed STOPPED All/List Apply matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') && 30 || 85 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Restore exact signed curl archive cache
+        if: github.event_name == 'push'
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+      - name: S14 qualified WAN/force archive and virtualization preflight
+        if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            "refs/heads/ci/native/s14-wan/$GITHUB_SHA"|"refs/heads/ci/native/s14-force/$GITHUB_SHA") ;;
+            *) exit 2 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo test -c /dev/kvm
+          sudo test -r /dev/kvm
+          sudo test -w /dev/kvm
+          timeout 50 sudo apt-get -s install -y --no-install-recommends qemu-utils qemu-system-x86 ovmf >/dev/null
+          probe_archive() {
+            local label="$1" target="$2" stats='' rc=0
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE_BEGIN\n' "$label"
+            stats=$(curl --fail --silent --show-error --head --location --connect-timeout 10 --max-time 40 \
+              --output /dev/null --write-out 'http=%{http_code} connect=%{time_connect} total=%{time_total}' "$target") || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=REFUSED curl_rc=%s %s\n' "$label" "$rc" "$stats" >&2
+              return "$rc"
+            fi
+            printf 'S14_WAN_ARCHIVE_%s_HOST_PROBE=PASS %s\n' "$label" "$stats"
+          }
+          probe_archive VM_IMAGE https://github.com/anyvm-org/opnsense-builder/releases/download/v2.0.0/opnsense-26.7.qcow2.zst
+          probe_archive PKG_CATALOGUE https://mirror.level66.services/opnsense-dist/FreeBSD:15:amd64/26.7/MINT/26.7.10/latest/data.pkg
+          echo S14_WAN_ARCHIVE_HOST_PREFLIGHT=PASS
+      - name: Qualified one-use OPNsense 26.7 filesystem and real engine
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: ${{ github.event_name == 'push' }}
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            /bin/df -T /conf /var/db /usr/local/etc
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}' = true ]; then
+              # Same signed archive catalogue preflight used by accepted
+              # S14 G07; no retry/fallback to the known-missing gmake mirror.
+              export GITHUB_ACTIONS=true
+              archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+              trap 'rm -rf "$archive_dir"' 0
+              archive_rc=0
+              archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+              printf '%s\n' "$archive_log"
+              archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+              if [ "$archive_rc" -ne 78 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+                 [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+                 [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+                echo S14_WAN_ARCHIVE_HANDOFF_REFUSED >&2
+                exit 1
+              fi
+              export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+              unset archive_log archive_rc archive_marker
+              echo S14_WAN_ARCHIVE_HANDOFF=PASS
+            else
+              pkg update -f
+              pkg install -y git ca_root_nss jq pkgconf luajit
+            fi
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
+            # Keep the qualified first-OFF path for PR/manual regression;
+            # draft push qualifies the distinct first-ON durable transaction.
+            if [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-static-ipv6-wan
+            elif [ '${{ startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}' = true ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-start-physical
+            elif [ '${{ github.event_name }}' = push ]; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-first-on-list
+            else
+              /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-list
+            fi
+      - name: Check archive cache before save
+        if: github.event_name == 'push' && steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          lock = json.loads(Path("compatibility.json").read_text())["private_curl_impersonate"]
+          import re
+          cache = Path(".ci-private-curl-cache")
+          assert cache.is_dir() and not cache.is_symlink()
+          entries = list(cache.rglob("*"))
+          assert all(not e.is_symlink() and (e.is_dir() or e.is_file()) for e in entries)
+          files = [e for e in entries if e.is_file()]
+          assert lock["selection"] == "pinned" and len(files) == 1
+          p = files[0]
+          assert re.fullmatch(r"([0-9A-Za-z_][0-9A-Za-z._,+~$-]*/)*curl-impersonate-[0-9A-Za-z._,+~$-]+\.pkg", p.relative_to(cache).as_posix())
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == lock["source_pkg_sha256"]
+          PY
+      - name: Save qualified signed curl archive cache
+        if: github.event_name == 'push' && steps.curl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: ${{ steps.curl-cache.outputs.cache-primary-key }}
+
 
   native-crash:
+    if: github.event_name != 'push'
     needs: source
     name: Real original worker crash after fsynced N then original FD9 Boot repair
     runs-on: ubuntu-latest
@@ -107,8 +526,9 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            /bin/df -T /conf /var/db /usr/local/etc
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1

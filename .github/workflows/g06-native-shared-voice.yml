@@ -29,8 +29,10 @@ jobs:
       - name: Check G06 specific scripts and transactions
         run: |
           set -eu
+          python3.13 -m py_compile scripts/stage2-opnsense-g04-native-config.py scripts/stage2-opnsense-g04-native-runtime.py
           python3.13 -m py_compile scripts/stage2-opnsense-g06-native-shared-voice.py
           python3.13 scripts/stage2-opnsense-g06-native-shared-voice.py --self-test
+          php scripts/test-voice-native-config-commit.php
           # Other shell/Python suites already run in the central CI where
           # the required qualified runtime/shim is prepared. Do not run
           # duplicate unqualified copies on plain Ubuntu (GH-066–070).
@@ -57,7 +59,7 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
@@ -67,5 +69,5 @@ jobs:
             export ZAPRET2_G06_SHARED_NATIVE=1
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py
+            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
             /usr/local/bin/python3 scripts/stage2-opnsense-g06-native-shared-voice.py run

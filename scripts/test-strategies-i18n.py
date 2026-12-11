@@ -261,6 +261,9 @@ if shutil.which("node"):
     click = view[view.index('        $("#reconfigureAct").off'):
                  view.index("        updateServiceControlUI('zapret');\n    });")]
     click = re.sub(r"\{\{[^{}]*\}\}", "fixture", click)
+    preview = view[view.index("        $('#zapretPreviewAct').off"):
+                   view.index("        // One original-FD9 Apply")]
+    preview = re.sub(r"\{\{[^{}]*\}\}", "fixture", preview)
     fixture = r"""
 const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
@@ -270,10 +273,12 @@ const values = {
     "zapret.hostlist.userdomains": "", "zapret.hostlist.excludedomains": ""
 };
 const document = {getElementById: id => ({value: values[id]})};
-let handler, request;
+let handler, previewHandler, request;
 const $ = selector => ({
     val: () => typeof selector === 'string' ? values[selector.slice(1)] : selector.value,
-    off: () => ({on: (_, fn) => {handler = fn;}})
+    off: () => ({on: (_, fn) => {
+        if (selector === '#zapretPreviewAct') previewHandler = fn; else handler = fn;
+    }})
 });
 $.param = object => {
     assert.deepEqual(Object.keys(object), ['zapret']);
@@ -287,7 +292,7 @@ $.param = object => {
 $.ajax = data => {
     assert.equal(request, undefined);
     request = data;
-    const chain = {done: () => chain, fail: () => chain};
+    const chain = {done: () => chain, fail: () => chain, always: () => chain};
     return chain;
 };
 const getFormData = () => ({
@@ -303,6 +308,9 @@ const getFormData = () => ({
     zapretUserFound: values.zapretUserFound, zapretSharedFound: values.zapretSharedFound
 });
 const isRussian = false, reconcileStrategiesApplyControls = () => {};
+const setRuntimeBusy = () => {};
+const showRuntimeError = () => {};
+let releaseNeedsReview = false, extraRemovePending = false;
 let strategiesApplyPending = false, strategiesApplyNeedsReview = false, previewPending = false,
     extraBusy = false, extraInstallPending = false, extraNeedsReview = false,
     runtimeWasBusy = false, releaseApplyPending = false;
@@ -342,7 +350,7 @@ assert.equal(request.data.has('zapret[hostlist][userdomains]'), false);
 assert.equal(request.data.get('zapret[hostlist][excludedomains]'), '');
 const upload = request.data.get('found_intent');
 assert.equal(upload.name, 'found-intent.json');
-upload.text().then(value => {
+upload.text().then(async value => {
     const payload = JSON.parse(value);
     assert.equal(payload.sources.youtube.draft, values.zapretYoutubeFound);
     assert.equal(payload.sources.youtube.base.revision, revision);
@@ -371,10 +379,57 @@ upload.text().then(value => {
     assert.equal(request.data.get('found_intent_expected'), null);
     assert.equal(request.data.has('zapret[hostlist][youtubedomains]'), false);
     assert.equal(request.data.has('zapret[hostlist][userdomains]'), false);
+    // Same user-visible Preview click: keep unchanged large manual input out
+    // of HTTP, send actual edited bytes and exact existing manifest.
+    request = undefined; strategiesApplyPending = false;
+    const large = 'a.com\n'.repeat(295684) + 'x.io\n';
+    values['zapret.hostlist.userdomains'] = large;
+    fiveManualBaseline.user = large;
+    fiveHostlistBase.editors.user_manual = {owner:'config', status:'populated',
+        length_bytes:Buffer.byteLength(large), revision:createHash('sha256')
+            .update(Buffer.from('present\0' + large)).digest('hex')};
+    values['zapret.hostlist.youtubedomains'] = 'edited.example.org\n';
+    previewHandler({preventDefault() {}});
+    assert.equal(request.url, '/api/zapret/settings/preview');
+    assert.equal(request.processData, false);
+    assert.equal(request.contentType, false);
+    assert.ok(request.data instanceof FormData);
+    const pm = JSON.parse(request.data.get('strategies_lists_manifest'));
+    assert.equal(pm.sources.user_manual.changed, false);
+    assert.equal(pm.sources.user_manual.length_bytes, 1774109);
+    assert.equal(pm.sources.youtube_manual.changed, true);
+    assert.equal(request.data.has('zapret[hostlist][userdomains]'), false);
+    assert.equal(request.data.get('zapret[hostlist][youtubedomains]'), 'edited.example.org\n');
+    assert.equal(request.data.has('found_intent'), false);
+    // Full replacement uses exactly one file part, no duplicate text POST.
+    request = undefined; previewPending = false; strategiesApplyPending = false;
+    values['zapret.hostlist.youtubedomains'] = 'changed.example.org\n'.repeat(5000);
+    previewHandler({preventDefault() {}});
+    assert.deepEqual(JSON.parse(request.data.get('list_upload_manifest')), ['youtubedomains']);
+    assert.equal(request.data.has('zapret[hostlist][youtubedomains]'), false);
+    assert.equal(await request.data.get('list_youtubedomains').text(), values['zapret.hostlist.youtubedomains']);
+    request = undefined; previewPending = false; strategiesApplyPending = false;
+    handler({preventDefault() {}});
+    assert.deepEqual(JSON.parse(request.data.get('list_upload_manifest')), ['youtubedomains']);
+    assert.equal(await request.data.get('list_youtubedomains').text(), values['zapret.hostlist.youtubedomains']);
+    // A multi-megabyte value stays one HTTP request, bounded file parts.
+    request = undefined; strategiesApplyPending = false;
+    values['zapret.hostlist.youtubedomains'] = 'abcdefghijklmno.example.org\n'.repeat(90000);
+    handler({preventDefault() {}});
+    const split = JSON.parse(request.data.get('list_upload_manifest'));
+    assert.deepEqual(split, [{field:'youtubedomains',parts:3}]);
+    const pieces = [];
+    for (let i=0;i<3;i++) {
+        const part = request.data.get('list_youtubedomains_'+i);
+        assert.ok(part.size <= 1048576);
+        pieces.push(await part.arrayBuffer());
+    }
+    assert.equal(Buffer.concat(pieces.map(x=>Buffer.from(x))).toString(),values['zapret.hostlist.youtubedomains']);
+    assert.equal(request.data.has('zapret[hostlist][youtubedomains]'),false);
     console.log(value);
 });
 """
-    sent = subprocess.run(["node", "-"], input=fixture + form_code + helpers + click + invoke,
+    sent = subprocess.run(["node", "-"], input=fixture + form_code + helpers + preview + click + invoke,
                           text=True, capture_output=True, check=False)
     assert sent.returncode == 0, sent.stderr
     parsed = json.loads(sent.stdout)

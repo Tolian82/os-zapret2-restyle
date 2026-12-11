@@ -8,7 +8,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 SOURCE=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
 RUNTIME=$(dirname "$SOURCE")/backend/apply_runtime.sh
 sed -n '/^shared_apply_execute_service()$/,/^}$/p' "$SOURCE" > "$ROOT/executor.sh"
-for entry in shared_apply_unbound_root_preflight_service shared_apply_record_current_service shared_apply_activate_and_commit_service; do
+for entry in shared_apply_unbound_root_preflight_service shared_apply_record_current_service shared_apply_activate_and_commit_service shared_apply_existing_stopped_legacy_auto_service; do
     sed -n "/^$entry()$/,/^}$/p" "$SOURCE" >> "$ROOT/executor.sh"
 done
 sed -n '/^apply_runtime_observer_retirement_preflight()$/,/^}$/p' "$RUNTIME" >> "$ROOT/executor.sh"
@@ -57,6 +57,11 @@ shared_apply_require_tools() { return 0; }
 # transition ledger. An expected post-PREPARED refusal must still return 70.
 common_error() { :; }
 shared_apply_bundle_service() { printf "bundle:%s\n" "$1" >> "$LOG"; [ "$1" != verify ] || [ "$BAD_BUNDLE" = 0 ]; }
+shared_apply_original_source_gate() {
+    [ "$#" -eq 2 ] && [ "$1" = "$ID" ] && [ "$2" = --sealed ] || return 69
+    echo source-recheck >> "$LOG"
+    [ "$SOURCE_RECHECK_OK" = 1 ]
+}
 shared_apply_native_config() {
     case "$1" in
         preflight) [ "$CONFIG_PREFLIGHT_RC" = 0 ] || return "$CONFIG_PREFLIGHT_RC"; echo '{"snapshot":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","enabled":"1","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","candidate":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fields":["voice.telegram.enabled"]}' ;;
@@ -145,7 +150,7 @@ apply_runtime_verify_retired_legacy_committed() {
     echo runtime-final-verify >> "$LOG"
     [ "$FINAL_RC" -eq 0 ]
 }
-reset() { : > "$LOG"; FOUND_DRIFT=0; export FOUND_DRIFT; FINISH_FAIL=0; SAVE_RC=0; ACTIVATE_RC=0; RESTORE_RC=0; COMMIT_RC=0; BAD_RECORD=none; BAD_BUNDLE=0; TAMPER_DURING_ACTIVATION=0; PROBE_RC=0; ATTEST_RC=0; ATTEST_COUNT=0; ATTEST_FAIL_AT=0; SAVED_RC=0; SAVED_DIGEST_DRIFT=0; SAVED_MODE_DRIFT=0; BAD_OWNER=0; REHYDRATE_RC=0; PRE_DRIFT=0; CONFIG_PREFLIGHT_RC=0; COMMIT_OWNER=0; FINAL_RC=0; PROBE_COUNT=0; STAGE_ROOT_AFTER_PROBE=0; STAGE_ROOT_AFTER_PREPARED=0; FINAL_PROBE_FAIL=0; FINAL_TREE_OK=1; FINAL_ENGINE=1; FINAL_MONITOR=1; _apply_engine=0; }
+reset() { : > "$LOG"; unset _shared_prepare_receipt; SOURCE_RECHECK_OK=1; FOUND_DRIFT=0; export FOUND_DRIFT; FINISH_FAIL=0; SAVE_RC=0; ACTIVATE_RC=0; RESTORE_RC=0; COMMIT_RC=0; BAD_RECORD=none; BAD_BUNDLE=0; TAMPER_DURING_ACTIVATION=0; PROBE_RC=0; ATTEST_RC=0; ATTEST_COUNT=0; ATTEST_FAIL_AT=0; SAVED_RC=0; SAVED_DIGEST_DRIFT=0; SAVED_MODE_DRIFT=0; BAD_OWNER=0; REHYDRATE_RC=0; PRE_DRIFT=0; CONFIG_PREFLIGHT_RC=0; COMMIT_OWNER=0; FINAL_RC=0; PROBE_COUNT=0; STAGE_ROOT_AFTER_PROBE=0; STAGE_ROOT_AFTER_PREPARED=0; FINAL_PROBE_FAIL=0; FINAL_TREE_OK=1; FINAL_ENGINE=1; FINAL_MONITOR=1; _apply_engine=0; }
 expect_status() {
     expected="$1"; shift
     set +e
@@ -159,6 +164,13 @@ expect_status() {
 reset
 expect_status 0 'bundle:verify runtime-probe record:prepared record:activating runtime-activate record:activated bundle:verify runtime-attest config-save record:config-saved config-readback runtime-attest runtime-commit bundle:verify runtime-tree runtime-probe record:committed '
 grep -Fqx "applied-id=$ID" "$ROOT/response.txt" || fail "successful receipt"
+# The combined original producer must be rechecked before any mutation.
+reset; _shared_prepare_receipt="prepared-id=$ID"; SOURCE_RECHECK_OK=0
+expect_status 0 'bundle:verify source-recheck '
+grep -Fqx 'preflight-rejected=seal' "$ROOT/response.txt" ||
+    fail "same-source drift crossed the original mutation boundary"
+reset; _shared_prepare_receipt="prepared-id=$ID"
+expect_status 0 'bundle:verify source-recheck runtime-probe record:prepared record:activating runtime-activate record:activated bundle:verify runtime-attest config-save record:config-saved config-readback runtime-attest runtime-commit bundle:verify runtime-tree runtime-probe record:committed '
 # S10b2a: real original executor refuses ANY unbound/pending root before
 # native candidate/save/journal/IPFW. A symlink including a dangling target
 # is not an absent root. The S10a owner will later use a separate bound path.
@@ -293,3 +305,47 @@ expect_status 0 'bundle:verify '
 grep -Fqx 'preflight-rejected=observer-generation' "$ROOT/response.txt" ||
     fail "invalid original epoch map reached runtime mutation"
 echo 'PASS: original FD9 Apply fault matrix and unqualified observer refusal'
+
+# The observed no-WAL STOPPED ordinary route is not permission to adopt
+# first enable, unknown work, native observers or immutable roots.
+(
+    LEGACY_ROOT="$ROOT/legacy-scope"
+    mkdir -p "$LEGACY_ROOT/work/$ID" "$LEGACY_ROOT/active"
+    ACTIVE_DIR="$LEGACY_ROOT/active"
+    _shared_apply_root="$LEGACY_ROOT/work/$ID"
+    _shared_apply_id="$ID"
+    _shared_run_page=strategies
+    _shared_run_encoded=fixture
+    _shared_prepare_receipt="prepared-id=$ID"
+    HOSTLIST_MODE=auto
+    _shared_apply_base=a
+    _shared_apply_candidate=b
+    _shared_apply_fields=hostlist.mode
+    SUPERVISOR_DAEMON_PIDFILE="$LEGACY_ROOT/daemon.pid"
+    printf '%s\n' '--filter-tcp=80' > "$ACTIVE_DIR/dvtws.args"
+    : > "$ACTIVE_DIR/tcp-ports.txt"
+    : > "$ACTIVE_DIR/udp-ports.txt"
+    shared_apply_has_record_service() { [ "${HAS_RECORD:-0}" = 1 ]; }
+    validator_validate_runtime_modes() { [ "$1" = "$ACTIVE_DIR" ]; }
+    shared_apply_existing_stopped_legacy_auto_service || fail "old stopped ordinary route refused"
+    HAS_RECORD=1
+    if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted WAL"; fi
+    HAS_RECORD=0
+    _shared_apply_fields=general.enabled,hostlist.mode
+    if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted first enable"; fi
+    _shared_apply_fields=hostlist.mode
+    for marker in voice-plan.json manifest.json .manifest.json.pending auto-detect-source-map.json auto-detect-generation.json; do
+        ln -s missing "$ACTIVE_DIR/$marker"
+        if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted $marker"; fi
+        rm "$ACTIVE_DIR/$marker"
+    done
+    mkdir "$LEGACY_ROOT/work/foreign"
+    if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted foreign work"; fi
+    rmdir "$LEGACY_ROOT/work/foreign"
+    : > "$SUPERVISOR_DAEMON_PIDFILE"
+    if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted PID residue"; fi
+    rm "$SUPERVISOR_DAEMON_PIDFILE"
+    printf '%s\n' '--hostlist-auto=/foreign' > "$ACTIVE_DIR/dvtws.args"
+    if shared_apply_existing_stopped_legacy_auto_service; then fail "old route accepted native observer"; fi
+    echo "PASS: existing stopped ordinary Auto route and immutable-root refusals"
+)

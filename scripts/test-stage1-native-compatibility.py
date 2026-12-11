@@ -80,7 +80,7 @@ class Stage1NativePolicyTests(unittest.TestCase):
                 "PLUGIN_ABI": TARGET["opnsense_product_abi"],
                 "PLUGIN_HASH": "f"*40, "PLUGIN_WWW": native.PROJECT_URL,
                 "PLUGIN_PYTHON": "313",
-                "PLUGIN_DEPENDS": "python313 gmake pkgconf luajit git jq ca_root_nss",
+                "PLUGIN_DEPENDS": "python313 pkgconf luajit git jq ca_root_nss",
                 "PLUGIN_DEVEL": ""}
         deps = {n: {} for n in vars["PLUGIN_DEPENDS"].split()}
         with patch.object(native.private.old, "mkvar",

@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
+import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from neutral_shared_apply_source_gate import LearningSingleEditPreimage
 import subprocess
 
 from auto_detect_fd import OwnerToken, _START, _owner_snapshot
@@ -32,7 +37,7 @@ from shared_apply_operation import (
     SharedApplyOperation, SharedOperationError, DEFAULT_ROOT,
 )
 from shared_apply_seal import (
-    WORK, SharedBundleError, verify_seal, _release_hash,
+    WORK, SharedBundleError, verify_seal, _release_hash, _release_difference_counts,
 )
 from voice_ipfw_adapter import require_lifecycle_lock
 from voice_live_inspect import (
@@ -97,8 +102,129 @@ def _full_prior_tree(previous_work: Path, active: Path,
     expected = seal["sha256"]["release"]
     active_digest = _release_hash(active, owner_uid)
     if active_digest != expected:
+        # Diagnostic only. Failure to collect metadata never changes the refusal.
+        try:
+            counts = _release_difference_counts(previous_work / "release", active,
+                                                owner_uid, expected, active_digest)
+            print("PREVIOUS_TREE_DIAG " + json.dumps(counts, sort_keys=True), file=sys.stderr)
+        except (OSError, ValueError, RuntimeError):
+            try:
+                print("PREVIOUS_TREE_DIAG unavailable", file=sys.stderr)
+            except OSError:
+                pass
         raise PreviousPhysicalRefused("PREVIOUS_FULL_ACTIVE_TREE_CHANGED")
     return active_digest
+
+
+def _prepared_prior_tree(record: dict, previous_work: Path, active: Path,
+                         owner_uid: int, learning_preview=None) -> tuple[str, str]:
+    """Keep the old immutable seal distinct from an ACK-projected live tree.
+
+    Only the original native pre-Config caller supplies the projector. A
+    read-only projection is not a locked CAS/Restart witness; the existing
+    final locked equality check deliberately continues to refuse this delta.
+    """
+    from auto_detect_original_lock_handoff import _prepared_preview_scope
+
+    try:
+        digest = _full_prior_tree(previous_work, active, owner_uid)
+        return digest, digest
+    except PreviousPhysicalRefused as exc:
+        if (str(exc) != "PREVIOUS_FULL_ACTIVE_TREE_CHANGED" or
+                not callable(learning_preview) or not _prepared_preview_scope(record) or
+                previous_work.name != record["previous"]["id"]):
+            raise
+    seal = verify_seal(previous_work, owner=owner_uid)
+    observed = _release_hash(active, owner_uid)
+    try:
+        projected = learning_preview(record)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_NOT_ATTESTED") from exc
+    if (type(projected) is not str or projected != observed or
+            verify_seal(previous_work, owner=owner_uid) != seal or
+            _release_hash(active, owner_uid) != observed):
+        raise PreviousPhysicalRefused("PREVIOUS_ACK_TREE_CHANGED")
+    return seal["sha256"]["release"], observed
+
+
+def _recovery_prior_tree(record: dict, previous_work: Path, active: Path,
+                         owner_uid: int) -> str:
+    """Read the exact ACK-qualified retired full tree, never arbitrary drift."""
+    from shared_apply_operation import _validate_record, _running_auto_retired_projection
+    from auto_detect_origin_map import verify_learning_recovery_successor
+    _validate_record(record)
+    if (not _running_auto_retired_projection(record) or
+            previous_work.name != record["previous"]["id"] or owner_uid != os.geteuid()):
+        raise PreviousPhysicalRefused("RECOVERY_PRIOR_TREE_SCOPE")
+    expected = record["running_auto_origin"]["retired_tree_sha256"]
+    projected = verify_learning_recovery_successor(record, previous_work.parent)
+    observed = _release_hash(active, owner_uid)
+    if (observed != expected or
+            verify_learning_recovery_successor(record, previous_work.parent) != projected or
+            _release_hash(active, owner_uid) != observed):
+        raise PreviousPhysicalRefused("RECOVERY_PRIOR_TREE_CHANGED")
+    return observed
+
+
+def _native_common_process_census(runner) -> tuple:
+    """One bounded native census for live and post-ready exited owners."""
+    census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
+    if len(census) > MAX_NATIVE_CENSUS:
+        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_OVERSIZE")
+    engines, monitors, seen = [], [], set()
+    for line in census.splitlines():
+        tokens = line.split()
+        if not tokens or not tokens[0].isdigit():
+            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+        pid = int(tokens[0])
+        if pid in seen or (len(tokens) < 2 and pid not in (0, 1)):
+            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+        seen.add(pid)
+        if len(tokens) < 2:
+            continue
+        executable = tokens[1]
+        if executable == CHILD_EXEC:
+            engines.append(pid)
+        if executable == MONITOR_EXEC or (
+                len(tokens) > 2 and executable == "/bin/sh" and tokens[2] == MONITOR_EXEC):
+            monitors.append(pid)
+    if not seen:
+        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
+    return engines, monitors, seen
+
+
+def _exited_native_callback(child: int, monitor: int, *, child_pidfile: Path,
+                            monitor_pidfile: Path, runner=subprocess.run,
+                            argv_reader=None) -> tuple:
+    """Actual live original monitor pinned to an absent, unreused child."""
+    if argv_reader is None:
+        argv_reader = _freebsd_argv
+    if (type(child) is not int or type(monitor) is not int or
+            not 1 < child < (1 << 31) or not 1 < monitor < (1 << 31) or child == monitor):
+        raise PreviousPhysicalRefused("EXITED_CALLBACK_PID_INVALID")
+
+    def observe():
+        from neutral_schema3_quiescent_preimage import _present
+        if _pid(monitor_pidfile, 0) != monitor:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_CHANGED")
+        if _present(child_pidfile) and _pid(child_pidfile, 0) != child:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_CHILD_CHANGED")
+        birth, shown = _snapshot(runner, monitor)
+        argv = argv_reader(monitor)
+        if (not _START.fullmatch(birth) or not shown or shown[-1] != str(child) or
+                not _exact_common_supervisor_argv(shown, child_pidfile, child) or
+                type(argv) is not list or not argv or argv[-1] != str(child) or
+                not _exact_common_supervisor_argv(argv, child_pidfile, child)):
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_IDENTITY")
+        engines, monitors, seen = _native_common_process_census(runner)
+        if engines or monitors != [monitor] or child in seen:
+            raise PreviousPhysicalRefused("EXITED_CALLBACK_PROCESS_CENSUS")
+        return birth, tuple(argv)
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("EXITED_CALLBACK_MONITOR_RACED")
+    return first
 
 
 def _running_native(previous_release: Path, *,
@@ -133,26 +259,7 @@ def _running_native(previous_release: Path, *,
     if type(first) is not list or first != expected:
         raise PreviousPhysicalRefused("PREVIOUS_KERNEL_ARGV_MISMATCH")
     # Reuse the original full native census rather than trusting pidfile alone.
-    census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
-    if len(census) > MAX_NATIVE_CENSUS:
-        raise PreviousPhysicalRefused("PREVIOUS_CENSUS_OVERSIZE")
-    engines = []
-    monitors = []
-    for line in census.splitlines():
-        tokens = line.split()
-        if not tokens or not tokens[0].isdigit():
-            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
-        if len(tokens) < 2:
-            if int(tokens[0]) in (0, 1):
-                continue
-            raise PreviousPhysicalRefused("PREVIOUS_CENSUS_INVALID")
-        executable = tokens[1]
-        if executable == CHILD_EXEC:
-            engines.append(int(tokens[0]))
-        if executable == MONITOR_EXEC or (
-                len(tokens) > 2 and executable == "/bin/sh" and
-                tokens[2] == MONITOR_EXEC):
-            monitors.append(int(tokens[0]))
+    engines, monitors, _ = _native_common_process_census(runner)
     if engines != [pid] or monitors != [monitor]:
         raise PreviousPhysicalRefused("PREVIOUS_FOREIGN_PROCESS_CENSUS")
     token = OwnerToken(pid, birth, CHILD_EXEC)
@@ -179,7 +286,8 @@ def _attest_previous_physical(*, generation: str,
                              parent: Path, journal_root: Path, owner_uid: int,
                              active: Path, child_pidfile: Path,
                              monitor_pidfile: Path,
-                             runner=subprocess.run, argv_reader=None
+                             runner=subprocess.run, argv_reader=None,
+                             learning_preview=None
                              ) -> CompletePriorPreimage:
     """Read-only original FD9 preimage; never a physical phase grant."""
     try:
@@ -211,7 +319,7 @@ def _attest_previous_physical(*, generation: str,
             # A stopped old owner requires the existing immutable native
             # epoch/P2c retirement attestation. A missing owner is NOT cold.
             raise PreviousPhysicalRefused("PREVIOUS_RUNNING_OWNER_REQUIRED")
-        original_hash = _full_prior_tree(prior_work, active, owner_uid)
+        original_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         first = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
@@ -219,19 +327,19 @@ def _attest_previous_physical(*, generation: str,
         if store.read() != before:
             raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_JOURNAL_RACED")
         saved_again = _attest_saved_wan(**args)
-        again_hash = _full_prior_tree(prior_work, active, owner_uid)
+        again_tree = _prepared_prior_tree(before, prior_work, active, owner_uid, learning_preview)
         second = _running_native(
             prior_work / "release", owner_uid=owner_uid,
             child_pidfile=child_pidfile, monitor_pidfile=monitor_pidfile,
             runner=runner, argv_reader=argv_reader)
-        if (saved != saved_again or original_hash != again_hash or
+        if (saved != saved_again or original_tree != again_tree or
                 first != second or store.read() != before):
             raise PreviousPhysicalRefused("PREVIOUS_NATIVE_PREIMAGE_CHANGED")
         return CompletePriorPreimage(
             generation=generation, root_sha256=saved.root_sha256,
             previous_generation=previous["id"],
-            old_release_sha256=original_hash,
-            active_release_sha256=again_hash,
+            old_release_sha256=original_tree[0],
+            active_release_sha256=again_tree[1],
             saved_config_base_sha256=saved.config_base_sha256,
             resolved_wan_device=saved.verified_wan_device,
             prior_pid=first.pid, prior_birth=first.started,
@@ -254,8 +362,638 @@ def attest_previous_physical_under_fd9(*, generation: str,
         require_lifecycle_lock()
     except (OSError, RuntimeError, ValueError):
         raise PreviousPhysicalRefused("PREVIOUS_ORIGINAL_FD9_REQUIRED") from None
+    from auto_detect_original_lock_handoff import preview_native_prepared_learning_tree
     return _attest_previous_physical(
         generation=generation, native=native, effective=effective,
         enabled=enabled, parent=WORK, journal_root=DEFAULT_ROOT, owner_uid=0,
         active=COMMON_ACTIVE, child_pidfile=CHILD_PID,
-        monitor_pidfile=MONITOR_PID)
+        monitor_pidfile=MONITOR_PID, learning_preview=preview_native_prepared_learning_tree)
+
+
+def _running_executable_identity(pid: int, expected_sha256: str, *,
+                                 executable: Path, runner) -> tuple:
+    """Bind FreeBSD's executable TEXT vnode to the exact installed bytes.
+
+    fstat -n -p PID FILE filters by device/inode, not by the process title.
+    Require the TEXT row (not merely an open descriptor or mmap), and check
+    its numeric vnode fields against an O_NOFOLLOW descriptor of FILE.
+    The caller brackets this read with its existing PID/birth/argv checks.
+    """
+    import re
+    import stat
+
+    if (type(pid) is not int or not 1 < pid < (1 << 31) or
+            type(expected_sha256) is not str or
+            re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None or
+            not executable.is_absolute() or executable.resolve() != executable):
+        raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_INPUT_INVALID")
+
+    def identity(info):
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                info.st_nlink != 1 or info.st_mode & 0o022 or
+                not info.st_mode & 0o111 or not 0 < info.st_size <= 128 * 1024 * 1024):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_UNSAFE")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_gid, info.st_nlink, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    fd = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = identity(os.fstat(fd))
+        if identity(executable.lstat()) != before:
+            raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_PATH_CHANGED")
+
+        def text_vnode():
+            raw = _run(runner, ["/usr/bin/fstat", "-n", "-p", str(pid), str(executable)])
+            lines = raw.splitlines()
+            if not lines or lines[0].split() != [
+                    "USER", "CMD", "PID", "FD", "DEV", "INUM", "MODE", "SZ|DV", "R/W", "NAME"]:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_FSTAT_HEADER")
+            rows = [line.split() for line in lines[1:]]
+            matches = [row for row in rows if len(row) >= 4 and row[3] == "text"]
+            if len(matches) != 1:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_TEXT_REQUIRED")
+            row = matches[0]
+            if (len(row) not in (9, 10) or row[2] != str(pid) or
+                    row[-1] != str(executable) or
+                    (len(row) == 10 and row[8] != "r") or
+                    re.fullmatch(r"(?:0x[0-9a-f]+|0)", row[4]) is None or
+                    re.fullmatch(r"[0-9]+", row[5]) is None or
+                    re.fullmatch(r"[0-7]+", row[6]) is None or
+                    re.fullmatch(r"[0-9]+", row[7]) is None or
+                    (int(row[4], 16), int(row[5]), int(row[6], 8), int(row[7])) !=
+                    (before[0], before[1], before[2], before[6])):
+                raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_TEXT_CHANGED")
+            return tuple(row)
+
+        first = text_vnode()
+        digest = sha256()
+        count = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            count += len(chunk)
+            if count > before[6]:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_SIZE_CHANGED")
+            digest.update(chunk)
+        if (count != before[6] or digest.hexdigest() != expected_sha256 or
+                text_vnode() != first or identity(os.fstat(fd)) != before or
+                identity(executable.lstat()) != before):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_EXECUTABLE_CHANGED")
+        return (*before, expected_sha256)
+    finally:
+        os.close(fd)
+
+
+@dataclass(frozen=True)
+class LockedRunningPredecessor:
+    generation: str
+    previous_generation: str
+    previous_root_sha256: str
+    config_base_sha256: str
+    release_sha256: str
+    running: PriorRunningToken
+    epoch_sha256: str | None
+    authorization: str = "NONE"
+    physical_transition_allowed: bool = False
+    executable_identity: tuple | None = None
+    managed_preimages: tuple | None = None
+    learning_single_edit: LearningSingleEditPreimage | None = None
+
+
+def attest_bound_running_predecessor_under_fd9(
+        record: dict, *, preimage: CompletePriorPreimage,
+        config_fd: int, config_digest: str,
+        queue_fd: int | None = None) -> LockedRunningPredecessor:
+    """Recheck the earlier running preimage under the original Config lock.
+
+    Private ordinary PREPARED only. Never call the earlier PHP preflight
+    while holding Config; never acquire P2a or grant physical transition.
+    Legacy unpinned predecessors remain outside this qualified scope.
+    """
+    import sys
+    from auto_detect_original_lock_handoff import (CONFIG_PATH, assert_inherited_config_fd,
+        _prepared_preview_scope, prepared_learning_observation_locked)
+    from auto_detect_owner import attest_prepared_ordinary_learning_predecessor
+    from auto_detect_minute import inspect_inert_release
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import verify_prior_state
+
+    try:
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(record) is not dict or type(preimage) is not CompletePriorPreimage or
+                type(config_fd) is not int or config_fd < 3 or config_fd == 9):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_NATIVE_SCOPE_REQUIRED")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+        if (store.read() != record or record.get("phase") != "prepared" or
+                "found" in record or type(record.get("manifest")) is not dict or
+                type(record.get("previous_manifest")) is not dict or
+                type(record.get("previous")) is not dict):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_PREPARED_REQUIRED")
+        detail, prior = record["detail"], record["previous"]
+        pin, old_pin = record["manifest"], record["previous_manifest"]
+        learning_locked = queue_fd is not None
+        if learning_locked and (type(queue_fd) is not int or queue_fd < 3 or
+                queue_fd in (9, config_fd) or not _prepared_preview_scope(record)):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_LOCK_SCOPE")
+        if (pin["schema"] not in (1, 2) or old_pin["schema"] not in (1, 2) or
+                prior["id"] == detail["id"] or
+                config_digest != detail["base"] or config_digest != prior["candidate"] or
+                preimage.generation != detail["id"] or
+                preimage.previous_generation != prior["id"] or
+                preimage.root_sha256 != pin["root_sha256"] or
+                preimage.saved_config_base_sha256 != config_digest or
+                (preimage.old_release_sha256 != preimage.active_release_sha256 and not learning_locked) or
+                preimage.authorization != "NONE" or preimage.physical_transition_allowed or
+                preimage.promotion_allowed or preimage.final_fd9_recheck_required is not True):
+            raise PreviousPhysicalRefused("BOUND_RUNNING_PREIMAGE_CHANGED")
+        expected = PriorRunningToken(
+            preimage.prior_pid, preimage.prior_birth, preimage.supervisor_pid,
+            preimage.supervisor_birth, preimage.original_kernel_argv_sha256)
+        work = WORK / prior["id"]
+        release = work / "release"
+
+        def observe():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_JOURNAL_CHANGED")
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            root = json.loads(_verify_original_pinned_root(
+                detail=prior, binding=old_pin, parent=WORK, owner_uid=0))
+            service = root["service"]
+            learning = old_pin["schema"] == 2
+            if (root["schema"] != old_pin["schema"] or root["generation"] != prior["id"] or
+                    service["enabled"] is not True or
+                    service["target_mode"] not in ("all", "list", "auto") or
+                    learning != (service["target_mode"] == "auto")):
+                raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_MODE_CHANGED")
+            if learning_locked:
+                with prepared_learning_observation_locked(record, queue_fd=queue_fd,
+                                                           config_fd=config_fd) as (acked, _):
+                    sealed, tree = _prepared_prior_tree(record, work, COMMON_ACTIVE, 0,
+                                                         learning_preview=lambda _: acked)
+                    if (sealed != preimage.old_release_sha256 or acked != tree or
+                            tree != preimage.active_release_sha256):
+                        raise PreviousPhysicalRefused("BOUND_RUNNING_LEARNING_TREE_CHANGED")
+            else:
+                tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            running = _running_native(release, owner_uid=0,
+                                      child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+            if tree != preimage.active_release_sha256 or running != expected:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_PHYSICAL_CHANGED")
+            manifest = shared_release_manifest(release)
+            if manifest["rule_base"] != 19000 or manifest["rule_max"] not in (19010, 19099):
+                raise PreviousPhysicalRefused("BOUND_RUNNING_KERNEL_SCOPE_INVALID")
+            verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), manifest, manifest)
+            epoch_sha = None
+            if learning:
+                proof, epoch_sha = attest_prepared_ordinary_learning_predecessor(record, config_fd)
+                if (proof.operation_id != prior["id"] or proof.generation != prior["id"] or
+                        proof.owner_candidate_sha256 != config_digest or
+                        (proof.owner.pid, proof.owner.started) != (running.pid, running.started) or
+                        type(epoch_sha) is not str or len(epoch_sha) != 64 or
+                        any(c not in "0123456789abcdef" for c in epoch_sha)):
+                    raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_EPOCH_CHANGED")
+            elif inspect_inert_release(release, owner_uid=0) != "inactive":
+                raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_INERT_REQUIRED")
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise PreviousPhysicalRefused("BOUND_RUNNING_JOURNAL_CHANGED")
+            return LockedRunningPredecessor(
+                detail["id"], prior["id"], old_pin["root_sha256"], config_digest,
+                tree, running, epoch_sha)
+
+        first = observe()
+        if observe() != first:
+            raise PreviousPhysicalRefused("BOUND_RUNNING_PRIOR_WITNESS_CHANGED")
+        return first
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError,
+            subprocess.SubprocessError):
+        raise PreviousPhysicalRefused("BOUND_RUNNING_PREDECESSOR_REFUSED") from None
+
+
+@dataclass(frozen=True)
+class RunningBoundCutoverReceipt:
+    generation: str
+    root_sha256: str
+    config_base_sha256: str
+    release_sha256: str
+    backup_sha256: str
+    enabled: bool
+    running: PriorRunningToken | None
+    executable_identity: tuple | None
+    kernel_state: str
+
+
+def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
+                                             queue_fd: int | None) -> tuple | None:
+    """Observe the original idle P2a scope; never acquire P2a under FD4.
+
+    The absent/empty layout remains the legacy branch. A pinned idle root
+    must use the exact inherited original lock and both original inodes,
+    not a recreated empty producer or a retired learning receipt.
+    """
+    from neutral_schema3_quiescent_preimage import (
+        _safe_empty_directory, _verify_idle_producer, PRODUCER_ROOT, EPOCH_ROOT)
+    from shared_apply_operation import _running_idle_producer_digest, _running_bound_page_scope, DIGEST
+    from auto_detect_post_drop import _original_epoch_queue
+
+    if not _running_bound_page_scope(record):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PAGE_SCOPE")
+    marker = record["running_predecessor"].get("idle_producer_sha256")
+    if marker is None:
+        if queue_fd is not None:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
+        _safe_empty_directory(PRODUCER_ROOT, 0)
+        return None
+    if (type(marker) is not str or not DIGEST.fullmatch(marker) or
+            type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
+            record.get("manifest", {}).get("schema") != 1 or
+            record.get("previous_manifest", {}).get("schema") != 1):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
+    queue, receipts = _original_epoch_queue()
+    if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_ORIGINAL_SCOPE")
+    with queue.inherited_exclusive(queue_fd):
+        idle = _verify_idle_producer(queue, receipts)
+        if _running_idle_producer_digest(idle) != marker:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PIN_CHANGED")
+        return idle
+
+
+def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
+                                        config_digest: str, stage: str,
+                                        queue_fd: int | None = None):
+    """Original old/staged/restored physical image, never a new writer."""
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_minute import inspect_inert_release
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, _present, _reject_cold_recovery_residue, DAEMON_PID)
+    from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
+    from shared_apply_operation import _validate_running_predecessor, _running_predecessor_pin
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import (
+        verify_prior_state, verify_staged_state, plan_postcommit_cleanup)
+    from auto_detect_destination_commit import (
+        exclusive_destination_lock, _attest_managed_unchanged_found_locked)
+    from auto_detect_gui_hostlist import AUTO_LOCK
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
+            type(record) is not dict or "running_predecessor" not in record or
+            stage not in ("before", "staged", "restored", "saved", "final") or
+            record.get("phase") not in {
+                "before": ("activating",), "restored": ("activating", "activated"),
+                "staged": ("activating", "activated"),
+                "saved": ("config-saved",), "final": ("config-saved",),
+            }[stage]):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SCOPE_REQUIRED")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    _validate_running_predecessor(record)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    detail, prior = record["detail"], record["previous"]
+    pin, old_pin = record["manifest"], record["previous_manifest"]
+    allowed = (detail["candidate"],) if stage in ("saved", "final") else (
+        (detail["base"], detail["candidate"]) if stage == "staged" and
+        record["phase"] == "activated" else (detail["base"],))
+    if store.read() != record or config_digest not in allowed:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_REQUIRED")
+    old_work, work = WORK / prior["id"], WORK / detail["id"]
+    old_release, release = old_work / "release", work / "release"
+    name = COMMON_ACTIVE.name
+    backup = COMMON_ACTIVE.with_name("runtime-v2-backups") / (name + "-" + detail["id"])
+    parked = COMMON_ACTIVE.parent / ("." + name + ".old." + detail["id"])
+    pending = COMMON_ACTIVE.parent / ("." + name + ".stage." + detail["id"])
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_CHANGED")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        old_root = json.loads(_verify_original_pinned_root(
+            detail=prior, binding=old_pin, parent=WORK, owner_uid=0))
+        root = json.loads(_verify_original_pinned_root(
+            detail=detail, binding=pin, parent=WORK, owner_uid=0))
+        enabled = root["service"]["enabled"]
+        # Use the module-level seal verifier for BOTH changed and unchanged
+        # Config: an import inside this branch would shadow it in observe().
+        if detail["base"] == detail["candidate"]:
+            if (detail["changed_fields"] != [] or enabled is not True or
+                    verify_seal(work, owner=0)["sha256"]["release"] !=
+                    verify_seal(old_work, owner=0)["sha256"]["release"]):
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_UNCHANGED_RESTART_SCOPE")
+        if (type(enabled) is not bool or old_root["service"]["enabled"] is not True or
+                old_root["service"]["target_mode"] not in ("all", "list") or
+                root["service"]["target_mode"] not in ("all", "list") or
+                (detail["page"] == "voice" and (enabled is not True or
+                    root["service"]["target_mode"] != old_root["service"]["target_mode"])) or
+                inspect_inert_release(old_release, owner_uid=0) != "inactive" or
+                inspect_inert_release(release, owner_uid=0) != "inactive"):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_INERT_REQUIRED")
+        # Original P2a is inherited, never acquired under Config.
+        idle = _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                                                       queue_fd=queue_fd)
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            _attest_managed_unchanged_found_locked(work, verify_seal(work, owner=0), 0)
+        _reject_cold_recovery_residue(COMMON_ACTIVE)
+        if _present(parked) or _present(pending):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_ATOMIC_RESIDUE")
+        engine = _s10_native_bound_engine_readback()
+        old_manifest = shared_release_manifest(old_release)
+        new_manifest = shared_release_manifest(release) if enabled else {
+            "rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
+        if any((m["rule_base"], m["rule_max"]) != (19000, 19099)
+               for m in (old_manifest, new_manifest)):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
+        reader = FreeBSDIPFWAdapter(19000, 19099)
+        if stage in ("staged", "saved", "final"):
+            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            old_tree = _full_prior_tree(old_work, backup, 0)
+            if old_tree != record["running_predecessor"]["release_sha256"]:
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_CHANGED")
+            if stage == "staged":
+                verify_staged_state(reader, old_manifest, new_manifest)
+            elif stage == "saved":
+                plan_postcommit_cleanup(reader, old_manifest, new_manifest)
+            else:
+                verify_prior_state(reader, new_manifest, new_manifest)
+            running = executable = None
+            if enabled:
+                running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                          monitor_pidfile=MONITOR_PID)
+                executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                    executable=Path(CHILD_EXEC), runner=subprocess.run)
+            else:
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"],
+                detail["base"], tree, old_tree, enabled, running, executable,
+                {"staged": "native-managed-kernel-staged",
+                 "saved": "native-managed-kernel-saved",
+                 "final": "native-managed-kernel-final"}[stage])
+        else:
+            if _present(backup):
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_RESIDUE")
+            tree = _full_prior_tree(old_work, COMMON_ACTIVE, 0)
+            running = _running_native(old_release, owner_uid=0, child_pidfile=CHILD_PID,
+                                      monitor_pidfile=MONITOR_PID)
+            executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                executable=Path(CHILD_EXEC), runner=subprocess.run)
+            verify_prior_state(reader, old_manifest, old_manifest)
+            result = LockedRunningPredecessor(detail["id"], prior["id"],
+                old_pin["root_sha256"], config_digest, tree, running, None,
+                executable_identity=executable)
+            if (tree != record["running_predecessor"]["release_sha256"] or
+                    (stage == "before" and
+                     _running_predecessor_pin(record, result, idle_producer=idle) !=
+                     record["running_predecessor"])):
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_PREIMAGE_CHANGED")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (store.read() != record or _s10_native_bound_engine_readback() != engine or
+                _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                    queue_fd=queue_fd) != idle):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
+        return result
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
+    return first
+
+
+def native_guard_running_bound_shell_locked(operation: str, candidate: str,
+                                            mode: str, *, config_fd: int = 4,
+                                            queue_fd: int | None = None) -> None:
+    """Reattest the exact durable RUNNING checkpoint before original Stop."""
+    from shared_apply_operation import OP_ID, DIGEST
+    from neutral_root_stage import _verify_original_pinned_root
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+
+    if (type(operation) is not str or not OP_ID.fullmatch(operation) or
+            type(candidate) is not str or not DIGEST.fullmatch(candidate) or mode not in ("0", "1")):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    record = store.read()
+    if (type(record) is not dict or record.get("phase") != "activating" or
+            "running_predecessor" not in record or
+            record["detail"]["id"] != operation or record["detail"]["candidate"] != candidate):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_OWNER")
+    root = json.loads(_verify_original_pinned_root(detail=record["detail"],
+        binding=record["manifest"], parent=WORK, owner_uid=0))
+    if root["service"]["enabled"] is not (mode == "1"):
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_MODE")
+    if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_IPFW_POLICY")
+    def before():
+        return attest_running_bound_cutover_locked(record, config_fd=config_fd,
+            config_digest=record["detail"]["base"], stage="before",
+            **({} if queue_fd is None else {"queue_fd": queue_fd}))
+
+    if mode == "1" and "general.waninterface" in record["detail"]["changed_fields"]:
+        from neutral_schema3_quiescent_preimage import _running_inert_changed_wan_locked
+        # Preserve rollback eligibility of the exact OLD selected interface.
+        # Independently resolve the sealed NEW Config; no second Config lock
+        # or read of an uncommitted dropdown. Both capture pins must agree.
+        first = before()
+        prior = record["previous"]["id"]
+        old_capture = json.loads(_secure_bytes(WORK / prior / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+        new_capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+        old_wan = _native_wan_locked(config_fd)
+        new_wan = _running_inert_changed_wan_locked(record, config_fd=config_fd)
+        if (old_wan != old_capture["wan"] or new_wan != new_capture["wan"] or
+                _native_wan_locked(config_fd) != old_wan or
+                _running_inert_changed_wan_locked(record, config_fd=config_fd) != new_wan or
+                before() != first):
+            raise PreviousPhysicalRefused("RUNNING_CUTOVER_WAN_CHANGED")
+    else:
+        if mode == "1":
+            capture = json.loads(_secure_bytes(WORK / operation / "release" / "voice-plan.json",
+                                              1048576, 0))["capture"]
+            if _native_wan_locked(config_fd) != capture["wan"]:
+                raise PreviousPhysicalRefused("RUNNING_CUTOVER_WAN_CHANGED")
+        before()
+    if store.read() != record:
+        raise PreviousPhysicalRefused("RUNNING_CUTOVER_SHELL_OWNER")
+
+
+@dataclass(frozen=True)
+class FinalBoundRuntimeReceipt:
+    generation: str
+    root_sha256: str
+    config_sha256: str
+    release_sha256: str
+    running: PriorRunningToken | None
+    epoch_sha256: str | None
+    kernel_state: str
+    pretraffic_sha256: str | None = None
+    retired_ready_sha256: str | None = None
+    idle_producer: tuple | None = None
+    authorization: str = "NONE"
+    physical_transition_allowed: bool = False
+
+
+def attest_bound_candidate_final_under_fd9(record: dict, *, config_fd: int,
+                                           config_digest: str, enabled: bool,
+                                           runtime_mode: str,
+                                           retired_ready_sha256: str | None = None,
+                                           queue_fd: int | None = None,
+                                           expected_idle_producer: tuple | None = None) -> FinalBoundRuntimeReceipt:
+    """Final installed candidate proof, not a phase writer or activation permit.
+
+    The original Config owner supplies its fresh saved digest while holding
+    inherited FD4; no nested PHP or queue acquisition. FD9 excludes the
+    minute owner. Require the exact final kernel, never verify-cleanup or
+    a staged rollback state. Learning requires the real finalized epoch
+    and its current original producer inodes; appends do not change identity.
+    """
+    import pwd
+    import sys
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from auto_detect_epoch_receipts import EpochReceipts, _canonical
+    from auto_detect_owner import attest_learning_epoch_finalizing_generation
+    from auto_detect_storage import ROOT as PRODUCER, ENGINE_USER, FILE_MODE, _secure
+    from auto_detect_queue import DurableInbox
+    from auto_detect_minute import inspect_inert_release
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_schema3_quiescent_preimage import (
+        _zero_processes, _empty_kernel, _safe_empty_directory, DAEMON_PID,
+        _verify_retired_history, _verify_idle_producer)
+    from auto_detect_post_drop import _original_epoch_queue, _qualified_learning_sources
+    from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
+    from voice_firewall_transaction import verify_prior_state
+
+    try:
+        if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                type(record) is not dict or type(config_fd) is not int or
+                config_fd < 3 or config_fd == 9 or type(enabled) is not bool or
+                runtime_mode not in ("0", "1") or (runtime_mode == "1" and not enabled)):
+            raise PreviousPhysicalRefused("BOUND_FINAL_NATIVE_SCOPE_REQUIRED")
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+        if store.read() != record or type(record.get("manifest")) is not dict:
+            raise PreviousPhysicalRefused("BOUND_FINAL_OWNER_REQUIRED")
+        detail, pin = record["detail"], record["manifest"]
+        learning = pin["schema"] == 2
+        retired = record.get("previous_manifest", {}).get("schema") == 2
+        needs_queue = retired or expected_idle_producer is not None
+        if (retired != (retired_ready_sha256 is not None) or
+                (learning and expected_idle_producer is not None) or
+                (retired and not learning and expected_idle_producer is None) or
+                (needs_queue and (type(queue_fd) is not int or queue_fd < 3 or
+                                  queue_fd in (9, config_fd))) or
+                (not needs_queue and queue_fd is not None)):
+            raise PreviousPhysicalRefused("BOUND_FINAL_RETIRED_QUEUE_REQUIRED")
+        stopped_found = (
+            record["phase"] == "found-config-saved" and pin["schema"] == 1 and
+            record.get("previous_manifest", {}).get("schema") in (1, 2) and
+            record.get("found", {}).get("runtime_mode") == "0" and
+            not enabled and runtime_mode == "0")
+        if (pin["schema"] not in (1, 2) or config_digest != detail["candidate"] or
+                (not stopped_found and
+                 record["phase"] != ("epoch-finalizing" if learning else "config-saved")) or
+                (learning and runtime_mode != "1") or
+                ("found" in record and record["found"].get("runtime_mode") != runtime_mode) or
+                ("found" not in record and enabled != (runtime_mode == "1"))):
+            raise PreviousPhysicalRefused("BOUND_FINAL_PHASE_CONFIG_MISMATCH")
+        work = WORK / detail["id"]
+        release = work / "release"
+
+        def observe():
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise PreviousPhysicalRefused("BOUND_FINAL_OWNER_CHANGED")
+            verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            root = json.loads(_verify_original_pinned_root(
+                detail=detail, binding=pin, parent=WORK, owner_uid=0))
+            service = root["service"]
+            if (root["schema"] != pin["schema"] or root["generation"] != detail["id"] or
+                    service["enabled"] is not enabled or
+                    service["target_mode"] not in ("all", "list", "auto") or
+                    learning != (service["target_mode"] == "auto" and enabled)):
+                raise PreviousPhysicalRefused("BOUND_FINAL_ROOT_MODE_CHANGED")
+            tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            process = epoch_digest = pretraffic_digest = idle = None
+            if expected_idle_producer is not None:
+                queue, receipts = _original_epoch_queue()
+                with queue.inherited_exclusive(queue_fd):
+                    if retired:
+                        _verify_retired_history(record, queue, receipts, retired_ready_sha256)
+                    idle = _verify_idle_producer(queue, receipts)
+                    if idle != expected_idle_producer:
+                        raise PreviousPhysicalRefused("BOUND_FINAL_IDLE_PRODUCER_CHANGED")
+            elif not learning:
+                _safe_empty_directory(PRODUCER, 0)
+            if runtime_mode == "1":
+                process = _running_native(release, owner_uid=0,
+                                          child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+                manifest = shared_release_manifest(release)
+                if manifest["rule_base"] != 19000 or manifest["rule_max"] not in (19010, 19099):
+                    raise PreviousPhysicalRefused("BOUND_FINAL_KERNEL_SCOPE_INVALID")
+                # Even a sealed legacy-width release must have no residual
+                # rules anywhere in the existing allocated 19000..19099 scope.
+                verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), manifest, manifest)
+                kernel = "native-managed-kernel-final"
+                if learning:
+                    proof = attest_learning_epoch_finalizing_generation(detail["id"])
+                    if (proof.operation_id != detail["id"] or proof.generation != detail["id"] or
+                            proof.owner_candidate_sha256 != config_digest or
+                            (proof.owner.pid, proof.owner.started) != (process.pid, process.started)):
+                        raise PreviousPhysicalRefused("BOUND_FINAL_LEARNING_OWNER_CHANGED")
+                    epoch = EpochReceipts(owner_uid=0).verify_learning_stopped_epoch(
+                        proof, workspace=work)
+                    if retired:
+                        _, names = _qualified_learning_sources(proof.learning, PRODUCER)
+                        queue, receipts = _original_epoch_queue(names)
+                        with queue.inherited_exclusive(queue_fd):
+                            _verify_retired_history(record, queue, receipts, retired_ready_sha256)
+                    gid = pwd.getpwnam(ENGINE_USER).pw_gid
+                    queue = DurableInbox(PRODUCER, owner_uid=0, writer_gid=gid)
+                    queue._verify()  # read-only, FD9 excludes original minute ingress
+                    _safe_empty_directory(queue.pending, 0)
+                    for row in epoch["files"]:
+                        info = _secure(PRODUCER / row["name"], directory=False,
+                                       uid=0, gid=gid, mode=FILE_MODE, links=1)
+                        if (info.st_dev, info.st_ino, info.st_nlink) != (
+                                row["device"], row["inode"], row["nlink"]):
+                            raise PreviousPhysicalRefused("BOUND_FINAL_LEARNING_INODE_CHANGED")
+                    epoch_digest = sha256(_canonical(epoch)).hexdigest()
+                    pretraffic_digest = epoch["pretraffic_sha256"]
+                elif inspect_inert_release(release, owner_uid=0) != "inactive":
+                    raise PreviousPhysicalRefused("BOUND_FINAL_INERT_RELEASE_REQUIRED")
+            else:
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                if inspect_inert_release(release, owner_uid=0) != "inactive":
+                    raise PreviousPhysicalRefused("BOUND_FINAL_INERT_RELEASE_REQUIRED")
+                kernel = _empty_kernel(release)
+            require_lifecycle_lock()
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            if store.read() != record:
+                raise PreviousPhysicalRefused("BOUND_FINAL_OWNER_CHANGED")
+            return FinalBoundRuntimeReceipt(detail["id"], pin["root_sha256"], config_digest,
+                                            tree, process, epoch_digest, kernel, pretraffic_digest,
+                                            retired_ready_sha256, idle)
+
+        first = observe()
+        if observe() != first:
+            raise PreviousPhysicalRefused("BOUND_FINAL_PHYSICAL_WITNESS_CHANGED")
+        return first
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError,
+            subprocess.SubprocessError):
+        raise PreviousPhysicalRefused("BOUND_FINAL_PHYSICAL_ATTEST_REFUSED") from None

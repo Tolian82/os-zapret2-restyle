@@ -6,33 +6,107 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 SOURCE="$ROOT/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
-sed -n '/^shared_apply_run_service()$/,/^}$/p' "$SOURCE" > "$TMP/runner.sh"
+sed -n '/^shared_apply_no_change_service()$/,/^}$/p' "$SOURCE" > "$TMP/runner.sh"
+sed -n '/^shared_apply_run_service()$/,/^}$/p' "$SOURCE" >> "$TMP/runner.sh"
 sh -n "$TMP/runner.sh" || fail "native runner syntax"
 . "$TMP/runner.sh"
+# The isolated runner records only the diagnostic stage, without system log I/O.
+shared_apply_voice_trace_service() { printf '%s\n' "$1" >> "$TMP/voice-trace"; }
 LOG="$TMP/log"
 ID=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 preflight_shared_apply_journal() {
     echo "guard:$1" >> "$LOG"
+    if [ "${BOUND_GUI:-0}" = 1 ]; then
+        [ "$1" = common-bound-stopped-stage ]
+        return $?
+    fi
+    if [ "${BOUND_NC:-0}" = 1 ]; then
+        case "$1" in
+            common-bound-no-change-stage) return 0 ;;
+            common-bound-no-change-sealed)
+                [ "${SEALED_OK:-1}" = 1 ] || return 69
+                printf 'bound-no-change-owner=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                return 0 ;;
+            *) return 69 ;;
+        esac
+    fi
+    if [ -n "${BOUND_VOICE:-}" ]; then
+        [ "$1" = common-bound-voice-running-stage ] && [ "${2:-}" = "$BOUND_VOICE" ]
+        return $?
+    fi
+    if [ "${BOUND_LIST:-0}" = 1 ]; then
+        [ "$1" = common-bound-list-running-stage ]
+        return $?
+    fi
+    if [ "${BOUND_STOPPED:-0}" = 1 ]; then
+        [ "$1" = common-bound-list-stopped-stage ]
+        return $?
+    fi
     [ "$GUARD_OK" = 1 ]
 }
 shared_apply_build_service() {
-    echo "build:$1" >> "$LOG"
+    echo "build:$1${2:+:$2}" >> "$LOG"
+    _shared_build_receipt=
     [ "$BUILD_OK" = 1 ] || return 69
     if [ "${BUILD_REFUSED:-0}" = 1 ]; then
-        echo 'preflight-rejected=candidate'
+        _shared_build_receipt=preflight-rejected=candidate
+        echo "$_shared_build_receipt"
         return 0
     fi
+    if [ "${RETIRED_ENABLE:-0}" = 1 ]; then
+        _shared_build_receipt="retired-enable-id=$ID"
+        _shared_prepare_receipt="prepared-id=$ID"
+        return 0
+    fi
+    if [ "${RETIRED_DISABLE:-0}" = 1 ]; then
+        _shared_build_receipt="retired-disable-id=$ID"
+        _shared_prepare_receipt="prepared-id=$ID"
+        return 0
+    fi
+    if [ "${AUTO_CHANGED:-0}" = 1 ]; then
+        _shared_build_receipt="changed-auto-id=$ID"
+        return 0
+    fi
+    if [ "${AUTO_SAVED:-0}" = 1 ]; then
+        _shared_build_receipt="saved-start-id=${AUTO_ID:-$ID}"
+        return 0
+    fi
+    # These are the original in-memory generator scalars. A subshell
+    # build would lose them, even though its prepared-id is correct.
+    TRAFFIC_ARGS="--filter-tcp=443
+--lua-desync=fake"
+    HOSTLIST_MODE=list
+    _shared_build_receipt="prepared-id=$ID"
+    _shared_prepare_receipt="prepared-id=$ID"
     echo 'native template and runtime generated'
-    echo "prepared-id=$ID"
+    echo "$_shared_build_receipt"
+}
+shared_apply_original_source_gate() {
+    echo "source:$1:$2" >> "$LOG"
+    [ "${LIST_REFUSED:-0}" = 0 ] || return 70
+    case "$2" in
+        --bound-voice-lineage-apply)
+            [ "${3:-}" = "$BOUND_VOICE" ] || fail "Voice source page changed"
+            [ "${HOSTLIST_MODE:-}" = list ] || fail "Voice lost original producer"
+            printf 'apply-decision=RESTART\napplied-id=%s\n' "$1" ;;
+        --bound-list-apply) printf 'apply-decision=RELOAD\napplied-id=%s\n' "$1" ;;
+        --bound-list-stopped-apply) printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+        *) fail "wrong bound List source gate" ;;
+    esac
 }
 shared_apply_execute_service() {
     echo "execute:$1:$2" >> "$LOG"
+    [ "${TRAFFIC_ARGS:-}" = "--filter-tcp=443
+--lua-desync=fake" ] && [ "${HOSTLIST_MODE:-}" = list ] &&
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] ||
+        fail "execute lost original in-memory producer input"
     [ "$EXECUTE_OK" = 1 ] || return 70
     echo "applied-id=$1"
 }
 check() {
     expected="$1"; shift
     : > "$LOG"
+    unset TRAFFIC_ARGS HOSTLIST_MODE _shared_prepare_receipt
     set +e
     shared_apply_run_service "$@" > "$TMP/response"
     code=$?
@@ -47,12 +121,326 @@ check 0 voice c2FmZQ
 [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply build:c2FmZQ execute:$ID:voice " ] ||
     fail "build and execute not dispatched under one owner"
 grep -Fqx "applied-id=$ID" "$TMP/response" || fail "Apply receipt missing"
+[ "$(cat "$TMP/response")" = "applied-id=$ID" ] ||
+    fail "internal producer output leaked into Apply receipt"
 check 0 strategies c2FmZQ
 [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply build:c2FmZQ execute:$ID:strategies " ] ||
     fail "Strategies used foreign page"
 GUARD_OK=0
 check 69 voice c2FmZQ
-[ "$(cat "$LOG")" = "guard:common-apply" ] || fail "busy lock mutated"
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-stopped-stage guard:common-bound-voice-running-stage " ] || fail "busy lock mutated"
+BOUND_NC=1
+check 0 strategies c2FmZQ
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage build:c2FmZQ:bound-no-change guard:common-bound-no-change-sealed " ] ||
+    fail "bound NO_CHANGE must not dispatch executor"
+[ "$(cat "$TMP/response")" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)" ] ||
+    fail "bound NO_CHANGE did not retain original owner"
+SEALED_OK=0
+check 69 strategies c2FmZQ
+! grep -q '^execute:' "$LOG" || fail "bound refusal fell through to executor"
+check 69 voice c2FmZQ
+! grep -q '^build:' "$LOG" || fail "bound Strategies admission leaked to Voice"
+BOUND_NC=0; SEALED_OK=1
+BOUND_LIST=1
+check 0 strategies c2FmZQ
+[ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage guard:common-bound-list-running-stage build:c2FmZQ:bound-list source:$ID:--bound-list-apply " ] ||
+    fail "bound List reload must dispatch only original managed source"
+[ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$ID")" ] ||
+    fail "bound List typed receipt missing"
+LIST_REFUSED=1
+check 70 strategies c2FmZQ
+! grep -q '^execute:' "$LOG" || fail "bound List refusal fell through to restart"
+check 69 voice c2FmZQ
+! grep -q '^build:' "$LOG" || fail "bound List Strategies admission leaked to Voice"
+BOUND_LIST=0; LIST_REFUSED=0
+for BOUND_VOICE in voice strategies; do
+    check 0 "$BOUND_VOICE" c2FmZQ
+    grep -Fqx "build:c2FmZQ:bound-voice:$BOUND_VOICE" "$LOG" || fail "Voice detached build not selected"
+    grep -Fqx "source:$ID:--bound-voice-lineage-apply" "$LOG" || fail "Voice source not selected"
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$ID")" ] || fail "Voice receipt"
+    ! grep -q '^execute:' "$LOG" || fail "Voice fell through to legacy execute"
+    LIST_REFUSED=1
+    : > "$TMP/voice-trace"
+    check 70 "$BOUND_VOICE" c2FmZQ
+    ! grep -q '^execute:' "$LOG" || fail "Voice refusal fell through"
+    [ "$(cat "$TMP/voice-trace")" = source-refused ] || fail "Voice source stage missing"
+    LIST_REFUSED=0; BUILD_OK=0
+    : > "$TMP/voice-trace"
+    check 69 "$BOUND_VOICE" c2FmZQ
+    [ "$(cat "$TMP/voice-trace")" = build-refused ] || fail "Voice build stage missing"
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "Voice build failure fell through"
+    BUILD_OK=1
+done
+BOUND_VOICE=
+(
+    shared_apply_has_record_service() { return 0; }
+    shared_apply_pending_found_service() { :; }
+    shared_apply_inspect_service() {
+        printf 'running-activated %s voice %s strategies\n' "$ID" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    }
+    shared_apply_recover_running_service() {
+        [ "$1" = "$(shared_apply_inspect_service)" ] || return 69
+        echo "recover-running:$1" >> "$LOG"
+        [ "${RECOVERY_OK:-1}" = 1 ]
+    }
+    check 0 voice c2FmZQ
+    grep -Fqx "apply-recovered=$ID" "$TMP/response" || fail "Voice recovery receipt missing"
+    [ "$(wc -l < "$LOG" | tr -d ' ')" = 1 ] || fail "Voice recovery dispatched second operation"
+    RECOVERY_OK=0
+    check 70 strategies c2FmZQ
+    [ "$(wc -l < "$LOG" | tr -d ' ')" = 1 ] || fail "uncertain Voice recovery fell through"
+)
+(
+    BOUND_STOPPED=1
+    mkdir -p "$TMP/stopped"
+    printf '{}\n' > "$TMP/stopped/plan.json"
+    shared_apply_workspace() { printf '%s\n' "$TMP/stopped"; }
+    shared_apply_json_field() { cat >/dev/null; printf '%s\n' "$FOUND_CHOICE"; }
+    shared_apply_execute_bound_stopped_found_service() {
+        echo "found:$1" >> "$LOG"
+        [ "$FOUND_CHOICE" = write ] || return 69
+        printf 'applied-id=%s\n' "$1"
+    }
+    FOUND_CHOICE=unchanged
+    check 0 strategies c2FmZQ
+    [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage build:c2FmZQ:bound-list-stopped source:$ID:--bound-list-stopped-apply " ] ||
+        fail "STOPPED Apply dispatch"
+    LIST_REFUSED=1
+    check 70 strategies c2FmZQ
+    ! grep -Eq '^(execute|found):' "$LOG" || fail "STOPPED refusal fell through"
+    LIST_REFUSED=0; FOUND_CHOICE=write
+    check 0 strategies c2FmZQ
+    grep -Fqx "found:$ID" "$LOG" || fail "original Found executor lost"
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "Found edit entered ordinary executor"
+    FOUND_CHOICE=invalid
+    check 69 strategies c2FmZQ
+    ! grep -Eq '^(execute|found|source):' "$LOG" || fail "malformed Found plan dispatched"
+)
+(
+    BOUND_GUI=1; AUTO_SAVED=1
+    OLD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    AUTO_ID=$ID
+    shared_apply_inspect_service() {
+        printf '%s\n' "${AUTO_OWNER:-committed $OLD strategies}"
+    }
+    extra_resources_block_pending_start_service() {
+        echo extra >> "$LOG"
+        [ "${AUTO_FAULT:-}" != extra ]
+    }
+    wan_first_service() {
+        echo wan >> "$LOG"
+        [ "$1" = require ] && [ "${AUTO_FAULT:-}" != wan ]
+    }
+    shared_apply_saved_start_public_service() {
+        echo "saved-start:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$OLD" ] && [ "$2" = "$ID" ] || return 69
+        [ "${AUTO_FAULT:-}" != physical ] || return 70
+        printf 'native-common-boot=%s\n' "${AUTO_REPLY:-$ID}"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "STOPPED Auto Apply receipt"
+    [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage build:c2FmZQ:bound-stopped-gui extra wan saved-start:$OLD:$ID " ] ||
+        fail "STOPPED Auto did not use original saved Start"
+    for AUTO_FAULT in extra wan physical; do
+        case "$AUTO_FAULT" in extra) expected=69 ;; wan) expected=1 ;; physical) expected=70 ;; esac
+        check "$expected" strategies c2FmZQ
+        [ ! -s "$TMP/response" ] || fail "STOPPED Auto false success"
+        ! grep -Eq '^(execute|source|found):' "$LOG" || fail "STOPPED Auto fallback"
+        [ "$(grep -c '^saved-start:' "$LOG" || true)" -le 1 ] || fail "STOPPED Auto retried"
+    done
+    AUTO_FAULT=; AUTO_REPLY=$OLD
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "wrong saved Start receipt"
+    AUTO_REPLY=; AUTO_ID=$OLD
+    check 69 strategies c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "reused generation accepted"
+    AUTO_ID=$ID; AUTO_OWNER="committed $OLD voice"
+    check 69 strategies c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "foreign owner accepted"
+    AUTO_OWNER=
+    check 69 voice c2FmZQ
+    ! grep -q '^saved-start:' "$LOG" || fail "Voice saved Auto route accepted"
+    # Retired disable must select only original STOPPED transaction.
+    AUTO_SAVED=0; RETIRED_DISABLE=1
+    shared_apply_original_source_gate() {
+        echo "source:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$ID" ] &&
+            [ "$2" = --bound-retired-disable-apply ] || return 69
+        [ "${DISABLE_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' "$ID"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$ID")" ] ||
+        fail "retired disable receipt"
+    grep -Fqx "source:$ID:--bound-retired-disable-apply" "$LOG" || fail "retired disable dispatcher"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired disable fallback"
+    DISABLE_FAIL=1
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "retired disable false success"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired disable failure fallback"
+    check 69 voice c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired disable Voice admission"
+    RETIRED_DISABLE=0; RETIRED_ENABLE=1; DISABLE_FAIL=0
+    shared_apply_original_source_gate() {
+        echo "source:$1:$2" >> "$LOG"
+        [ "$#" -eq 2 ] && [ "$1" = "$ID" ] &&
+            [ "$2" = --bound-retired-enable-apply ] || return 69
+        [ "${ENABLE_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$ID"
+    }
+    check 0 strategies c2FmZQ
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "retired enable receipt"
+    grep -Fqx "source:$ID:--bound-retired-enable-apply" "$LOG" || fail "retired enable dispatcher"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired enable fallback"
+    ENABLE_FAIL=1
+    check 70 strategies c2FmZQ
+    [ ! -s "$TMP/response" ] || fail "retired enable false success"
+    ! grep -Eq '^(execute|found|saved-start):' "$LOG" || fail "retired enable failure fallback"
+    ENABLE_FAIL=0; AUTO_FAULT=extra
+    check 69 strategies c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired enable pending Extra Resources"
+    AUTO_FAULT=
+    check 69 voice c2FmZQ
+    ! grep -Eq '^(execute|source|found|saved-start):' "$LOG" || fail "retired enable Voice admission"
+    RETIRED_ENABLE=0
+    # Existing disabled Found path retains its ordinary prepared receipt.
+    AUTO_SAVED=0
+    check 0 strategies c2FmZQ
+    grep -Fqx "execute:$ID:strategies" "$LOG" || fail "disabled Found path lost"
+    ! grep -q '^saved-start:' "$LOG" || fail "ordinary prepared candidate started"
+)
+# Exercise the exact detached build selector separately from the mocked
+# public runner. Replace only the fixed PHP executable in this source-only
+# harness; the production native gate and original stage stay untouched.
+(
+    cat > "$TMP/php-stage" <<'STAGE'
+#!/bin/sh
+[ "$#" -eq 3 ] && [ "$2" = stage ] && [ "$3" = c2FmZQ ] || exit 69
+printf 'stage\n' >> "$LOG"
+printf 'prepared-id=%s\n' "$ID"
+STAGE
+    chmod 700 "$TMP/php-stage"
+    export LOG ID
+    SCRIPT_DIR="$TMP"
+    sed -n '/^shared_apply_build_service()$/,/^}$/p' "$SOURCE" |
+        sed "s@/usr/local/bin/php@$TMP/php-stage@g" > "$TMP/build.sh"
+    sh -n "$TMP/build.sh" || fail "stopped GUI build syntax"
+    . "$TMP/build.sh"
+    preflight_shared_apply_journal() {
+        echo "guard:$1" >> "$LOG"
+        case "$1" in
+            common-bound-stopped-stage) return 0 ;;
+            common-bound-prepare)
+                [ "$2" = "$ID" ] && [ "$CHOICE" = found ] ;;
+            common-bound-retired-disable-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    disable) echo bound-retired-disable-build=qualified ;;
+                    disable-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
+            common-bound-retired-enable-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    enable) echo bound-retired-enable-build=qualified ;;
+                    enable-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
+            common-bound-saved-start-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    auto) echo bound-saved-start-build=qualified ;;
+                    malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
+            common-bound-changed-auto-build)
+                [ "$2" = "$ID" ] || return 69
+                case "$CHOICE" in
+                    schedule) echo bound-changed-auto-build=qualified ;;
+                    schedule-malformed) echo unexpected ;;
+                    *) return 69 ;;
+                esac ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_prepare_service() {
+        echo "prepare:$1" >> "$LOG"
+        [ "$1" = "$ID" ] || return 69
+        if [ "$CHOICE" = found ]; then
+            [ "$#" -eq 1 ] || return 69
+        elif [ "$CHOICE" = disable ]; then
+            [ "$#" -eq 2 ] && [ "$2" = bound-retired-disable ] || return 69
+        elif [ "$CHOICE" = enable ]; then
+            [ "$#" -eq 2 ] && [ "$2" = bound-retired-enable ] || return 69
+        else
+            return 69
+        fi
+        _shared_prepare_receipt="prepared-id=$1"
+    }
+    for CHOICE in auto found disable enable schedule schedule-malformed changed malformed disable-malformed enable-malformed; do
+        : > "$LOG"
+        set +e
+        shared_apply_build_service c2FmZQ bound-stopped-gui > "$TMP/build-reply"
+        code=$?
+        set -e
+        case "$CHOICE" in
+            auto)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "saved-start-id=$ID" ] &&
+                    [ "$(cat "$TMP/build-reply")" = "$_shared_build_receipt" ] ||
+                    fail "exact saved Auto build not selected"
+                ! grep -q '^prepare:' "$LOG" || fail "saved Auto prepared twice" ;;
+            schedule)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "changed-auto-id=$ID" ] &&
+                    [ "$(cat "$TMP/build-reply")" = "$_shared_build_receipt" ] ||
+                    fail "exact changed schedule Auto build not selected"
+                ! grep -q '^prepare:' "$LOG" || fail "changed Auto prepared twice" ;;
+            found)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "prepared-id=$ID" ] &&
+                    grep -Fqx "prepare:$ID" "$LOG" ||
+                    fail "disabled Found prepare not preserved"
+                ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
+                    fail "Found attempted saved Start" ;;
+            disable)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "retired-disable-id=$ID" ] &&
+                    grep -Fqx "prepare:$ID" "$LOG" ||
+                    fail "retired disabled build not selected"
+                ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
+                    fail "retired disable attempted saved Start" ;;
+            enable)
+                [ "$code" = 0 ] && [ "$_shared_build_receipt" = "retired-enable-id=$ID" ] &&
+                    grep -Fqx "prepare:$ID" "$LOG" ||
+                    fail "retired enabled build not selected"
+                ! grep -q '^guard:common-bound-saved-start-build' "$LOG" ||
+                    fail "retired enable attempted saved Start" ;;
+            *)
+                [ "$code" = 69 ] && [ ! -s "$TMP/build-reply" ] ||
+                    fail "changed or malformed Auto accepted"
+                ! grep -q '^prepare:' "$LOG" || fail "refused Auto prepared" ;;
+        esac
+        [ "$(grep -cx stage "$LOG")" = 1 ] || fail "GUI restaged"
+    done
+)
+(
+    shared_apply_changed_auto_service() {
+        echo "changed-auto:$1" >> "$LOG"
+        [ "$1" = "$ID" ] || return 69
+        [ "${CHANGED_FAIL:-0}" = 0 ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$1"
+    }
+    GUARD_OK=0; BUILD_OK=1; BOUND_GUI=1; AUTO_CHANGED=1
+    check 0 strategies c2FmZQ
+    [ "$(grep -c '^changed-auto:' "$LOG")" = 1 ] &&
+        ! grep -q '^execute:' "$LOG" || fail "changed Auto fell through or executed twice"
+    [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] ||
+        fail "changed Auto START receipt"
+    CHANGED_FAIL=1
+    check 70 strategies c2FmZQ
+    [ "$(grep -c '^changed-auto:' "$LOG")" = 1 ] &&
+        ! grep -q '^execute:' "$LOG" && [ ! -s "$TMP/response" ] ||
+        fail "failed changed Auto fallback or false success"
+)
 GUARD_OK=1; BUILD_OK=1; BUILD_REFUSED=1
 check 0 voice c2FmZQ
 [ "$(cat "$TMP/response")" = 'preflight-rejected=candidate' ] ||

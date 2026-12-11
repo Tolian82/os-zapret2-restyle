@@ -42,6 +42,14 @@ if [ ! -r "${STATUS_FILE}" ]; then
 fi
 export JOB_ID JOB_DIR
 
+# Native recovery derives the initial state from the exact durable owner.
+# The existing volatile job directory is still required for safe same-boot
+# cleanup; cold recovery is deliberately not inferred here.
+if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+    strategy_lab_restore_initial_service_state
+    exit $?
+fi
+
 SNAPSHOT_FILE=$(strategy_lab_lifecycle_snapshot_file)
 [ -r "${SNAPSHOT_FILE}" ] || {
     echo "ERROR: Strategy Lab stale recovery has no lifecycle snapshot" >&2

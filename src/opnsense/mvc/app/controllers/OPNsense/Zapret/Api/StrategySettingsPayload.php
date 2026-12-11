@@ -34,14 +34,22 @@ final class StrategySettingsPayload
         $saved = (string)($current['hostlist']['telegramips'] ?? '');
         // Browser textareas normalize line endings. Compare the same data,
         // while keeping all address/content validation with the model.
-        $normalize = static function (string $value): string {
-            return rtrim(str_replace(["\r\n", "\r"], "\n", $value), "\n");
-        };
-        if (!hash_equals($normalize($saved), $normalize($baseline))) {
+        if (!hash_equals(self::normalizeTelegram($saved), self::normalizeTelegram($baseline))) {
             throw new \InvalidArgumentException(
                 'Telegram IPSET changed in another page. Reload the Strategies page before applying.'
             );
         }
+    }
+
+    private static function normalizeTelegram(string $value): string
+    {
+        return rtrim(str_replace(["\r\n", "\r"], "\n", $value), "\n");
+    }
+
+    /** Native transport witness for the SAME existing text comparison. */
+    public static function telegramDigest(string $value): string
+    {
+        return hash('sha256', self::normalizeTelegram($value));
     }
 
     public static function overlay(array $current, array $submitted): array

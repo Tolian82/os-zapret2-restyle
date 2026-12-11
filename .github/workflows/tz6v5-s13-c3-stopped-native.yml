@@ -1,0 +1,110 @@
+name: S13 C3 original STOPPED preflight native FD9 and Config
+
+on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - scripts/test-p2e-original-shared-build.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s13-c3-stopped-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: Focused STOPPED P1/CAS regressions before any native VM
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exercise exactly the source paths required by native C3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3.13 -m py_compile scripts/test-p2e-original-shared-build.py
+          python3.13 scripts/test-p2e-original-shared-build.py \
+            OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack \
+            OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas \
+            OriginalSharedGeneration.test_tz6v4_stopped_owner_refuses_foreign_managed_preimage \
+            OriginalSharedGeneration.test_tz6v4_acked_projection \
+            OriginalSharedGeneration.test_tz6v4_checkpointed_projection
+
+  native:
+    needs: portable
+    name: One disposable OPNsense 26.7 STOPPED original P1 FD9/Config boundary
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Fast exact-head source and off-FreeBSD refusal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          python3 -m py_compile scripts/test-p2e-original-shared-build.py
+          if GITHUB_ACTIONS=true ZAPRET2_S13_C3_NATIVE=1 PYTHONDONTWRITEBYTECODE=1 \
+              python3 scripts/test-p2e-original-shared-build.py --native-stopped-c3 \
+              >"${RUNNER_TEMP}/s13-c3-refusal.log" 2>&1; then
+            echo "::error::S13 C3 accepted a Linux host as native OPNsense"
+            exit 1
+          fi
+          grep -q '^S13_C3_NATIVE_REFUSED=FREEBSD_ROOT_AND_CI_ONLY$' "${RUNNER_TEMP}/s13-c3-refusal.log"
+          if ! sudo test -c /dev/kvm; then
+            echo '::error::KVM unavailable; S13 C3 native NOT TESTED'
+            exit 1
+          fi
+          if ! command -v qemu-system-x86_64 >/dev/null 2>&1 || \
+             ! command -v qemu-img >/dev/null 2>&1; then
+            timeout 8 getent ahostsv4 azure.archive.ubuntu.com >/dev/null || {
+              echo '::error::VM dependency network unavailable; S13 C3 NOT TESTED'
+              exit 1
+            }
+          fi
+          echo 'Acquire::Retries "0"; Acquire::http::Timeout "15"; Acquire::https::Timeout "15";' |
+            sudo tee /etc/apt/apt.conf.d/99s13-c3 >/dev/null
+      - name: Original STOPPED P1 with real FD9 and original OPNsense Config
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: "26.7"
+          sync: rsync
+          copyback: false
+          cpu: 2
+          mem: 4096
+          cache-after-prepare: true
+          prepare: |
+            set -eu
+            /usr/local/bin/python3 - <<'PY'
+            import subprocess
+            for argv, seconds in (
+                (["pkg", "update", "-f"], 150),
+                (["pkg", "install", "-y", "git", "ca_root_nss", "gmake",
+                  "pkgconf", "luajit"], 180),
+            ):
+                subprocess.run(argv, check=True, timeout=seconds)
+            PY
+          run: |
+            set -eu
+            test "$(uname -s)" = FreeBSD
+            test "$(id -u)" = 0
+            test -f /conf/config.xml
+            (
+              /usr/bin/lockf -s -t 30 9
+              GITHUB_ACTIONS=true ZAPRET2_S13_C3_NATIVE=1 PYTHONDONTWRITEBYTECODE=1 \
+                /usr/local/bin/python3 scripts/test-p2e-original-shared-build.py --native-stopped-c3
+            ) 9>/var/run/zapret2-lifecycle.lock
+      - name: Scope and unproven boundaries
+        shell: bash
+        run: |
+          echo S13_C3_NATIVE_SCOPE=REAL_FD9_AND_ORIGINAL_CONFIG_DISPOSABLE_FREEBSD_ONLY
+          echo S13_C3_NATIVE_NOT_PROVEN=PHP_INHERITED_CONFIG_FD_P2C_ENGINE_OWNER_PUBLIC_BOOT_POWERLOSS

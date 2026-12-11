@@ -47,6 +47,31 @@ class PurgeFastTest(unittest.TestCase):
         self.assertFalse(any("*" in x for x in paths))
         self.assertIn("/usr/local/opnsense/service/templates/OPNsense/Zapret", paths)
 
+    def test_native_auto_detect_producer_is_in_purge_inventory(self):
+        # The protected producer is a sibling of /var/db/zapret2, not
+        # a descendant. A retained queue must never report CLEAN.
+        producer = "/var/db/zapret2-auto-detect"
+        self.assertIn(producer, module["OWNED_TREES"])
+        import contextlib
+        import io
+        from unittest.mock import patch
+        fixture = {
+            "pkg_installed": lambda: False,
+            "service_status": lambda installed: "missing",
+            "firmware_marker": lambda: False,
+            "config_state": lambda: (False, False),
+            "safe_repo": lambda: False,
+            "safe_tree": lambda path: str(path) == producer,
+            "owned_shadow_hostlists": lambda: (),
+            "owned_rules": lambda: [],
+            "voice_tables": lambda: [],
+            "processes": lambda: [],
+        }
+        with patch.dict(module, fixture), contextlib.redirect_stdout(io.StringIO()) as out:
+            result = module["inventory"](False)
+        self.assertEqual(result[4], [producer])
+        self.assertIn("Zapret-only owned paths (names, not contents): 1", out.getvalue())
+
     def test_symlink_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             link = Path(tmp) / "owned"

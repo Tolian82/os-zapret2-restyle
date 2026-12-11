@@ -17,7 +17,7 @@ def fixture():
                          "origin": f"bench/dummy{i}", "version": "1.2.3"}
             for i in range(700)}
     rows.update({n: {"name": n, "origin": "target/" + n, "version": "9.3_1"}
-                 for n in ("python313", "gmake", "pkgconf", "luajit",
+                 for n in ("python313", "pkgconf", "luajit",
                            "git-lite", "git", "jq", "ca_root_nss")})
     return rows
 
@@ -64,7 +64,7 @@ class ProviderContracts(unittest.TestCase):
                          ["selected"]["name"], "git")
 
     def test_missing_provider_refused(self):
-        for name in ("luajit", "gmake", "jq", "python313", "ca_root_nss"):
+        for name in ("luajit", "jq", "python313", "ca_root_nss"):
             catalog = fixture()
             catalog.pop(name)
             with self.subTest(name=name), self.assertRaisesRegex(

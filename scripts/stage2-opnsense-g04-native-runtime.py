@@ -106,7 +106,13 @@ def setup_upstream():
     g03 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(g03)
     need(not ENGINE.exists(), "G04_ENGINE_ALREADY_PRESENT_IN_FRESH_GUEST")
-    result = g03.dispatch_and_poll()
+    try:
+        result = g03.dispatch_and_poll()
+    except (g03.Refusal, OSError, subprocess.TimeoutExpired) as exc:
+        # Keep the existing bounded disposable setup witness when G04 is
+        # composed as the prerequisite, rather than losing the worker cause.
+        g03.bounded_disposable_failure_evidence()
+        raise Refusal("G04_UPSTREAM_SETUP_REFUSED") from exc
     need(result["installed"] == "1" and result["service"] == "stopped" and
          result["version"] == "v1.0.7", "G04_G03_NATIVE_SETUP_NOT_STOPPED_READY")
     need(ENGINE.is_file() and not ENGINE.is_symlink() and
@@ -217,8 +223,84 @@ def authenticated_first_apply(traffic, domains):
          same_gui_multiline(loaded.get("hostlist", {}).get("youtubedomains"), domains),
          "G04_HTTPS_FRESH_GET_DID_NOT_READ_PERSISTED_APPLY:" +
          gui_model_diff_label(loaded, traffic, domains))
+    # S13.3: one genuine unchanged Strategies Apply through the SAME
+    # authenticated endpoint, with the original live unbound List owner.
+    # Neither a successful HTTP response alone nor a PID-only test suffices.
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def stable_file(path):
+        need(path.is_file() and not path.is_symlink(),
+             "G04_NO_CHANGE_WITNESS_MISSING")
+        meta = path.stat()
+        return (path.read_bytes(), meta.st_dev, meta.st_ino, meta.st_size,
+                meta.st_mtime_ns, meta.st_ctime_ns)
+    def live_image():
+        live = call([str(SERVICE), "status"], timeout=30)
+        need(live.returncode == 0 and "zapret is running" in live.stdout,
+             "G04_NO_CHANGE_RUNNING_WITNESS_REFUSED")
+        files = tuple(stable_file(path) for path in (CONFIG, journal, PID, monitor))
+        child = files[2][0].decode("ascii").strip()
+        supervisor = files[3][0].decode("ascii").strip()
+        need(child.isdecimal() and supervisor.isdecimal() and child != supervisor,
+             "G04_NO_CHANGE_PROCESS_WITNESS_INVALID")
+        processes = tuple(required(["/bin/ps", "-p", ident, "-o", "lstart=",
+                                    "-o", "command="],
+                                   "G04_NO_CHANGE_PROCESS_MISSING").stdout
+                          for ident in (child, supervisor))
+        kernel = required(["/sbin/ipfw", "-q", "list"],
+                          "G04_NO_CHANGE_IPFW_UNREADABLE").stdout
+        return files, processes, kernel
+    before_repeat = live_image()
+    repeat = web.api("POST", "/api/zapret/settings/apply", g04_http_form(loaded))
+    need(repeat.get("result") == "saved" and repeat.get("status") == "ok" and
+         repeat.get("apply_decision") == "NO_CHANGE" and live_image() == before_repeat,
+         "G04_NO_CHANGE_REPEAT_APPLY_MUTATED_OR_REFUSED")
+    print("S13_NATIVE_UNBOUND_LIST_NO_CHANGE=PASS", flush=True)
     return {"authenticated": True, "csrf": True, "negative_no_write": True,
-            "positive_native_apply": True, "fresh_gui_get": True}
+            "positive_native_apply": True, "fresh_gui_get": True,
+            "unchanged_apply_preserves_live_owner": True}
+
+
+def authenticated_save_only(traffic, domains):
+    """Actual original stopped List Apply with Enabled OFF; never restart."""
+    spec = importlib.util.spec_from_file_location(
+        "g04_existing_authenticated_https_save", HERE / "stage2-opnsense-real-native-voice-http.py")
+    voice = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(voice)
+    web = voice.GuestHttps()
+    voice.login(web)
+    saved = web.api("GET", "/api/zapret/settings/get").get("zapret")
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+    def stopped_image():
+        live = call([str(SERVICE), "status"], timeout=30)
+        need(live.returncode == 1 and "not running" in live.stdout and
+             not PID.exists() and not PID.is_symlink() and
+             not monitor.exists() and not monitor.is_symlink() and not owned_rules(),
+             "G04_SAVE_ONLY_NOT_STOPPED")
+        return required(["/sbin/ipfw", "-q", "list"],
+                        "G04_SAVE_ONLY_IPFW_UNREADABLE").stdout
+    before_kernel = stopped_image()
+    before = json.loads(journal.read_bytes())
+    need(before.get("phase") == "committed" and model().findtext("general/enabled") == "1",
+         "G04_SAVE_ONLY_ORIGINAL_STOPPED_OWNER_MISSING")
+    form = [(key, "0" if key == "zapret[general][enabled]" else value)
+            for key, value in g04_http_form(saved)]
+    reply = web.api("POST", "/api/zapret/settings/apply", form)
+    after = json.loads(journal.read_bytes())
+    current = model()
+    need(reply.get("result") == "saved" and reply.get("status") == "ok" and
+         reply.get("apply_decision") == "SAVE_ONLY" and
+         after.get("phase") == "committed" and
+         after["detail"]["id"] != before["detail"]["id"] and
+         current.findtext("general/enabled") == "0" and
+         current.findtext("general/waninterface") == "lo0" and
+         current.findtext("strategy/trafficargs") == traffic and
+         current.findtext("hostlist/youtubedomains") == domains and
+         stopped_image() == before_kernel,
+         "G04_NATIVE_SAVE_ONLY_REFUSED_OR_PHYSICAL_STATE_CHANGED")
+    print("S13_NATIVE_UNBOUND_LIST_SAVE_ONLY=PASS", flush=True)
+    return True
 
 
 def self_test():
@@ -353,6 +435,8 @@ def main():
         profile = check_compiled_argv()
         need(CONFIG.read_bytes() == saved_after_test_enable,
              "G04_NATIVE_START_DRYRUN_MODIFIED_SAVED_CONFIG")
+        required([CONFIGCTL, "zapret", "stop"], "G04_SAVE_ONLY_INITIAL_STOP_REFUSED")
+        http_evidence["stopped_save_only"] = authenticated_save_only(traffic, domains)
     except Exception as error:
         # Preserve the FIRST relevant refusal; the cleanup witness must not
         # conceal a valid pre-FD9 HTTP rejection behind ipfw-unloaded noise.

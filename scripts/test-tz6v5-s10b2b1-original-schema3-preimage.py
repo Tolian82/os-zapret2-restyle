@@ -149,6 +149,127 @@ class GenuineNativePromotedS10b2b1(unittest.TestCase):
             str(path.relative_to(self.parent)): sha(path.read_bytes())
             for path in self.parent.rglob("*") if path.is_file()})
 
+    def test_start_successor_preserves_generated_release_except_epoch_identity(self):
+        from auto_detect_owner import MAP_NAME
+        from shared_apply_seal import SEAL
+
+        successor = self.parent / ("f" * 32)
+        uid = os.geteuid()
+        old_seal = verify_seal(self.work, owner=uid)
+        shutil.copytree(self.work, successor, copy_function=shutil.copy2)
+        (successor / SEAL).unlink()
+        new_release = successor / "release"
+        projection = origin._learning_start_projection(self.work, successor.name, self.candidate)
+        self.assertEqual(set(projection), {origin.ORIGIN_FILE, MAP_NAME, "dvtws.args",
+                                           "dvtws.args.global-policy.json"})
+        for name, content in projection.items():
+            (new_release / name).write_bytes(content)
+        old_args = (self.release / "dvtws.args").read_bytes()
+        self.assertEqual(projection["dvtws.args"], old_args.replace(
+            b"/learning-" + self.work.name.encode() + b"-",
+            b"/learning-" + successor.name.encode() + b"-"))
+        create_seal(successor, owner=uid)
+        origin.verify_learning_start_successor(self.work, successor, self.candidate)
+        self.assertEqual(verify_seal(self.work, owner=uid), old_seal)
+        # A valid candidate can carry a different list. Start from saved
+        # policy may not pick up these bytes as an implicit Apply.
+        (successor / SEAL).unlink()
+        (new_release / "managed/hostlist-youtube.txt").write_text("changed.example\n")
+        create_seal(successor, owner=uid)
+        with self.assertRaisesRegex(origin.AttributionError, "learning_start_successor_release_changed"):
+            origin.verify_learning_start_successor(self.work, successor, self.candidate)
+        with self.assertRaisesRegex(origin.AttributionError, "learning_start_requires_fresh_generation"):
+            origin._learning_start_projection(self.work, self.work.name, self.candidate)
+
+    def test_changed_auto_schedule_successor_requires_two_digests_and_exact_release(self):
+        import xml.etree.ElementTree as ET
+        from shared_apply_seal import SEAL
+        from shared_apply_operation import (
+            SharedOperationError, _changed_auto_plan_scope, _saved_start_plan_scope,
+            native_bound_changed_auto_build_gate, native_bound_changed_auto_sealed_gate)
+
+        uid = os.geteuid()
+        new_digest = "e" * 64
+        def xml(path, schedule):
+            tree = ET.parse(path)
+            root = tree.getroot().find("./OPNsense/Zapret")
+            self.assertIsNotNone(root)
+            for name, value in (("general/enabled", "1"), ("hostlist/mode", "auto"),
+                                ("general/autorestart", schedule)):
+                section, field = name.split("/")
+                branch = root.find(section)
+                if branch is None:
+                    branch = ET.SubElement(root, section)
+                node = branch.find(field)
+                if node is None:
+                    node = ET.SubElement(branch, field)
+                node.text = value
+            tree.write(path, encoding="utf-8")
+        (self.work / SEAL).unlink()
+        xml(self.work / "candidate.xml", "daily")
+        create_seal(self.work, owner=uid)
+        successor = self.parent / ("f" * 32)
+        shutil.copytree(self.work, successor, copy_function=shutil.copy2)
+        (successor / SEAL).unlink()
+        xml(successor / "candidate.xml", "off")
+        plan = {"page": "strategies", "result": "prepared", "dependencies": self.candidate,
+                "changed_fields": ["general.autorestart"],
+                "candidate": {"general": {"enabled": "1", "autorestart": "off"},
+                              "hostlist": {"mode": "auto"}}}
+        def put_plan(value):
+            (successor / "plan.json").write_text(json.dumps(value) + "\n")
+        put_plan(plan)
+        # Reuse the genuine original promoted release and original planner,
+        # with explicit distinct old/new candidate identities.
+        projected = origin._learning_successor_projection(
+            self.work, successor.name, self.candidate, new_digest)
+        for name, content in projected.items():
+            (successor / "release" / name).write_bytes(content)
+        create_seal(successor, owner=uid)
+        old_seal, new_seal = verify_seal(self.work, owner=uid), verify_seal(successor, owner=uid)
+        origin.verify_learning_changed_successor(self.work, successor, self.candidate, new_digest)
+        self.assertEqual(verify_seal(self.work, owner=uid), old_seal)
+        self.assertEqual(verify_seal(successor, owner=uid), new_seal)
+        self.assertEqual(_changed_auto_plan_scope(plan, self.candidate), "off")
+        with self.assertRaises(SharedOperationError):
+            _saved_start_plan_scope(plan, self.candidate)
+        with self.assertRaises(origin.AttributionError):
+            origin.verify_learning_changed_successor(self.work, successor, self.candidate, self.candidate)
+        with self.assertRaises(origin.AttributionError):
+            origin.verify_learning_start_successor(self.work, successor, self.candidate)
+        with patch("shared_apply_operation.sys.platform", "linux"):
+            for gate in (native_bound_changed_auto_build_gate, native_bound_changed_auto_sealed_gate):
+                with self.assertRaises(SharedOperationError):
+                    gate(successor.name)
+        for bad in ({**plan, "found_intent": {}},
+                    {**plan, "changed_fields": ["general.autorestart", "general.waninterface"]},
+                    {**plan, "dependencies": new_digest},
+                    {**plan, "candidate": {**plan["candidate"],
+                                          "general": {"enabled": "1", "autorestart": "daily"}}}):
+            (successor / SEAL).unlink()
+            put_plan(bad)
+            create_seal(successor, owner=uid)
+            with self.assertRaises(SharedOperationError):
+                origin.verify_learning_changed_successor(self.work, successor, self.candidate, new_digest)
+        (successor / SEAL).unlink()
+        put_plan(plan)
+        xml(successor / "candidate.xml", "off")
+        tree = ET.parse(successor / "candidate.xml")
+        tree.getroot().find("./OPNsense/Zapret/general/divertport").text = "19900"
+        tree.write(successor / "candidate.xml", encoding="utf-8")
+        create_seal(successor, owner=uid)
+        with self.assertRaises(SharedOperationError):
+            origin.verify_learning_changed_successor(self.work, successor, self.candidate, new_digest)
+        (successor / SEAL).unlink()
+        tree.getroot().find("./OPNsense/Zapret/general/divertport").text = ET.parse(
+            self.work / "candidate.xml").getroot().find("./OPNsense/Zapret/general/divertport").text
+        tree.write(successor / "candidate.xml", encoding="utf-8")
+        (successor / "release/managed/hostlist-youtube.txt").write_text("different.example\n")
+        create_seal(successor, owner=uid)
+        with self.assertRaisesRegex(origin.AttributionError, "learning_changed_successor_release_changed"):
+            origin.verify_learning_changed_successor(self.work, successor, self.candidate, new_digest)
+
+
     def test_wrong_native_sha_numbers_or_trust_authorization_refused(self):
         for change in (
             dict(original_args_sha256="f"*64),

@@ -1,0 +1,178 @@
+name: S13 C3 real stopped P2c via original FD9 PHP Config P1
+
+on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - scripts/build-curl-impersonate.sh
+      - scripts/native-ci-suites.json
+      - scripts/stage2-opnsense-native-private-source.py
+      - scripts/test-native-curl-ci-route.py
+      - scripts/stage2-opnsense-schema3-native-lifecycle.py
+      - scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py
+      - scripts/test-s13-c3-typed-diagnostic-source.py
+      - scripts/test-auto-detect-fd.py
+      - scripts/test-original-p1-inode-barrier.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/managed_inode_barrier.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py
+      - src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py
+      - src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py
+      - src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+  workflow_dispatch:
+    inputs:
+      native_reason:
+        description: Explicit reason for an independent cloud UFS native test
+        required: true
+        type: choice
+        options:
+          - ufs-specific
+          - independent-release
+          - tnas-unavailable
+
+permissions:
+  contents: read
+
+concurrency:
+  # New routing generation must not cancel an already-running legacy native job.
+  group: tz6v5-s13-c3-real-owner-route-v2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    outputs:
+      cloud_native: ${{ steps.routing.outputs.cloud_native }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exact-head source syntax and native refusal
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n scripts/build-curl-impersonate.sh
+          python3.13 scripts/test-native-curl-ci-route.py
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          test "$(git ls-files -s -- src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh | awk '{print $1}')" = 100755
+          sh -n src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
+          python3.13 -m py_compile scripts/stage2-opnsense-schema3-native-lifecycle.py \
+            scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_lock_handoff.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_model.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_cursor_chain.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_fd.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/shared_apply_operation.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_destination_commit.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py \
+            scripts/test-original-p1-inode-barrier.py
+          python3.13 scripts/test-original-p1-inode-barrier.py -v
+          python3.13 scripts/test-auto-detect-original-lock-handoff.py -v
+          python3.13 scripts/test-p2e-original-shared-build.py \
+            OriginalSharedGeneration.test_tz6v4_stopped_virgin_first_p1_ack \
+            OriginalSharedGeneration.test_tz6v4_stopped_owner_original_p1_cas
+          if command -v php >/dev/null 2>&1; then
+            php -l src/opnsense/scripts/OPNsense/Zapret/auto_detect_config_snapshot.php
+          fi
+          python3.13 scripts/test-auto-detect-fd.py --self-test
+          python3.13 scripts/test-s13-c3-typed-diagnostic-source.py
+          python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+          python3.13 scripts/test-tz6v5-s13-c3-real-stopped-owner-native.py --self-test
+          if GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 \
+             ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1 \
+             ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1 \
+             ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1 \
+             python3.13 scripts/stage2-opnsense-schema3-native-lifecycle.py \
+               --native-stopped-p2c > /tmp/s13-c3-source-refusal.log 2>&1; then
+            echo '::error::native stopped P2c accepted on Linux'
+            exit 1
+          fi
+          grep -Fq NOT_DISPOSABLE_OPNSENSE_SCHEMA3_NATIVE_TRIAL \
+            /tmp/s13-c3-source-refusal.log
+
+      - name: Record native routing boundary
+        id: routing
+        shell: bash
+        env:
+          NATIVE_EVENT: ${{ github.event_name }}
+          NATIVE_REASON: ${{ inputs.native_reason }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          reason=""
+          case "$NATIVE_EVENT" in
+            workflow_dispatch)
+              case "$NATIVE_REASON" in
+                ufs-specific|independent-release|tnas-unavailable) reason="$NATIVE_REASON" ;;
+                *) echo '::error::Explicit C3 cloud reason required'; exit 1 ;;
+              esac ;;
+            push)
+              while [[ "$HEAD_MESSAGE" == *$'\n' ]]; do HEAD_MESSAGE="${HEAD_MESSAGE%$'\n'}"; done
+              case "${HEAD_MESSAGE##*$'\n'}" in
+                "CI-C3-CLOUD: ufs-specific") reason=ufs-specific ;;
+                "CI-C3-CLOUD: independent-release") reason=independent-release ;;
+                "CI-C3-CLOUD: tnas-unavailable") reason=tnas-unavailable ;;
+                CI-C3-CLOUD:*) echo '::error::Unknown C3 cloud reason'; exit 1 ;;
+              esac ;;
+            *) echo '::error::Unsupported C3 event'; exit 1 ;;
+          esac
+          if [[ -n "$reason" ]]; then
+            echo "cloud_native=true" >> "$GITHUB_OUTPUT"
+            echo "C3_NATIVE_ROUTE=GITHUB_UFS_EXPLICIT:$reason" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "cloud_native=false" >> "$GITHUB_OUTPUT"
+            echo 'C3_NATIVE_ROUTE=TNAS_ZFS_REQUIRED_IF_SELECTED; CLOUD_NATIVE_NOT_RUN; SOURCE_PASS_IS_NOT_NATIVE_PASS' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  native:
+    needs: source
+    # The same validated route controls the summary and the native job.
+    if: needs.source.outputs.cloud_native == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Restore exact signed curl archive cache
+        if: github.event_name == 'push'
+        id: curl-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: .ci-private-curl-cache
+          key: signed-private-curl-v2-${{ hashFiles('compatibility.json') }}
+      - name: One-use installed OPNsense 26.7 with real engine, Stop and PHP Config
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: "26.7"
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            pkg update -f
+            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G04_RUNTIME_NATIVE=1
+            export ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL=1
+            export ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE=1
+            export ZAPRET2_S13_C3_TYPED_DIAGNOSTIC=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --native-stopped-p2c

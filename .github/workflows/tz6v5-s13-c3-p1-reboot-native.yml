@@ -1,0 +1,84 @@
+name: S13 C3 original P1 ZFS WAL across genuine disposable guest reboot
+
+on:
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - scripts/test-s13-c3-p1-reboot-native.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s13-c3-p1-reboot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Original WAL source and Linux native refusal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.sha }}"
+          python3.13 -m py_compile \
+            scripts/test-s13-c3-p1-reboot-native.py \
+            scripts/test-s13-c3-p1-zfs-native.py \
+            src/opnsense/scripts/OPNsense/Zapret/backend/original_p1_inode_barrier.py
+          python3.13 scripts/test-original-p1-inode-barrier.py -v
+          if GITHUB_ACTIONS=true ZAPRET2_S13_C3_ZFS_DISPOSABLE=1 \
+             ZAPRET2_NATIVE_BUILD_CI=1 python3.13 \
+             scripts/test-s13-c3-p1-reboot-native.py --prepare \
+             > "${RUNNER_TEMP}/s13-c3-reboot-linux-refusal" 2>&1; then
+            echo "::error::Reboot fixture accepted Linux"
+            exit 1
+          fi
+          grep -Fxq 'S13_C3_REBOOT_REFUSED=DISPOSABLE_FREEBSD_ROOT_ONLY' \
+            "${RUNNER_TEMP}/s13-c3-reboot-linux-refusal"
+
+  native:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Crash P1 on real ZFS, power off guest, boot a second VM and recover
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: "26.7"
+          sync: tar
+          copyback: false
+          cpu: 2
+          mem: 4096
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: c3-p1-${{ github.sha }}
+          prepare: |
+            set -eu
+            test "$(uname -s)" = FreeBSD
+            test "$(id -u)" = 0
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_S13_C3_ZFS_DISPOSABLE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/test-s13-c3-p1-reboot-native.py --prepare
+          run: |
+            set -eu
+            test "$(uname -s)" = FreeBSD
+            test "$(id -u)" = 0
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_S13_C3_ZFS_DISPOSABLE=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            /usr/local/bin/python3 scripts/test-s13-c3-p1-reboot-native.py --after-reboot

@@ -7,10 +7,12 @@ import os
 import re
 import runpy
 import secrets
+import shlex
 import stat
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -72,7 +74,23 @@ def five_hostlist_native_apply(config_path: Path):
     journal = Path("/var/db/zapret2/shared-apply/operation.json")
     pidfile = Path("/var/run/dvtws2.pid")
     editor_names = {"youtube": "youtube_found", "user": "user_found", "auto": "shared_found"}
-    runpy.run_path(str(Path(__file__).with_name("p5b2b-native-witness.py")))["set_guest_lo0"]()
+    # G03 deliberately exercises all -> list; do not depend on the product default.
+    runpy.run_path(str(Path(__file__).with_name("p5b2b-native-witness.py")))["set_guest_lo0"](target_mode="all")
+
+    if os.environ.get("ZAPRET2_G03_PRISTINE_FIRST_COMMIT") == "1":
+        need(os.environ.get("ZAPRET2_G03_PRISTINE_COLD") == "1" and
+             os.environ.get("ZAPRET2_G03_DISPOSABLE_NATIVE") == "1" and
+             os.environ.get("GITHUB_ACTIONS") == "true" and
+             sys.platform.startswith("freebsd") and os.geteuid() == 0,
+             "G03_FIRST_BOUND_DISPOSABLE_SCOPE_REQUIRED")
+        checked = subprocess.run(
+            [sys.executable, "/root/g03-native-prepared.py", "pristine-first-commit"],
+            env={**os.environ, "ZAPRET2_G03_COLD_PREPARED": "1"},
+            timeout=1200, check=False)
+        need(checked.returncode == 0, "G03_TWO_BOUND_NATIVE_COMMITS_REFUSED")
+        # The committed bound owner is not a legacy baseline. Do not run
+        # legacy GUI/Found fixtures over it or remove its genuine journal.
+        return
 
     gui = runpy.run_path(str(Path(__file__).with_name("stage2-opnsense-real-native-voice-http.py")))
     web = gui["GuestHttps"]()
@@ -316,8 +334,109 @@ def five_hostlist_native_apply(config_path: Path):
          hashlib.sha256(config_path.read_bytes()).hexdigest() == same_config,
          "FIVE_HOSTLIST_STOPPED_APPLY_STARTED_SERVICE_OR_CHANGED_CONFIG")
     need(invalid_confirmed, "FIVE_HOSTLIST_INVALID_DRAFT_LACKS_FIELD_ERROR")
+    # Read-only diagnostics after the actual refusal. Do not repeat Restart,
+    # alter guards, stage another candidate, or print Config/list/argv bytes.
+    work_root = Path("/var/db/zapret2/shared-work")
+    stage_file = Path("/var/run/zapret2-execution.status")
+
+    def work_ids():
+        need(work_root.is_dir() and not work_root.is_symlink(),
+             "FIVE_HOSTLIST_DIAGNOSTIC_WORK_ROOT_UNQUALIFIED")
+        ids = {p.name for p in work_root.iterdir()
+               if re.fullmatch(r"[a-f0-9]{32}", p.name)}
+        need(len(ids) <= 256, "FIVE_HOSTLIST_DIAGNOSTIC_WORK_LIMIT")
+        return ids
+
+    def stage_bytes():
+        if not stage_file.exists() and not stage_file.is_symlink():
+            return b""
+        need(stage_file.is_file() and not stage_file.is_symlink() and
+             stage_file.stat().st_size <= 4096,
+             "FIVE_HOSTLIST_DIAGNOSTIC_STAGE_UNQUALIFIED")
+        return stage_file.read_bytes()
+
+    def tree_image(root):
+        if not root.is_dir() or root.is_symlink():
+            return None
+        image = {}
+        budget = 16 * 1024 * 1024
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            for name in sorted(dirs + files):
+                path = Path(directory) / name
+                rel = str(path.relative_to(root))
+                meta = path.lstat()
+                if len(image) >= 128:
+                    return None
+                if stat.S_ISLNK(meta.st_mode):
+                    image[rel] = ("link", os.readlink(path))
+                elif stat.S_ISDIR(meta.st_mode):
+                    image[rel] = ("dir",)
+                elif stat.S_ISREG(meta.st_mode) and meta.st_size <= budget:
+                    budget -= meta.st_size
+                    image[rel] = ("file", meta.st_size,
+                                  hashlib.sha256(path.read_bytes()).digest())
+                else:
+                    return None
+        return image
+
+    def restart_refusal(before_ids, before_stage, before_journal, completed):
+        try:
+            after_stage = stage_bytes()
+            parts = after_stage.decode("utf-8", "replace").strip().split("|", 5)
+            stage = parts[2] if len(parts) == 6 and parts[2] in (
+                "source-gate", "release-modes", "runtime-build", "config",
+                "validate", "stop", "start", "prepare", "commit", "runtime",
+                "firewall", "rollback", "verify", "complete") else "other"
+            phase = parts[3] if len(parts) == 6 and parts[3] in (
+                "running", "ok", "failed", "stopped") else "unknown"
+            codes = []
+            for line in completed.stderr.splitlines() + completed.stdout.splitlines():
+                match = re.fullmatch(
+                    r"(?:ORIGINAL_SOURCE_GATE_REFUSAL|S13_(?:RUNNING|STOPPED)_APPLY_REFUSAL|S11_SAVED_BIND_SOURCE_REASON)=([A-Z0-9_]{1,64})",
+                    line)
+                if match:
+                    codes.append(match.group(1))
+                elif re.fullmatch(r"preflight-rejected=[a-z0-9-]{1,80}", line):
+                    codes.append(line)
+            new_ids = work_ids() - before_ids
+            old_id = json.loads(before_journal).get("detail", {}).get("id", "")
+            old_image = (tree_image(work_root / old_id / "release")
+                         if re.fullmatch(r"[a-f0-9]{32}", old_id) else None)
+            active = tree_image(ROOT / "runtime-v2")
+            candidate = (tree_image(work_root / next(iter(new_ids)) / "release")
+                         if len(new_ids) == 1 else None)
+            comparison = {}
+            if old_image is not None and candidate is not None:
+                shared = old_image.keys() & candidate.keys()
+                comparison = {
+                    "old_candidate_equal": old_image == candidate,
+                    "added": len(candidate.keys() - old_image.keys()),
+                    "removed": len(old_image.keys() - candidate.keys()),
+                    "changed": sum(old_image[key] != candidate[key] for key in shared),
+                }
+            print("FIVE_HOSTLIST_RESTART_REFUSAL=" + json.dumps({
+                "stage_changed": after_stage != before_stage,
+                "stage": stage, "stage_state": phase, "fixed_codes": codes[:8],
+                "stderr_nonempty": bool(completed.stderr),
+                "journal_unchanged": journal.read_bytes() == before_journal,
+                "new_work_count": len(new_ids),
+                "old_active_equal": (old_image == active if old_image is not None
+                                     and active is not None else None),
+                "release_comparison": comparison,
+            }, sort_keys=True), flush=True)
+        except (Refusal, OSError, ValueError, TypeError):
+            print("FIVE_HOSTLIST_RESTART_REFUSAL=DIAGNOSTIC_UNAVAILABLE", flush=True)
+
     def lifecycle(action):
+        diagnostic = None
+        if action == "restart":
+            try:
+                diagnostic = (work_ids(), stage_bytes(), journal.read_bytes())
+            except (Refusal, OSError):
+                pass
         completed = run([str(service), action], timeout=120)
+        if completed.returncode != 0 and diagnostic is not None:
+            restart_refusal(*diagnostic, completed)
         setup_state = status()["service"]
         native_status = run([str(service), "status"]).returncode
         receipt = bool(re.search(r"^native-common-boot=[0-9a-f]{32}$", completed.stdout,
@@ -350,6 +469,178 @@ def native_template_snapshot():
         found[p.name] = hashlib.sha256(p.read_bytes()).hexdigest()
     return found
 
+
+
+# S14.2: fault only the test guest's build command, after the ORIGINAL
+# setup transaction has sealed its predecessor and target. No production
+# test switch, mock service, second Config writer or recovery implementation.
+SETUP_BUILD_FAULT_RC = 42
+SETUP_BUILD_FAULT_MARKER = "G03_SETUP_BUILD_FAULT_AFTER_REAL_CLEAN"
+
+
+def _build_fault_evidence(root, state, commit, engine_sha):
+    need(re.fullmatch(r"[0-9a-f]{40}", commit) is not None and
+         re.fullmatch(r"[0-9a-f]{64}", engine_sha) is not None,
+         "G03_SETUP_FAULT_EXPECTED_ID_INVALID")
+    rollback = state / "runtime-rollback"
+    checkpoint = rollback / "checkpoint"
+    target = rollback / "target-identity.json"
+    backup = rollback / "binaries/my/dvtws2"
+    engine = root / "binaries/my/dvtws2"
+    for path in (checkpoint, target, backup, rollback / "backup-attestation.json"):
+        need(path.is_file() and not path.is_symlink() and
+             path.stat().st_nlink == 1, "G03_SETUP_FAULT_ORIGINAL_EVIDENCE_MISSING")
+    need(checkpoint.read_text(encoding="ascii") == (
+        f"schema=2\nprevious_commit={commit}\nprevious_release={RELEASE}\n"
+        "service_was_running=0\nprevious_binaries=1\nphase=mutating\n"),
+        "G03_SETUP_FAULT_CHECKPOINT_UNQUALIFIED")
+    need(json.loads(target.read_bytes()) == {
+        "schema": 1, "previous_commit": commit, "target_release": RELEASE,
+        "target_commit": commit}, "G03_SETUP_FAULT_TARGET_UNQUALIFIED")
+    need(hashlib.sha256(backup.read_bytes()).hexdigest() == engine_sha,
+         "G03_SETUP_FAULT_BACKUP_CHANGED")
+    # The pinned upstream make clean really removes binaries/my. Never
+    # manufacture a fault witness if the real clean failed or did not run.
+    need(not engine.exists() and not engine.is_symlink(),
+         "G03_SETUP_FAULT_CLEAN_NOT_OBSERVED")
+
+
+def _build_fault_native():
+    need(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
+         os.environ.get("GITHUB_ACTIONS") == "true" and
+         os.environ.get("ZAPRET2_G03_DISPOSABLE_NATIVE") == "1" and
+         os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+         os.environ.get("ZAPRET2_G03_SETUP_ROLLBACK") == "1" and
+         os.environ.get("SETUP_TRANSACTION_LOCK_OWNER") == "1" and
+         os.environ.get("UPSTREAM_RUNTIME_LIFECYCLE_OWNER") == "1" and
+         os.environ.get("STRATEGY_LAB_LIFECYCLE_OWNER") == "1",
+         "G03_SETUP_FAULT_DISPOSABLE_NATIVE_REQUIRED")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(LAUNCHER.parent / "backend"))
+    from voice_ipfw_adapter import require_lifecycle_lock
+    require_lifecycle_lock()
+    _build_fault_evidence(ROOT, STATE, os.environ.get("G03_FAULT_COMMIT", ""),
+                          os.environ.get("G03_FAULT_ENGINE_SHA", ""))
+    require_lifecycle_lock()
+    print(SETUP_BUILD_FAULT_MARKER, flush=True)
+    return SETUP_BUILD_FAULT_RC
+
+
+def _make_fault_wrapper(script):
+    # A private PATH entry only for this one disposable subprocess. The
+    # real native make executes clean, then the fixture refuses the build.
+    return ("#!/bin/sh\nset -eu\n"
+            'if [ "$#" -eq 3 ] && [ "$1" = -C ] && '
+            f'[ "$2" = {shlex.quote(str(ROOT))} ] && [ "$3" = clean ]; then\n'
+            '    exec /usr/bin/make "$@"\nfi\n'
+            '[ "$#" -eq 2 ] && [ "$1" = -C ] && '
+            f'[ "$2" = {shlex.quote(str(ROOT))} ] || exit 69\n'
+            f'exec /usr/local/bin/python3 {shlex.quote(str(script))} --rollback-build-fault\n')
+
+
+def _setup_binary_snapshot():
+    base = ROOT / "binaries/my"
+    need(base.is_dir() and not base.is_symlink(), "G03_SETUP_BINARY_ROOT_INVALID")
+    result = {}
+    for path in sorted(base.iterdir()):
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1,
+             "G03_SETUP_BINARY_UNQUALIFIED")
+        result[path.name] = (stat.S_IMODE(info.st_mode), hashlib.sha256(path.read_bytes()).hexdigest())
+    need("dvtws2" in result and len(result) <= 64, "G03_SETUP_BINARY_SET_INVALID")
+    return result
+
+
+def verify_setup_build_rollback(cfg, first, commit):
+    need(sys.platform.startswith("freebsd") and os.geteuid() == 0 and
+         os.environ.get("GITHUB_ACTIONS") == "true" and
+         os.environ.get("ZAPRET2_G03_DISPOSABLE_NATIVE") == "1" and
+         os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+         os.environ.get("ZAPRET2_G03_SETUP_ROLLBACK") == "1",
+         "G03_SETUP_ROLLBACK_DISPOSABLE_NATIVE_REQUIRED")
+    need(first["busy"] == "0" and first["service"] == "stopped" and
+         first["setup"] == "ready", "G03_SETUP_ROLLBACK_STOPPED_REQUIRED")
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    pidfiles = tuple(Path("/var/run") / n for n in (
+        "dvtws2.pid", "zapret2-supervisor-monitor.pid", "zapret2-supervisor-daemon.pid"))
+    residue = (STATE / "runtime-rollback", STATE / "first-install.intent", journal, *pidfiles)
+    need(all(not p.exists() and not p.is_symlink() for p in residue),
+         "G03_SETUP_ROLLBACK_FOREIGN_OWNER")
+    binaries = _setup_binary_snapshot()
+    release = (STATE / "runtime.release").read_bytes()
+    config = cfg.read_bytes()
+    kernel = run(["/sbin/ipfw", "list"], timeout=15)
+    module = run(["/sbin/kldstat", "-n", "ipfw"], timeout=15)
+    with tempfile.TemporaryDirectory(prefix="g03-build-fault-") as temporary:
+        wrapper = Path(temporary) / "make"
+        wrapper.write_text(_make_fault_wrapper(Path(__file__).resolve()), encoding="ascii")
+        wrapper.chmod(0o700)
+        # Enter the real installed Setup transaction normally: it obtains
+        # setup.lock then the original FD9. No lock or caller impersonation.
+        failed = subprocess.run([str(LAUNCHER.with_name("setup_transaction.sh")), "install", RELEASE],
+            env={**os.environ, "PATH": temporary + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                 "G03_FAULT_COMMIT": commit, "G03_FAULT_ENGINE_SHA": binaries["dvtws2"][1]},
+            capture_output=True, text=True, timeout=300, check=False)
+    need(failed.returncode == SETUP_BUILD_FAULT_RC and
+         failed.stdout.splitlines().count(SETUP_BUILD_FAULT_MARKER) == 1,
+         "G03_SETUP_ROLLBACK_FAULT_NOT_REACHED")
+    need("Previous bol-van/zapret2 runtime and service state restored." in failed.stdout.splitlines(),
+         "G03_SETUP_ROLLBACK_ORIGINAL_RESTORE_UNCONFIRMED")
+    observed = status()
+    need(observed == {**first, "setup": "failed"}, "G03_SETUP_ROLLBACK_TERMINAL_STATE_INVALID")
+    head = run(["/usr/local/bin/git", "-C", str(ROOT), "rev-parse", "HEAD"])
+    after_kernel = run(["/sbin/ipfw", "list"], timeout=15)
+    after_module = run(["/sbin/kldstat", "-n", "ipfw"], timeout=15)
+    need(head.returncode == 0 and head.stdout.strip() == commit and
+         _setup_binary_snapshot() == binaries and
+         (STATE / "runtime.release").read_bytes() == release and cfg.read_bytes() == config and
+         (after_kernel.returncode, after_kernel.stdout) == (kernel.returncode, kernel.stdout) and
+         (after_module.returncode, after_module.stdout) == (module.returncode, module.stdout) and
+         all(not p.exists() and not p.is_symlink() for p in residue),
+         "G03_SETUP_ROLLBACK_PREDECESSOR_NOT_RESTORED")
+    print("G03_SETUP_ROLLBACK=PASS_REAL_BUILD_FAULT_PREVIOUS_STOPPED_RESTORED", flush=True)
+
+
+def _rollback_fault_self_test():
+    # Portable source gate only; not a native rollback claim.
+    commit, data = "a" * 40, b"fixture-original-engine"
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory() as tmp:
+        root, state = Path(tmp) / "runtime", Path(tmp) / "state"
+        rollback = state / "runtime-rollback"
+        backup = rollback / "binaries/my/dvtws2"
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(data)
+        (rollback / "backup-attestation.json").write_text("{}")
+        (rollback / "checkpoint").write_text(f"schema=2\nprevious_commit={commit}\nprevious_release={RELEASE}\nservice_was_running=0\nprevious_binaries=1\nphase=mutating\n")
+        target = rollback / "target-identity.json"
+        target.write_text(json.dumps({"schema": 1, "previous_commit": commit,
+                                    "target_release": RELEASE, "target_commit": commit}))
+        _build_fault_evidence(root, state, commit, digest)
+        for path, replacement in ((backup, b"wrong"), (target, b"{}")):
+            old = path.read_bytes()
+            path.write_bytes(replacement)
+            try:
+                _build_fault_evidence(root, state, commit, digest)
+            except Refusal:
+                pass
+            else:
+                raise Refusal("G03_SETUP_FAULT_FALSE_WITNESS")
+            path.write_bytes(old)
+        engine = root / "binaries/my/dvtws2"
+        engine.parent.mkdir(parents=True)
+        engine.write_bytes(data)
+        try:
+            _build_fault_evidence(root, state, commit, digest)
+        except Refusal:
+            pass
+        else:
+            raise Refusal("G03_SETUP_FAULT_FALSE_CLEAN_WITNESS")
+        wrapper = Path(tmp) / "make"
+        wrapper.write_text(_make_fault_wrapper(Path(__file__).resolve()))
+        need(run(["/bin/sh", "-n", str(wrapper)]).returncode == 0,
+             "G03_SETUP_FAULT_WRAPPER_INVALID")
+    print("G03_SETUP_ROLLBACK_SOURCE=PASS", flush=True)
 
 def main():
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -413,6 +704,8 @@ def main():
              "G03_STOCK_CONFIGD_TEMPLATE_NOT_PRESERVED:" + name)
     # One genuine same-release reinstall tests the existing old-runtime path,
     # not a second package build or a separate VM.
+    if os.environ.get("ZAPRET2_G03_SETUP_ROLLBACK") == "1":
+        verify_setup_build_rollback(cfg, first, commit.stdout.strip())
     second = dispatch_and_poll()
     need(second == first, "G03_SAME_RELEASE_REINSTALL_STATE_CHANGED")
     # Both the genuine first make and same-release reinstall now bind the
@@ -477,6 +770,11 @@ def bounded_disposable_failure_evidence():
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["--rollback-build-fault"]:
+            sys.exit(_build_fault_native())
+        if sys.argv[1:] == ["--rollback-fault-self-test"]:
+            _rollback_fault_self_test()
+            sys.exit(0)
         main()
     except (Refusal, OSError, subprocess.TimeoutExpired, ValueError) as exc:
         print("G03_NATIVE=REFUSED:" + str(exc), file=sys.stderr)

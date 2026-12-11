@@ -16,7 +16,7 @@ gh = (ROOT / "docs/GITHUB_PUBLICATION.md").read_text().split("GH-060.",1)[1].spl
 spec = (ROOT / "docs/architecture/OPNSENSE_CLEAN_INSTALL_LIFECYCLE_RECOVERY_SPEC.md").read_text()
 readme = (ROOT / "README.md").read_text()
 
-need("python${PLUGIN_PYTHON} gmake pkgconf luajit git jq ca_root_nss" in make,
+need("python${PLUGIN_PYTHON} pkgconf luajit git jq ca_root_nss" in make,
      "native package dependencies were dropped")
 need(not (ROOT / "scripts/install-testing-package.sh.in").exists(),
      "legacy companion installer template is still active")

@@ -8,7 +8,7 @@ $(document).ready(function () {
                 infoTitle: 'Как работают голосовые профили',
         infoText: 'WAN для голоса автоматически берётся со страницы «Стратегии» и здесь не настраивается. UDP/STUN-профили пяти сервисов используют общий движок Zapret2 и штатную операцию Apply вместе со «Стратегиями». «Применить» сохраняет настройки и переключает runtime/IPFW с проверяемым возвратом при ошибке. «Сохранить черновик» доступно только для выключенных профилей и не перезапускает службу. Голосовые профили применяются только через общий Apply; отдельной Voice-службы нет. Non-STUN остаётся в «Стратегиях».',
         parameters: 'Параметры передачи голоса', destinations: 'IP-адреса назначения',
-        service: 'Служба Zapret2', apply: 'Применить', validate: 'Проверить', saveDraft: 'Сохранить черновик', applied: 'Настройки сохранены и применены к общему движку Zapret2', applyFailed: 'Применение не подтверждено — проверьте ошибки и состояние службы', applyReview: 'Результат применения неизвестен. Проверьте состояние общей службы перед повторной попыткой; обновите страницу.', ipfwAttachFailed: 'IPFW отклонил правило Zapret2. Предыдущее состояние восстановлено. Проверьте службу и IPFW перед новой попыткой.', draftSaved: 'Черновик сохранён, без применения к службе', draftFailed: 'Черновик не сохранён', draftReview: 'Результат сохранения черновика неизвестен. Перезагрузите страницу и проверьте настройки перед повторной попыткой.', checkOk: 'Синтаксис проверен (без применения)', previewDraft: 'Проверить сохранённый черновик', previewOk: 'Черновики проверены под блокировкой службы; изменения не применены', previewFailed: 'Черновики должны быть сначала сохранены выключенными; проверьте настройки', checkFailed: 'Исправьте отмеченные поля', checkError: 'Проверка недоступна',
+        service: 'Служба Zapret2', apply: 'Применить', validate: 'Проверить', saveDraft: 'Сохранить черновик', applied: 'Настройки сохранены и применены к общему движку Zapret2', noChange: 'Настройки не изменились. Служба не перезапускалась.', saveOnly: 'Настройки сохранены. Служба остаётся остановленной.', applyFailed: 'Применение не подтверждено — проверьте ошибки и состояние службы', applyReview: 'Результат применения неизвестен. Проверьте состояние общей службы перед повторной попыткой; обновите страницу.', ipfwAttachFailed: 'IPFW отклонил правило Zapret2. Предыдущее состояние восстановлено. Проверьте службу и IPFW перед новой попыткой.', draftSaved: 'Черновик сохранён, без применения к службе', draftFailed: 'Черновик не сохранён', draftReview: 'Результат сохранения черновика неизвестен. Перезагрузите страницу и проверьте настройки перед повторной попыткой.', checkOk: 'Синтаксис проверен (без применения)', previewDraft: 'Проверить сохранённый черновик', previewOk: 'Черновики проверены под блокировкой службы; изменения не применены', previewFailed: 'Черновики должны быть сначала сохранены выключенными; проверьте настройки', checkFailed: 'Исправьте отмеченные поля', checkError: 'Проверка недоступна',
         notice: 'Кнопка «Применить» использует единый native Apply для включённых и выключенных профилей, с проверкой Config, runtime и IPFW. «Сохранить черновик» сохраняет только выключенные профили без переключения службы. При незавершённом общем применении проверьте состояние Zapret2, Config и IPFW; не запускайте повторное применение вслепую.',
         status: 'Статус', running: 'Запущена', stopped: 'Остановлена', error: 'Ошибка',
         loading: 'Загрузка…', incomplete: 'Неизвестно', runningUnverified: 'Запущена · Voice не подтверждён', stoppedUnverified: 'Остановлена · Voice не подтверждён',
@@ -24,6 +24,7 @@ $(document).ready(function () {
         sharedApplyRequiresReview: 'Общее применение требует проверки Config, службы и IPFW',
         commonConfigMismatch: 'Сохранённый Config не совпадает с активным профилем — требуется проверка',
         commonProfileUnverified: 'Профиль не подтверждён — проверьте Config и runtime',
+        managedLearningPairRequired: 'Не подтверждена согласованность сохранённых настроек и службы после изменения списка — требуется проверка',
         commonRuntimePartial: 'Общий движок запущен частично: dvtws2 и монитор не согласованы — проверьте службу',
         commonRuntimeReleaseUnverified: 'Активный выпуск движка не соответствует проверенным файлам — требуется проверка',
         commonStoppedKernelObjects: 'Служба остановлена, но в ядре остались объекты IPFW — проверьте владельца правил',
@@ -47,7 +48,7 @@ $(document).ready(function () {
                 infoTitle: 'About Voice Profiles',
         infoText: 'Voice always inherits the WAN selected on the Strategies page; change it there. Five UDP/STUN profiles share the existing Zapret2 engine and the native Strategies/Voice Apply transaction. Apply saves settings and switches runtime/IPFW with verified rollback on failure. Save inactive draft only stores disabled profiles without restarting the service. Voice profiles activate only through shared Apply, not a separate Voice service. Non-STUN remains in Strategies.',
         parameters: 'Voice Transmission Parameters', destinations: 'Destination IP Addresses',
-        service: 'Zapret2 Service', apply: 'Apply', validate: 'Validate', saveDraft: 'Save inactive draft', applied: 'Settings saved and applied to the shared Zapret2 engine', applyFailed: 'Apply not confirmed — review validation and current service state', applyReview: 'Apply result is uncertain. Inspect the shared service state before retrying; reload this page.', ipfwAttachFailed: 'IPFW rejected a Zapret2 rule. Previous runtime was restored. Inspect the service and IPFW before retrying.', draftSaved: 'Draft saved to Config; runtime unchanged', draftFailed: 'Draft was not saved', draftReview: 'Draft save result is unknown. Reload the page and inspect saved settings before retrying.', checkOk: 'Syntax checked (not applied)', previewDraft: 'Preview saved Voice drafts', previewOk: 'Saved drafts checked under service lock; no changes applied', previewFailed: 'Save disabled Voice drafts before preview; check the settings', checkFailed: 'Correct highlighted fields', checkError: 'Validation unavailable',
+        service: 'Zapret2 Service', apply: 'Apply', validate: 'Validate', saveDraft: 'Save inactive draft', applied: 'Settings saved and applied to the shared Zapret2 engine', noChange: 'Settings are unchanged. The service was not restarted.', saveOnly: 'Settings saved. The service remains stopped.', applyFailed: 'Apply not confirmed — review validation and current service state', applyReview: 'Apply result is uncertain. Inspect the shared service state before retrying; reload this page.', ipfwAttachFailed: 'IPFW rejected a Zapret2 rule. Previous runtime was restored. Inspect the service and IPFW before retrying.', draftSaved: 'Draft saved to Config; runtime unchanged', draftFailed: 'Draft was not saved', draftReview: 'Draft save result is unknown. Reload the page and inspect saved settings before retrying.', checkOk: 'Syntax checked (not applied)', previewDraft: 'Preview saved Voice drafts', previewOk: 'Saved drafts checked under service lock; no changes applied', previewFailed: 'Save disabled Voice drafts before preview; check the settings', checkFailed: 'Correct highlighted fields', checkError: 'Validation unavailable',
         notice: 'Apply uses the single native transaction for enabled and disabled Voice profiles, checking Config, runtime and IPFW. Save inactive draft only persists disabled profiles without restarting the service. If shared Apply was interrupted, inspect Zapret2, Config and IPFW before retrying.',
         status: 'Status', running: 'Started', stopped: 'Stopped', error: 'Error',
         loading: 'Loading…', incomplete: 'Unknown', runningUnverified: 'Started · Voice not verified', stoppedUnverified: 'Stopped · Voice not verified',
@@ -63,6 +64,7 @@ $(document).ready(function () {
         sharedApplyRequiresReview: 'Shared Apply needs Config, service and IPFW review',
         commonConfigMismatch: 'Saved Config differs from active profile — review required',
         commonProfileUnverified: 'Profile not verified — inspect Config and runtime',
+        managedLearningPairRequired: 'Consistency between saved settings and runtime after a list edit is not verified — inspection required',
         commonRuntimePartial: 'Shared engine is only partially running: dvtws2 and monitor disagree — inspect the service',
         commonRuntimeReleaseUnverified: 'Active engine release files are not verified — inspection required',
         commonStoppedKernelObjects: 'Service is stopped but IPFW kernel objects remain — inspect rule ownership',
@@ -286,10 +288,57 @@ $(document).ready(function () {
         type: 'hidden', id: 'zapret.sync.snapshot'
     });
     $('#frm_VoiceSettings').append(voiceSnapshot);
+    var voiceListBaseline = null;
     $('#voiceValidate').text(text.validate).prop('disabled', true);
     $('#voicePreviewDraft').text(text.previewDraft).prop('disabled', true);
     $('#voiceSaveDraft').text(text.saveDraft).prop('disabled', true);
     $('#voiceApply').text(text.apply).prop('disabled', true);
+    // One HTTP transport for the four Voice form actions. The existing
+    // complete form validator and Config snapshot remain authoritative.
+    function voiceMultipart(action) {
+        var form = getFormData('frm_VoiceSettings');
+        if (form.zapret) delete form.zapret.sync;
+        var multipart = new FormData();
+        const listUploads = [], unchangedLists = [], sentLists = {};
+        if (form.zapret && form.zapret.hostlist) {
+            ['telegramips', 'discordips', 'xips', 'sipips', 'customips'].forEach(function(field) {
+                const value = form.zapret.hostlist[field];
+                if (typeof value !== 'string') return;
+                sentLists[field] = value;
+                if (voiceListBaseline && voiceListBaseline.snapshot === voiceSnapshot.val() &&
+                    voiceListBaseline.lists[field] === value) {
+                    unchangedLists.push(field);
+                    delete form.zapret.hostlist[field];
+                    return;
+                }
+                const blob = new Blob([value], {type: 'text/plain'});
+                if (blob.size < 4096) return;
+                const partSize = 1048576;
+                const parts = Math.ceil(blob.size / partSize);
+                for (let index = 0; index < parts; ++index) {
+                    const part = 'list_' + field + (parts === 1 ? '' : '_' + index);
+                    multipart.append(part, blob.slice(index * partSize, (index + 1) * partSize), part + '.txt');
+                }
+                listUploads.push(parts === 1 ? field : {field: field, parts: parts});
+                delete form.zapret.hostlist[field];
+            });
+        }
+        if (listUploads.length) multipart.append('list_upload_manifest', JSON.stringify(listUploads));
+        new URLSearchParams($.param(form)).forEach(function(value, key) {
+            multipart.append(key, value);
+        });
+        const manifest = {
+            schema_version: 1,
+            kind: 'tz6v5-voice-form-manifest',
+            action: action,
+            snapshot: voiceSnapshot.val() || ''
+        };
+        if (unchangedLists.length) manifest.unchanged_lists = unchangedLists;
+        multipart.append('voice_form_manifest', JSON.stringify(manifest));
+        // Local-only submitted values; never append them as another part.
+        multipart.sentLists = sentLists;
+        return multipart;
+    }
     $('#voiceValidate').on('click', function () {
         var button = $(this);
         if (button.prop('disabled')) return;
@@ -298,7 +347,9 @@ $(document).ready(function () {
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/validate',
-            data: getFormData('frm_VoiceSettings'),
+            data: voiceMultipart('validate'),
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 30000
         }).done(function (reply) {
@@ -325,7 +376,9 @@ $(document).ready(function () {
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/previewDraft',
-            data: getFormData('frm_VoiceSettings'),
+            data: voiceMultipart('previewDraft'),
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 45000
         }).done(function (reply) {
@@ -356,10 +409,13 @@ $(document).ready(function () {
         voiceMutationPending = true;
         reconcileVoiceServiceStatus();
         $('#voiceValidationStatus').text(text.loading);
+        const submitted = voiceMultipart('saveDraft');
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/saveDraft',
-            data: getFormData('frm_VoiceSettings'),
+            data: submitted,
+            processData: false,
+            contentType: false,
             dataType: 'json',
             timeout: 30000
         }).done(function (reply) {
@@ -369,6 +425,7 @@ $(document).ready(function () {
                 // Keep the same browser tab editable after a successful write.
                 // On a conflict, do not advance the token or erase user edits.
                 voiceSnapshot.val(reply.snapshot);
+                voiceListBaseline = {snapshot: reply.snapshot, lists: submitted.sentLists};
                 $('#voiceValidationStatus').text(text.draftSaved);
             } else if (reply && reply.result === 'failed' &&
                 reply.requires_review !== true && reply.validations &&
@@ -395,6 +452,38 @@ $(document).ready(function () {
     // still mutating or retained crash evidence. Do not offer blind retries.
     var voiceApplyNeedsReview = false;
     var voiceMutationPending = false;
+    function localizeApplyFailure(receipt, page, russian) {
+        if (!receipt || receipt.result !== 'failed' || receipt.applied !== false ||
+            receipt.requires_review !== true) return null;
+        const d = receipt.lifecycle_result;
+        const codes = {
+            ENGINE_START_NO_LIVE_PID: ['D16', 'При запуске не подтверждён PID работающего движка.', 'No live engine PID was verified during startup.'],
+            ENGINE_START_STABILITY_UNVERIFIED: ['D16', 'Стабильность движка не подтверждена.', 'Engine stability was not verified.'],
+            IPFW_ATTACH_FAILED: ['D17', 'IPFW отклонил правило Zapret2.', 'IPFW rejected a Zapret2 rule.']
+        };
+        if (!d || typeof d !== 'object' || Array.isArray(d) || Object.keys(d).length !== 12 ||
+            !Object.prototype.hasOwnProperty.call(codes, d.code)) return null;
+        const row = codes[d.code];
+        const engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+            'out of memory', 'bind (DIVERT4): Address already in use',
+            'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+        const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied', 'No buffer space available',
+            'Cannot allocate memory', 'File exists', 'No such process'].map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+        if (d.schema !== 1 || d.action !== (page === 'voice' ? 'voice-apply' : 'apply') ||
+            d.stage !== row[0] || d.exit_status !== 70 || d.runtime_before !== 'UNKNOWN' ||
+            d.runtime_after !== 'UNKNOWN' || d.active_generation !== null || d.verification !== 'uncertain' ||
+            typeof d.operation_id !== 'string' || d.operation_id.length !== 32 || !/^[a-f0-9]{32}$/.test(d.operation_id) ||
+            typeof d.log_ref !== 'string' || d.log_ref.length !== 127 ||
+            !d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') ||
+            !/^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2] || '') ||
+            (d.stderr_excerpt !== null && !(row[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt))) return null;
+        return row[russian ? 1 : 2] + ' ' + (russian ? 'Применение не подтверждено. Проверьте состояние службы перед повторной попыткой. Диагностика: ' :
+            'Apply not confirmed. Inspect service state before retrying. Diagnostic: ') + d.stage + ' / ' + d.code +
+            (russian ? '; код возврата команды: 70; операция: ' : '; command rc: 70; operation: ') + d.operation_id +
+            (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
+            (russian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;
+    }
+
     $('#voiceApply').on('click', function () {
         var button = $(this);
         if (button.prop('disabled') || voiceMutationPending ||
@@ -403,10 +492,13 @@ $(document).ready(function () {
         voiceInspectionState = null;
         reconcileVoiceServiceStatus();
         $('#voiceValidationStatus').text(text.loading);
+        const submitted = voiceMultipart('apply');
         $.ajax({
             type: 'POST',
             url: '/api/zapret/voice/apply',
-            data: getFormData('frm_VoiceSettings'),
+            data: submitted,
+            processData: false,
+            contentType: false,
             dataType: 'json',
             // configdpRun permits 600s; a shorter browser deadline must
             // never invite a second Apply while the original still runs.
@@ -422,11 +514,14 @@ $(document).ready(function () {
             if (reply && reply.result === 'saved' && reply.applied === true &&
                 typeof reply.snapshot === 'string' && /^[a-f0-9]{64}$/.test(reply.snapshot)) {
                 voiceSnapshot.val(reply.snapshot);
-                $('#voiceValidationStatus').text(text.applied);
+                voiceListBaseline = {snapshot: reply.snapshot, lists: submitted.sentLists};
+                $('#voiceValidationStatus').text(reply.apply_decision === 'NO_CHANGE'
+                    ? text.noChange : reply.apply_decision === 'SAVE_ONLY' ? text.saveOnly : text.applied);
             } else if (reply && reply.requires_review === true) {
                 voiceApplyNeedsReview = true;
-                $('#voiceValidationStatus').text(reply.reason === 'ipfw-attach-failed'
-                    ? text.ipfwAttachFailed : text.applyReview);
+                $('#voiceValidationStatus').text(localizeApplyFailure(reply, 'voice', isRussian) ||
+                    (!Object.prototype.hasOwnProperty.call(reply, 'lifecycle_result') &&
+                        reply.reason === 'ipfw-attach-failed' ? text.ipfwAttachFailed : text.applyReview));
             } else {
                 $('#voiceValidationStatus').text(formFailure(text.applyFailed, reply && reply.validations));
             }
@@ -441,9 +536,12 @@ $(document).ready(function () {
                 voiceMutationPending = false;
                 // An applied-id is durable, but the GUI may claim success
                 // only after fresh generic + native status agree as well.
+                var resultText = $('#voiceValidationStatus').text();
                 if (!voiceApplyNeedsReview &&
-                    $('#voiceValidationStatus').text() === text.applied &&
-                    !voiceRuntimeAligned()) {
+                    [text.applied, text.noChange, text.saveOnly].indexOf(resultText) !== -1 &&
+                    (!voiceRuntimeAligned() ||
+                     (resultText === text.saveOnly && runtimeState !== 'stopped') ||
+                     (resultText === text.noChange && runtimeState !== 'started'))) {
                     voiceApplyNeedsReview = true;
                     $('#voiceValidationStatus').text(text.applyReview);
                 }
@@ -459,6 +557,9 @@ $(document).ready(function () {
         if (record && typeof record.snapshot === 'string' &&
             /^[a-f0-9]{64}$/.test(record.snapshot)) {
             voiceSnapshot.val(record.snapshot);
+            const loadedForm = getFormData('frm_VoiceSettings');
+            voiceListBaseline = {snapshot: record.snapshot,
+                lists: Object.assign({}, (loadedForm.zapret || {}).hostlist || {})};
             $('#voiceValidate').prop('disabled', false);
             $('#voicePreviewDraft').prop('disabled', false);
             reconcileVoiceMutationControls();
@@ -638,6 +739,9 @@ $(document).ready(function () {
         if (state === 'foreign-or-modified-rules') {
             return condition === 'common-stopped-with-kernel-objects'
                 ? text.commonStoppedKernelObjects : '';
+        }
+        if (state === 'inspection-error' && condition === 'managed-learning-owner-pair-required') {
+            return text.managedLearningPairRequired;
         }
         if (state !== 'interrupted') {
             return '';

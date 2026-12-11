@@ -15,6 +15,7 @@ require_once __DIR__ . '/WanRequirement.php';
 
 require_once __DIR__ . '/SettingsApply.php';
 require_once __DIR__ . '/SharedApplyEnvelope.php';
+require_once __DIR__ . '/SharedApplyListUpload.php';
 require_once __DIR__ . '/StrategiesHostlistCatalog.php';
 require_once __DIR__ . '/StrategiesListManifest.php';
 require_once __DIR__ . '/IPSetPolicyBridge.php';
@@ -120,7 +121,14 @@ class SettingsController extends ApiMutableModelControllerBase
             return ['result' => 'failed'];
         }
         $this->throwReadOnly();
-        $post = $this->request->getPost(static::$internalModelName);
+        try {
+            [$post, $listUploads, $foundFiles] = SharedApplyListUpload::fromHttp(
+                $this->request->getPost(static::$internalModelName), $_FILES,
+                $_POST['list_upload_manifest'] ?? null, 'strategies', true
+            );
+        } catch (\Throwable $error) {
+            return ['result' => 'failed', 'message' => gettext('Missing or invalid Strategies baseline; reload this page')];
+        }
         if (!is_array($post) || !isset($post['sync']) ||
             !is_array($post['sync']) ||
             array_keys($post['sync']) !== ['telegramips_baseline']
@@ -161,7 +169,7 @@ class SettingsController extends ApiMutableModelControllerBase
                 $preflightStage = 'found-upload';
                 $expectsFoundUpload = $_POST['found_intent_expected'] ?? null;
                 $foundUpload = \OPNsense\Zapret\Native\SharedApplyFoundIntent::uploadedMetadata(
-                    $_FILES
+                    $foundFiles
                 );
                 if ($expectsFoundUpload !== null &&
                     ($expectsFoundUpload !== '1' || $foundUpload === null)) {
@@ -335,7 +343,9 @@ class SettingsController extends ApiMutableModelControllerBase
                 }
                 // Do not relax envelope size checks for actually edited lists.
                 $encoded = SharedApplyEnvelope::encode('strategies',
-                    SharedApplyEnvelope::compactStrategies($transport, $current), $sync);
+                    SharedApplyListUpload::compact(SharedApplyEnvelope::compactStrategies($transport, $current),
+                        $transport, $listUploads, $current, 'strategies'),
+                    SharedApplyEnvelope::compactStrategiesSync($sync));
             } finally {
                 $config->unlock();
             }
@@ -351,6 +361,11 @@ class SettingsController extends ApiMutableModelControllerBase
                 $wanOnlyCandidate ? [$encoded] : ['strategies', $encoded],
                 false, 600
             ));
+            $diagnostic = SharedApplyEnvelope::failureFromReceipt($response, 'strategies');
+            if ($diagnostic !== null) {
+                return ['result' => 'failed', 'applied' => false, 'requires_review' => true,
+                    'reason' => 'physical-activation-failed', 'lifecycle_result' => $diagnostic];
+            }
             // Root preflight receipts are definitive: shared_apply_run returns
             // them only before journal PREPARED / Config / runtime / IPFW changes.
             // A generic requires_review here would freeze the GUI for a
@@ -362,7 +377,7 @@ class SettingsController extends ApiMutableModelControllerBase
                     'found_error' => ['source' => $match[1], 'line' => (int)$match[2]],
                 ];
             }
-            if (preg_match('/^preflight-rejected=(root-gate|bootstrap|model|decode|candidate|wan-required|candidate-plan|candidate-validation|candidate-xml|candidate-size|workspace|render|runtime-build|seal|found-intent(?:-config-changed|-upload-(?:metadata|path|directory|inode|missing|reader|changed))?|found-batch|found-source-drift|owned-baseline|bundle-verify|config-preflight|runtime-preflight|wan-candidate|wan-lifecycle|wan-runtime-owner|wan-kernel|wan-model)$/D', $response, $match)) {
+            if (preg_match('/^preflight-rejected=(root-gate|bootstrap|model|decode|candidate|wan-required|candidate-plan|candidate-validation|candidate-xml|candidate-size|workspace|render|runtime-build|seal|found-intent(?:-config-changed|-upload-(?:metadata|path|directory|inode|missing|reader|changed))?|found-batch|found-source-drift|owned-baseline|bundle-verify|config-preflight|runtime-preflight|bound-auto-required|wan-candidate|wan-lifecycle|wan-runtime-owner|wan-kernel|wan-model)$/D', $response, $match)) {
                 return [
                     'result' => 'failed', 'applied' => false,
                     'requires_review' => false,
@@ -402,6 +417,7 @@ class SettingsController extends ApiMutableModelControllerBase
                     ),
                 ];
             }
+            $decision = SharedApplyEnvelope::decisionFromReceipt($response);
             return [
                 'result' => 'saved',
                 'status' => 'ok',
@@ -409,7 +425,7 @@ class SettingsController extends ApiMutableModelControllerBase
                 'normalized' => !empty($summary),
                 'normalization' => $summary,
                 static::$internalModelName => $plan['candidate'],
-            ];
+            ] + ($decision === null ? [] : ['apply_decision' => $decision]);
         } catch (\InvalidArgumentException $error) {
             if ($nativeApplyDispatched) {
                 return [
@@ -597,7 +613,14 @@ class SettingsController extends ApiMutableModelControllerBase
         if (!$this->request->isPost()) {
             return ['result' => 'failed', 'status' => 'POST_REQUIRED'];
         }
-        $posted = $this->request->getPost(static::$internalModelName);
+        try {
+            [$posted, $listUploads] = SharedApplyListUpload::fromHttp(
+                $this->request->getPost(static::$internalModelName), $_FILES,
+                $_POST['list_upload_manifest'] ?? null, 'strategies'
+            );
+        } catch (\Throwable $error) {
+            return ['result' => 'failed', 'status' => 'PREVIEW_BASELINE_INVALID'];
+        }
         if (!is_array($posted) || !isset($posted['sync']) ||
             !is_array($posted['sync']) ||
             array_keys($posted['sync']) !== ['telegramips_baseline'] ||
@@ -612,6 +635,15 @@ class SettingsController extends ApiMutableModelControllerBase
             $config->lock();
             try {
                 $current = (new \OPNsense\Zapret\Zapret())->getNodes();
+                // Same registered manual-list transport as Apply, without
+                // found upload or permission to preview uncommitted found edits.
+                if (isset($_POST['found_intent_expected'])) {
+                    throw new \InvalidArgumentException('Preview does not accept discovered list uploads');
+                }
+                StrategiesListManifest::validate(
+                    $_POST['strategies_lists_manifest'] ?? null,
+                    $current, $posted, false, true
+                );
                 $plan = SettingsApply::prepareStrategies(
                     $current, $posted, $sync['telegramips_baseline']
                 );
@@ -666,8 +698,11 @@ class SettingsController extends ApiMutableModelControllerBase
                     }
                     $transport[$group][$field] = $value;
                 }
+                $sync['preview_snapshot'] = VoiceSettingsSnapshot::digest($current);
                 $encoded = SharedApplyEnvelope::encode('strategies',
-                    SharedApplyEnvelope::compactStrategies($transport, $current), $sync);
+                    SharedApplyListUpload::compact(SharedApplyEnvelope::compactStrategies($transport, $current),
+                        $transport, $listUploads, $current, 'strategies'),
+                    SharedApplyEnvelope::compactStrategiesSync($sync), true);
             } finally {
                 $config->unlock();
             }
