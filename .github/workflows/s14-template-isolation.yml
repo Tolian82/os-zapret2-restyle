@@ -1,0 +1,56 @@
+name: S14 native isolated OPNsense template diagnosis
+
+on:
+  push:
+    branches:
+      - 'ci/native/s14/**'
+    paths:
+      - 'scripts/stage2-opnsense-s14-template-isolation.py'
+      - '.github/workflows/s14-template-isolation.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fast:
+    name: Template isolation script preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Source and Python preflight, no guest changes
+        run: |
+          set -eu
+          python3.13 -m py_compile scripts/stage2-opnsense-s14-template-isolation.py
+          python3.13 scripts/stage2-opnsense-s14-template-isolation.py --self-test
+          sh -n pkg/+POST_INSTALL
+
+  native:
+    needs: fast
+    name: Stock OPNsense template engine with exact R3 files (not pkg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Disposable OPNsense 26.7 exact template evaluation
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_S14_TEMPLATE_ISOLATION=1
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-template-isolation.py
