@@ -1,0 +1,59 @@
+name: S14 FreeBSD base make upstream build feasibility
+
+on:
+  push:
+    branches:
+      - 'ci/probe/s14/**'
+    paths:
+      - '.github/workflows/s14-freebsd-base-make-probe.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native-base-make:
+    name: Disposable OPNsense: pinned upstream with base bmake, no gmake
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: No package or service install; only pinned upstream compile
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            [ "$(id -u)" -eq 0 ]
+            [ "$(uname -s)" = FreeBSD ]
+            [ -x /usr/bin/make ]
+            pkg update -f
+            pkg install -y git pkgconf luajit ca_root_nss
+            if pkg info -q gmake; then
+              echo 'S14_PROBE_GMAKE_PRESENT_UNEXPECTEDLY' >&2
+              exit 2
+            fi
+            tmp=$(mktemp -d /tmp/s14-base-make.XXXXXXXX) || exit 2
+            trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+            git init -q "$tmp/upstream"
+            git -C "$tmp/upstream" remote add origin https://github.com/bol-van/zapret2.git
+            git -C "$tmp/upstream" fetch --quiet --depth 1 origin 221d7dff24bfec0cd5ac0a5070b8acef2008af3d
+            git -C "$tmp/upstream" checkout --quiet --detach FETCH_HEAD
+            [ "$(git -C "$tmp/upstream" rev-parse HEAD)" = 221d7dff24bfec0cd5ac0a5070b8acef2008af3d ]
+            [ ! -e /usr/local/etc/zapret2/binaries/my/dvtws2 ]
+            echo "S14_BASE_MAKE_BIN=$(/usr/bin/make -V .MAKE.VERSION 2>/dev/null || echo native)"
+            /usr/bin/make -C "$tmp/upstream" all
+            test -x "$tmp/upstream/binaries/my/dvtws2"
+            file -b "$tmp/upstream/binaries/my/dvtws2" | grep -Eq 'ELF 64-bit.*(FreeBSD|x86-64)'
+            ldd "$tmp/upstream/binaries/my/dvtws2" | grep -Eiq 'libluajit|liblua'
+            [ ! -e /usr/local/etc/zapret2/binaries/my/dvtws2 ]
+            echo 'S14_GMAKELESS_FREEBSD_BASE_MAKE_BUILD=PASS'
