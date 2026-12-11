@@ -75,7 +75,10 @@ jobs:
             /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py before
             pkg update -f
             pkg install -y git ca_root_nss jq pkgconf luajit
-            /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py after
+            if ! /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py after; then
+              /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --repair-xml-provider
+              /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py after
+            fi
             unset ZAPRET2_S14_BOOTSTRAP_PROBE
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1

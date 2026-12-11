@@ -150,6 +150,95 @@ def fresh_interpreter():
         sys.path.pop(0)
 
 
+def xml_probe():
+    # Separate fresh processes; ElementTree can mask the original C-extension
+    # ImportError by attempting its pure Python parser. No saved Config read.
+    probes = (
+        ('pyexpat', "import pyexpat; assert pyexpat.ParserCreate()"),
+        ('_elementtree', "import _elementtree"),
+        ('xml-parse', "import xml.etree.ElementTree as E; assert E.fromstring('<probe/>').tag == 'probe'"),
+    )
+    result = {}
+    for name, code in probes:
+        rc, _, stderr = run([sys.executable, '-I', '-B', '-c', code])
+        kind = 'pass' if rc == 0 else 'refused'
+        if rc != 0:
+            if 'pyexpat version is incompatible' in stderr:
+                kind = 'expat-version-incompatible'
+            elif 'undefined symbol' in stderr.lower():
+                kind = 'undefined-symbol'
+            elif 'Shared object' in stderr and 'not found' in stderr:
+                kind = 'shared-object-missing'
+            elif 'ImportError' in stderr or 'ModuleNotFoundError' in stderr:
+                kind = 'import-error'
+        result[name] = kind
+    return result
+
+
+def expat_record(output):
+    rows = output.splitlines()
+    if len(rows) != 1:
+        return None
+    parts = rows[0].split('|')
+    if (len(parts) != 3 or parts[0] != 'expat' or
+            parts[2] != 'textproc/expat2' or
+            not re.fullmatch(r'[0-9][A-Za-z0-9_.+,]{0,39}', parts[1])):
+        return None
+    return {'name': parts[0], 'version': parts[1], 'origin': parts[2]}
+
+
+def expat_facts():
+    # Native package metadata is the authority for the provider and version.
+    branch = f'{sys.version_info.major}{sys.version_info.minor}'
+    rc, deps, _ = run(['/usr/sbin/pkg', 'query', '%dn|%do', 'python' + branch])
+    declared = rc == 0 and 'expat|textproc/expat2' in deps.splitlines()
+    rc, installed, _ = run(['/usr/sbin/pkg', 'query', '%n|%v|%o', 'expat'])
+    rc2, remote, _ = run(['/usr/sbin/pkg', 'rquery', '-r', 'OPNsense', '%n|%v|%o', 'expat'])
+    local = expat_record(installed) if rc == 0 else None
+    target = expat_record(remote) if rc2 == 0 else None
+    newer = False
+    if local and target:
+        compare_rc, order, _ = run(['/usr/sbin/pkg', 'version', '-t',
+                                    local['version'], target['version']])
+        newer = compare_rc == 0 and order == '<'
+    return {'declared_python_dependency': declared, 'installed': local,
+            'official_candidate': target, 'official_candidate_newer': newer}
+
+
+def repair_eligible(probe, facts):
+    return (probe.get('xml-parse') != 'pass' and
+            (probe.get('pyexpat') != 'pass' or probe.get('_elementtree') != 'pass') and
+            facts.get('declared_python_dependency') is True and
+            facts.get('official_candidate_newer') is True)
+
+
+def repair_xml_provider():
+    if not guard():
+        print('S14_XML_PROVIDER_REPAIR=REFUSED:DISPOSABLE_PRISTINE_ONLY')
+        return 2
+    probes = xml_probe()
+    facts = expat_facts()
+    receipt = {'before': probes, 'provider_before': facts,
+               'plugin_installed': False, 'pkg_transaction': False}
+    if not repair_eligible(probes, facts):
+        receipt['status'] = 'REFUSED_UNPROVEN_XML_PROVIDER_DRIFT'
+        print('S14_XML_PROVIDER_REPAIR=' + json.dumps(receipt, sort_keys=True))
+        return 2
+    # A single targeted official package-manager transaction in disposable CI.
+    # No old Python pin, forced install, external repository or file override.
+    receipt['pkg_transaction'] = True
+    rc, _, _ = run(['/usr/sbin/pkg', 'install', '-y', '-r', 'OPNsense', 'expat'],
+                   timeout=180)
+    receipt['pkg_rc'] = rc
+    receipt['after'] = xml_probe()
+    receipt['provider_after'] = expat_facts()
+    ok = (rc == 0 and all(value == 'pass' for value in receipt['after'].values())
+          and receipt['provider_after']['installed'] == facts['official_candidate'])
+    receipt['status'] = 'PASS_XML_PROVIDER_REFRESH' if ok else 'REFUSED_XML_PROVIDER_REFRESH'
+    print('S14_XML_PROVIDER_REPAIR=' + json.dumps(receipt, sort_keys=True), flush=True)
+    return 0 if ok else 2
+
+
 def stock_actions():
     results = {}
     for mode, args in (('list', ['template', 'list']),
@@ -178,8 +267,10 @@ def main(phase):
         return 2
     fresh = fresh_interpreter()
     stock = stock_actions()
+    probes = xml_probe()
     receipt = {'phase': phase, 'fresh_interpreter': fresh, 'stock': stock,
-               'plugin_installed': False, 'stock_daemon_restart': False}
+               'plugin_installed': False, 'stock_daemon_restart': False,
+               'xml_probe': probes, 'expat_provider': expat_facts()}
     if phase == 'after' and fresh['status'] == 'pass' and not passed(stock):
         # Only the isolated CI guest, after its real dependency update. This
         # does not alter the production hook or excuse a failed installed test.
@@ -189,7 +280,8 @@ def main(phase):
         if restart_rc == 0:
             stock = stock_actions()
             receipt['stock_after_restart'] = stock
-    ok = fresh['status'] == 'pass' and passed(stock)
+    ok = (fresh['status'] == 'pass' and passed(stock) and
+          all(value == 'pass' for value in probes.values()))
     receipt['status'] = 'PASS_STOCK_TEMPLATE_BOOTSTRAP' if ok else 'REFUSED_STOCK_TEMPLATE_BOOTSTRAP'
     print('S14_BOOTSTRAP_TEMPLATE=' + json.dumps(receipt, sort_keys=True), flush=True)
     return 0 if ok else 2
@@ -214,12 +306,23 @@ def self_test():
     assert public_module_path('/conf/config.xml') is None
     assert public_module_path('/tmp/secret.py') is None
     assert not passed({'list': 'pass', 'reload': 'execute-error'})
+    assert expat_record('expat|2.10.0|textproc/expat2')['version'] == '2.10.0'
+    assert expat_record('expat|2.10.0|foreign/expat') is None
+    assert expat_record('expat|2.10.0|textproc/expat2\nexpat|2.9.0|textproc/expat2') is None
+    failing = {'pyexpat': 'import-error', '_elementtree': 'import-error', 'xml-parse': 'import-error'}
+    facts = {'declared_python_dependency': True, 'official_candidate_newer': True}
+    assert repair_eligible(failing, facts)
+    assert not repair_eligible(dict(failing, **{'xml-parse': 'pass'}), facts)
+    assert not repair_eligible(failing, dict(facts, official_candidate_newer=False))
+    assert not repair_eligible(failing, dict(facts, declared_python_dependency=False))
     print('S14_BOOTSTRAP_TEMPLATE_SELFTEST=PASS')
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--self-test']:
         self_test()
+    elif sys.argv[1:] == ['--repair-xml-provider']:
+        sys.exit(repair_xml_provider())
     elif len(sys.argv) == 2 and sys.argv[1] in ('before', 'after'):
         sys.exit(main(sys.argv[1]))
     else:
