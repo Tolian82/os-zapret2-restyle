@@ -81,14 +81,17 @@ class ServiceController extends ApiMutableServiceControllerBase
     /**
      * Only native PHP typed D16/D17 RESTORED/STOPPED followed by original
      * FD9 re-attestation may produce one of these bounded fixed markers.
-     * Restart's only other stdout is its one verified old Stop receipt.
+     * Bound Auto Restart may prefix its original verified Stop receipt with
+     * exactly one canonical continuation acknowledgement; no other output.
      */
     private static function physicalStartFailureCause(string $action, string $raw): ?string
     {
         if (!in_array($action, ['start', 'restart'], true) || strlen($raw) > 256) {
             return null;
         }
-        $stop = $action === 'restart' ? 'native-common-stopped=[a-f0-9]{32}\n' : '';
+        $stop = $action === 'restart'
+            ? '(?:native-common-stop-continuation=qualified\n)?native-common-stopped=[a-f0-9]{32}\n'
+            : '';
         $marker = preg_quote('zapret-api-lifecycle-v1:' . $action . ':refused:', '/');
         $matches = [];
         if (preg_match('/\A' . $stop . $marker .
@@ -102,7 +105,12 @@ class ServiceController extends ApiMutableServiceControllerBase
     /** A second line is accepted only with the exact original refusal and canonical receipt. */
     private static function physicalStartFailureDiagnostic(string $action, string $raw): ?array
     {
-        if (strlen($raw) > 1400 || !preg_match('/\A(.+?[^\r\n])\nzapret-api-lifecycle-diagnostic-v1=([^\r\n]+)\n?\z/sD', $raw, $matches) ||
+        // Stock OPNsense 26.7 configd script_output can append exactly two
+        // additional LF after the original shell's one terminal LF. The
+        // observed physical D16 HTTP reply has three trailing LF, not
+        // additional content. Accept ONLY 0, 1 or 3 LF; reject 2, 4+, CR,
+        // prefixed text and any noncanonical original WAL diagnostic.
+        if (strlen($raw) > 1400 || !preg_match('/\A(.+?[^\r\n])\nzapret-api-lifecycle-diagnostic-v1=([^\r\n]+)(?:\n?|\n{3})\z/sD', $raw, $matches) ||
             strlen($matches[2]) > 1024) {
             return null;
         }
