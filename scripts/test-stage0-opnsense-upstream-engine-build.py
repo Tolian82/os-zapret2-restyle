@@ -88,6 +88,18 @@ class NativeEngineBuildContracts(unittest.TestCase):
                 m.run(Path('ignored.pkg'))
             loader.assert_not_called()
 
+    def test_pinned_luajit_build_provider_matches_workflow(self):
+        source = (HERE / 'stage0-opnsense-upstream-engine-build.py').read_text()
+        workflow = (HERE.parent / '.github/workflows/stage0-opnsense-upstream-engine-build.yml').read_text()
+        self.assertIn("'all', 'LUA_JIT=1'", source)
+        provision = 'pkg install -y git pkgconf luajit'
+        probe = '/usr/local/bin/pkgconf --exists luajit'
+        build = '/usr/local/bin/python3 scripts/stage0-opnsense-upstream-engine-build.py /tmp/'
+        self.assertLess(workflow.index(provision), workflow.index(probe))
+        self.assertLess(workflow.index(probe), workflow.index(build))
+        self.assertNotIn('lua54', workflow)
+        self.assertNotIn('--exists lua-5.4', workflow)
+
     def test_not_running_and_no_pkg_rollback_claim(self):
         src = (HERE / 'stage0-opnsense-upstream-engine-build.py').read_text()
         for term in ("'genuine_running_engine_tested': False", "'native_pkg_successor_tested': False", "'stage0_closed': False", "no_global_engine_install"):

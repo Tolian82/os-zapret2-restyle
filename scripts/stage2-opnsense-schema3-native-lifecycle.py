@@ -236,6 +236,15 @@ def self_test() -> None:
     # Native late-Start error must retain BOTH canonical refusal and
     # finite authenticated diagnostic (not just last-line comparison).
     sample_id = "a" * 32
+    summary = retirement_checkpoint_summary({"phase": "committed",
+        "detail": {"id": sample_id, "page": "strategies"},
+        "stop_cleanup": {"operation_id": sample_id, "stage": "cleanup", "private": "secret"}}, sample_id)
+    require(summary == {"committed_owner_matches": True, "stop_cleanup_present": True,
+        "stop_cleanup_owner_matches": True, "stop_cleanup_stage_matches": True,
+        "stop_force_present": False}, "CANARY_RETIREMENT_CHECKPOINT_SUMMARY_SELFTEST")
+    require(not any(retirement_checkpoint_summary({}, sample_id).values()) and
+        not retirement_checkpoint_summary({"stop_cleanup": {"operation_id": "foreign"}}, sample_id)["stop_cleanup_owner_matches"],
+        "CANARY_RETIREMENT_CHECKPOINT_MISMATCH_SELFTEST")
     sample_wal = {"detail": {"id": sample_id}, "saved_start_failure": {
         "schema": 1, "code": "ENGINE_START_UNVERIFIED",
         "cause": "no-live-pid", "operation_id": sample_id}}
@@ -881,6 +890,21 @@ def _only_disposable_crash_overlay(generation: str):
     return source, original, overlay
 
 
+def retirement_checkpoint_summary(record: dict, generation: str) -> dict:
+    """Finite read-only observation, never Start authority or raw WAL output."""
+    detail = record.get("detail") if type(record) is dict else None
+    cleanup = record.get("stop_cleanup") if type(record) is dict else None
+    return {
+        "committed_owner_matches": (type(record) is dict and
+            record.get("phase") == "committed" and type(detail) is dict and
+            detail.get("id") == generation and detail.get("page") == "strategies"),
+        "stop_cleanup_present": type(record) is dict and "stop_cleanup" in record,
+        "stop_cleanup_owner_matches": type(cleanup) is dict and cleanup.get("operation_id") == generation,
+        "stop_cleanup_stage_matches": type(cleanup) is dict and cleanup.get("stage") == "cleanup",
+        "stop_force_present": type(record) is dict and "stop_force" in record,
+    }
+
+
 def interrupted_original_retirement(generation: str, learning: list[dict],
                                     original_debug_inode: int,
                                     saved_config: bytes, g04_runtime) -> dict:
@@ -957,6 +981,12 @@ def interrupted_original_retirement(generation: str, learning: list[dict],
     require((PRODUCERS / "debug.log").stat().st_ino == original_debug_inode,
             "CANARY_DEBUG_INODE_WAS_EARLY_REPLACED")
 
+    # Passive, bounded witness after the crashed worker has exited. This
+    # readback does not authorize Start or mutate the original checkpoint.
+    require(committed_id() == generation, "CANARY_CRASH_OWNER_CHANGED_BEFORE_BOOT")
+    print("CANARY_RETIRED_N_CHECKPOINT=" + json.dumps(
+        retirement_checkpoint_summary(json.loads(JOURNAL.read_bytes()), generation),
+        sort_keys=True), flush=True)
     # The next process has NO injection variable: ordinary protected
     # Boot first completes the exact old stopped plan, then creates a new
     # generation and one real engine without a second writer or IPFW owner.
