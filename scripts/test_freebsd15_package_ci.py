@@ -28,8 +28,13 @@ if not match:
     fail("invalid PLUGIN_REVISION")
 revision = int(match.group(1))
 candidate = f"os-zapret2-restyle-{version}_{revision}.pkg"
-require("Makefile", 'PLUGIN_DEPENDS=     python${PLUGIN_PYTHON} gmake pkgconf luajit git jq ca_root_nss')
+require("Makefile", 'PLUGIN_DEPENDS=     python${PLUGIN_PYTHON} pkgconf luajit git jq ca_root_nss')
 require("Makefile", '.include "../../Mk/plugins.mk"')
+# Preserve the original executable Git modes; stripped mode caused real review drift.
+for executable in ("src/opnsense/scripts/OPNsense/Zapret/setup.sh",
+                   "scripts/test-setup-native-dependencies.sh"):
+    if (ROOT / executable).stat().st_mode & 0o111 != 0o111:
+        fail(f"native executable mode missing: {executable}")
 require("scripts/build-pkg.sh", 'exec /usr/local/bin/python3')
 require("scripts/build-pkg.sh", "native-opnsense-package.py")
 require("scripts/native-opnsense-package.py", 'private.old.clone_official(Path(scratch))')
@@ -69,6 +74,19 @@ require(".github/workflows/ci.yml", 'tar -xOf dist/*.pkg +MANIFEST > "${manifest
 require(".github/workflows/ci.yml", '.abi == "FreeBSD:15:amd64"')
 require(".github/workflows/ci.yml", 'has("ca_root_nss")')
 require(".github/workflows/release.yml", 'pages/FreeBSD:15:amd64')
+# Real native package delivery must match the gmakeless official 26.7 target.
+for native_workflow in (
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/publish-prerelease.yml",
+    ".github/workflows/testing-package-delivery-ci.yml",
+    ".github/workflows/stage2-native-production-build.yml",
+    ".github/workflows/g04-native-disposable-config-init.yml",
+    ".github/workflows/stage5-native-single-artifact.yml",
+):
+    if re.search(r"\bpkg\s+install[^\n]*\bgmake\b", text(native_workflow)):
+        fail(f"unavailable gmake package is still requested: {native_workflow}")
+require(".github/workflows/ci.yml", 'and (has("gmake") | not) and')
 require("src/opnsense/scripts/OPNsense/Zapret/shared_apply_lock.php", "['/usr/bin/id', '-u']")
 require("scripts/test-shared-apply-lock.sh", 'php -n "$ROOT/scripts/test-shared-apply-uid.php"')
 require("src/opnsense/scripts/OPNsense/Zapret/shared_apply_request.php", 'SharedApplyLifecycleLock::effectiveUid()')

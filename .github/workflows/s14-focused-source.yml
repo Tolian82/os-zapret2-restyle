@@ -116,6 +116,8 @@ jobs:
               run_check sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
               run_check sh scripts/test-tz6v5-s05b2b2-original-producer.sh
               run_check sh scripts/test-s13-stopped-apply-receipt.sh
+              run_check python3 scripts/test-common-cold-ipfw-kernel.py
+              run_check python3 scripts/test_freebsd15_package_ci.py
               run_check python3 scripts/test-tz6v5-s11-typed-physical-failure.py
               ;;
             gui-node)

@@ -125,12 +125,15 @@ fi
         path.write_text(content)
         path.chmod(0o755)
     probe = cold_functions + """
-firewall_ensure_default_accept() { echo ensure >> "$TEST_TRACE"; }
+firewall_ensure_default_accept() {
+    echo ensure >> "$TEST_TRACE"
+    [ "$TEST_POLICY" = 1 ]
+}
 firewall_configure_reinject() { echo reinject >> "$TEST_TRACE"; }
 firewall_prepare
 """
     def run_case(*, loaded=(), kld_error=0, ipfw_rc=71, kenv_error=0,
-                 sysctl_error=0, foreign=0):
+                 sysctl_error=0, foreign=0, policy=1):
         for child in state.iterdir():
             child.unlink()
         for module in loaded:
@@ -143,6 +146,7 @@ firewall_prepare
                "TEST_KENV_ERROR":str(kenv_error),
                "TEST_SYSCTL_ERROR":str(sysctl_error),
                "TEST_FOREIGN_RULES":str(foreign),
+               "TEST_POLICY":str(policy),
                "FIREWALL_KLDSTAT_BIN":str(base / "kldstat"),
                "FIREWALL_KLDLOAD_BIN":str(base / "kldload"),
                "FIREWALL_KENV_BIN":str(base / "kenv"),
@@ -156,7 +160,15 @@ firewall_prepare
     assert actions == ["kenv:set", "load:ipfw", "load:ipdivert",
                        "ensure", "reinject"], actions
     warm, actions = run_case(loaded=("ipfw", "ipdivert"))
-    assert warm.returncode == 0 and actions == ["ensure", "reinject"], actions
+    assert warm.returncode == 0 and actions == ["ensure", "ensure", "reinject"], actions
+    warm_partial, actions = run_case(loaded=("ipfw",))
+    assert warm_partial.returncode == 0 and actions == [
+        "ensure", "load:ipdivert", "ensure", "reinject"], actions
+    # RED on the old product: it loaded ipdivert BEFORE refusing policy=0.
+    # Refusal now occurs before module/sysctl mutation on both warm shapes.
+    for modules in (("ipfw",), ("ipfw", "ipdivert")):
+        refused, actions = run_case(loaded=modules, policy=0)
+        assert refused.returncode != 0 and actions == ["ensure"], (modules, actions)
     partial, actions = run_case(loaded=("ipdivert",))
     assert partial.returncode != 0 and not actions, actions
     for label, args, prefix in (
@@ -170,3 +182,4 @@ firewall_prepare
         assert response.returncode != 0, label
         assert actions == prefix, (label, actions)
 print("PASS: cold IPFW loader stages default allow before kldload and refuses ambiguity")
+print("S14_LOADED_IPFW_DEFAULT_DENY_PREMODULE_REFUSAL=PASS")

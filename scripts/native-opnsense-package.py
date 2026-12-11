@@ -25,7 +25,7 @@ REVISION = revision_from_makefile()
 NAME = "os-zapret2-restyle"
 POLICY_DEST = "share/zapret2-restyle/compatibility.json"
 PROJECT_URL = "https://github.com/Tolian82/os-zapret2-restyle"
-EXPECTED_ROLES = ("python-runtime", "engine-build-make", "engine-build-pkgconf",
+EXPECTED_ROLES = ("python-runtime", "engine-build-pkgconf",
                   "engine-runtime-luajit", "setup-git", "setup-json",
                   "private-trust-CA", "domain-policy-idna")
 HOOKS = {"+PRE_INSTALL": "pre-install", "+POST_INSTALL": "post-install",
