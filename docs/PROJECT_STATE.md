@@ -6,7 +6,7 @@ State-line scope: **`v0.6.x`**. Current-work flow: `START_HERE -> PROJECT_STATE 
 
 | Item | Established fact |
 |---|---|
-| Main source identity | `v0.6.5_243`, `VERSION=0.6.5`, `PLUGIN_REVISION=243` — documentation/governance only; `os-zapret2-restyle-0.6.5_243.pkg` has not been published; the preceding `_242` was also source-only. |
+| Main/source candidate identity | Current main `v0.6.5_243` at pinned base `305b7812`; this docs-only PR proposes `v0.6.5_244`, `VERSION=0.6.5`, `PLUGIN_REVISION=244`. Neither `_243` nor candidate `_244` is a published package; `_242` was also source-only. |
 | Main product baseline / unmerged development | Product baseline [f4d05929](https://github.com/Tolian82/os-zapret2-restyle/commit/f4d059292b0729b9fed9563401476a87e60aad5e) (_241); S14 production checkpoint `fb416910` and test-only child `20249aae` remain unmerged, tested at _242 with identical production bytes. Final G2 product PR must reconcile with current main and use its next source revision; no new installed evidence inferred from revision changes. |
 | Stable delivery | `v0.6.5`, `os-zapret2-restyle-0.6.5_1.pkg`, [immutable stable release record](releases/v0.6.5.md). |
 | Last recorded testing package | `_117.pkg`, immutable source `dc92656dd5d8e2444030bc40ed33ad8a9ddc330c`, FreeBSD:15:amd64; [publication evidence](verification/evidence/testing-publications/v0.6.5_117.md). Subsequent owner `_117` acceptance of manual Stop/Start and two Apply is scoped; Auto Found, Lab restore and related controls remain separately tracked. No new owner-live state is inferred from CI. |

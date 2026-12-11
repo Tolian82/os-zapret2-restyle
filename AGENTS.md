@@ -2,26 +2,16 @@
 
 This is the mandatory repository bootstrap. It is a map to current authority, not an additional rule book.
 
-## Mandatory cold start
+## Mandatory scoped cold start
 
-For a new session or after a long break, read completely through EOF in this order:
+**Owner-approved process optimisation 11 December 2026.** A new chat still starts from authoritative repository state, not memory. Mandatory minimal read **before a routine edit**:
 
-1. `AGENTS.md`;
-2. `docs/START_HERE.md` — exact current `_N` handoff and immediate task;
-3. `docs/PROJECT_STATE.md` — current facts for the active version line;
-4. `docs/DOCUMENTATION_RULES.md` — documentation rules (`DOC-*`);
-5. `docs/PROJECT_PRINCIPLES.md` — project-development rules (`DEV-*`);
-6. `docs/DEVELOPMENT_PLANNING.md` — specification, plan and functional-block execution;
-7. `docs/TESTING_RULES.md` — R0–R3, evidence and CI test selection;
-8. `docs/CHAT_RULES.md` — owner/assistant chat rules (`CHAT-*`);
-9. `docs/GITHUB_PUBLICATION.md` — GitHub delivery and queue/trigger rules (`GH-*`);
-10. `docs/ROADMAP.md` — complete concise master plan;
-11. `docs/INDEX.md` — navigation/integrity map;
-12. only specialist documents selected by the current handoff.
+1. Resolve exact canonical repo, main SHA and active task branch/head; verify current identity, VERSION and PLUGIN_REVISION from source.
+2. Read this AGENTS, current [START_HERE](docs/START_HERE.md), [PROJECT_STATE](docs/PROJECT_STATE.md), relevant rule sections in the six canonical books, and [INDEX](docs/INDEX.md). Select the actual current task/Issue and the relevant specialist contract, original source paths and evidence. Do not automatically load all six books, ROADMAP and full history for a small change.
+3. For a GitHub change apply current GH-004/GH-006/GH-007, compare same-scope PRs, and check the exact base/head. For release/package/merge, the full version/release/admission contract remains mandatory.
+4. Escalate document reading by **actual risk**: product runtime/FD9/IPFW/WAL, architecture, migration, Native VM, credentials or packaging require the complete affected DEV/TEST/GH/domain rules and all necessary specialist documents through EOF; conflicting or unknown boundaries require reading full corresponding canonical books. Source-only documentation or tooling edits can use scoped reading and R0 risk-based tests. On missing authority, stop only dependent mutation, do not guess.
 
-This order is context-first: learn the exact current task and facts before loading the complete rule canon, while still reading every canonical rule book before project mutation (`DOC-016`).
-
-If a mandatory document is truncated or paginated, continue to EOF. If required authority cannot be read safely, do not guess (`GH-003`).
+Existing decisions and immutable release identities remain binding. Do not infer access, an installed package, LIVE or CLEAN from a CI fixture. Refer to DOC-016/GH-006.
 
 ## Six canonical rule books
 
@@ -49,7 +39,7 @@ The six rule books are reserved for durable canon and hard rules. Ordinary curre
 
 ## Reading efficiently without losing freshness
 
-Level-1 reading is repository-state scoped (`DOC-049`). During one continuous piece of work, already-read mandatory files need not be reloaded when the exact repository state has not changed. If `main` advances, compare the new state and reread every affected mandatory/current document before further mutation.
+Reading is task/risk and repository-state scoped (DOC-016, DOC-049). Within one continuous work session, compare changed paths and reload only affected authority and dependencies when main advances; never mechanically reread unchanged books. For a changed risk boundary, expand the profile before acting.
 
 Level 2 contains current-line/current-task detail. Level 3 contains historical rationale and proof. Load those only when `START_HERE.md`, `INDEX.md`, or the current problem requires them.
 
@@ -67,4 +57,4 @@ Validate `VERSION`/`PLUGIN_REVISION` against handoff/state/release metadata, not
 
 ## Continue the project
 
-After the mandatory set, follow `START_HERE.md`. It contains the exact current boundary, recently established result, next task, required specialist reading, and acceptance criteria. The owner's newest unambiguous instruction remains binding under `DEV-001` and `CHAT-026`.
+After the scoped cold start, follow `START_HERE.md`. It contains the exact current boundary, recently established result, next task, required specialist reading, and acceptance criteria. The owner's newest unambiguous instruction remains binding under `DEV-001` and `CHAT-026`.
