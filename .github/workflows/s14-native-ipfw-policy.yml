@@ -33,12 +33,12 @@ jobs:
 
   native-ipfw:
     needs: fast-ipfw
-    name: S14 disposable OPNsense installed firewall and HTTPS lifecycle
+    name: S14 disposable OPNsense FreeBSD shell interlock (SOURCE ONLY)
     runs-on: ubuntu-latest
-    timeout-minutes: 85
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
-      - name: Native installed package with policy-response injection, real Start/Stop
+      - name: FreeBSD 15 actual production shell with inert kernel callbacks
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: '26.7'
@@ -49,17 +49,15 @@ jobs:
           mem: 4096
           run: |
             set -eu
+            # This does NOT claim native installed/package acceptance.
+            # The 26.7 repository rejected real gmake dependency in
+            # run #48821965032 before the original package could be built.
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
-            pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            config_before=$(/sbin/sha256 -q /conf/config.xml)
+            modules_before=$(/sbin/kldstat)
             export GITHUB_ACTIONS=true
-            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
-            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
-            export ZAPRET2_G04_DISPOSABLE_NATIVE=1
-            export ZAPRET2_G04_RUNTIME_NATIVE=1
-            export ZAPRET2_S14_IPFW_NATIVE=1
-            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
-            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
-            /usr/local/bin/python3 scripts/stage2-opnsense-g04-native-config.py --pristine-dependent
-            /usr/local/bin/python3 scripts/stage2-opnsense-s14-ipfw-policy.py run
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-ipfw-policy.py --self-test
+            test "$config_before" = "$(/sbin/sha256 -q /conf/config.xml)"
+            test "$modules_before" = "$(/sbin/kldstat)"
+            echo S14_NATIVE_FREEBSD15_POLICY_INTERLOCK_SOURCE_ONLY=PASS
