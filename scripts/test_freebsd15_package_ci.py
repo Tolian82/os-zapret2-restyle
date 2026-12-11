@@ -28,7 +28,7 @@ if not match:
     fail("invalid PLUGIN_REVISION")
 revision = int(match.group(1))
 candidate = f"os-zapret2-restyle-{version}_{revision}.pkg"
-require("Makefile", 'PLUGIN_DEPENDS=     python${PLUGIN_PYTHON} gmake pkgconf luajit git jq ca_root_nss')
+require("Makefile", 'PLUGIN_DEPENDS=     python${PLUGIN_PYTHON} pkgconf luajit git jq ca_root_nss')
 require("Makefile", '.include "../../Mk/plugins.mk"')
 require("scripts/build-pkg.sh", 'exec /usr/local/bin/python3')
 require("scripts/build-pkg.sh", "native-opnsense-package.py")

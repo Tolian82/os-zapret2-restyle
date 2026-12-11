@@ -288,14 +288,20 @@ verify_native_dependencies()
         echo "ERROR: system pkg command is unavailable; install this plugin through OPNsense firmware/pkg" >&2
         return 69
     }
+    # FreeBSD base make builds the upstream default target (native-tested).
+    # No foreign pkg repository, synthetic GNU make shim or dependency install.
+    [ -x /usr/bin/make ] || {
+        echo "ERROR: FreeBSD base make is missing; refusing upstream compilation" >&2
+        return 69
+    }
     # Presence checks only: this script never installs/upgrades system packages.
-    for _native_dep in gmake pkgconf luajit git jq ca_root_nss; do
+    for _native_dep in pkgconf luajit git jq ca_root_nss; do
         if ! pkg info -q "${_native_dep}" >/dev/null 2>&1; then
             echo "ERROR: missing OPNsense package ${_native_dep} required by zapret2-restyle PLUGIN_DEPENDS; repair/install through the official OPNsense package repository" >&2
             return 69
         fi
     done
-    for _native_tool in gmake pkgconf luajit git jq; do
+    for _native_tool in pkgconf luajit git jq; do
         if ! command -v "${_native_tool}" >/dev/null 2>&1; then
             echo "ERROR: installed OPNsense dependency ${_native_tool} has no executable in PATH; repair the native plugin dependencies before setup" >&2
             return 69
@@ -431,8 +437,8 @@ install_runtime()
     fi
 
     echo "Compiling zapret2 runtime..."
-    make -C "${ZAPRET_DIR}" clean >/dev/null 2>&1 || true
-    make -C "${ZAPRET_DIR}"
+    /usr/bin/make -C "${ZAPRET_DIR}" clean >/dev/null 2>&1 || true
+    /usr/bin/make -C "${ZAPRET_DIR}"
 
     extra_resources_upstream_guard verify || {
         status_write "failed"

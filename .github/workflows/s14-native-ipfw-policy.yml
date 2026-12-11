@@ -30,6 +30,14 @@ jobs:
           set -eu
           python3.13 -m py_compile scripts/stage2-opnsense-s14-ipfw-policy.py
           python3.13 scripts/stage2-opnsense-s14-ipfw-policy.py --self-test
+          sh scripts/test-setup-native-dependencies.sh
+          python3.13 scripts/test-native-opnsense-package.py
+          python3.13 scripts/test-stage1-native-compatibility.py
+          python3.13 scripts/test-stage2-opnsense-native-provider-preflight.py
+          python3.13 scripts/test-stage0-opnsense-public-providers.py
+          python3.13 scripts/test-stage0-opnsense-upstream-engine-build.py
+          python3.13 scripts/test_freebsd15_package_ci.py
+          python3.13 scripts/test-testing-package-install-route.py
 
   native-ipfw:
     needs: fast-ipfw
@@ -51,7 +59,7 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
