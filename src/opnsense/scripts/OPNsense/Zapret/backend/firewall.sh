@@ -165,6 +165,10 @@ firewall_prepare()
     _firewall_kldload="${FIREWALL_KLDLOAD_BIN:-/sbin/kldload}"
     [ -x "$_firewall_kldstat" ] && [ -x "$_firewall_kldload" ] || return 1
     if "$_firewall_kldstat" -q -m ipfw; then
+        # A loaded IPFW with a deny-by-default policy must be refused
+        # BEFORE loading ipdivert or changing any firewall sysctl.
+        # Keep the second guard after the module check for racing policy.
+        firewall_ensure_default_accept || return 1
         "$_firewall_kldstat" -q -m ipdivert ||
             "$_firewall_kldload" ipdivert || return 1
     else
