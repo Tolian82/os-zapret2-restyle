@@ -37,6 +37,18 @@ def normalize_revision(contents):
 
 
 class BudgetContracts(unittest.TestCase):
+    def test_docs_only_pr_and_main_skip_external_stage0_inventory(self):
+        workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        match = re.search(r'(?ms)^  stage0-source-audit:\n(.*?)(?=^  [a-z][\w-]+:\n|\Z)', workflow)
+        self.assertIsNotNone(match)
+        stage0 = match.group(1)
+        self.assertIn("if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.docs_only != 'true' }}", stage0)
+        self.assertNotIn("github.event_name != 'pull_request'", stage0)
+        self.assertIn('docs_only: ${{ steps.paths.outputs.docs_only }}', workflow)
+        self.assertIn('changed=$(git diff --name-only', workflow)
+        self.assertIn('old_makefile=$(git show', workflow)
+        self.assertIn('new_makefile=$(git show', workflow)
+
     def test_only_metadata_bump_is_nonsemantic(self):
         base = 'PLUGIN_NAME= zapret2-restyle\nPLUGIN_REVISION=    2\nPLUGIN_DEPENDS= python\n'
         bumped = base.replace('REVISION=    2', 'REVISION=    3')
