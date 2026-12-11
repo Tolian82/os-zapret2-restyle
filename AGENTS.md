@@ -15,6 +15,8 @@ Existing decisions and immutable release identities remain binding. Do not infer
 
 ## Six canonical rule books
 
+Canonical file index (load the required sections by task/risk, all of the affected book for safety/release): [DOC](docs/DOCUMENTATION_RULES.md), [DEV](docs/PROJECT_PRINCIPLES.md), [PLANNING](docs/DEVELOPMENT_PLANNING.md), [TESTING](docs/TESTING_RULES.md), [CHAT](docs/CHAT_RULES.md), [GH](docs/GITHUB_PUBLICATION.md). These files keep their original rule IDs and authority; navigation is not an instruction to read all six on every routine change.
+
 - documentation structure, maintenance, reading, archiving, and reference integrity: `DOC-*`;
 - fundamental project design, engineering, version and product principles: `DEV-*`;
 - development planning and functional blocks: `docs/DEVELOPMENT_PLANNING.md`;
