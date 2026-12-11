@@ -49,8 +49,59 @@ class RealInstallContracts(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = "installed without hook"
             run.return_value.stderr = ""
-            with self.assertRaisesRegex(mod.Refusal, "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED"):
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
                 mod.pkg_add(Path("/tmp/not-a-real-pkg"))
+            self.assertIn('"hook_restart_intent_seen": false', str(caught.exception))
+            self.assertNotIn("not-a-real-pkg", str(caught.exception))
+
+    def test_postinstall_diagnostic_is_fixed_code_only(self):
+        with patch.object(mod, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "zapret-pkg-postinstall-restart-intent=0\nprivate.example"
+            run.return_value.stderr = ("ERROR: OPNsense POST_INSTALL plugin configuration failed\n"
+                                       "secret-service-argv")
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
+                mod.pkg_add(Path("/tmp/signed.pkg"))
+            safe = str(caught.exception)
+            self.assertIn('"hook_restart_intent_seen": true', safe)
+            self.assertIn("ERROR: OPNsense POST_INSTALL plugin configuration failed", safe)
+            self.assertNotIn("private.example", safe)
+            self.assertNotIn("secret-service-argv", safe)
+
+    def test_template_diagnostic_classifies_real_jinja_error_without_leak(self):
+        message = ("error generating template OPNsense/Zapret : Traceback\n"
+                   "jinja2.exceptions.UndefinedError: 'extraargs' is undefined\n"
+                   "sensitive-strategy-value=secret-example")
+        observed = mod.classify_template_failure("Execute error", message)
+        self.assertEqual(observed, {
+            "configd_template_error_logged": True,
+            "template_exception_class": "UndefinedError",
+            "template_missing_schema_field": "extraargs",
+            "template_execute_error_reply": True,
+        })
+        self.assertNotIn("secret-example", str(observed))
+
+    def test_template_diagnostic_dot_module_attribute_error(self):
+        message = ("error generating template OPNsense.Zapret : Traceback\n"
+                   "jinja2.exceptions.UndefinedError: "
+                   "'dict object' has no attribute 'telegramips'\n"
+                   "private-value=do-not-log")
+        observed = mod.classify_template_failure("", message)
+        self.assertEqual(observed["template_exception_class"], "UndefinedError")
+        self.assertEqual(observed["template_missing_schema_field"], "telegramips")
+        self.assertTrue(observed["configd_template_error_logged"])
+        self.assertNotIn("do-not-log", str(observed))
+
+    def test_template_diagnostic_ignores_foreign_trace_and_unknown_fields(self):
+        message = ("error generating template OPNsense/Other\n"
+                   "jinja2.exceptions.UndefinedError: 'passwordSecret' is undefined")
+        observed = mod.classify_template_failure("ERR", message)
+        self.assertEqual(observed["template_exception_class"], "unknown")
+        self.assertEqual(observed["template_missing_schema_field"], "unknown")
+        self.assertFalse(observed["configd_template_error_logged"])
+        self.assertNotIn("passwordSecret", str(observed))
 
     def test_real_pkg_add_is_not_force_or_no_script(self):
         with patch.object(mod, "run") as run:

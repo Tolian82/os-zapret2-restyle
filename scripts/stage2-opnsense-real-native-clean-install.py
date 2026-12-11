@@ -300,6 +300,57 @@ def verify_official_first_install_registration(before, after):
              "approved_lc05_first_config_initialized": first_initialized}
 
 
+
+# The original hook prints template errors to pkg stderr and configd may
+# retain the Jinja exception separately. Classify just fixed exception names
+# and schema field identifiers; never log raw template data or Config values.
+_TEMPLATE_EXCEPTIONS = ("UndefinedError", "TemplateSyntaxError",
+                        "TemplateNotFound", "PermissionError",
+                        "FileNotFoundError", "KeyError", "AttributeError",
+                        "TemplateAssertionError", "OSError")
+_TEMPLATE_FIELDS = {"OPNsense", "Zapret", "general", "enabled", "waninterface",
+                    "divertport", "strategy", "trafficargs", "extraargs",
+                    "hostlist", "mode", "youtubedomains", "telegramips",
+                    "discordips", "xips", "sipips", "customips", "userdomains",
+                    "excludedomains", "excludeipset", "voice", "telegram",
+                    "discord", "x", "sip", "custom"}
+
+
+def classify_template_failure(output, log_text):
+    context = max(log_text.rfind("error generating template OPNsense/Zapret"),
+                  log_text.rfind("error generating template OPNsense.Zapret"))
+    scoped = log_text[context:context + 16000] if context >= 0 else ""
+    payload = (output[-16000:] + "\n" + scoped)
+    kind = next((name for name in _TEMPLATE_EXCEPTIONS if
+                 name + ":" in payload), "unknown")
+    undefined = re.search(r"['\\\"]([a-zA-Z0-9_]+)['\\\"] is undefined", payload)
+    if undefined is None:
+        undefined = re.search(r"has no attribute [\x27\x22]([a-zA-Z0-9_]+)[\x27\x22]", payload)
+    missing = (undefined.group(1) if undefined and
+               undefined.group(1) in _TEMPLATE_FIELDS else "unknown")
+    return {
+        "configd_template_error_logged": context >= 0,
+        "template_exception_class": kind,
+        "template_missing_schema_field": missing,
+        "template_execute_error_reply": "Execute error" in output,
+    }
+
+
+def read_configd_template_log():
+    # The disposable guest's current native configd log is read-only and
+    # never passed through directly to the CI log.
+    path = Path("/var/log/configd/latest.log")
+    try:
+        if path.is_symlink() or not path.is_file():
+            return ""
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            end = stream.tell()
+            stream.seek(max(0, end - 131072))
+            return stream.read().decode("utf-8", errors="replace")
+    except (OSError, UnicodeError):
+        return ""
+
 def pkg_add(archive):
     # No force, no -I, no --script-no-exec, no global FreeBSD repo override.
     # Real PRE_INSTALL and POST_INSTALL must run against clean OPNsense.
@@ -309,8 +360,27 @@ def pkg_add(archive):
          "GENUINE_NATIVE_CLEAN_PKG_ADD_FAILED:rc=" +
          str(result.returncode) + ":" +
          (result.stdout + result.stderr)[-950:])
-    need("os-zapret2-restyle was installed." in result.stdout,
-         "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED")
+    if "os-zapret2-restyle was installed." not in result.stdout:
+        # Keep the original strict physical POST_INSTALL witness. A missing
+        # marker must never be treated as success, even when pkg returns 0.
+        # Only known literal hook errors and fixed progress tags may leave
+        # this disposable guest; never publish raw pkg stdout/stderr.
+        hook = (HERE.parent / "pkg/+POST_INSTALL").read_text(encoding="utf-8")
+        known = set(re.findall(r'echo "(ERROR: [^"\n]{1,140})" >&2', hook))
+        observed = set((result.stdout + "\n" + result.stderr).splitlines())
+        diagnostic = {
+            "hook_restart_intent_seen": bool({
+                "zapret-pkg-postinstall-restart-intent=0",
+                "zapret-pkg-postinstall-restart-intent=1"} & observed),
+            "hook_error_markers": sorted(known & observed)[:3],
+            "success_marker_in_stderr":
+                "os-zapret2-restyle was installed." in result.stderr,
+            "stdout_present": bool(result.stdout),
+            "stderr_present": bool(result.stderr),
+            **classify_template_failure(result.stderr, read_configd_template_log()),
+        }
+        raise Refusal("ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED:" +
+                      json.dumps(diagnostic, sort_keys=True))
     return {"pkg_returncode": result.returncode,
             "postinstall_success_message": True}
 
