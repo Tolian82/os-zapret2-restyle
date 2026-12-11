@@ -70,6 +70,7 @@ jobs:
               run_check python3 scripts/test-tz6v5-s05b2a-original-late-exit.py
               run_check python3 scripts/test-tz6v5-s05b2b2-early-journal.py
               run_check python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
+              run_check python3 scripts/test-tz6v5-s10b2b2b3b1-original-saved-wan-preimage.py
               run_check python3 scripts/test-shared-apply-operation.py
               run_check python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
               run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
@@ -119,6 +120,7 @@ jobs:
               run_check sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
               run_check sh scripts/test-tz6v5-s05b2b2-original-producer.sh
               run_check sh scripts/test-s13-stopped-apply-receipt.sh
+              run_check python3 scripts/test-tz6v5-s03e-public-cli-locale-red-native.py --early-cli
               run_check sh scripts/test-shared-apply-boot.sh
               run_check python3 scripts/stage2-opnsense-g03-first-install.py --rollback-fault-self-test
               run_check sh -n pkg/+POST_INSTALL

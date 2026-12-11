@@ -145,6 +145,9 @@ class LockedWanRegression(unittest.TestCase):
 
     def test_first_enabled_physical_boundaries_reuse_locked_wan(self):
         from contextlib import ExitStack
+        import tempfile
+        import shared_apply_seal as seal
+        import auto_detect_owner as owner
         import neutral_schema3_quiescent_preimage as quiescent
         import neutral_root_stage as roots
         import auto_detect_original_lock_handoff as handoff
@@ -166,10 +169,55 @@ class LockedWanRegression(unittest.TestCase):
 
         store._record_native_bound_activated.side_effect = activate
         with ExitStack() as stack:
+            # First enabled now resolves the *sealed candidate* WAN, not
+            # the saved disabled Config. Use genuine seal/byte verification
+            # on a private fixture; native entry still requests root UID.
+            uid = os.geteuid()
+            parent = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            work = parent / op
+            (work / "release").mkdir(parents=True, mode=0o700)
+            raw = (b"<opnsense><OPNsense><Zapret><general><enabled>1</enabled>"
+                   b"<waninterface>opt7</waninterface></general><hostlist><mode>list</mode>"
+                   b"</hostlist></Zapret></OPNsense></opnsense>")
+            xml = work / "candidate.xml"
+            xml.write_bytes(raw)
+            (work / "plan.json").write_text("{}")
+            (work / "release" / "fixture").write_bytes(b"fixture")
+            sealed = seal.create_seal(work, owner=uid)
+            real_verify, real_read = seal.verify_seal, owner._secure_bytes
+
+            def verify(path, *, owner):
+                self.assertEqual((path, owner), (work, 0))
+                return real_verify(path, owner=uid)
+
+            def read(path, limit, owner_uid):
+                self.assertEqual((path, owner_uid), (xml, 0))
+                return real_read(path, limit, uid)
+
+            state = {"devices": ["tun0"], "mutate": False}
+            calls = []
+
+            def resolve(argv, **kwargs):
+                self.assertEqual(argv[:2], ("/bin/sh", "-c"))
+                self.assertEqual(argv[3:], ("s10-first-candidate-wan", "opt7"))
+                self.assertIn('config_resolve_interface "$1"', argv[2])
+                self.assertEqual(kwargs["pass_fds"], ())
+                self.assertTrue(kwargs["close_fds"])
+                self.assertEqual(real_verify(work, owner=uid), sealed)
+                calls.append(argv[-1])
+                device = state["devices"].pop(0) if len(state["devices"]) > 1 else state["devices"][0]
+                if state["mutate"]:
+                    xml.write_bytes(raw.replace(b"opt7", b"opt8"))
+                return subprocess.CompletedProcess(argv, 0, (device + "\n").encode(), b"")
+
+            stack.enter_context(patch.object(quiescent, "WORK", parent))
+            stack.enter_context(patch.object(seal, "verify_seal", side_effect=verify))
+            stack.enter_context(patch.object(owner, "_secure_bytes", side_effect=read))
+            stack.enter_context(patch.object(quiescent.subprocess, "run", side_effect=resolve))
             stack.enter_context(patch.object(sys, "platform", "freebsd15"))
             stack.enter_context(patch.object(os, "geteuid", return_value=0))
             stack.enter_context(patch.object(quiescent, "require_lifecycle_lock"))
-            stack.enter_context(patch.object(handoff, "assert_inherited_config_fd"))
+            fd4 = stack.enter_context(patch.object(handoff, "assert_inherited_config_fd"))
             stack.enter_context(patch.object(quiescent, "SharedApplyOperation", return_value=store))
             stack.enter_context(patch.object(roots, "_verify_original_pinned_root",
                 return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
@@ -177,29 +225,45 @@ class LockedWanRegression(unittest.TestCase):
                 return_value=(None, None, "native-kernel-absent")))
             legacy = stack.enter_context(patch.object(gate, "_native_wan",
                 side_effect=AssertionError("independent Config reader under FD4")))
-            locked = stack.enter_context(patch.object(gate, "_native_wan_locked", return_value="tun0"))
+            saved = stack.enter_context(patch.object(gate, "_native_wan_locked",
+                side_effect=AssertionError("saved WAN reader used for first-enabled candidate")))
             actuator = stack.enter_context(patch.object(quiescent, "_run_bound_restore_joined",
-                return_value=Mock(returncode=0, stdout=b"first-enabled-physical=activated\n")))
+                return_value=Mock(returncode=0, stdout=b"first-enabled-physical=activated\n", stderr=b"")))
             quiescent.native_guard_first_enabled_shell_locked(op, candidate, "tun0", config_fd=4)
-            self.assertEqual([call.args for call in locked.call_args_list], [(4,), (4,)])
-            locked.reset_mock()
-            locked.side_effect = ("tun0", "tun1")
+            self.assertEqual(calls, ["opt7"] * 2)
+            self.assertEqual(fd4.call_count, 6)
+            self.assertTrue(all(call.args[0] == 4 for call in fd4.call_args_list))
+            calls.clear()
+            state["devices"] = ["tun0", "tun1"]
             with self.assertRaises(quiescent.QuiescentPreimageRefused):
                 quiescent.native_guard_first_enabled_shell_locked(op, candidate, "tun0", config_fd=4)
-            locked.reset_mock()
-            locked.side_effect = ("tun0", "tun1")
+            calls.clear()
+            state["devices"] = ["tun0", "tun1"]
             with self.assertRaises(quiescent.QuiescentPreimageRefused):
                 quiescent.native_install_first_enabled_bound_locked(record, preimage=preimage,
                     config_fd=4, config_digest=base)
             actuator.assert_not_called()
-            locked.reset_mock()
-            locked.side_effect = None
+            calls.clear()
+            state["devices"] = ["tun0"]
+            state["mutate"] = True
+            with self.assertRaises(seal.SharedBundleError):
+                quiescent.native_install_first_enabled_bound_locked(record, preimage=preimage,
+                    config_fd=4, config_digest=base)
+            actuator.assert_not_called()
+            xml.write_bytes(raw)
+            state["mutate"] = False
+            calls.clear()
+            fd4.reset_mock()
             self.assertEqual(quiescent.native_install_first_enabled_bound_locked(record,
                 preimage=preimage, config_fd=4, config_digest=base), (activated, receipt))
-            self.assertEqual([call.args for call in locked.call_args_list], [(4,), (4,), (4,)])
+            self.assertEqual(calls, ["opt7"] * 3)
+            self.assertEqual(fd4.call_count, 8)
+            self.assertTrue(all(call.args[0] == 4 for call in fd4.call_args_list))
+            self.assertEqual(real_verify(work, owner=uid), sealed)
             actuator.assert_called_once()
             self.assertEqual(actuator.call_args.kwargs["pass_fds"], (9, 4))
             legacy.assert_not_called()
+            saved.assert_not_called()
 
 
 class SavedWanOriginalFd9(unittest.TestCase):
