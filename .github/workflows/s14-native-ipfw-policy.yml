@@ -6,6 +6,7 @@ on:
       - 'ci/native/s14/**'
     paths:
       - 'scripts/stage2-opnsense-s14-ipfw-policy.py'
+      - 'compatibility.json'
       - '.github/workflows/s14-native-ipfw-policy.yml'
 
 permissions:
