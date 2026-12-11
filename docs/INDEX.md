@@ -2,21 +2,17 @@
 
 This is a navigation map. Current facts belong to [PROJECT_STATE](PROJECT_STATE.md), the exact next action to [START_HERE](START_HERE.md), and milestone priorities to [ROADMAP](ROADMAP.md).
 
-## Level 1 — mandatory recovery
+## Level 1 — scoped mandatory recovery
 
-Read through EOF in this order:
+1. [AGENTS](../AGENTS.md) — task/risk-based bootstrap.
+2. [START_HERE](START_HERE.md) — current boundary and next action.
+3. [PROJECT_STATE](PROJECT_STATE.md) — accepted state and exact version identity.
+4. [DOCUMENTATION_RULES](DOCUMENTATION_RULES.md) — DOC-016/DOC-049 and affected documentation rules.
+5. [GITHUB_PUBLICATION](GITHUB_PUBLICATION.md) — affected GH preflight/branch/merge rules for GitHub operations.
+6. [PROJECT_PRINCIPLES](PROJECT_PRINCIPLES.md), [DEVELOPMENT_PLANNING](DEVELOPMENT_PLANNING.md), [TESTING_RULES](TESTING_RULES.md), [CHAT_RULES](CHAT_RULES.md) — relevant rule sections for current task; read complete affected books for runtime/release/Native/permissions/architecture risks.
+7. [ROADMAP](ROADMAP.md) — when milestones or planning change; this INDEX for task-selected specialist documents.
 
-1. [AGENTS](../AGENTS.md).
-2. [START_HERE](START_HERE.md).
-3. [PROJECT_STATE](PROJECT_STATE.md).
-4. [DOCUMENTATION_RULES](DOCUMENTATION_RULES.md) — documentation structure and lifecycle.
-5. [PROJECT_PRINCIPLES](PROJECT_PRINCIPLES.md) — development and product rules.
-6. [DEVELOPMENT_PLANNING](DEVELOPMENT_PLANNING.md) — specifications, plans and functional blocks.
-7. [TESTING_RULES](TESTING_RULES.md) — risk classes, verification, acceptance and CI qualification.
-8. [CHAT_RULES](CHAT_RULES.md) — owner/assistant communication.
-9. [GITHUB_PUBLICATION](GITHUB_PUBLICATION.md) — repository, PR and delivery rules.
-10. [ROADMAP](ROADMAP.md).
-11. This INDEX, then only task-selected specialist documents.
+Full current specialist contracts and the relevant complete rule books remain mandatory when required by scope and safety. Unchanged history is Level 3, not part of routine startup.
 
 ## Level 2 — active work and current contracts
 
