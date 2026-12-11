@@ -6,6 +6,7 @@ on:
       - 'ci/native/s14/**'
     paths:
       - 'scripts/stage2-opnsense-s14-ipfw-policy.py'
+      - 'scripts/stage2-opnsense-s14-bootstrap-template.py'
       - 'compatibility.json'
       - 'scripts/stage2-opnsense-real-native-clean-install.py'
       - 'scripts/test-stage2-opnsense-real-native-clean-install.py'
@@ -31,6 +32,8 @@ jobs:
       - name: Actual source shell function guard, no host IPFW changes
         run: |
           set -eu
+          python3.13 -m py_compile scripts/stage2-opnsense-s14-bootstrap-template.py
+          python3.13 scripts/stage2-opnsense-s14-bootstrap-template.py --self-test
           python3.13 -m py_compile scripts/stage2-opnsense-s14-ipfw-policy.py
           python3.13 scripts/stage2-opnsense-s14-ipfw-policy.py --self-test
           sh scripts/test-setup-native-dependencies.sh
@@ -67,8 +70,13 @@ jobs:
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            export GITHUB_ACTIONS=true
+            export ZAPRET2_S14_BOOTSTRAP_PROBE=1
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py before
             pkg update -f
             pkg install -y git ca_root_nss jq pkgconf luajit
+            /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py after
+            unset ZAPRET2_S14_BOOTSTRAP_PROBE
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
