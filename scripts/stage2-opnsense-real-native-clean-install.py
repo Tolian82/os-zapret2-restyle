@@ -309,8 +309,26 @@ def pkg_add(archive):
          "GENUINE_NATIVE_CLEAN_PKG_ADD_FAILED:rc=" +
          str(result.returncode) + ":" +
          (result.stdout + result.stderr)[-950:])
-    need("os-zapret2-restyle was installed." in result.stdout,
-         "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED")
+    if "os-zapret2-restyle was installed." not in result.stdout:
+        # Keep the original strict physical POST_INSTALL witness. A missing
+        # marker must never be treated as success, even when pkg returns 0.
+        # Only known literal hook errors and fixed progress tags may leave
+        # this disposable guest; never publish raw pkg stdout/stderr.
+        hook = (HERE.parent / "pkg/+POST_INSTALL").read_text(encoding="utf-8")
+        known = set(re.findall(r'echo "(ERROR: [^"\n]{1,140})" >&2', hook))
+        observed = set((result.stdout + "\n" + result.stderr).splitlines())
+        diagnostic = {
+            "hook_restart_intent_seen": bool({
+                "zapret-pkg-postinstall-restart-intent=0",
+                "zapret-pkg-postinstall-restart-intent=1"} & observed),
+            "hook_error_markers": sorted(known & observed)[:3],
+            "success_marker_in_stderr":
+                "os-zapret2-restyle was installed." in result.stderr,
+            "stdout_present": bool(result.stdout),
+            "stderr_present": bool(result.stderr),
+        }
+        raise Refusal("ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED:" +
+                      json.dumps(diagnostic, sort_keys=True))
     return {"pkg_returncode": result.returncode,
             "postinstall_success_message": True}
 
