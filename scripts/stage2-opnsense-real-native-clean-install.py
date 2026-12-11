@@ -307,7 +307,10 @@ def verify_official_first_install_registration(before, after):
 _TEMPLATE_EXCEPTIONS = ("UndefinedError", "TemplateSyntaxError",
                         "TemplateNotFound", "PermissionError",
                         "FileNotFoundError", "KeyError", "AttributeError",
-                        "TemplateAssertionError", "OSError")
+                        "TemplateAssertionError", "OSError", "ParseError",
+                        "TypeError", "ValueError", "UnicodeDecodeError",
+                        "RuntimeError", "ImportError", "ModuleNotFoundError",
+                        "IndexError", "NotADirectoryError", "IsADirectoryError")
 _TEMPLATE_FIELDS = {"OPNsense", "Zapret", "general", "enabled", "waninterface",
                     "divertport", "strategy", "trafficargs", "extraargs",
                     "hostlist", "mode", "youtubedomains", "telegramips",
@@ -316,13 +319,35 @@ _TEMPLATE_FIELDS = {"OPNsense", "Zapret", "general", "enabled", "waninterface",
                     "discord", "x", "sip", "custom"}
 
 
+_CONFIGD_LOG_ROOT = Path("/var/log/configd")
+_CONFIGD_LOG_LIMIT = 131072
+_ACTION_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+_TEMPLATE_ACTION_START = re.compile(
+    r"\[(" + _ACTION_UUID + r")\] generate template OPNsense/Zapret(?:\s|$)")
+_INLINE_ACTION_ERROR = re.compile(
+    r"\[(" + _ACTION_UUID + r")\] Inline action failed with ")
+
+
 def classify_template_failure(output, log_text):
+    # Stock configd logs the action UUID before executing the inline
+    # handler. The outer exception is distinct from a Jinja render error.
+    # Only pair the original Zapret action with its own exception record.
+    action_ids = set()
+    inline_error = ""
+    for line in log_text.splitlines():
+        begin = _TEMPLATE_ACTION_START.search(line)
+        if begin:
+            action_ids.add(begin.group(1).lower())
+        failed = _INLINE_ACTION_ERROR.search(line)
+        if failed and failed.group(1).lower() in action_ids:
+            inline_error = line[failed.start():failed.start() + 16000]
+
     context = max(log_text.rfind("error generating template OPNsense/Zapret"),
                   log_text.rfind("error generating template OPNsense.Zapret"))
     scoped = log_text[context:context + 16000] if context >= 0 else ""
-    payload = (output[-16000:] + "\n" + scoped)
+    payload = (output[-16000:] + "\n" + (inline_error or scoped))
     kind = next((name for name in _TEMPLATE_EXCEPTIONS if
-                 name + ":" in payload), "unknown")
+                 re.search(r"\b" + name + r":", payload)), "unknown")
     undefined = re.search(r"['\\\"]([a-zA-Z0-9_]+)['\\\"] is undefined", payload)
     if undefined is None:
         undefined = re.search(r"has no attribute [\x27\x22]([a-zA-Z0-9_]+)[\x27\x22]", payload)
@@ -330,30 +355,70 @@ def classify_template_failure(output, log_text):
                undefined.group(1) in _TEMPLATE_FIELDS else "unknown")
     return {
         "configd_template_error_logged": context >= 0,
+        "configd_inline_error_logged": bool(inline_error),
         "template_exception_class": kind,
         "template_missing_schema_field": missing,
-        "template_execute_error_reply": "Execute error" in output,
+        "template_execute_error_reply": (
+            "Execute error" in output or
+            "zapret-pkg-postinstall-template-reply=execute-error" in output.splitlines()),
     }
 
 
-def read_configd_template_log():
-    # The disposable guest's current native configd log is read-only and
-    # never passed through directly to the CI log.
-    path = Path("/var/log/configd/latest.log")
+def _configd_log_paths(root):
+    # OPNsense Syslog/syslog-ng-local.conf creates configd_YYYYMMDD.log.
+    # Never follow latest.log (an alias on some installations), arbitrary
+    # symlinks, archives or unrelated files. Limit work to three newest days.
     try:
-        if path.is_symlink() or not path.is_file():
-            return ""
-        with path.open("rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            end = stream.tell()
-            stream.seek(max(0, end - 131072))
-            return stream.read().decode("utf-8", errors="replace")
-    except (OSError, UnicodeError):
-        return ""
+        if root.is_symlink() or not root.is_dir():
+            return []
+        dated = sorted((p for p in root.iterdir()
+                        if re.fullmatch(r"configd_[0-9]{8}\.log", p.name)),
+                       key=lambda p: p.name)
+        return dated[-3:] or [root / "latest.log"]
+    except OSError:
+        return []
+
+
+def configd_log_cursors(root=_CONFIGD_LOG_ROOT):
+    cursors = {}
+    for path in _configd_log_paths(root):
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                cursors[path.name] = (info.st_dev, info.st_ino, info.st_size)
+        except OSError:
+            continue
+    return cursors
+
+
+def read_configd_template_log(cursors=None, root=_CONFIGD_LOG_ROOT):
+    # Read only appended data from the same inode, or a bounded tail of
+    # a newly created/rotated dated log. Never export raw log records.
+    chunks = []
+    for path in _configd_log_paths(root):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                previous = (cursors or {}).get(path.name)
+                offset = 0
+                if (previous and previous[:2] == (info.st_dev, info.st_ino)
+                        and previous[2] <= info.st_size):
+                    offset = previous[2]
+                stream.seek(max(offset, info.st_size - _CONFIGD_LOG_LIMIT))
+                chunks.append(stream.read(_CONFIGD_LOG_LIMIT).decode(
+                    "utf-8", errors="replace"))
+        except (OSError, UnicodeError):
+            continue
+    return "\n".join(chunks)
+
 
 def pkg_add(archive):
     # No force, no -I, no --script-no-exec, no global FreeBSD repo override.
     # Real PRE_INSTALL and POST_INSTALL must run against clean OPNsense.
+    log_cursors = configd_log_cursors()
     result = run(["pkg", "-o", "REPO_AUTOUPDATE=false", "add", str(archive)],
                  timeout=210)
     need(result.returncode == 0,
@@ -393,7 +458,8 @@ def pkg_add(archive):
                 "os-zapret2-restyle was installed." in result.stderr,
             "stdout_present": bool(result.stdout),
             "stderr_present": bool(result.stderr),
-            **classify_template_failure(result.stderr, read_configd_template_log()),
+            **classify_template_failure(result.stdout + "\n" + result.stderr,
+                                        read_configd_template_log(log_cursors)),
         }
         raise Refusal("ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED:" +
                       json.dumps(diagnostic, sort_keys=True))

@@ -135,6 +135,7 @@ class RealInstallContracts(unittest.TestCase):
         observed = mod.classify_template_failure("Execute error", message)
         self.assertEqual(observed, {
             "configd_template_error_logged": True,
+            "configd_inline_error_logged": False,
             "template_exception_class": "UndefinedError",
             "template_missing_schema_field": "extraargs",
             "template_execute_error_reply": True,
@@ -160,6 +161,62 @@ class RealInstallContracts(unittest.TestCase):
         self.assertEqual(observed["template_missing_schema_field"], "unknown")
         self.assertFalse(observed["configd_template_error_logged"])
         self.assertNotIn("passwordSecret", str(observed))
+
+    def test_native_inline_uuid_matches_exact_action_and_redacts(self):
+        own = "12345678-1234-1234-1234-123456789abc"
+        foreign = "87654321-4321-4321-4321-cba987654321"
+        log = (
+            f"[{own}] generate template OPNsense/Zapret\n"
+            f"[{foreign}] generate template OPNsense/Other\n"
+            f"[{foreign}] Inline action failed with private-token "
+            "at Traceback PermissionError: foreign-secret\n"
+            f"[{own}] Inline action failed with private-config "
+            "at Traceback xml.etree.ElementTree.ParseError: secret-config\n")
+        observed = mod.classify_template_failure(
+            "zapret-pkg-postinstall-template-reply=execute-error", log)
+        self.assertTrue(observed["configd_inline_error_logged"])
+        self.assertTrue(observed["template_execute_error_reply"])
+        self.assertFalse(observed["configd_template_error_logged"])
+        self.assertEqual(observed["template_exception_class"], "ParseError")
+        self.assertNotIn("secret", json.dumps(observed))
+        self.assertNotIn(own, json.dumps(observed))
+
+    def test_native_inline_ignores_foreign_unmatched_and_prefix_actions(self):
+        own = "12345678-1234-1234-1234-123456789abc"
+        log = (f"[{own}] generate template OPNsense/ZapretOther\n"
+               f"[{own}] Inline action failed with private-token "
+               "at Traceback PermissionError: secret\n")
+        observed = mod.classify_template_failure("", log)
+        self.assertFalse(observed["configd_inline_error_logged"])
+        self.assertEqual(observed["template_exception_class"], "unknown")
+
+    def test_dated_configd_log_reads_only_new_bytes_and_never_alias(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dated = root / "configd_20261211.log"
+            dated.write_text("stale-error\n")
+            foreign = root / "unrelated.log"
+            foreign.write_text("foreign-secret\n")
+            (root / "latest.log").symlink_to(foreign)
+            cursors = mod.configd_log_cursors(root)
+            with dated.open("a") as out:
+                out.write("current-error\n")
+            self.assertEqual(mod.read_configd_template_log(cursors, root),
+                             "current-error\n")
+            self.assertEqual(mod.read_configd_template_log(root=root),
+                             "stale-error\ncurrent-error\n")
+
+    def test_dated_configd_log_rotation_and_symlink_refusal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dated = root / "configd_20261211.log"
+            dated.write_text("old-error\n")
+            cursors = mod.configd_log_cursors(root)
+            dated.rename(root / "old.log")
+            dated.write_text("rotated-error\n")
+            (root / "configd_20261212.log").symlink_to(root / "old.log")
+            self.assertEqual(mod.read_configd_template_log(cursors, root),
+                             "rotated-error\n")
 
     def test_real_pkg_add_is_not_force_or_no_script(self):
         with patch.object(mod, "run") as run:
