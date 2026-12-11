@@ -83,6 +83,14 @@ for native_workflow in (
     ".github/workflows/stage2-native-production-build.yml",
     ".github/workflows/g04-native-disposable-config-init.yml",
     ".github/workflows/stage5-native-single-artifact.yml",
+    ".github/workflows/g03-native-disposable-first-install.yml",
+    ".github/workflows/g05-native-running-wan-apply.yml",
+    ".github/workflows/g06-native-shared-voice.yml",
+    ".github/workflows/g07-native-lifecycle.yml",
+    ".github/workflows/g08-native-prestart-lab.yml",
+    ".github/workflows/stage2-real-native-clean-install.yml",
+    ".github/workflows/stage2-real-native-running-upgrade.yml",
+    ".github/workflows/tz6v4-schema3-native-lifecycle.yml",
 ):
     if re.search(r"\bpkg\s+install[^\n]*\bgmake\b", text(native_workflow)):
         fail(f"unavailable gmake package is still requested: {native_workflow}")

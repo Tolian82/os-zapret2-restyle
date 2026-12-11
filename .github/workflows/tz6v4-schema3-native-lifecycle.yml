@@ -351,7 +351,7 @@ jobs:
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             /bin/df -T /conf /var/db /usr/local/etc
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             if [ '${{ github.event_name }}' = push ]; then export ZAPRET2_CURL_CI_CACHE=1; fi
@@ -453,7 +453,7 @@ jobs:
               echo S14_WAN_ARCHIVE_HANDOFF=PASS
             else
               pkg update -f
-              pkg install -y git ca_root_nss jq gmake pkgconf luajit
+              pkg install -y git ca_root_nss jq pkgconf luajit
             fi
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
@@ -528,7 +528,7 @@ jobs:
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             /bin/df -T /conf /var/db /usr/local/etc
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1

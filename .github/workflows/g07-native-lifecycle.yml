@@ -127,7 +127,7 @@ jobs:
                 echo G07_ARCHIVE_HANDOFF=PASS ;;
               *)
                 pkg update -f
-                pkg install -y git ca_root_nss jq gmake pkgconf luajit ;;
+                pkg install -y git ca_root_nss jq pkgconf luajit ;;
             esac
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
