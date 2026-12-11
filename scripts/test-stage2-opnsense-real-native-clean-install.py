@@ -7,6 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 import re
+import shlex
+import subprocess
 import xml.etree.ElementTree as ET
 from stage2_source_revision import revision_from_makefile, version_from_file
 from unittest.mock import patch
@@ -59,16 +61,72 @@ class RealInstallContracts(unittest.TestCase):
         with patch.object(mod, "run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = "zapret-pkg-postinstall-restart-intent=0\nprivate.example"
-            run.return_value.stderr = ("ERROR: OPNsense POST_INSTALL plugin configuration failed\n"
-                                       "secret-service-argv")
+            run.return_value.stderr = (
+                "zapret-pkg-postinstall-template-rc=0\n"
+                "zapret-pkg-postinstall-template-reply=engine-err\n"
+                "ERROR: OPNsense POST_INSTALL plugin configuration failed\n"
+                "secret-service-argv")
             with self.assertRaisesRegex(mod.Refusal,
                                         "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
                 mod.pkg_add(Path("/tmp/signed.pkg"))
             safe = str(caught.exception)
             self.assertIn('"hook_restart_intent_seen": true', safe)
+            self.assertIn('"template_command_rc": 0', safe)
+            self.assertIn('"template_command_reply": "engine-err"', safe)
             self.assertIn("ERROR: OPNsense POST_INSTALL plugin configuration failed", safe)
             self.assertNotIn("private.example", safe)
             self.assertNotIn("secret-service-argv", safe)
+
+    def test_postinstall_diagnostic_rejects_unknown_marker_data(self):
+        with patch.object(mod, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "not a genuine hook success"
+            run.return_value.stderr = (
+                "zapret-pkg-postinstall-template-rc=999\n"
+                "zapret-pkg-postinstall-template-reply=private.example\n"
+                "secret-service-argv")
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
+                mod.pkg_add(Path("/tmp/signed.pkg"))
+            safe = str(caught.exception)
+            self.assertIn('"template_command_rc": null', safe)
+            self.assertIn('"template_command_reply": "not-observed"', safe)
+            self.assertNotIn("private.example", safe)
+            self.assertNotIn("secret-service-argv", safe)
+
+    def test_real_postinstall_template_branch_refuses_and_redacts(self):
+        source = (HERE.parent / "pkg/+POST_INSTALL").read_text()
+        start = source.index('if [ "${template_result}" -ne 0 ] || '
+                             '[ "${template_output}" != "OK" ]; then')
+        end = source.index("restore_running_state=0", start)
+        branch = source[start:end]
+        self.assertNotIn("printf '%s\\n' \"${template_output}\"", branch)
+        cases = (
+            (0, "OK", 0, None, None),
+            (0, "ERR", 1, "engine-err", "template-rc=0"),
+            (3, "OK", 1, "unexpected-rc", "template-rc=3"),
+            (1, "Execute error: private.example", 1, "execute-error", "template-rc=1"),
+            (0, "unknown with secret-service-argv", 1, "other", "template-rc=0"),
+            (0, "", 1, "empty", "template-rc=0"),
+        )
+        for rc, response, wanted_rc, reply, marker in cases:
+            with self.subTest(response=response[:20], rc=rc):
+                script = ("template_result=" + str(rc) + "\n" +
+                          "template_output=" + shlex.quote(response) + "\n" +
+                          branch)
+                result = subprocess.run(["/bin/sh"], input=script, text=True,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, wanted_rc)
+                self.assertNotIn("private.example", result.stdout + result.stderr)
+                self.assertNotIn("secret-service-argv", result.stdout + result.stderr)
+                if reply is not None:
+                    self.assertIn("zapret-pkg-postinstall-template-reply=" + reply,
+                                  result.stderr)
+                    self.assertIn("zapret-pkg-postinstall-" + marker,
+                                  result.stderr)
+                    self.assertIn("ERROR: OPNsense Zapret template", result.stderr)
+                else:
+                    self.assertEqual(result.stdout + result.stderr, "")
 
     def test_template_diagnostic_classifies_real_jinja_error_without_leak(self):
         message = ("error generating template OPNsense/Zapret : Traceback\n"

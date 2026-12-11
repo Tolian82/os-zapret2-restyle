@@ -368,7 +368,23 @@ def pkg_add(archive):
         hook = (HERE.parent / "pkg/+POST_INSTALL").read_text(encoding="utf-8")
         known = set(re.findall(r'echo "(ERROR: [^"\n]{1,140})" >&2', hook))
         observed = set((result.stdout + "\n" + result.stderr).splitlines())
+        template_rcs = set()
+        template_replies = set()
+        for line in observed:
+            match = re.fullmatch(r"zapret-pkg-postinstall-template-rc=([0-9]{1,3})", line)
+            if match and int(match.group(1)) <= 255:
+                template_rcs.add(int(match.group(1)))
+            match = re.fullmatch(
+                r"zapret-pkg-postinstall-template-reply="
+                r"(unexpected-rc|engine-err|execute-error|empty|other)", line)
+            if match:
+                template_replies.add(match.group(1))
         diagnostic = {
+            "template_command_rc":
+                next(iter(template_rcs)) if len(template_rcs) == 1 else None,
+            "template_command_reply":
+                next(iter(template_replies)) if len(template_replies) == 1
+                else "not-observed",
             "hook_restart_intent_seen": bool({
                 "zapret-pkg-postinstall-restart-intent=0",
                 "zapret-pkg-postinstall-restart-intent=1"} & observed),
