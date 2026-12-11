@@ -6,6 +6,9 @@ on:
       - 'ci/native/s14/**'
     paths:
       - 'scripts/stage2-opnsense-s14-ipfw-policy.py'
+      - 'compatibility.json'
+      - 'scripts/stage2-opnsense-real-native-clean-install.py'
+      - 'scripts/test-stage2-opnsense-real-native-clean-install.py'
       - '.github/workflows/s14-native-ipfw-policy.yml'
 
 permissions:
@@ -32,6 +35,8 @@ jobs:
           python3.13 scripts/stage2-opnsense-s14-ipfw-policy.py --self-test
           sh scripts/test-setup-native-dependencies.sh
           python3.13 scripts/test-native-opnsense-package.py
+          python3.13 -m py_compile scripts/stage2-opnsense-real-native-clean-install.py scripts/test-stage2-opnsense-real-native-clean-install.py
+          python3.13 scripts/test-stage2-opnsense-real-native-clean-install.py
           python3.13 scripts/test-stage1-native-compatibility.py
           python3.13 scripts/test-stage2-opnsense-native-provider-preflight.py \
             ProviderContracts.test_all_targets_present_are_accepted \
