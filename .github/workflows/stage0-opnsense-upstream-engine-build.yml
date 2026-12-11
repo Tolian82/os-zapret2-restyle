@@ -38,7 +38,8 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git gmake pkgconf lua54
+            pkg install -y git pkgconf lua54
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             /usr/local/bin/pkgconf --exists lua-5.4
             fetch -o /tmp/os-zapret2-restyle-0.6.2_1.pkg 'https://github.com/Tolian82/os-zapret2-restyle/releases/download/v0.6.2/os-zapret2-restyle-0.6.2_1.pkg'
             /usr/local/bin/python3 scripts/stage0-opnsense-upstream-engine-build.py /tmp/os-zapret2-restyle-0.6.2_1.pkg

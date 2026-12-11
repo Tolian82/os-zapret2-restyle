@@ -77,7 +77,7 @@ jobs:
           prepare: |
             set -eu
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
           run: |
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py

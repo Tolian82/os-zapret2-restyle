@@ -94,8 +94,8 @@ def source_routes() -> dict:
           "localizeStrategiesApplyError(message)" in g,
           "S03E_STRATEGIES_PRODUCER_CONSUMER_CHANGED")
     check("const isRussian" in g and
-          "Не удалось запустить Zapret2. Проверьте WAN интерфейс." in g and
-          "Zapret2 could not be started. Check the WAN interface." in g,
+          "Запуск Zapret2 не подтверждён. Проверьте состояние службы и журнал." in g and
+          "Zapret2 Start was not confirmed. Check the service status and log." in g,
           "S03E_STRATEGIES_RU_EN_FALLBACK_MISSING")
     # After S03e2 owner approval, Voice no longer advertises lifecycle
     # Start/Stop. This updates only source observations; the original CLI
@@ -113,9 +113,11 @@ def source_routes() -> dict:
     gen_handler = g[gstart:gend]
     check("currentServiceState === 'started' ? 'stop' : 'start'" in gen_handler and
           ".fail(function(xhr)" in gen_handler and
-          "Не удалось запустить Zapret2." in gen_handler and
-          "Не удалось остановить Zapret2." in gen_handler and
-          "Zapret2 could not be stopped." in gen_handler and
+          "Запуск Zapret2 не подтверждён." in gen_handler and
+          "Остановка Zapret2 не подтверждена." in gen_handler and
+          "Zapret2 Start was not confirmed." in gen_handler and
+          "Zapret2 Stop was not confirmed." in gen_handler and
+          "const message = action === 'stop' ? '' : knownStartError;" in gen_handler and
           "action === 'stop'" in gen_handler,
           "S03E_STRATEGIES_START_STOP_ACTION_FALLBACK_SOURCE_CHANGED")
     check("case \"\u0024{1:-}\" in" in s and

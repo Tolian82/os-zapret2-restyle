@@ -170,7 +170,7 @@ jobs:
             for command, seconds in (
                 (["pkg", "update", "-f"], 150),
                 (["pkg", "install", "-y", "git", "ca_root_nss", "jq",
-                  "gmake", "pkgconf", "luajit"], 180),
+                  "pkgconf", "luajit"], 180),
             ):
                 print("P3_IMAGE_PREPARE=" + command[1], flush=True)
                 try:

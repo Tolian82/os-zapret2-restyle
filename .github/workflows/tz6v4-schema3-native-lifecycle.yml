@@ -152,6 +152,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+      - name: Install source-only fixture dependencies
+        run: python3.13 -m pip install idna jinja2
       - name: Focused qualified S14 WAN/force source preflight
         if: ${{ startsWith(github.ref, 'refs/heads/ci/native/s14-wan/') || startsWith(github.ref, 'refs/heads/ci/native/s14-force/') }}
         run: |
@@ -161,7 +163,6 @@ jobs:
             *) exit 2 ;;
           esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python3.13 -m pip install idna
           if [[ "$GITHUB_REF" == refs/heads/ci/native/s14-force/* ]]; then
             python3.13 scripts/test-tz6v5-s12-force-intent.py & p1=$!
             python3.13 scripts/test-tz6v5-s12-graceful-stop.py & p2=$!

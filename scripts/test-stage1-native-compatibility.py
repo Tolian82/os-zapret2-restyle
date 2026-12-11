@@ -170,6 +170,14 @@ class Stage1NativePolicyTests(unittest.TestCase):
             "src/opnsense/static-image.png": "binary fixture",
         }), [])
 
+    def test_historical_archive_witness_is_not_a_production_policy(self):
+        fixture = "scripts/g07-archive-preflight.py"
+        self.assertEqual(guard.classify_path(fixture), "fixture")
+        self.assertEqual(guard.scan_changed({fixture: 'URL = "FreeBSD:15:amd64/26.7/MINT"'}), [])
+        with self.assertRaisesRegex(guard.Refusal, "DUPLICATE_FREEBSD_ABI"):
+            guard.scan_changed({"scripts/g07-archive-production.py":
+                                'ABI = "FreeBSD:15:amd64"'})
+
     def test_changed_line_guard_does_not_rewrite_untouched_legacy_fixture(self):
         before = 'ABI = "FreeBSD:15:amd64"\nold = True\n'
         after = before + 'enabled = True\n'

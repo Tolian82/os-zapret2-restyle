@@ -409,15 +409,18 @@ def build_managed_uncertain_worker(folder: Path, source: Path, *,
         # protected HOSTLIST and pinned managed-writing at this exact seam.
         # Refuse if the source ordering has changed; this copy never reaches
         # the Config-saving WAL checkpoint or Config::save().
-        before_config = "                return self::originalLockedFileEvidence($config, $id, $mode, $digest) ==="
-        if (original_worker.count(before_config) != 1 or
-                original_worker.count("'write-managed-handoff-locked', $digest)") != 1):
+        write = ("                if ($joined('write-managed-handoff-locked', $witness, $queueStream)\n"
+                 "                    !== ['result'=>'managed-writing', 'id'=>$id]) {\n"
+                 "                    throw new \\RuntimeException('Original managed write outcome uncertain');\n"
+                 "                }\n")
+        before_config = "                return $joined('begin-managed-config-save-locked', $witness, $queueStream)"
+        if (original_worker.count(write + before_config) != 1 or
+                changed_worker.count(write + before_config) != 1):
             raise RuntimeError("G03_MANAGED_PRESAVE_FAULT_ORDER_ANCHOR_CHANGED")
         changed_worker = changed_worker.replace(
-            before_config,
-            "                if ($managedApply && $mode === 'begin-managed-config-save-locked') {\n"
-            "                    throw new \\RuntimeException('G03_TEST_AFTER_MANAGED_FILE_BEFORE_CONFIG_SAVE');\n"
-            "                }\n" + before_config)
+            write + before_config,
+            write + "                throw new \\RuntimeException('G03_TEST_AFTER_MANAGED_FILE_BEFORE_CONFIG_SAVE');\n"
+            + before_config)
     for path, data in ((private_apply, changed_apply), (private_worker, changed_worker)):
         with path.open("x", encoding="utf-8") as handle:
             handle.write(data)

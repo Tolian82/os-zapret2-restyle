@@ -136,8 +136,33 @@ reset; KERNEL_COLD=0; TEST_MODULES=partial; export TEST_MODULES
 check partial-kernel preflight-rejected=wan-kernel probe
 reset; KERNEL_COLD=0; TEST_MODULES=loaded; TEST_IPFW_FAIL=1; export TEST_MODULES TEST_IPFW_FAIL
 check unreadable-kernel preflight-rejected=wan-kernel probe
-grep -Fq 'shared-apply-run|shared-apply-wan|' "$SOURCE" ||
-    fail "WAN-only action not routed through original FD9"
+# The verified diagnostic transport now wraps both original Apply verbs.
+# Exercise its actual function and mock only acquisition of the original FD9.
+sed -n '/^    shared-apply-run|shared-apply-wan)$/,/^        ;;$/p' "$SOURCE" > "$ROOT/dispatch"
+grep -Fq 'service_shared_apply_transport "$@"' "$ROOT/dispatch" ||
+    fail "WAN-only action not routed through original Apply transport"
+sed -n '/^service_shared_apply_transport()$/,/^}$/p' "$SOURCE" > "$ROOT/transport"
+[ -s "$ROOT/transport" ] || fail "original Apply transport unavailable"
+sh -n "$ROOT/transport"
+. "$ROOT/transport"
+LIFECYCLE_LOCK_TIMEOUT=5
+service_with_lifecycle_lock() {
+    [ "$#" -eq 3 ] && [ "$1" = "$LIFECYCLE_LOCK_TIMEOUT" ] &&
+        [ "$2" = shared-apply-wan ] && [ "$3" = encoded ] || return 69
+    echo fd9 >> "$TRACE"
+    shared_apply_wan_save_service "$3"
+}
+reset
+[ "$(service_shared_apply_transport shared-apply-wan encoded)" = "$SAVED" ] ||
+    fail "WAN transport lost verified Config receipt"
+[ "$(paste -sd, "$TRACE")" = "fd9,probe,commit" ] ||
+    fail "WAN transport did not acquire the original FD9 before commit"
+reset; RECORD=1; FULL_RESULT=uncertain
+rc=0
+output=$(service_shared_apply_transport shared-apply-wan encoded) || rc=$?
+[ "$rc" -eq 70 ] && [ -z "$output" ] &&
+    [ "$(paste -sd, "$TRACE")" = "fd9,probe,full" ] ||
+    fail "WAN transport lost original FD9 Apply refusal"
 grep -Fq '[shared_apply_wan]' "$BASE/src/opnsense/service/conf/actions.d/actions_zapret.conf" ||
     fail "configd WAN-only action unavailable"
 echo 'PASS: G05 WAN-only native FD9 Config mode; RUNNING/committed full Apply refusal propagates without Config-only fallback'

@@ -3386,8 +3386,9 @@ class StagedQuiescentTests(unittest.TestCase):
         calls = []
         receipt = gate.StagedBoundRuntimeReceipt(generation, root, base,
             "e" * 64, None, SimpleNamespace(pid=5432), "native-managed-kernel-staged", base)
-        def advance(phase, expected, attest):
+        def advance(phase, expected, attest, *, _running_auto_origin):
             self.assertEqual(expected, record)
+            self.assertEqual(_running_auto_origin, record.get('running_auto_origin'))
             calls.append(phase)
             if not attest():
                 raise SharedOperationError("witness refused")
