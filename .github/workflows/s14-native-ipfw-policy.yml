@@ -33,7 +33,11 @@ jobs:
           sh scripts/test-setup-native-dependencies.sh
           python3.13 scripts/test-native-opnsense-package.py
           python3.13 scripts/test-stage1-native-compatibility.py
-          python3.13 scripts/test-stage2-opnsense-native-provider-preflight.py
+          python3.13 scripts/test-stage2-opnsense-native-provider-preflight.py \
+            ProviderContracts.test_all_targets_present_are_accepted \
+            ProviderContracts.test_missing_provider_refused \
+            ProviderContracts.test_fallback_to_git_if_lite_not_found \
+            ProviderContracts.test_duplicate_package_name_refused
           python3.13 scripts/test-stage0-opnsense-public-providers.py
           python3.13 scripts/test-stage0-opnsense-upstream-engine-build.py
           python3.13 scripts/test_freebsd15_package_ci.py
