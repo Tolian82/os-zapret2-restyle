@@ -4087,6 +4087,61 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     else:
                         record["found"]["stages"] = {}
                     self.assertEqual(quiescent(),combined)
+                # A physically restored predecessor may have a new PID.
+                # Require the old sealed tree, base Config and old IPFW,
+                # including absence of candidate-only tables. Found file
+                # restoration is a separate proof in the caller's P2 scope.
+                record["phase"] = "found-restoring"
+                stage_pin = {"device":1,"inode":2,"mtime_ns":3,"size":4,"sha256":"a"*64}
+                record["found"]["stages"] = {"youtube":{"state":"installed","pin":stage_pin}}
+                record["found"]["restoring"] = {"youtube":{**stage_pin,"inode":5}}
+                trees.side_effect = lambda work,path,uid: (
+                    release if (work.name,path,uid) == (old_id,physical.COMMON_ACTIVE,0)
+                    else (_ for _ in ()).throw(AssertionError("wrong restored tree")))
+                replacement = replace(running,pid=201,started="replacement",monitor_pid=202)
+                engine_process.return_value = replacement
+                expected_restored = replace(proof,running=replacement)
+                old_manifest = {**manifest,"tables":{"old":[]}}
+                new_manifest = {**manifest,"tables":{"candidate":[]}}
+                with patch("voice_ipfw_adapter.shared_release_manifest",
+                           side_effect=lambda path: old_manifest if path.parent.name == old_id else new_manifest):
+                    def restored():
+                        return physical._observe_running_bound_cutover_locked(record,
+                            config_fd=4,config_digest=base,stage="rollback-restored",
+                            queue_fd=None,found_prelaunch=True)
+                    self.assertEqual(restored(),expected_restored)
+                    self.assertEqual(kernel.call_args.args[1:],(old_manifest,new_manifest))
+                    locks.assert_not_called()
+                    found.assert_not_called()
+                    with self.assertRaises(physical.PreviousPhysicalRefused):
+                        physical.attest_running_bound_cutover_locked(record,
+                            config_fd=4,config_digest=base,stage="rollback-restored")
+                    with patch("neutral_schema3_quiescent_preimage._present",
+                               side_effect=lambda path: path == backup):
+                        with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"BACKUP_RESIDUE"):
+                            restored()
+                    with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"OWNER_REQUIRED"):
+                        physical._observe_running_bound_cutover_locked(record,
+                            config_fd=4,config_digest="8"*64,stage="rollback-restored",
+                            queue_fd=None,found_prelaunch=True)
+                    kernel.side_effect = RuntimeError("candidate table residue")
+                    with self.assertRaisesRegex(RuntimeError,"candidate table residue"):
+                        restored()
+                    kernel.side_effect = None
+                    engine_process.side_effect = [replacement,replace(replacement,started="changed")]
+                    with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"WITNESS_CHANGED"):
+                        restored()
+                    engine_process.side_effect = None
+                    trees.side_effect = None
+                    trees.return_value = "7"*64
+                    with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"PREIMAGE_CHANGED"):
+                        restored()
+                    trees.return_value = release
+                    record["phase"] = "found-files-writing"
+                    record["found"].pop("restoring")
+                    with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"SCOPE_REQUIRED"):
+                        restored()
+                engine_process.return_value = running
                 record.clear()
                 record.update(ordinary)
                 check.side_effect = None
