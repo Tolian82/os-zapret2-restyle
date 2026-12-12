@@ -178,6 +178,59 @@ cp "$ROOT/one/dvtws.args" "$ACTIVE_DIR/dvtws.args"
 apply_runtime_attest_activated || fail "restored staged owner rejected"
 apply_runtime_commit || fail "first commit"
 [ "$APPLY_PHASE" = idle ] && [ "$FW_STAGE" = 0 ] || fail "first cleanup"
+# D15 installed-but-quiescent recovery uses the original restore, not a
+# fictitious activated candidate. Native ownership/Config/P2 proof is a
+# separate caller requirement; these adapters exercise the shell boundary.
+(
+    ACTIVE_DIR="$ROOT/d15-active"; BACKUP_ROOT="$ROOT/d15-backup"
+    CHILD_PIDFILE="$ROOT/d15-child"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/d15-sd"
+    SUPERVISOR_MONITOR_PIDFILE="$ROOT/d15-sm"
+    cp -R "$ROOT/one" "$ACTIVE_DIR"
+    apply_runtime_clear
+    APPLY_CANDIDATE="$ROOT/two"
+    APPLY_BACKUP=$(atomic_install_tree "$APPLY_CANDIDATE" "$ACTIVE_DIR" "$BACKUP_ROOT")
+    APPLY_PHASE=installed; APPLY_OLD="$APPLY_BACKUP"; APPLY_OLD_RUNNING=1
+    APPLY_NEW_RUNNING=1; APPLY_NEW=-
+    PROCESS=0; MONITOR=0; FW=active; FW_STAGE=0
+    before_launches=$LAUNCH_CALLS
+    # The earlier Stop already completed. Do not send even a graceful
+    # signal, or roll back an IPFW stage which has never been installed.
+    orchestrator_stop_processes() { fail "quiescent restore called Stop"; }
+    original_fw() {
+        [ "$1" = verify ] || fail "quiescent restore changed IPFW"
+        [ "$FW:$FW_STAGE" = active:0 ] && [ "$3" = "$APPLY_BACKUP" ]
+    }
+    firewall_shared_runtime() { original_fw "$@"; }
+    for failure in live-engine live-monitor orphan pidfile symlink staged wrong-phase prior-kernel; do
+        case "$failure" in
+            live-engine) PROCESS=1 ;;
+            live-monitor) MONITOR=1 ;;
+            orphan) ORPHAN_AFTER_STOP=1 ;;
+            pidfile) : > "$SUPERVISOR_DAEMON_PIDFILE" ;;
+            symlink) ln -s "$ROOT/absent" "$CHILD_PIDFILE" ;;
+            staged) APPLY_IPFW_INSTALLED=1 ;;
+            wrong-phase) APPLY_PHASE=activated ;;
+            prior-kernel) FW=empty ;;
+        esac
+        rc=0
+        apply_runtime_restore quiescent || rc=$?
+        [ "$rc" = 69 ] || [ "$rc" = 70 ] || fail "$failure quiescent refusal status: $rc"
+        [ -d "$APPLY_BACKUP" ] && [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = two ] &&
+            [ "$LAUNCH_CALLS" = "$before_launches" ] || fail "$failure changed quiescent evidence"
+        PROCESS=0; MONITOR=0; ORPHAN_AFTER_STOP=0; APPLY_IPFW_INSTALLED=0; APPLY_PHASE=installed
+        FW=active
+        rm -f "$SUPERVISOR_DAEMON_PIDFILE" "$CHILD_PIDFILE"
+    done
+    rc=0; apply_runtime_restore unknown || rc=$?
+    [ "$rc" = 64 ] || fail "invalid private restore mode"
+    rc=0; apply_runtime_restore quiescent extra || rc=$?
+    [ "$rc" = 64 ] || fail "invalid private restore arity"
+    apply_runtime_restore quiescent || fail "D15 quiescent restore"
+    [ "$APPLY_PHASE" = idle ] && [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = one ] &&
+        [ "$PROCESS:$MONITOR:$FW_STAGE" = 1:1:0 ] &&
+        [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "D15 restored owner"
+)
+echo 'S14_D15_QUIESCENT_ORIGINAL_RESTORE_SOURCE=PASS'
 # ON -> ON is a full replacement, but must NEVER start the new engine
 # if the old monitor survives its PID file removal, old engine survives,
 # or the independent binary inventory sees an orphan after stop.

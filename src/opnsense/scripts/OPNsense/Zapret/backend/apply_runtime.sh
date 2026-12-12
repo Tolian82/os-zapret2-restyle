@@ -409,15 +409,33 @@ apply_runtime_preflight()
 
 apply_runtime_restore()
 {
+    # Private D15 continuation only: the native caller must independently
+    # attest the joined WAL, restored Found, base Config, old IPFW and the
+    # exact installed candidate/backup with zero native processes under
+    # original FD9/Config/P2. This argument is NOT a CLI admission token.
+    case "$#" in
+        0) ;;
+        1) [ "$1" = quiescent ] || return 64 ;;
+        *) return 64 ;;
+    esac
     [ "${APPLY_PHASE:-idle}" != idle ] || return 69
     # Same original Stop boundary as replacement Apply: retain the monitor
     # PID even if its pidfile disappears, and prove the engine census empty
     # before touching IPFW, the backup or the previous launcher.
     _apply_restore_monitor_pid=
-    if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then
+    if [ "$#" -eq 0 ] && supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then
         _apply_restore_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 70
     fi
-    if [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
+    if [ "$#" -eq 1 ]; then
+        # D15 has completed its Stop but D16/D17 have not executed. Never
+        # Stop an owner that appeared after that proof or claim an IPFW stage.
+        [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
+            [ "$APPLY_NEW" = - ] && [ -n "$APPLY_BACKUP" ] &&
+            [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69
+        for _apply_restore_pidfile in "$CHILD_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
+            [ ! -e "$_apply_restore_pidfile" ] && [ ! -L "$_apply_restore_pidfile" ] || return 70
+        done
+    elif [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
         # SAVE_ONLY rollback may restore the old detached tree, never
         # stop an unexpected process that appeared after our proof.
         [ "$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = 0:0:0 ] &&
