@@ -7252,7 +7252,32 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
 
 
 
+def ci_shard_names(names, shard):
+    """Deterministic, complete, disjoint portable suite partition."""
+    if shard not in ("0/3", "1/3", "2/3"):
+        raise ValueError("P2E_INVALID_CI_SHARD")
+    ordered = sorted(names)
+    if len(ordered) < 3 or len(set(ordered)) != len(ordered):
+        raise ValueError("P2E_INVALID_TEST_INVENTORY")
+    return ordered[int(shard[0])::3]
+
+
 if __name__ == "__main__":
+    ci_shard = None
+    if "--ci-shard" in sys.argv:
+        try:
+            if len(sys.argv) != 3 or sys.argv[1] != "--ci-shard":
+                raise ValueError("P2E_INVALID_CI_SHARD")
+            ci_shard = sys.argv[2]
+            if sys.platform.startswith("freebsd"):
+                raise ValueError("P2E_CI_SHARD_PORTABLE_ONLY")
+            names = unittest.defaultTestLoader.getTestCaseNames(OriginalSharedGeneration)
+            selected = ci_shard_names(names, ci_shard)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(64)
+        sys.argv = [sys.argv[0]] + ["OriginalSharedGeneration." + name for name in selected]
+        print("P2E_CI_SHARD=" + ci_shard + " count=" + str(len(selected)), flush=True)
     native_c3 = "--native-stopped-c3" in sys.argv
     if native_c3:
         if (sys.argv[1:] != ["--native-stopped-c3"] or
@@ -7272,7 +7297,10 @@ if __name__ == "__main__":
         ]
     result = unittest.main(verbosity=2, exit=False).result
     if result.wasSuccessful():
-        print(MARKER + "=PASS_ORIGINAL_BUILD_NONACTIVATING", flush=True)
+        if ci_shard is None:
+            print(MARKER + "=PASS_ORIGINAL_BUILD_NONACTIVATING", flush=True)
+        else:
+            print(MARKER + "=PASS_ORIGINAL_BUILD_NONACTIVATING_SHARD:" + ci_shard, flush=True)
         if native_c3:
             print("S13_C3_NATIVE_FD9_CONFIG_P1_STOPPED=PASS", flush=True)
             print("S13_C3_SCOPE=REAL_FREEBSD_FD9_CONFIG_AND_P1_INODES;INJECTED_OWNER_NO_ENGINE",

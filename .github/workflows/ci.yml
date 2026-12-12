@@ -548,8 +548,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  journey:
-    name: Fast affected user-path contracts (not installed Apply)
+  journey-core:
+    name: Fast user-path core (source)
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -675,11 +675,44 @@ jobs:
           python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_origin_map.py scripts/test-auto-detect-origin-producer.py docs/verification/p0_profile_attribution.py
           sh -n src/opnsense/scripts/OPNsense/Zapret/backend/orchestrator.sh
           python3.13 scripts/test-auto-detect-origin-producer.py
+
+  journey-p2e:
+    name: P2e original build shard (${{ matrix.shard }})
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        shard: ['0/3', '1/3', '2/3']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Test P2e actual original shared release builder and sealed source provenance
         run: |
           set -euo pipefail
           python3.13 -m py_compile scripts/test-p2e-original-shared-build.py
-          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py
+          PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-p2e-original-shared-build.py --ci-shard "${{ matrix.shard }}"
+
+  journey-producer:
+    name: Fast original producer and queue (source)
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Test P2g protected native producer layout and queue policy (portable)
         run: |
           set -euo pipefail
@@ -718,6 +751,20 @@ jobs:
           python3.13 -m py_compile src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_source.py src/opnsense/scripts/OPNsense/Zapret/backend/auto_detect_original_v2_prepare.py scripts/test-auto-detect-original-v2-prepare.py scripts/test-auto-detect-storage-lifetime.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-original-v2-prepare.py
           PYTHONDONTWRITEBYTECODE=1 python3.13 scripts/test-auto-detect-storage-lifetime.py
+
+  journey-owner:
+    name: Fast affected owner path (source)
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true')) && needs.changes.outputs.owner_flow == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: changes
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Prepare real source test dependencies
+        run: python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
       - name: Install canonical domain policy IDNA dependency
         if: ${{ needs.changes.outputs.owner_flow == 'true' }}
         run: python3.13 -m pip install idna
@@ -771,6 +818,31 @@ jobs:
           python3.13 scripts/test-tz6v2-native-autorestart-layout.py
           python3.13 scripts/test-voice-gui-contract.py
           sh scripts/test-diagnostics-guidance-localization.sh
+
+  journey:
+    name: Fast affected user-path contracts (not installed Apply)
+    if: ${{ always() && needs.changes.result == 'success' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, journey-core, journey-p2e, journey-producer, journey-owner]
+    steps:
+      - name: Require all admitted independent source lanes
+        shell: bash
+        env:
+          CORE: ${{ needs.journey-core.result }}
+          P2E: ${{ needs.journey-p2e.result }}
+          PRODUCER: ${{ needs.journey-producer.result }}
+          OWNER_SCOPE: ${{ needs.changes.outputs.owner_flow }}
+          OWNER: ${{ needs.journey-owner.result }}
+        run: |
+          set -eu
+          test "$CORE" = success
+          test "$P2E" = success
+          test "$PRODUCER" = success
+          case "$OWNER_SCOPE:$OWNER" in
+            true:success|false:skipped) ;;
+            *) exit 1 ;;
+          esac
 
   validate-docs:
     name: Validate documentation

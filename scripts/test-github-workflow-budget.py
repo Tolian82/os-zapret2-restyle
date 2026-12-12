@@ -326,6 +326,59 @@ class BudgetContracts(unittest.TestCase):
         self.assertIn('full_matrix = True', scope)
         self.assertIn("path.startswith('docs/')", scope)
 
+    def test_journey_parallel_partition_and_fail_closed_aggregate(self):
+        import ast
+        import os
+        import subprocess
+        ci = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        jobs = {}
+        for name in ('journey-core', 'journey-p2e', 'journey-producer', 'journey-owner', 'journey'):
+            match = re.search(rf'(?ms)^  {name}:\n(.*?)(?=^  [a-z][\w-]+:\n|\Z)', ci)
+            self.assertIsNotNone(match, name)
+            jobs[name] = match.group(1)
+            self.assertIn('timeout-minutes: 5', jobs[name])
+            if name != 'journey':
+                self.assertIn('needs: changes', jobs[name])
+        self.assertIn("shard: ['0/3', '1/3', '2/3']", jobs['journey-p2e'])
+        self.assertIn('fail-fast: false', jobs['journey-p2e'])
+        self.assertIn('max-parallel: 3', jobs['journey-p2e'])
+        self.assertIn('--ci-shard', jobs['journey-p2e'])
+        self.assertIn("needs.changes.outputs.owner_flow == 'true'", jobs['journey-owner'])
+        self.assertIn('always() && needs.changes.result', jobs['journey'])
+        self.assertIn('needs: [changes, journey-core, journey-p2e, journey-producer, journey-owner]', jobs['journey'])
+        source = (ROOT / 'scripts/test-p2e-original-shared-build.py').read_text(encoding='utf-8')
+        tree = ast.parse(source)
+        function = next(x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name == 'ci_shard_names')
+        klass = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == 'OriginalSharedGeneration')
+        names = [x.name for x in klass.body if isinstance(x, ast.FunctionDef) and x.name.startswith('test_')]
+        scope = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), '<partition>', 'exec'), scope)
+        partition = scope['ci_shard_names']
+        groups = [partition(names, f'{i}/3') for i in range(3)]
+        self.assertEqual(sorted(sum(groups, [])), sorted(names))
+        self.assertEqual(len(set(sum(groups, []))), len(names))
+        self.assertLessEqual(max(map(len, groups)) - min(map(len, groups)), 1)
+        self.assertEqual(groups, [partition(list(reversed(names)), f'{i}/3') for i in range(3)])
+        for bad in ('', '3/3', '0/2', '00/3', 'native'):
+            with self.assertRaises(ValueError):
+                partition(names, bad)
+        guard = jobs['journey'].split('        run: |\n', 1)[1]
+        guard = '\n'.join(line[10:] for line in guard.splitlines() if line.strip())
+        for field in ('CORE', 'P2E', 'PRODUCER'):
+            self.assertIn('test "$' + field + '" = success', guard)
+        for owner_scope, expected in (('true', 'success'), ('false', 'skipped')):
+            good = dict(CORE='success', P2E='success', PRODUCER='success', OWNER_SCOPE=owner_scope, OWNER=expected)
+            self.assertEqual(subprocess.run(['sh', '-c', guard], env={**os.environ, **good}).returncode, 0)
+            for field in ('CORE', 'P2E', 'PRODUCER', 'OWNER'):
+                for bad in ('failure', 'cancelled', 'skipped', 'success', ''):
+                    if bad == good[field]:
+                        continue
+                    env = {**os.environ, **good, field: bad}
+                    self.assertNotEqual(subprocess.run(['sh', '-c', guard], env=env).returncode, 0)
+        self.assertNotEqual(subprocess.run(['sh', '-c', guard],
+            env={**os.environ, 'CORE':'success', 'P2E':'success', 'PRODUCER':'success',
+                 'OWNER_SCOPE':'unknown', 'OWNER':'skipped'}).returncode, 0)
+
     def test_new_changing_path_router_is_fail_closed_and_offline(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
