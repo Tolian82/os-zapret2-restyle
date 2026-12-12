@@ -8,7 +8,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 SOURCE=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
 RUNTIME=$(dirname "$SOURCE")/backend/apply_runtime.sh
 sed -n '/^shared_apply_execute_service()$/,/^}$/p' "$SOURCE" > "$ROOT/executor.sh"
-for entry in shared_apply_unbound_root_preflight_service shared_apply_record_current_service shared_apply_activate_and_commit_service shared_apply_existing_stopped_legacy_auto_service; do
+for entry in shared_apply_runtime_preflight_refusal_service shared_apply_unbound_root_preflight_service shared_apply_record_current_service shared_apply_activate_and_commit_service shared_apply_existing_stopped_legacy_auto_service; do
     sed -n "/^$entry()$/,/^}$/p" "$SOURCE" >> "$ROOT/executor.sh"
 done
 sed -n '/^apply_runtime_observer_retirement_preflight()$/,/^}$/p' "$RUNTIME" >> "$ROOT/executor.sh"
