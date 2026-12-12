@@ -4001,6 +4001,50 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 executable_proof.side_effect = None
                 record.clear()
                 record.update(activating)
+                # Crash before Stop: exact old owner may still be alive.
+                # The physical proof must not use the ordinary P2 route
+                # or permit an already attributed file write in this scope.
+                def intact():
+                    return physical._observe_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="rollback-intact",
+                        queue_fd=None,found_prelaunch=True)
+                self.assertEqual(intact(),proof)
+                locks.assert_not_called()
+                found.assert_not_called()
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="rollback-intact")
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"OWNER_REQUIRED"):
+                    physical._observe_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest="8"*64,stage="rollback-intact",
+                        queue_fd=None,found_prelaunch=True)
+                with patch("neutral_schema3_quiescent_preimage._present",
+                           side_effect=lambda path: path == backup):
+                    with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"BACKUP_RESIDUE"):
+                        intact()
+                kernel.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaisesRegex(RuntimeError,"foreign IPFW"):
+                    intact()
+                kernel.side_effect = None
+                engine_process.return_value = replace(running,started="reused")
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"PREIMAGE_CHANGED"):
+                    intact()
+                engine_process.return_value = running
+                record["phase"] = "found-restoring"
+                record["found"]["stages"] = {}
+                record["found"]["restoring"] = {}
+                self.assertEqual(intact(),proof)
+                # Any file-write stage requires another recovery proof.
+                record["found"]["stages"] = {"youtube":{"state":"ready","pin":{}}}
+                with self.assertRaises((physical.PreviousPhysicalRefused,journal.SharedOperationError)):
+                    intact()
+                record["found"]["stages"] = {}
+                record["found"]["post"] = {}
+                with self.assertRaises((physical.PreviousPhysicalRefused,journal.SharedOperationError)):
+                    intact()
+                record["found"] = {k:v for k,v in record["found"].items()
+                    if k not in ("post","stages","restoring")}
+                record["phase"] = "activating"
                 trees.side_effect = installed_tree
                 record["phase"] = "found-files-writing"
                 record["found"]["stages"] = {}

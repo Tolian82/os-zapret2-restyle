@@ -685,16 +685,20 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
     from auto_detect_gui_hostlist import AUTO_LOCK
 
     found_prepared = found_prelaunch is True and stage == "prepared"
+    found_intact = found_prelaunch is True and stage == "rollback-intact"
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(record) is not dict or
             ("running_predecessor" in record) != (not found_prepared) or
             type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
-            (found_prelaunch and stage not in ("prepared", "prelaunch")) or
+            (found_prelaunch and stage not in ("prepared", "prelaunch", "rollback-intact")) or
+            (not found_prelaunch and stage == "rollback-intact") or
             (not found_prepared and (stage == "prepared" or idle_pin is not None)) or
-            stage not in ("prepared", "before", "prelaunch", "staged", "restored", "saved", "final") or
+            stage not in ("prepared", "before", "prelaunch", "staged", "restored", "saved", "final",
+                          "rollback-intact") or
             record.get("phase") not in {
                 "prepared": ("prepared",),
+                "rollback-intact": ("activating", "found-restoring"),
                 "before": ("activating",),
                 "prelaunch": (("activating", "found-files-writing", "found-files-written")
                               if found_prelaunch else ("activating",)),
@@ -719,6 +723,14 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             {} if idle_pin is None else {"idle_producer_sha256": idle_pin})}
     else:
         _validate_running_predecessor(record)
+        if found_intact:
+            # This route proves the original owner is still intact, not
+            # an owner that was relaunched after Stop. The caller must
+            # separately attest every untouched Found preimage under P2.
+            _validate_record(record)
+            if (record["found"].get("stages") or record["found"].get("restoring") or
+                    "post" in record["found"]):
+                raise PreviousPhysicalRefused("RUNNING_FOUND_INTACT_FILE_STAGE")
         producer_scope = record
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     detail, prior = record["detail"], record["previous"]
@@ -823,7 +835,8 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                                       monitor_pidfile=MONITOR_PID)
             executable = _running_executable_identity(running.pid, engine["engine_sha256"],
                 executable=Path(CHILD_EXEC), runner=subprocess.run)
-            verify_prior_state(reader, old_manifest, new_manifest if found_prepared else old_manifest)
+            verify_prior_state(reader, old_manifest,
+                               new_manifest if found_prepared or found_intact else old_manifest)
             result = LockedRunningPredecessor(detail["id"], prior["id"],
                 old_pin["root_sha256"], config_digest, tree, running, None,
                 executable_identity=executable)
@@ -832,7 +845,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                 # original writer can pin it. No marker is persisted here.
                 _running_predecessor_pin(record, result, idle_producer=idle)
             elif (tree != record["running_predecessor"]["release_sha256"] or
-                    (stage == "before" and
+                    (stage in ("before", "rollback-intact") and
                      _running_predecessor_pin(record, result, idle_producer=idle) !=
                      record["running_predecessor"])):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_PREIMAGE_CHANGED")
