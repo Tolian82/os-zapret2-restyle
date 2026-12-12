@@ -1,0 +1,148 @@
+name: S14 focused parallel Source qualification
+
+on:
+  push:
+    branches: ['ci/source/s14/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s14-source-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced
+    name: S14 Source (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        lane: [python-wal, python-runtime, php, shell, gui-node]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exact candidate and prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/source/s14/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --check HEAD^ HEAD
+          python3 -m pip install idna jinja2
+          command -v php sh node jq
+      - name: Fetch pinned stock OPNsense template modules
+        if: matrix.lane == 'python-runtime'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/s14-opnsense-core"
+          mkdir -p "$root/modules/addons"
+          base=https://raw.githubusercontent.com/opnsense/core/c3cfa8bbf341bfd613e782b45ce565c3d1f0b15b/src/opnsense/service/modules
+          for file in __init__.py config.py template.py addons/__init__.py addons/template_helpers.py; do
+            curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 "$base/$file" -o "$root/modules/$file"
+          done
+      - name: Selected changed-path regressions
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          failed=0
+          run_check() {
+            printf 'CHECK_START %s %s\n' "$(date -u +%FT%TZ)" "$*"
+            if "$@"; then rc=0; else rc=$?; failed=1; fi
+            printf 'CHECK_END %s rc=%s %s\n' "$(date -u +%FT%TZ)" "$rc" "$*"
+          }
+          case "$LANE" in
+            python-wal)
+              run_check python3 scripts/test-tz6v5-s05b1-original-apply-error.py
+              run_check python3 scripts/test-tz6v5-s05b2a-original-late-exit.py
+              run_check python3 scripts/test-tz6v5-s05b2b2-early-journal.py
+              run_check python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
+              run_check python3 scripts/test-tz6v5-s10b2b2b3b1-original-saved-wan-preimage.py
+              run_check python3 scripts/test-shared-apply-operation.py
+              run_check python3 scripts/test-shared-apply-found-files.py
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_running_cutover_real_observer_changed_and_unchanged_config
+              run_check python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+                OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \
+                OriginalFd9SourceGate.test_s13_stopped_unchanged_choice_retains_original_owner \
+                OriginalFd9SourceGate.test_s13_remove_cli_reports_only_bounded_refusal
+              run_check python3 scripts/test-tz6v5-s10b2b2b3b2b-quiescent-original-preimage.py StoppedBoundPhysicalTests
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+                OriginalFd9SourceGate.test_s14_auto_single_list_live_projection_and_owner_identity \
+                OriginalFd9SourceGate.test_s14_auto_single_list_original_wal_cas_rollback
+              ;;
+            python-runtime)
+              run_check python3 scripts/test-auto-detect-owned-sources.py
+              run_check python3 scripts/test-auto-detect-original-lock-handoff.py
+              run_check python3 scripts/test-auto-detect-original-v2-config.py
+              run_check python3 scripts/test-p2e-original-shared-build.py
+              run_check python3 scripts/test-tz6v5-s08b-native-resource-voice-parity.py
+              run_check env S14_OPNSENSE_CORE="$RUNNER_TEMP/s14-opnsense-core" python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py OriginalFd9SourceGate.test_s13_native_managed_seed_uses_real_strategies_payload_and_one_file
+              run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
+                OriginalFd9SourceGate.test_s14_active_ipset_requires_original_restart_before_wal \
+                OriginalFd9SourceGate.test_s10_ordinary_reload_fences_unproven_multi_list_changes \
+                OriginalFd9SourceGate.test_s13_public_list_choice_before_prepared \
+                OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
+                OriginalFd9SourceGate.test_s10_locked_running_recheck_uses_same_original_source_and_decision
+              run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
+              run_check python3 scripts/tz6v5-s05a-status-json-native.py --self-test
+              run_check python3 scripts/test-nce-list-lifecycle-source.py
+              run_check python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
+              run_check python3 scripts/test-tz6v5-s11-lifecycle-result.py
+              run_check python3 scripts/test-tz6v5-s05e2-runtime-ipfw-producer.py
+              run_check python3 scripts/test-voice-ipfw-adapter.py
+              run_check python3 scripts/test-voice-generator-interop.py
+              run_check python3 scripts/test-shared-apply-found-upload.py
+              run_check python3 scripts/test-s10-first-enabled-trace.py
+              ;;
+            php)
+              run_check php scripts/test-shared-apply-envelope.php
+              run_check php scripts/test-shared-apply-config.php
+              run_check php scripts/test-auto-detect-config-snapshot.php
+              run_check php scripts/test-strategies-list-manifest.php
+              run_check php scripts/test-voice-api-concurrency.php
+              run_check php scripts/test-voice-settings-payload.php
+              run_check php scripts/test-tz6v5-s11-typed-physical-failure.php
+              ;;
+            shell)
+              for f in zapret_service.sh backend/apply_runtime.sh backend/launcher.sh backend/firewall.sh; do
+                run_check sh -n "src/opnsense/scripts/OPNsense/Zapret/$f"
+              done
+              run_check sh scripts/test-tz6v5-s05b2b1-early-launcher-redaction.sh
+              run_check sh scripts/test-tz6v5-s05b2b2-original-producer.sh
+              run_check sh scripts/test-s13-stopped-apply-receipt.sh
+              run_check sh scripts/test-voice-common-apply-runtime.sh
+              run_check python3 scripts/test-tz6v5-s03e-public-cli-locale-red-native.py --early-cli
+              run_check python3 scripts/test-tz6v5-s03d-pid-fd9-force-red-native.py --pid-source
+              run_check sh scripts/test-shared-apply-boot.sh
+              run_check sh scripts/test-retired-n-recovery-source.sh
+              run_check python3 scripts/stage2-opnsense-g03-first-install.py --rollback-fault-self-test
+              run_check python3 scripts/stage2-opnsense-g03-first-install.py --five-list-guard-self-test
+              run_check sh -n pkg/+POST_INSTALL
+              run_check python3 scripts/test-native-opnsense-package.py
+              run_check python3 scripts/test-common-cold-ipfw-kernel.py
+              run_check python3 scripts/test_freebsd15_package_ci.py
+              run_check python3 scripts/test-stage2-opnsense-real-native-clean-install.py
+              run_check python3 scripts/test-tz6v5-s11-typed-physical-failure.py
+              ;;
+            gui-node)
+              run_check python3 scripts/test-strategies-i18n.py
+              run_check python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+              run_check python3 scripts/test-voice-gui-contract.py
+              ;;
+            *) exit 69 ;;
+          esac
+          exit "$failed"

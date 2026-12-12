@@ -30,8 +30,335 @@ def trivial_post():
 
 class TestJournal(unittest.TestCase):
 
+    def test_managed_learning_config_terminal_keeps_both_original_owners(self):
+        import copy
+        import os
+        import stat
+        from managed_inode_barrier import _payload
+        from neutral_shared_apply_source_gate import LearningSingleEditPreimage
+        from shared_apply_operation import (
+            MANAGED_WRITING, MANAGED_CONFIG_SAVING, _managed_learning_intent,
+            _managed_config_ready, _managed_learning_terminal_pair, _validate_record,
+        )
+        prior = dict(id="a"*32,page="strategies",base="b"*64,
+                     candidate="c"*64,changed_fields=[])
+        detail = dict(id="d"*32,page="strategies",base=prior["candidate"],
+                      candidate="e"*64,changed_fields=["hostlist.youtubedomains"])
+        def manifest(owner, seal):
+            return dict(schema=2,generation=owner["id"],candidate_sha256=owner["candidate"],
+                        root_sha256="f"*64,seal_sha256=seal)
+        prepared = dict(schema=1,phase="prepared",detail=detail,previous=prior,
+                        manifest=manifest(detail,"1"*64),previous_manifest=manifest(prior,"2"*64))
+        mode = stat.S_IFREG | 0o600
+        def identity(inode, ctime=1, mtime=1, size=7, filemode=mode, links=1):
+            return [1,inode,ctime,mtime,size,filemode,os.geteuid(),os.getegid(),links]
+        edit = LearningSingleEditPreimage(prior["id"],prior["candidate"],"2"*64,
+            detail["id"],detail["candidate"],"1"*64,"3"*64,"4"*64,
+            (("managed/hostlist-youtube.txt","5"*64),("managed/hostlist-user.txt","6"*64)),
+            (("user","7"*64),("youtube","8"*64)),"hostlist-youtube.txt","5"*64,"9"*64,
+            tuple(identity(11)),tuple(identity(12)))
+        row = _managed_learning_intent(prepared,edit,running_sha256="0"*64,
+                    epoch_sha256="a"*64,ack_anchor=(2,"b"*64))
+        token = ".auto-detect-"+"a"*32+".tmp"
+        row.update(ready=dict(device=1,inode=13,mtime_ns=2,size=7,sha256=edit.after_sha256,temp=token),
+                   barrier=dict(directory=identity(14,filemode=stat.S_IFDIR|0o700,links=2),
+                                record=identity(15),sha256=hashlib.sha256(_payload(token)).hexdigest()),
+                   installed=identity(13,ctime=3,mtime=2))
+        installed = dict(prepared,phase=MANAGED_WRITING,managed=row)
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            parent=Path(folder)
+            store=SharedApplyOperation(parent/"journal")
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            pins=stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            store._persist_record(installed)
+            def checkpoint(saved, attest, **kw):
+                return store._checkpoint_managed_config(store.read(),saved=saved,attest=attest,
+                            shared_work_parent=parent,**kw)
+            # Original generic PHP/CLI transport still cannot enter this scope.
+            self.assertFalse(_managed_config_ready(installed))
+            with self.assertRaises(SharedOperationError):
+                checkpoint(False,lambda:True)
+            for saved, attest in ((False,lambda:False),(True,lambda:True)):
+                with self.assertRaises(SharedOperationError):
+                    checkpoint(saved,attest,managed_learning=True)
+                self.assertEqual(store.read(),installed)
+            pending=checkpoint(False,lambda:store.read()==installed,managed_learning=True)
+            self.assertEqual(pending,dict(installed,phase=MANAGED_CONFIG_SAVING))
+            self.assertIsNone(committed_owner(pending))
+            self.assertFalse(store.advisory()["safe_to_mutate"])
+            with self.assertRaises(SharedOperationError):
+                checkpoint(True,lambda:True)
+            with self.assertRaises(SharedOperationError):
+                checkpoint(True,lambda:False,managed_learning=True)
+            self.assertEqual(store.read(),pending)
+            terminal=checkpoint(True,lambda:store.read()==pending,managed_learning=True)
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual(terminal["phase"],"committed")
+            self.assertNotIn("managed",terminal)
+            self.assertEqual(terminal["managed_learning_terminal"],row)
+            logical, physical, observed_edit, anchor = _managed_learning_terminal_pair(terminal)
+            self.assertEqual(logical,(detail,prepared["manifest"]))
+            self.assertEqual(physical,(prior,prepared["previous_manifest"]))
+            self.assertEqual(observed_edit,edit)
+            self.assertEqual(anchor,(2,"b"*64))
+            self.assertGreaterEqual(pins.call_count,4)
+            # Unconverted legacy readers/actuators must refuse, never guess
+            # a physical owner from the newly committed Config identity.
+            with self.assertRaises(SharedOperationError):
+                committed_owner(terminal)
+            # Public read-only Inspect must report the existing paired-owner
+            # refusal, without weakening the native owner's mutation fence.
+            from contextlib import redirect_stdout
+            from io import StringIO
+            import voice_live_inspect as inspector
+            expected_inspection = dict(state="inspection-error", can_activate=False,
+                remedy="manual-inspection", source="native-common",
+                condition="managed-learning-owner-pair-required")
+            original_bytes = (store.root / "operation.json").read_bytes()
+            output = StringIO()
+            with patch.object(inspector, "SharedApplyOperation", return_value=store), \
+                    patch.object(inspector, "examine_shared", side_effect=AssertionError("unqualified runtime observation")), \
+                    redirect_stdout(output):
+                self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+            self.assertEqual(json.loads(output.getvalue()), expected_inspection)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
+            with self.assertRaises(SharedOperationError):
+                native_committed_owner_witness(store.root)
+            with self.assertRaises(SharedOperationError):
+                store.advance("prepared",dict(detail,id="f"*32,base=detail["candidate"]))
+            self.assertEqual(store.read(),terminal)
+            self.assertFalse(store.advisory()["safe_to_mutate"])
+            for action in (None,"common-apply","strategy-lab-native","strategy-lab-launch",
+                           "common-existing-unbound-auto","common-recover-saved"):
+                self.assertFalse(native_lifecycle_gate(action,root=store.root)["safe_to_mutate"])
+            self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+            for mutate in (
+                lambda x:x.update(phase="restored"),
+                lambda x:x.update(first_running_sha256="1"*64),
+                lambda x:x["managed_learning_terminal"].pop("installed"),
+                lambda x:x["managed_learning_terminal"]["learning"].update(ack_sequence=True),
+                lambda x:x["previous_manifest"].update(generation=detail["id"]),
+                lambda x:x["detail"].update(base="0"*64),
+            ):
+                bad=copy.deepcopy(terminal)
+                mutate(bad)
+                with self.assertRaises(SharedOperationError):
+                    _validate_record(bad)
+                # Even a corrupted in-memory receipt must not be given the
+                # more specific validated-pair explanation by Inspect.
+                output = StringIO()
+                with patch.object(inspector, "SharedApplyOperation") as read, redirect_stdout(output):
+                    read.return_value.read.return_value = bad
+                    self.assertEqual(inspector.main(["voice_live_inspect.py"]), 3)
+                self.assertEqual(json.loads(output.getvalue()), dict(
+                    state="inspection-error", can_activate=False,
+                    remedy="manual-inspection", error="SharedOperationError"))
+            self.assertEqual(store.read(),terminal)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original_bytes)
 
 
+    def test_voice_detached_refusal_diagnostics_allowlist(self):
+        import neutral_schema3_saved_wan_preimage as native
+        from shared_apply_operation import _voice_detached_refusal_code
+        self.assertEqual(_voice_detached_refusal_code(SharedOperationError(
+            "bound prepare detached plan scope refused")), "plan-scope")
+        self.assertEqual(_voice_detached_refusal_code(ValueError(
+            "ORIGINAL_CONFIG_PREIMAGE_MISMATCH")), "receipt-mismatch")
+        self.assertEqual(_voice_detached_refusal_code(ValueError(
+            "VOICE_PREFLIGHT_model-validation")), "php-model-validation")
+        for raw in (b"secret", b"ERROR: native shared Config refused before save: "
+                    b"Native OPNsense model rejected the shared Apply candidate PRIVATE",
+                    b"ERROR: native shared Config refused before save: "
+                    b"Native changed-field leaf refused\n"
+                    b"ERROR: native shared Config refused before save: "
+                    b"Candidate changes a foreign field\n", b"a"*16385):
+            self.assertEqual(native._voice_preflight_failure(raw), "child-refused")
+        argv = (native._PHP, native._CONFIG, "preflight", "a"*32, "voice")
+        red = subprocess.CompletedProcess(argv, 69, b"", b"ERROR: native shared Config refused before save: "
+                                         b"Native OPNsense model rejected the shared Apply candidate\n")
+        with patch.object(native.subprocess, "run", return_value=red):
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^VOICE_PREFLIGHT_model-validation$"):
+                native._native_call(argv)
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^NATIVE_ORIGINAL_PROBE_REFUSED$"):
+                native._native_call((*argv[:-1],"strategies"))
+        with patch.object(native.subprocess, "run", side_effect=subprocess.TimeoutExpired(argv,12)):
+            with self.assertRaisesRegex(native.SavedWanPreimageRefused, "^VOICE_PREFLIGHT_child-timeout$"):
+                native._native_call(argv)
+        for msg in ("arbitrary user data", "VOICE_PREFLIGHT_model-validation-private"):
+            self.assertEqual(_voice_detached_refusal_code(ValueError(msg)), "unclassified")
+
+    def test_published_wal_inode_is_synced_after_rename_and_directory(self):
+        import os
+        import stat
+        import shared_apply_operation as journal
+        real_sync, real_replace = os.fsync, os.replace
+        for fault in ("none", "final-sync", "foreign-inode"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                store = SharedApplyOperation(Path(folder)/"journal")
+                target = store.root / "operation.json"
+                events = []
+                written = {}
+                def replace(src, dst):
+                    self.assertEqual(dst, target)
+                    original = src.stat()
+                    written["inode"] = (original.st_dev, original.st_ino)
+                    real_replace(src, dst)
+                    events.append("rename")
+                def sync(fd):
+                    info = os.fstat(fd)
+                    if stat.S_ISDIR(info.st_mode):
+                        events.append("directory")
+                        if fault == "foreign-inode":
+                            substitute = store.root / "foreign"
+                            substitute.write_bytes(target.read_bytes())
+                            substitute.chmod(0o600)
+                            real_replace(substitute, target)
+                    elif target.exists():
+                        events.append("published")
+                        self.assertEqual((info.st_dev,info.st_ino),written["inode"])
+                        self.assertEqual((target.stat().st_dev,target.stat().st_ino),written["inode"])
+                        if fault == "final-sync":
+                            raise OSError("test final fsync failure")
+                    else:
+                        events.append("temporary")
+                    real_sync(fd)
+                with patch.object(journal.os,"replace",side_effect=replace), \
+                     patch.object(journal.os,"fsync",side_effect=sync):
+                    if fault == "none":
+                        record = store.advance("prepared",detail())
+                        self.assertEqual(events,["temporary","rename","directory","published"])
+                        self.assertEqual(store.read(),record)
+                    else:
+                        with self.assertRaises((OSError,SharedOperationError)):
+                            store.advance("prepared",detail())
+                        self.assertEqual(events,["temporary","rename","directory"] +
+                                         (["published"] if fault=="final-sync" else []))
+                # An uncertain published result must not remove or rewrite
+                # the checkpoint; original recovery still owns its outcome.
+                self.assertEqual(store.read()["phase"],"prepared")
+                self.assertEqual(set(os.listdir(store.root)),{"operation.json"})
+
+    def test_bound_inert_saved_state_requires_saved_config_and_exact_physical_owner(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        pin = {"schema":1,"generation":prior["id"],"candidate_sha256":prior["candidate"],
+               "root_sha256":"f"*64,"seal_sha256":"1"*64}
+        record = {"schema":1,"phase":"committed","detail":prior,"manifest":pin}
+        for case in ("off","on-stopped","on-running","off-running","config-drift",
+                     "mode-drift","runtime-unknown","changed-journal","raced-config"):
+            with self.subTest(case=case), ExitStack() as stack:
+                enabled = case not in ("off","off-running")
+                state = "running" if case in ("on-running","off-running") else (
+                    "unknown" if case=="runtime-unknown" else "stopped")
+                saved = json.dumps({"result":"committed","snapshot":prior["candidate"],
+                                   "enabled":"1" if enabled else "0"}).encode()+b"\n"
+                foreign = json.dumps({"result":"committed","snapshot":"0"*64,
+                                     "enabled":"1" if enabled else "0"}).encode()+b"\n"
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                store = stack.enter_context(patch.object(journal,"SharedApplyOperation")).return_value
+                store.read.return_value=record
+                if case=="changed-journal":
+                    store.read.side_effect=[record,None]
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=json.dumps({"service":{"enabled":enabled,
+                    "target_mode":"auto" if case=="mode-drift" else "list"}}).encode()))
+                native = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_call",
+                    return_value=foreign if case=="config-drift" else saved))
+                if case=="raced-config":
+                    native.side_effect=[saved,foreign]
+                stack.enter_context(patch.object(journal,"native_bound_start_preflight",return_value=state))
+                if case in ("off","on-stopped","on-running"):
+                    self.assertEqual(journal.native_bound_inert_saved_state(prior["id"],"strategies"),
+                        "off-stopped" if case=="off" else case)
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_saved_state(prior["id"],"strategies")
+                store._persist_record.assert_not_called()
+
+    def test_restored_inert_runtime_failure_belongs_to_selected_predecessor(self):
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        failed = {"id":"d"*32,"page":"strategies","base":prior["candidate"],
+                  "candidate":"e"*64,"changed_fields":["strategy.trafficargs"]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"f"*64,"seal_sha256":"1"*64}
+        restored = {"schema":1,"phase":"restored","detail":failed,"previous":prior,
+                    "manifest":pin(failed),"previous_manifest":pin(prior)}
+        with tempfile.TemporaryDirectory() as root:
+            store = SharedApplyOperation(Path(root)/"journal")
+            store._persist_record(restored)
+            self.assertTrue(journal.restored_inert_owner(restored))
+            with self.assertRaises(SharedOperationError):
+                store.record_runtime_exit(failed["id"])
+            actual = store.record_runtime_exit(prior["id"])
+            self.assertEqual(actual["failure"]["operation_id"],prior["id"])
+            self.assertEqual(actual["failure"]["code"],"ENGINE_EXIT_AFTER_READY")
+            self.assertEqual(committed_owner(actual),prior)
+            self.assertEqual(journal.committed_manifest(actual),pin(prior))
+            self.assertTrue(journal.restored_inert_owner(actual))
+            self.assertTrue(journal._bound_inert_failure_scope(actual))
+            self.assertEqual(store.record_runtime_exit(prior["id"]),actual)
+            wrong = {**actual,"failure":{**actual["failure"],"operation_id":failed["id"]}}
+            with self.assertRaises(SharedOperationError):
+                store._persist_record(wrong)
+            with self.assertRaises(SharedOperationError):
+                store._persist_record({**actual,"previous_manifest":{**pin(prior),"schema":2}})
+            with self.assertRaises(SharedOperationError):
+                store.clear_runtime_exit(failed["id"])
+            self.assertEqual(store.read(),actual)
+            self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+            self.assertEqual(store.read(),restored)
+
+
+
+
+    def test_restored_voice_lineage_runtime_failure_and_exact_page(self):
+        import shared_apply_operation as journal
+        import os
+        for page, prior_page in (("voice","strategies"), ("voice","voice"), ("strategies","voice")):
+            with self.subTest(page=page, prior=prior_page), tempfile.TemporaryDirectory() as folder:
+                prior = {"id":"a"*32,"page":prior_page,"base":"b"*64,
+                         "candidate":"c"*64,"changed_fields":["general.enabled"] if prior_page == "strategies"
+                         else ["voice.telegram.enabled"]}
+                failed = {"id":"d"*32,"page":page,"base":prior["candidate"],
+                          "candidate":"e"*64,"changed_fields":["strategy.trafficargs"] if page == "strategies"
+                          else ["voice.telegram.enabled"]}
+                def pin(d):
+                    return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                            "root_sha256":"f"*64,"seal_sha256":"1"*64}
+                restored = {"schema":1,"phase":"restored","detail":failed,"previous":prior,
+                            "manifest":pin(failed),"previous_manifest":pin(prior)}
+                store = SharedApplyOperation(Path(folder)/"journal")
+                store._persist_record(restored)
+                self.assertTrue(journal.restored_inert_owner(restored))
+                self.assertTrue(journal._bound_inert_failure_scope(restored))
+                with self.assertRaises(SharedOperationError):
+                    store.record_runtime_exit(failed["id"])
+                actual = store.record_runtime_exit(prior["id"])
+                self.assertEqual(actual["failure"]["operation_id"],prior["id"])
+                self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+                wrong_page = "strategies" if prior_page == "voice" else "voice"
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                    stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                    stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                    stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                    root = stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root"))
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_saved_state(prior["id"],wrong_page)
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_bound_inert_exit_gate(prior["id"],wrong_page,101,102)
+                    root.assert_not_called()
+                for bad in ({**failed,"candidate":prior["candidate"],"changed_fields":[]},
+                            {**failed,"base":"0"*64}, {**failed,"page":"foreign"}):
+                    self.assertFalse(journal.restored_inert_owner({**restored,"detail":bad}))
 
     def test_found_staged_temp_inode_requires_two_durable_owner_steps(self):
         with tempfile.TemporaryDirectory() as root:
@@ -710,6 +1037,617 @@ class TestJournal(unittest.TestCase):
             with self.assertRaisesRegex(SharedOperationError,"previous common owner"):
                 native_remove_trial_context(store.root,state)
 
+    def test_inert_remove_rollback_witness_requires_original_pin(self):
+        import os
+        import shared_apply_operation as journal
+        from unittest.mock import Mock
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old,op,base,seal="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        owner={k:prior[k] for k in ("id","page","candidate")}
+        resource={"owner":owner,"upstream":{"lua/native.lua":"e"*64},
+                  "journal":{"phase":"restarting","native_owner":owner,"trial_binding":{
+                     "owner":{k:detail[k] for k in ("id","page","candidate")},"seal_sha256":seal}}}
+        digest=hashlib.sha256(json.dumps(resource,sort_keys=True,separators=(",",":"),
+                              ensure_ascii=True,allow_nan=False).encode("ascii")).hexdigest()
+        rollback={**resource,"journal":{**resource["journal"],"rollback_intent":True},
+                  "locations":{"lua/extra.lua":"quarantine"}}
+        record={"schema":1,"phase":"activated","detail":detail,"previous":prior,
+            "manifest":{"schema":1,"seal_sha256":seal},"previous_manifest":{"schema":1},
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":digest,"running_sha256":"f"*64}}
+        for case in ("ok","prepared-unbound","committed","restored","pin-drift","foreign-owner",
+                     "foreign-seal","resource-race","missing-lock","changed-config"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=record
+                observed=rollback
+                if case=="prepared-unbound":
+                    current={k:v for k,v in record.items() if k not in ("manifest","stopped_predecessor")}
+                    current["phase"]="prepared"
+                elif case in ("committed","restored"):
+                    current={k:v for k,v in record.items() if k!="stopped_predecessor"}
+                    current["phase"]=case
+                elif case=="pin-drift":
+                    current={**record,"stopped_predecessor":{**record["stopped_predecessor"],"remove_trial_sha256":"9"*64}}
+                elif case=="foreign-owner": observed={**rollback,"owner":{**owner,"id":"9"*32}}
+                elif case=="changed-config": current={**record,"detail":{**detail,"candidate":"9"*64}}
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"0" if case=="missing-lock" else "1"}))
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(journal.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=Mock(read=Mock(return_value=current))))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                    return_value=observed,side_effect=[observed,{**observed,"locations":{"lua/extra.lua":"live"}}] if case=="resource-race" else None))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch.object(journal,"_native_remove_seal_digest",return_value="9"*64 if case=="foreign-seal" else seal))
+                if case in ("ok","prepared-unbound","committed","restored"):
+                    self.assertEqual(journal.native_attest_inert_remove_rollback(current),
+                                     {"resource":observed,"sha256":digest})
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal.native_attest_inert_remove_rollback(current)
+
+    def test_inert_remove_start_pair_requires_restored_wal_and_inodes(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        owner={"id":"a"*32,"page":"strategies","candidate":"b"*64}
+        resource={"trial_binding":{},"rollback_intent":True}
+        restored={"owner":owner,"journal":resource,"locations":{"lua/extra.lua":"live"}}
+        for case in ("ok","bound-trial","inode-refused","wrong-provenance","race"):
+            with self.subTest(case=case), ExitStack() as stack:
+                record={"phase":"restored","manifest":{"schema":1},"restored_remove_sha256":"c"*64}
+                proof={"state":"trial" if case=="bound-trial" else "old","old":owner,
+                       "trial":"d"*32 if case=="bound-trial" else None}
+                store=Mock(read=Mock(return_value=record))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(journal,"native_remove_rollback_pair",return_value=proof))
+                stack.enter_context(patch.object(resources,"_safe_state"))
+                stack.enter_context(patch.object(resources,"_load_journal",return_value=resource))
+                inodes=stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",
+                    return_value=restored))
+                if case=="inode-refused": inodes.side_effect=ValueError("not live")
+                if case=="race": inodes.side_effect=[restored,{**restored,"locations":{}}]
+                witness=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",
+                    return_value={"resource":{} if case=="wrong-provenance" else restored}))
+                if case=="ok":
+                    self.assertEqual(journal.native_remove_start_pair(),proof)
+                    witness.assert_called_once_with(record,restored=True)
+                    self.assertEqual(inodes.call_count,2)
+                else:
+                    with self.assertRaises((ValueError,journal.SharedOperationError)):
+                        journal.native_remove_start_pair()
+                    if case=="bound-trial": inodes.assert_not_called()
+
+    def test_inert_remove_resource_recovery_dispatch(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        import auto_detect_effective_known as effective
+        import neutral_schema3_quiescent_preimage as gate
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+        old,op,base,pin="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        prior={**detail,"id":old}
+        owner={k:prior[k] for k in ("id","page","candidate")}
+        def manifest(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
+        bound={"schema":1,"phase":"activated","detail":detail,"previous":prior,
+            "manifest":manifest(detail),"previous_manifest":manifest(prior),
+            "stopped_predecessor":{"enabled":True,"remove_trial_sha256":pin,"running_sha256":"9"*64}}
+        rj={"mode":"remove","phase":"restarting","incoming":{},"previous":{"lua/extra.lua":"e"*64},
+            "native_owner":owner,"trial_binding":{"owner":{k:detail[k] for k in owner},"seal_sha256":"f"*64},
+            "rollback_intent":True}
+        for case in ("pending","committed-live","committed-cold","stop-refused","wrong-receipt",
+                     "old","legacy","unbound-prepared","unbound-refused","restored-cold","restored-running","wrong-old"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=dict(bound)
+                if case.startswith("committed") or case=="stop-refused":
+                    current.pop("stopped_predecessor")
+                    current["phase"]="committed"
+                elif case=="old":
+                    current={"schema":1,"phase":"committed","detail":prior,"manifest":manifest(prior)}
+                elif case=="legacy":
+                    current={k:v for k,v in current.items() if k not in ("manifest","previous_manifest","stopped_predecessor")}
+                elif case in ("unbound-prepared", "unbound-refused"):
+                    current.pop("manifest")
+                    current.pop("stopped_predecessor")
+                    current["phase"]="prepared"
+                elif case.startswith("restored"):
+                    current.pop("stopped_predecessor")
+                    current.update(phase="restored",restored_remove_sha256=pin)
+                expected={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                expected.update(phase="restored",restored_remove_sha256=pin)
+                if case=="unbound-prepared": expected["manifest"]=manifest(detail)
+                journal._validate_record(current)
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch.dict(os.environ,{"EXTRA_RESOURCES_SETUP_LOCK_OWNER":"1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE":"1"}))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch.object(resources,"_safe_state"))
+                stack.enter_context(patch.object(resources,"_load_journal",return_value=rj))
+                original={"owner":owner,"locations":{"lua/extra.lua":"live" if case=="restored-running" else "quarantine"}}
+                proof={"resource":original,"sha256":pin}
+                witness=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=proof))
+                stack.enter_context(patch.object(resources,"attest_remove_rollback_resources",return_value=original))
+                stack.enter_context(patch.object(journal,"_attest_restored_inert_layout"))
+                stack.enter_context(patch.object(gate,"_empty_kernel"))
+                stack.enter_context(patch.object(gate,"_observe_idle_producer"))
+                zero=stack.enter_context(patch.object(gate,"_zero_processes"))
+                if case=="restored-running": zero.side_effect=gate.QuiescentPreimageRefused("running")
+                physical=stack.enter_context(patch.object(journal,"native_bound_inert_saved_state",
+                    return_value="on-running" if case=="restored-running" else "on-stopped"))
+                if case in ("committed-live","stop-refused"):
+                    physical.side_effect=["on-running","on-stopped"]
+                stop=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",
+                    return_value=subprocess.CompletedProcess([],70 if case=="stop-refused" else 0,b"",b"")))
+                def rebind(trial):
+                    self.assertEqual(trial,op)
+                    if case=="unbound-refused":
+                        raise effective.EffectiveKnownRefused("incomplete root")
+                    resumed={**current,"manifest":manifest(detail)}
+                    store.read.return_value=resumed
+                    return resumed
+                resume=stack.enter_context(patch("neutral_shared_apply_source_gate.native_resume_inert_remove_prepared_fd9",
+                    side_effect=rebind))
+                def finish(trial):
+                    self.assertEqual(trial,op)
+                    store.read.return_value=expected
+                    return {"result":"committed" if case=="wrong-receipt" else "restored","id":op}
+                joined=stack.enter_context(patch.object(effective,"native_inert_remove_recover_original_fd9",side_effect=finish))
+                def run(): return effective.native_dispatch_inert_remove_recovery_fd9(
+                    "9"*32 if case=="wrong-old" else old,"strategies",base)
+                if case in ("stop-refused","wrong-receipt","unbound-refused","wrong-old"):
+                    with self.assertRaises(effective.EffectiveKnownRefused): run()
+                    if case!="wrong-receipt": joined.assert_not_called()
+                else:
+                    self.assertEqual(run(),"legacy" if case=="legacy" else "not-needed" if case=="old" else "restored")
+                    self.assertEqual(joined.call_count,int(case in ("pending","committed-live","committed-cold","unbound-prepared")))
+                    if case=="restored-running":
+                        witness.assert_any_call(current,restored=True)
+                self.assertEqual(stop.call_count,int(case in ("committed-live","stop-refused")))
+                self.assertEqual(resume.call_count,int(case in ("unbound-prepared","unbound-refused")))
+
+    def test_inert_remove_original_fd9_php_join(self):
+        import os
+        from unittest.mock import Mock, MagicMock
+        import shared_apply_operation as journal
+        import auto_detect_effective_known as effective
+        import neutral_schema3_quiescent_preimage as gate
+        old,op,base,pin="a"*32,"b"*32,"c"*64,"d"*64
+        detail={"id":op,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+        record={"schema":1,"phase":"committed","detail":detail,"previous":{**detail,"id":old},
+                "manifest":{"schema":1},"previous_manifest":{"schema":1}}
+        resource={"sha256":pin,"resource":{}}
+        idle=((1,2,0,"e"*64),(1,3,0,"f"*64))
+        for case in ("cold","idle","pending","wrong-pin","resource-race","queue-race",
+                     "child-error","wrong-receipt","wrong-wal","post-resource-race"):
+            with self.subTest(case=case), ExitStack() as stack:
+                current=dict(record)
+                if case in ("pending","wrong-pin"):
+                    current.update(phase="activated",stopped_predecessor={"enabled":True,
+                        "running_sha256":"9"*64,"remove_trial_sha256":pin if case=="pending" else "0"*64})
+                restored={k:v for k,v in current.items() if k!="stopped_predecessor"}
+                restored.update(phase="restored",restored_remove_sha256=pin)
+                store=Mock(read=Mock(return_value=current))
+                stack.enter_context(patch.object(journal,"SharedApplyOperation",return_value=store))
+                stack.enter_context(patch.object(sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                proof=stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=resource))
+                if case=="resource-race":
+                    proof.side_effect=[resource,{"sha256":"9"*64,"resource":{}}]
+                if case=="post-resource-race":
+                    proof.side_effect=[resource,resource,{"sha256":"9"*64,"resource":{}}]
+                queued=case in ("idle","queue-race")
+                stack.enter_context(patch.object(gate,"_observe_idle_producer",return_value=idle if queued else None))
+                queue=MagicMock(root=gate.PRODUCER_ROOT,uid=0,locked_fd=7)
+                receipts=Mock(root=gate.EPOCH_ROOT)
+                stack.enter_context(patch("auto_detect_post_drop._original_epoch_queue",return_value=(queue,receipts)))
+                stack.enter_context(patch.object(gate,"_verify_idle_producer",return_value=()
+                    if case=="queue-race" else idle))
+                def child(args,*,budget,pass_fds,capture_output):
+                    self.assertEqual(args[2:5],["inert-remove-recover",op,"strategies"])
+                    self.assertEqual(pass_fds,(9,7) if queued else (9,))
+                    self.assertEqual(args[5:],["--queue-fd=7"] if queued else [])
+                    if case!="wrong-wal": store.read.return_value=restored
+                    return subprocess.CompletedProcess(args,70 if case=="child-error" else 0,
+                        json.dumps({"result":"committed" if case=="wrong-receipt" else "restored","id":op}).encode(),b"")
+                join=stack.enter_context(patch.object(gate,"_run_bound_restore_joined",side_effect=child))
+                if case in ("cold","idle","pending"):
+                    self.assertEqual(effective.native_inert_remove_recover_original_fd9(op),{"result":"restored","id":op})
+                    join.assert_called_once()
+                    self.assertEqual(store.read(),restored)
+                else:
+                    with self.assertRaises(effective.EffectiveKnownRefused):
+                        effective.native_inert_remove_recover_original_fd9(op)
+                    if case in ("wrong-pin","resource-race","queue-race"):
+                        join.assert_not_called()
+                if queued: queue.exclusive.assert_called_once_with(existing_only=True)
+                else: queue.exclusive.assert_not_called()
+
+    def test_bound_remove_cold_restore_provenance(self):
+        import os
+        from unittest.mock import Mock
+        import shared_apply_operation as journal
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        trial = {"id":"d"*32,"page":"strategies","base":prior["candidate"],
+                 "candidate":prior["candidate"],"changed_fields":[]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
+        bound = {"schema":1,"phase":"committed","detail":trial,"previous":prior,
+                 "manifest":pin(trial),"previous_manifest":pin(prior)}
+        proof = {"resource":{"locations":{"lua/extra.lua":"quarantine"}},"sha256":"8"*64}
+        restored = {**bound,"phase":"restored","restored_remove_sha256":proof["sha256"]}
+        for case in ("prepared","activating","activated","config-saved","committed",
+                     "wrong-config","missing-pin","resource-race","foreign-tree","kernel-refused"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                store = SharedApplyOperation(Path(folder)/"wal", owner=0)
+                uid, secure = os.geteuid(), journal._secure
+                stack.enter_context(patch.object(journal,"DEFAULT_ROOT",store.root))
+                stack.enter_context(patch.object(journal,"_secure",side_effect=lambda path,*,directory,owner:
+                    secure(path,directory=directory,owner=uid)))
+                stack.enter_context(patch.object(journal.sys,"platform","freebsd15"))
+                stack.enter_context(patch.object(journal.os,"geteuid",return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                witness = stack.enter_context(patch.object(journal,"native_attest_inert_remove_rollback",return_value=proof))
+                layout = stack.enter_context(patch.object(journal,"_attest_restored_inert_layout",
+                    return_value=("1"*64,None,None,"1"*64)))
+                stack.enter_context(patch("neutral_schema3_previous_physical._full_prior_tree",
+                    return_value="9"*64 if case=="foreign-tree" else "1"*64))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._zero_processes"))
+                kernel = stack.enter_context(patch("neutral_schema3_quiescent_preimage._empty_kernel",return_value="empty"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._cold_locked_producer",return_value=(None,None)))
+                stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock"))
+                stack.enter_context(patch("auto_detect_destination_commit._attest_managed_unchanged_found_locked"))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",return_value={"sha256":{"release":"2"*64}}))
+                # Mock only the inherited Config fsync, not the actual WAL writer.
+                real_sync = os.fsync
+                config_sync = False
+                def sync(fd):
+                    nonlocal config_sync
+                    if fd == 4 and not config_sync:
+                        config_sync = True
+                    else:
+                        real_sync(fd)
+                current = dict(bound)
+                if case in ("prepared","activating","activated","config-saved"):
+                    current["phase"] = case
+                    if case != "prepared":
+                        current["stopped_predecessor"] = {"enabled":True,"remove_trial_sha256":proof["sha256"]}
+                        if case != "activating":
+                            current["stopped_predecessor"]["running_sha256"] = "7"*64
+                if case=="missing-pin":
+                    current["phase"]="activated"
+                store._persist_record(current)
+                original = (store.root/"operation.json").read_bytes()
+                if case=="resource-race":
+                    witness.side_effect=[proof,{**proof,"sha256":"9"*64}]
+                if case=="kernel-refused":
+                    kernel.side_effect=SharedOperationError("foreign kernel")
+                with patch.object(journal.os,"fsync",side_effect=sync):
+                    if case in ("prepared","activating","activated","config-saved","committed"):
+                        self.assertEqual(store._finish_bound_remove_restore_locked(current,config_fd=4,
+                            config_digest=trial["base"]),restored)
+                        self.assertTrue(config_sync)
+                        self.assertEqual(store.read(),restored)
+                        self.assertEqual(committed_owner(restored),prior)
+                        self.assertTrue(journal.restored_inert_owner(restored))
+                        layout.assert_called_with(restored)
+                    else:
+                        with self.assertRaises(SharedOperationError):
+                            store._finish_bound_remove_restore_locked(current,config_fd=4,
+                                config_digest="9"*64 if case=="wrong-config" else trial["base"])
+                        self.assertEqual((store.root/"operation.json").read_bytes(),original)
+        with tempfile.TemporaryDirectory() as folder:
+            store = SharedApplyOperation(Path(folder)/"wal")
+            for bad in ({**restored,"phase":"committed"},
+                        {**restored,"restored_remove_sha256":"invalid"},
+                        {**restored,"detail":{**trial,"candidate":"9"*64,"changed_fields":["general.enabled"]},
+                         "manifest":pin({**trial,"candidate":"9"*64})}):
+                with self.assertRaises(SharedOperationError):
+                    store._persist_record(bad)
+            store._persist_record(restored)
+            failure = store.record_runtime_exit(prior["id"])
+            self.assertEqual(failure["restored_remove_sha256"],proof["sha256"])
+            self.assertEqual(store.clear_runtime_exit(prior["id"]),restored)
+
+    def test_restored_remove_layout_distinct_release_only_with_provenance(self):
+        import shared_apply_operation as journal
+        from voice_live_inspect import COMMON_ACTIVE
+        from unittest.mock import Mock
+        prior = {"id":"a"*32,"page":"strategies","base":"b"*64,
+                 "candidate":"c"*64,"changed_fields":["general.enabled"]}
+        trial = {**prior,"id":"d"*32,"base":prior["candidate"],"changed_fields":[]}
+        def pin(d):
+            return {"schema":1,"generation":d["id"],"candidate_sha256":d["candidate"],
+                    "root_sha256":"e"*64,"seal_sha256":"f"*64}
+        ordinary = {"schema":1,"phase":"restored","detail":trial,"previous":prior,
+                    "manifest":pin(trial),"previous_manifest":pin(prior)}
+        remove = {**ordinary,"restored_remove_sha256":"8"*64}
+        for case in ("ordinary","remove","disabled","mode-drift","residue"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                active = Path(folder)/"active"
+                stack.enter_context(patch("voice_live_inspect.COMMON_ACTIVE",active))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                roots = [{"service":{"enabled":True,"target_mode":"list"}},
+                         {"service":{"enabled":case!="disabled","target_mode":"all" if case=="mode-drift" else "list"}}]
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    side_effect=[json.dumps(root) for root in roots]))
+                stack.enter_context(patch("auto_detect_minute.inspect_inert_release",return_value="inactive"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._present",return_value=False))
+                stack.enter_context(patch("shared_apply_seal.verify_seal",
+                    side_effect=[{"sha256":{"release":x*64}} for x in ("1","2")]))
+                trees = ("1"*64,"2"*64 if case=="residue" else None,None,"1"*64)
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._cold_recovery_trees",return_value=trees))
+                if case=="remove":
+                    self.assertEqual(journal._attest_restored_inert_layout(remove),trees)
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        journal._attest_restored_inert_layout(ordinary if case=="ordinary" else remove)
+
+    def test_remove_stopped_checkpoint_exact_proof_and_fences(self):
+        import shared_apply_operation as journal
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            import os
+            uid = os.geteuid()
+            store = SharedApplyOperation(root / "wal", owner=0)
+            secure = journal._secure
+            base = "c"*64
+            old = {"id":"a"*32,"page":"strategies","base":base,"candidate":base,"changed_fields":[]}
+            trial = {**old,"id":"b"*32}
+            def pin(d):
+                return {"schema":1,"generation":d["id"],"root_sha256":"d"*64,
+                        "seal_sha256":"e"*64,"candidate_sha256":base}
+            prepared = {"schema":1,"phase":"prepared","detail":trial,"previous":old,
+                        "manifest":pin(trial),"previous_manifest":pin(old)}
+            with patch.object(journal,"DEFAULT_ROOT",store.root), patch.object(journal,"_secure",side_effect=lambda path,*,directory,owner: secure(path,directory=directory,owner=uid)), patch("voice_ipfw_adapter.require_lifecycle_lock"), patch("neutral_root_stage.verify_original_operation_pins"), patch.object(journal,"native_attest_inert_remove_pending",return_value="f"*64) as proof:
+                store._persist_record(prepared)
+                original = (store.root/"operation.json").read_bytes()
+                for options in ({"stopped_enabled":True},
+                                {"stopped_enabled":False,"stopped_remove_sha256":"f"*64},
+                                {"stopped_enabled":True,"stopped_remove_sha256":"9"*64},
+                                {"stopped_enabled":True,"stopped_remove_sha256":"invalid"}):
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("activating",prepared,lambda:True,**options)
+                    self.assertEqual((store.root/"operation.json").read_bytes(),original)
+                proof.side_effect=["f"*64,"9"*64]
+                with self.assertRaisesRegex(SharedOperationError,"resource witness changed"):
+                    store._advance_bound_ordinary("activating",prepared,lambda:True,
+                        stopped_enabled=True,stopped_remove_sha256="f"*64)
+                self.assertEqual((store.root/"operation.json").read_bytes(),original)
+                proof.side_effect=None
+                activating = store._advance_bound_ordinary("activating",prepared,lambda:True,
+                        stopped_enabled=True,stopped_remove_sha256="f"*64)
+                self.assertEqual(activating["stopped_predecessor"],{
+                    "enabled":True,"remove_trial_sha256":"f"*64})
+                self.assertEqual(store.read(),activating)
+                # The marker is not an authority for a generic completion.
+                for phase in ("restored","requires-review","restore-failed"):
+                    with self.assertRaisesRegex(SharedOperationError,"dedicated completion/recovery"):
+                        store._advance_bound_ordinary(phase,activating,lambda:True)
+                    self.assertEqual(store.read(),activating)
+                activated = store._advance_bound_ordinary("activated",activating,lambda:True,
+                                    stopped_running_sha256="1"*64)
+                self.assertEqual(activated["stopped_predecessor"],{
+                    **activating["stopped_predecessor"],"running_sha256":"1"*64})
+                with self.assertRaisesRegex(SharedOperationError,"dedicated completion/recovery"):
+                    store._advance_bound_ordinary("config-saved",activated,lambda:True)
+                self.assertEqual(store.read(),activated)
+                for bad_fd in (3,9,True):
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("config-saved",activated,lambda:True,
+                                                      stopped_remove_config_fd=bad_fd)
+                    self.assertEqual(store.read(),activated)
+                with patch("auto_detect_original_lock_handoff.assert_inherited_config_fd") as locked:
+                    saved = store._advance_bound_ordinary("config-saved",activated,lambda:True,
+                                                           stopped_remove_config_fd=4)
+                    self.assertEqual(saved,{**activated,"phase":"config-saved"})
+                    with self.assertRaises(SharedOperationError):
+                        store._advance_bound_ordinary("committed",saved,lambda:True)
+                    final = store._advance_bound_ordinary("committed",saved,lambda:True,
+                                                           stopped_remove_config_fd=4)
+                    self.assertEqual(final,{**prepared,"phase":"committed"})
+                    self.assertEqual(locked.call_count,4)
+                for marker in ({"enabled":True},{"enabled":False,"remove_trial_sha256":"f"*64},
+                               {"enabled":True,"remove_trial_sha256":"invalid"}):
+                    with self.assertRaises(SharedOperationError):
+                        store._persist_record({**activating,"stopped_predecessor":marker})
+                    self.assertEqual(store.read(),final)
+
+    def test_bound_remove_recovery_requires_exact_trial_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SharedApplyOperation(root / "shared-apply")
+            old = {**detail("a"*32), "page": "strategies"}
+            trial = {"id":"c"*32, "page":"strategies", "base":old["candidate"],
+                     "candidate":old["candidate"], "changed_fields":[]}
+            def pin(d):
+                return {"schema":1, "generation":d["id"], "root_sha256":"d"*64,
+                        "seal_sha256":"e"*64, "candidate_sha256":d["candidate"]}
+            state = root / "extra-resources"
+            (state / "transaction").mkdir(parents=True)
+            journal = state / "transaction/journal.json"
+            resource = {"schema":1, "mode":"remove", "phase":"restarting",
+                        "previous":{"lua/extra.lua":"f"*64}, "incoming":{},
+                        "source_commit":"d"*40, "native_owner": {
+                            k:old[k] for k in ("id", "page", "candidate")}}
+            binding = {"owner": {k:trial[k] for k in ("id", "page", "candidate")},
+                       "seal_sha256":"e"*64}
+            record = {"schema":1, "phase":"prepared", "detail":trial,
+                      "previous":old, "previous_manifest":pin(old), "manifest":pin(trial)}
+            for phase in ("prepared", "committed"):
+                record["phase"] = phase
+                store._persist_record(record)
+                check = native_remove_prepared_trial if phase == "prepared" else native_remove_rollback_pair
+                journal.write_text(json.dumps(resource))
+                with self.assertRaisesRegex(SharedOperationError, "requires exact resource binding"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":{
+                    **binding, "owner":{**binding["owner"], "id":"b"*32}}}))
+                with self.assertRaisesRegex(SharedOperationError, "foreign native Remove trial"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":{
+                    **binding, "seal_sha256":"f"*64}}))
+                with self.assertRaisesRegex(SharedOperationError, "foreign native Remove trial"):
+                    check(store.root, state)
+                journal.write_text(json.dumps({**resource, "trial_binding":binding}))
+                result = check(store.root, state)
+                self.assertEqual(result["id" if phase == "prepared" else "trial"], trial["id"])
+                self.assertEqual(store.read(), record)
+
+    def test_bound_auto_remove_prepared_pins_resource_before_original_wal(self):
+        import copy
+        import os
+        import shared_apply_operation as op
+        import shared_apply_seal as seal
+        import shared_apply_render as render
+        import auto_detect_original_lock_handoff as locks
+        import neutral_root_stage as roots
+        import neutral_schema3_saved_wan_preimage as native
+        import voice_ipfw_adapter as ipfw
+        sys.path.insert(0,str(BACKEND.parent))
+        import extra_resources_transaction as resources
+
+        for case in ("ok", "missing-lock-scope", "already-pinned", "resource-race",
+                     "sealed-refusal", "wrong-pin", "pinned-resource-race"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                store = SharedApplyOperation(root / "wal")
+                old = {**detail("a"*32), "page":"strategies", "base":"b"*64, "changed_fields":[]}
+                new = {"id":"c"*32, "page":"strategies", "base":old["candidate"],
+                       "candidate":old["candidate"], "changed_fields":[]}
+                owner = {key:old[key] for key in ("id","page","candidate")}
+                binding = {"owner":{key:new[key] for key in ("id","page","candidate")},
+                           "seal_sha256":"e"*64}
+                oldpin = {"schema":2, "generation":old["id"], "root_sha256":"d"*64,
+                          "seal_sha256":"f"*64, "candidate_sha256":old["candidate"]}
+                predecessor = {"schema":1,"phase":"committed","detail":old,"manifest":oldpin}
+                store._persist_record(predecessor)
+                state = root / "resources"
+                (state / "transaction").mkdir(parents=True)
+                journal = state / "transaction/journal.json"
+                resource = {"schema":1,"mode":"remove","phase":"restarting",
+                            "previous":{"lua/extra.lua":"1"*64},"incoming":{},
+                            "source_commit":"2"*40,"native_owner":owner}
+                if case == "already-pinned":
+                    resource["trial_binding"] = binding
+                journal.write_text(json.dumps(resource))
+                config = root / "config.xml"
+                work = root / "work" / new["id"]
+                work.mkdir(parents=True)
+                candidate = work / "candidate.xml"
+                config.write_bytes(b"<config/>")
+                candidate.write_bytes(config.read_bytes())
+                # Translate only the two test XML inodes and Config parent
+                # to the native root ownership expected by this gate.
+                # All byte/descriptor, WAL and fsync operations remain real.
+                real_lstat, real_fstat = Path.lstat, os.fstat
+                xml_inodes = {(p.stat().st_dev,p.stat().st_ino) for p in (config,candidate)}
+                class RootStat:
+                    st_uid = st_gid = 0
+                    def __init__(self, value):
+                        self.value = value
+                    def __getattr__(self, name):
+                        return getattr(self.value, name)
+                def lstat(path, *args, **kwargs):
+                    info = real_lstat(path,*args,**kwargs)
+                    return RootStat(info) if path in (config,root,candidate) else info
+                def fstat(fd):
+                    info = real_fstat(fd)
+                    return RootStat(info) if (info.st_dev,info.st_ino) in xml_inodes else info
+                context = op.native_remove_trial_context
+                prepared = op.native_remove_prepared_trial
+                raw_seal = {"sha256":{"release":"3"*64},"id":new["id"]}
+                observations = []
+                pin_calls = []
+                def resource_observe(*args):
+                    observations.append(1)
+                    result = {"owner":owner,"journal":json.loads(journal.read_text()),
+                              "upstream":{"lua/upstream.lua":"4"*64}}
+                    if case == "resource-race" and len(observations) > 1:
+                        result["upstream"]["lua/other.lua"] = "5"*64
+                    if case == "pinned-resource-race" and pin_calls:
+                        result["upstream"]["lua/other.lua"] = "5"*64
+                    return copy.deepcopy(result)
+                def pin_trial(operation):
+                    self.assertEqual(operation,new["id"])
+                    self.assertEqual(store.read(),predecessor)
+                    value = json.loads(journal.read_text())
+                    self.assertNotIn("trial_binding",value)
+                    pin_calls.append(operation)
+                    value["trial_binding"] = ({**binding,"seal_sha256":"6"*64}
+                                              if case == "wrong-pin" else binding)
+                    journal.write_text(json.dumps(value))
+                def sealed(operation):
+                    self.assertEqual(operation,new["id"])
+                    if case == "sealed-refusal":
+                        raise SharedOperationError("sealed predecessor differs")
+                for mod,name,value in (
+                    (op.sys,"platform","freebsd15"), (os,"geteuid",lambda:0),
+                    (op,"SharedApplyOperation",lambda *a,**kw:store),
+                    (op,"native_bound_saved_start_sealed_gate",sealed),
+                    (op,"native_remove_trial_context",lambda:context(store.root,state)),
+                    (op,"native_remove_prepared_trial",lambda:prepared(store.root,state)),
+                    (op,"native_pin_remove_trial",pin_trial),
+                    (op,"_native_remove_seal_digest",lambda operation:binding["seal_sha256"]),
+                    (resources,"attest_quarantined_remove_trial",resource_observe),
+                    (roots,"verify_original_operation_pins",lambda **kw:None),
+                    (ipfw,"require_lifecycle_lock",lambda:None),
+                    (seal,"WORK",work.parent), (seal,"verify_seal",lambda *a,**kw:raw_seal),
+                    (render,"regular",lambda path,*a,**kw:RootStat(real_lstat(path))),
+                    (locks,"CONFIG_PATH",config), (native,"_native_preflight",lambda *a:{
+                        "base":old["candidate"],"candidate":old["candidate"],
+                        "enabled":"1","fields":[]}),
+                    (Path,"lstat",lstat), (os,"fstat",fstat)):
+                    stack.enter_context(patch.object(mod,name,value))
+                stack.enter_context(patch.dict(os.environ,{
+                    "EXTRA_RESOURCES_SETUP_LOCK_OWNER":"0" if case == "missing-lock-scope" else "1",
+                    "EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL":"1"}))
+                expected = {"schema":1,"phase":"prepared","detail":new,
+                            "previous":old,"previous_manifest":oldpin}
+                if case == "ok":
+                    self.assertEqual(op.native_bound_auto_remove_record_prepared(new["id"]),expected)
+                    self.assertEqual(store.read(),expected)
+                    self.assertEqual(json.loads(journal.read_text())["trial_binding"],binding)
+                    self.assertEqual(pin_calls,[new["id"]])
+                    with self.assertRaises(SharedOperationError):
+                        op.native_bound_auto_remove_record_prepared(new["id"])
+                    self.assertEqual(pin_calls,[new["id"]])
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        op.native_bound_auto_remove_record_prepared(new["id"])
+                    self.assertEqual(store.read(),predecessor)
+                    self.assertEqual(len(pin_calls),1 if case in ("wrong-pin","pinned-resource-race") else 0)
+                self.assertEqual(config.read_bytes(),b"<config/>")
+
+    def test_remove_binding_cli_refuses_non_native_owner(self):
+        for command in (["remove-pin-trial", "a"*32],
+                        ["remove-verify-committed", "a"*32, "b"*64]):
+            result = subprocess.run([sys.executable, str(BACKEND / "shared_apply_operation.py"),
+                                     *command], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 69)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Traceback", result.stderr)
+
     def test_exact_committed_remove_rollback_reinstates_predecessor(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -810,6 +1748,435 @@ class TestJournal(unittest.TestCase):
             with self.assertRaises(SharedOperationError):
                 native_committed_owner_witness(j.root)
 
+    def test_bound_start_preflight_requires_exact_committed_runtime(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from shared_apply_operation import native_bound_start_preflight
+
+        old = detail()
+        pin = {"schema": 2, "generation": old["id"], "root_sha256": "c" * 64,
+               "seal_sha256": "d" * 64, "candidate_sha256": old["candidate"]}
+        record = {"schema": 1, "phase": "committed", "detail": old, "manifest": pin}
+        store = Mock(read=Mock(return_value=record))
+        config = (json.dumps({"result": "committed", "snapshot": old["candidate"],
+                              "enabled": "1"}) + "\n").encode()
+        state = {"state": "stopped", "source": "native-common",
+                 "config_digest": old["candidate"]}
+        running = SimpleNamespace(pid=42, started="engine birth")
+        proof = SimpleNamespace(operation_id=old["id"], generation=old["id"],
+                                owner_candidate_sha256=old["candidate"], owner=running)
+        with ExitStack() as stack:
+            def seam(name, **kw):
+                return stack.enter_context(patch(name, **kw))
+
+            seam("shared_apply_operation.SharedApplyOperation", return_value=store)
+            lock = seam("voice_ipfw_adapter.require_lifecycle_lock")
+            seam("neutral_root_stage.verify_original_operation_pins")
+            saved = seam("neutral_schema3_saved_wan_preimage._native_call", return_value=config)
+            wan = seam("neutral_schema3_saved_wan_preimage._native_wan", return_value="lo0")
+            engine = seam("neutral_shared_apply_source_gate._s10_native_bound_engine_readback",
+                          return_value={"engine_version": "v1.0.7", "engine_sha256": "e" * 64})
+            seam("neutral_shared_apply_source_gate._read_pinned_effective", return_value=("effective", True))
+            seam("neutral_shared_apply_source_gate._read", return_value=b'{"capture":{"wan":"lo0"}}')
+            tree = seam("neutral_schema3_previous_physical._full_prior_tree", return_value="tree")
+            seam("neutral_schema3_previous_physical._running_native", return_value=running)
+            vnode = seam("neutral_schema3_previous_physical._running_executable_identity",
+                         return_value=(1, 2, "engine"))
+            kernel = seam("neutral_schema3_quiescent_preimage._empty_kernel", return_value="empty")
+            processes = seam("neutral_schema3_quiescent_preimage._zero_processes")
+            retired = seam("neutral_schema3_quiescent_preimage._retired_ready")
+            scope = seam("voice_ipfw_adapter.shared_release_manifest",
+                         return_value={"rule_base": 19000, "rule_max": 19099})
+            runtime = seam("voice_live_inspect.examine_shared", return_value=state)
+            seam("auto_detect_owner.attest_learning_stopped_generation", return_value=proof)
+            seam("auto_detect_owner.attest_learning_running_generation", return_value=proof)
+
+            def start():
+                return native_bound_start_preflight(old["id"], old["page"])
+
+            self.assertEqual(start(), "stopped")
+            self.assertEqual(retired.call_count, 2)
+            vnode.assert_not_called()
+            retired.reset_mock()
+            runtime.return_value = {**state, "state": "ready"}
+            self.assertEqual(start(), "running")
+            self.assertEqual(vnode.call_count, 2)
+            retired.assert_not_called()
+            runtime.return_value = state
+
+            for boundary, stage in ((lock, "owner"), (saved, "config"), (engine, "engine"),
+                                    (tree, "release"), (wan, "wan"), (kernel, "firewall"),
+                                    (processes, "runtime"), (retired, "epoch")):
+                with self.subTest(stage=stage):
+                    boundary.side_effect = RuntimeError("private detail")
+                    with self.assertRaisesRegex(SharedOperationError, f"^bound-start-preflight:{stage}$"):
+                        start()
+                    boundary.side_effect = None
+            scope.return_value = {"rule_base": 19000, "rule_max": 19010}
+            with self.assertRaisesRegex(SharedOperationError, "bound-start-preflight:firewall"):
+                start()
+            scope.return_value["rule_max"] = 19099
+            tree.side_effect = ["tree", "changed tree"]
+            with self.assertRaisesRegex(SharedOperationError, "bound-start-preflight:owner"):
+                start()
+            store._persist_record.assert_not_called()
+
+    def test_bound_successor_prepare_is_detached_only(self):
+        import os
+        from shared_apply_operation import native_bound_prepare_gate
+        from shared_apply_render import regular
+
+        old = detail("1" * 32)
+        op = "2" * 32
+        pin = {"schema": 1, "generation": old["id"], "root_sha256": "c" * 64,
+               "seal_sha256": "d" * 64, "candidate_sha256": old["candidate"]}
+        record = {"schema": 1, "phase": "committed", "detail": old, "manifest": pin}
+        plan = {"result": "prepared", "page": "strategies", "dependencies": old["candidate"],
+                "candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "list"}}}
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir(mode=0o700)
+            candidate = work / op
+            candidate.mkdir(mode=0o700)
+            xml = candidate / "candidate.xml"
+            xml.write_bytes(b"detached XML")
+            xml.chmod(0o600)
+            plan_file = candidate / "plan.json"
+            plan_file.write_text(json.dumps(plan))
+            plan_file.chmod(0o600)
+            store = SharedApplyOperation(root / "journal", owner=uid)
+            store._persist_record(record)
+            original = (store.root / "operation.json").read_bytes()
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation", return_value=store))
+            stack.enter_context(patch("shared_apply_operation.sys.platform", "freebsd15"))
+            stack.enter_context(patch("shared_apply_operation.os.geteuid", return_value=0))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("shared_apply_seal.WORK", work))
+            stack.enter_context(patch("shared_apply_render.regular", side_effect=
+                lambda path, owner, **kw: regular(path, uid, **kw)))
+            pins = stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            native_bound_prepare_gate(op)
+            self.assertEqual(pins.call_count, 2)
+            # A genuine three-source Found plan is still only a detached
+            # build input. Reuse real batch SHA/identity/domain validation.
+            rows = {name: {
+                "before": "", "after": "example.org\n" if name == "auto" else "",
+                "before_status": "present",
+                "before_revision": hashlib.sha256(b"present\0").hexdigest(),
+                "before_device": 1, "before_inode": index + 1,
+                "before_ctime_ns": 1, "before_mtime_ns": 1, "before_size": 0}
+                for index, name in enumerate(("youtube", "user", "auto"))}
+            found = {**plan, "changed_fields": [],
+                     "found_intent": {"config_revision": plan["dependencies"],
+                                      "commit_authorized": False},
+                     "found_batch": rows}
+            for mode in ("list", "all", {"list": {"selected": "1"},
+                                         "auto": {"selected": "0"}}):
+                with self.subTest(found_mode=mode):
+                    valid_found = {**found, "candidate": {
+                        **plan["candidate"], "hostlist": {"mode": mode}}}
+                    plan_file.write_text(json.dumps(valid_found))
+                    native_bound_prepare_gate(op)
+                    self.assertEqual(json.loads(plan_file.read_bytes()), valid_found)
+                    self.assertEqual((store.root / "operation.json").read_bytes(), original)
+                    self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+                    self.assertFalse(native_lifecycle_gate("common-apply", root=store.root)["safe_to_mutate"])
+            disabled = {**found, "candidate": {"general": {"enabled": "0"},
+                                               "hostlist": {"mode": "list"}}}
+            plan_file.write_text(json.dumps(disabled))
+            native_bound_prepare_gate(op)
+            self.assertEqual(json.loads(plan_file.read_bytes()), disabled)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original)
+            self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+            self.assertFalse(native_lifecycle_gate("common-apply", root=store.root)["safe_to_mutate"])
+            for malformed in (
+                    {k: v for k, v in disabled.items() if k not in ("found_batch", "found_intent")},
+                    {k: v for k, v in disabled.items() if k != "found_batch"},
+                    {k: v for k, v in disabled.items() if k != "found_intent"},
+                    {**disabled, "candidate": {"general": {"enabled": 0}, "hostlist": {"mode": "list"}}},
+                    {**disabled, "candidate": {"general": {"enabled": "0"}, "hostlist": {"mode": "auto"}}},
+                    {k: v for k, v in found.items() if k != "found_batch"},
+                    {k: v for k, v in found.items() if k != "found_intent"},
+                    {**found, "found_intent": {**found["found_intent"], "config_revision": "0" * 64}},
+                    {**found, "found_intent": {**found["found_intent"], "commit_authorized": True}},
+                    {**found, "found_intent": {**found["found_intent"], "commit_authorized": 0}},
+                    {**found, "found_batch": {}},
+                    {**found, "found_batch": {**rows, "foreign": {}}},
+                    {**found, "found_batch": {**rows, "auto": {**rows["auto"], "before_revision": "0" * 64}}},
+                    {**found, "found_batch": {**rows, "auto": {**rows["auto"], "before_inode": 1.0}}},
+                    {**found, "changed_fields": None},
+                    {**found, "candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "auto"}}}):
+                with self.subTest(malformed_found=malformed):
+                    plan_file.write_text(json.dumps(malformed))
+                    with self.assertRaises(SharedOperationError):
+                        native_bound_prepare_gate(op)
+                    self.assertEqual((store.root / "operation.json").read_bytes(), original)
+            plan_file.write_text(json.dumps(plan))
+            # A list-only edit preserves the native, unedited OptionField
+            # dictionary in the actual PHP plan. Labels are not authority.
+            for selected_mode in ("all", "list"):
+                for on, off in ((1, 0), (True, False), ("1", "0")):
+                    with self.subTest(mode=selected_mode, selected=on):
+                        options = {name: {"value": "display " + name,
+                                          "selected": on if name == selected_mode else off}
+                                   for name in ("all", "list", "auto")}
+                        native_plan = {**plan, "candidate": {
+                            **plan["candidate"], "hostlist": {"mode": options}}}
+                        plan_file.write_text(json.dumps(native_plan))
+                        native_bound_prepare_gate(op)
+            for options in (
+                    {},
+                    {"list": {"selected": 0}},
+                    {"all": {"selected": 1}, "list": {"selected": 1}},
+                    {"list": {"selected": 1}, "auto": {"selected": 1}},
+                    {"list": {"selected": 0}, "auto": {"selected": 1}},
+                    {"list": {"value": "List"}},
+                    {"list": {"selected": 2}},
+                    {"list": {"selected": 1.0}},
+                    {"list": {"selected": "true"}},
+                    {"list": {"selected": None}},
+                    {"list": 1},
+                    {"list": {"selected": 1}, "foreign": {"selected": 0}},
+                    {"foreign": {"selected": 1}},
+                    [{"list": {"selected": 1}}]):
+                with self.subTest(invalid_mode=options):
+                    native_plan = {**plan, "candidate": {
+                        **plan["candidate"], "hostlist": {"mode": options}}}
+                    plan_file.write_text(json.dumps(native_plan))
+                    with self.assertRaises(SharedOperationError):
+                        native_bound_prepare_gate(op)
+            plan_file.write_text(json.dumps(plan))
+            self.assertFalse(native_lifecycle_gate("common-apply", root=store.root)["safe_to_mutate"])
+            for patch_plan in ({"dependencies": "0" * 64}, {"found_intent": {}},
+                               {"candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "auto"}}},
+                               {"candidate": []}, {"page": "voice"}):
+                with self.subTest(plan=patch_plan):
+                    plan_file.write_text(json.dumps({**plan, **patch_plan}))
+                    with self.assertRaises(SharedOperationError):
+                        native_bound_prepare_gate(op)
+            plan_file.write_text(json.dumps(plan))
+            for bad in (old["id"], "invalid"):
+                with self.assertRaises(SharedOperationError):
+                    native_bound_prepare_gate(bad)
+            residue = candidate / "release"
+            residue.mkdir()
+            with self.assertRaises(SharedOperationError):
+                native_bound_prepare_gate(op)
+            residue.rmdir()
+            xml.unlink()
+            xml.symlink_to(plan_file)
+            with self.assertRaises(RuntimeError):
+                native_bound_prepare_gate(op)
+            xml.unlink()
+            xml.write_bytes(b"detached XML")
+            xml.chmod(0o600)
+            pins.side_effect = RuntimeError("foreign original pin")
+            with self.assertRaises(RuntimeError):
+                native_bound_prepare_gate(op)
+            pins.side_effect = None
+            for phase in ("activated", "restored"):
+                store._persist_record({**record, "phase": phase})
+                with self.assertRaises(SharedOperationError):
+                    native_bound_prepare_gate(op)
+            store._persist_record(record)
+            self.assertEqual((store.root / "operation.json").read_bytes(), original)
+            self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+            self.assertEqual(xml.read_bytes(), b"detached XML")
+            self.assertEqual(json.loads(plan_file.read_bytes()), plan)
+
+    def test_bound_voice_running_stage_is_page_scoped_read_only(self):
+        import os
+        from shared_apply_operation import native_bound_list_running_gate
+        from shared_apply_render import regular
+        from neutral_schema3_saved_wan_preimage import SavedWanPreimageRefused
+
+        uid = os.geteuid()
+        op = "2" * 32
+        for prior_page in ("strategies", "voice"):
+            with self.subTest(prior_page=prior_page), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                old = detail("1" * 32)
+                if prior_page == "strategies":
+                    old = {**old, "page": prior_page, "changed_fields": ["general.enabled"]}
+                pin = {"schema": 1, "generation": old["id"], "root_sha256": "c" * 64,
+                       "seal_sha256": "d" * 64, "candidate_sha256": old["candidate"]}
+                record = {"schema": 1, "phase": "committed", "detail": old, "manifest": pin}
+                root = Path(tmp)
+                work = root / "work"
+                work.mkdir(mode=0o700)
+                candidate = work / op
+                candidate.mkdir(mode=0o700)
+                xml = candidate / "candidate.xml"
+                xml.write_bytes(b"detached XML")
+                xml.chmod(0o600)
+                plan_file = candidate / "plan.json"
+                fields = ["voice.telegram.enabled"]
+                plan = {"result": "prepared", "page": "voice", "dependencies": old["candidate"],
+                        "changed_fields": fields,
+                        "candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "list"}}}
+                plan_file.write_text(json.dumps(plan))
+                plan_file.chmod(0o600)
+                store = SharedApplyOperation(root / "journal", owner=uid)
+                store._persist_record(record)
+                original = (store.root / "operation.json").read_bytes()
+                stack.enter_context(patch("shared_apply_operation.SharedApplyOperation", return_value=store))
+                stack.enter_context(patch("shared_apply_operation.sys.platform", "freebsd15"))
+                stack.enter_context(patch("shared_apply_operation.os.geteuid", return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("shared_apply_seal.WORK", work))
+                stack.enter_context(patch("shared_apply_render.regular", side_effect=
+                    lambda path, owner, **kw: regular(path, uid, **kw)))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=json.dumps({"service":{"enabled":True,"target_mode":"list"}})))
+                start = stack.enter_context(patch("shared_apply_operation.native_bound_start_preflight",
+                    return_value="running"))
+                receipt = {"result":"prepared", "snapshot":"e"*64, "candidate":"e"*64,
+                           "base":old["candidate"], "enabled":"1", "fields":fields, "changes":1}
+                php = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_preflight",
+                    return_value=receipt))
+                self.assertEqual(native_bound_list_running_gate(op, page="voice"), record)
+                self.assertTrue(all(call.args == (old["id"], prior_page) for call in start.call_args_list))
+                self.assertEqual(php.call_count, 2)
+                self.assertTrue(all(call.args == (op, "voice") for call in php.call_args_list))
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op)  # Existing selector stays Strategies-only.
+                for delta in ({"page":"strategies"}, {"changed_fields":[]}, {"changed_fields":fields*2},
+                              {"found_intent":None}, {"found_batch":{}}, {"dependencies":"0"*64},
+                              {"candidate":{"general":{"enabled":"0"},"hostlist":{"mode":"list"}}},
+                              {"candidate":{"general":{"enabled":"1"},"hostlist":{"mode":"auto"}}}):
+                    with self.subTest(delta=delta):
+                        plan_file.write_text(json.dumps({**plan, **delta}))
+                        with self.assertRaises(SharedOperationError):
+                            native_bound_list_running_gate(op, page="voice")
+                plan_file.write_text(json.dumps(plan))
+                for delta in ({"base":"0"*64}, {"snapshot":"0"*64}, {"fields":["general.enabled"]},
+                              {"enabled":"0"}, {"changes":2}, {"extra":True}):
+                    php.return_value = {**receipt, **delta}
+                    with self.assertRaises(SavedWanPreimageRefused):
+                        native_bound_list_running_gate(op, page="voice")
+                php.return_value = {**receipt, "candidate":old["candidate"]}
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op, page="voice")
+                php.return_value = receipt
+                start.return_value = "stopped"
+                with self.assertRaises(SharedOperationError):
+                    native_bound_list_running_gate(op, page="voice")
+                start.return_value = "running"
+                return_fields = ["strategy.trafficargs"]
+                return_plan = {**plan, "page":"strategies", "changed_fields":return_fields}
+                plan_file.write_text(json.dumps(return_plan))
+                php.return_value = {**receipt,"fields":return_fields}
+                if prior_page == "voice":
+                    self.assertEqual(native_bound_list_running_gate(op, page="strategies-after-voice"), record)
+                    self.assertEqual(php.call_args.args,(op,"strategies"))
+                else:
+                    with self.assertRaises(SharedOperationError):
+                        native_bound_list_running_gate(op, page="strategies-after-voice")
+                plan_file.write_text(json.dumps(plan))
+                self.assertEqual((store.root / "operation.json").read_bytes(), original)
+                self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+                self.assertEqual(xml.read_bytes(), b"detached XML")
+                self.assertEqual(json.loads(plan_file.read_bytes()), plan)
+
+    def test_retired_gui_stage_requires_completed_original_p2a_no_repair(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import Mock, MagicMock
+        from shared_apply_operation import native_bound_stopped_gui_gate
+
+        old = detail()
+        record = {"schema": 1, "phase": "committed", "detail": old,
+                  "manifest": {"schema": 2, "generation": old["id"],
+                      "root_sha256": "c" * 64, "seal_sha256": "d" * 64,
+                      "candidate_sha256": old["candidate"]}}
+        proof = SimpleNamespace(operation_id=old["id"], generation=old["id"],
+                     owner_candidate_sha256=old["candidate"], owner=object())
+        stopped = {"state": "stopped", "source": "native-common",
+                   "config_digest": old["candidate"]}
+        store = Mock(read=Mock(return_value=record))
+        queue = MagicMock()
+        receipts = MagicMock()
+        receipts._generation.return_value = Path("/no-real-epoch")
+        with ExitStack() as stack:
+            def seam(name, **kw):
+                return stack.enter_context(patch(name, **kw))
+            seam("shared_apply_operation.sys.platform", new="freebsd15")
+            seam("shared_apply_operation.os.geteuid", return_value=0)
+            seam("shared_apply_operation.SharedApplyOperation", return_value=store)
+            seam("voice_ipfw_adapter.require_lifecycle_lock")
+            seam("neutral_root_stage.verify_original_operation_pins")
+            root = seam("neutral_root_stage._verify_original_pinned_root",
+                return_value=b'{"service":{"enabled":true,"target_mode":"auto"}}')
+            state = seam("voice_live_inspect.examine_shared", return_value=stopped)
+            seam("neutral_schema3_quiescent_preimage._zero_processes")
+            empty = seam("neutral_schema3_quiescent_preimage._safe_empty_directory")
+            seam("neutral_schema3_previous_physical._full_prior_tree", return_value="tree")
+            seam("neutral_schema3_quiescent_preimage._empty_kernel", return_value="kernel")
+            seam("pwd.getpwnam", return_value=SimpleNamespace(pw_gid=1001))
+            seam("auto_detect_queue.DurableInbox", return_value=queue)
+            seam("auto_detect_epoch_receipts.EpochReceipts", return_value=receipts)
+            seam("auto_detect_epoch_receipts._read", return_value=b"ready")
+            attest = seam("auto_detect_owner.attest_learning_stopped_generation", return_value=proof)
+            retirement = seam("auto_detect_learning_retirement.retired_learning_stopped", return_value=True)
+            seam("neutral_schema3_quiescent_preimage._verify_idle_producer", return_value=("idle",))
+            self.assertEqual(native_bound_stopped_gui_gate(), 2)
+            self.assertEqual(queue.exclusive.call_count, 2)
+            for call in queue.exclusive.call_args_list:
+                self.assertEqual(call.kwargs, {"existing_only": True})
+            for call in retirement.call_args_list:
+                self.assertIs(call.kwargs["repair"], False)
+            empty.assert_not_called()
+            retirement.reset_mock()
+            state.return_value = {**stopped, "state": "ready"}
+            with self.assertRaises(SharedOperationError):
+                native_bound_stopped_gui_gate()
+            retirement.assert_not_called()
+            state.return_value = stopped
+            retirement.return_value = False
+            with self.assertRaises(SharedOperationError):
+                native_bound_stopped_gui_gate()
+            retirement.return_value = True
+            attest.return_value = SimpleNamespace(**{**vars(proof), "generation": "0"*32})
+            with self.assertRaises(SharedOperationError):
+                native_bound_stopped_gui_gate()
+            attest.return_value = proof
+            root.return_value = b'{"service":{"enabled":false,"target_mode":"list"}}'
+            with self.assertRaises(SharedOperationError):
+                native_bound_stopped_gui_gate()
+            store._persist_record.assert_not_called()
+            # Reuse only the real previous pin after a terminal rollback;
+            # even a valid abandoned root cannot become the old owner.
+            from shared_apply_operation import restored_retired_found_owner
+            abandoned = {"id": "2"*32, "page": "strategies",
+                         "base": old["candidate"], "candidate": "e"*64,
+                         "changed_fields": ["general.enabled"]}
+            abandoned_pin = {**record["manifest"], "schema": 1,
+                             "generation": abandoned["id"],
+                             "candidate_sha256": abandoned["candidate"]}
+            restored = {"schema": 1, "phase": "restored", "detail": abandoned,
+                        "previous": old, "previous_manifest": record["manifest"],
+                        "manifest": abandoned_pin}
+            store.read.return_value = restored
+            root.return_value = b'{"service":{"enabled":true,"target_mode":"auto"}}'
+            self.assertTrue(restored_retired_found_owner(restored))
+            self.assertEqual(native_bound_stopped_gui_gate(), 2)
+            self.assertEqual(root.call_args.kwargs["detail"], old)
+            self.assertEqual(root.call_args.kwargs["binding"], record["manifest"])
+            self.assertEqual(attest.call_args.kwargs, {"restored_record": restored})
+            unbound = {k: v for k, v in restored.items() if k != "manifest"}
+            store.read.return_value = unbound
+            self.assertEqual(native_bound_stopped_gui_gate(), 2)
+            for forbidden in (old["id"], abandoned["id"]):
+                with self.assertRaises(SharedOperationError):
+                    native_bound_stopped_gui_gate(forbidden)
+            store.read.return_value = {**restored,
+                "detail": {**abandoned, "base": "f"*64}}
+            with self.assertRaises(SharedOperationError):
+                native_bound_stopped_gui_gate()
+            store._persist_record.assert_not_called()
+
     def test_native_gate_uses_only_trusted_shared_apply_owner(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
@@ -819,10 +2186,12 @@ class TestJournal(unittest.TestCase):
                               "voice-cutover-legacy-whole-receipt"):
                 (root/abandoned).write_text("retired-old-evidence")
             self.assertTrue(native_lifecycle_gate(root=shared)["safe_to_mutate"])
+            self.assertFalse(native_lifecycle_gate("common-existing-unbound-auto",root=shared)["safe_to_mutate"])
             self.assertFalse(shared.exists())
             d1=detail()
             self.assertTrue(native_lifecycle_gate(root=shared)["safe_to_mutate"])
             j.advance("prepared",d1)
+            self.assertFalse(native_lifecycle_gate("common-existing-unbound-auto",root=shared)["safe_to_mutate"])
             self.assertFalse(native_lifecycle_gate("strategy-lab-native",root=shared)["safe_to_mutate"])
             self.assertFalse(native_lifecycle_gate(root=shared)["safe_to_mutate"])
             j.advance("activating",d1)
@@ -838,6 +2207,14 @@ class TestJournal(unittest.TestCase):
             self.assertFalse(native_lifecycle_gate(root=shared)["safe_to_mutate"])
             self.assertTrue(native_lifecycle_gate("common-apply",root=shared)["safe_to_mutate"])
             self.assertTrue(native_lifecycle_gate("strategy-lab-native",root=shared)["safe_to_mutate"])
+            self.assertTrue(native_lifecycle_gate("common-existing-unbound-auto",root=shared)["safe_to_mutate"])
+            unbound = j.read()
+            # Exact current immutable-root record must never use the old route.
+            pin = {"schema": 1, "generation": d1["id"], "root_sha256": "a"*64,
+                   "seal_sha256": "b"*64, "candidate_sha256": d1["candidate"]}
+            j._persist_record({**unbound, "manifest": pin})
+            self.assertFalse(native_lifecycle_gate("common-existing-unbound-auto",root=shared)["safe_to_mutate"])
+            j._persist_record(unbound)
             self.assertFalse(native_lifecycle_gate(root=shared)["safe_to_mutate"])
             with self.assertRaises(SharedOperationError):
                 native_lifecycle_gate("legacy-skip",root=shared)

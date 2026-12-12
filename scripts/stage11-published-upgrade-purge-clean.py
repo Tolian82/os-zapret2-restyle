@@ -52,7 +52,11 @@ def command(argv, *, timeout=180, allowed=(0,)):
         raise Refusal("COMMAND_EXECUTION_FAILED:" + argv[0]) from exc
     if result.returncode not in allowed:
         # Never print arbitrary command stdout, Config values or filenames.
-        raise Refusal("NATIVE_COMMAND_FAILED:" + Path(argv[0]).name +
+        name = Path(argv[0]).name
+        # Only known literal pkg verbs, never operands or raw stderr.
+        verb = (":" + argv[1] if name == "pkg" and len(argv) > 1 and
+                argv[1] in ("info", "query", "config", "repo", "update", "add", "upgrade", "install") else "")
+        raise Refusal("NATIVE_COMMAND_FAILED:" + name + verb +
                       ":rc=" + str(result.returncode))
     return result
 
@@ -411,6 +415,17 @@ def self_test():
     assert "G11PublishedAcceptance" not in "Zapret2Restyle"
     assert pkg_version.__name__ == "pkg_version"
     assert OLD[0] == "0.6.3_1" and NEW[0] == "0.6.3_29"
+    from unittest.mock import patch
+    for verb in ("repo", "update", "add", "upgrade", "install", "unknown-private-verb"):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, "private stdout", "private stderr")):
+            try:
+                command(["/usr/sbin/pkg", verb, "private operand"])
+            except Refusal as error:
+                suffix = ":" + verb if verb != "unknown-private-verb" else ""
+                assert str(error) == "NATIVE_COMMAND_FAILED:pkg" + suffix + ":rc=1"
+            else:
+                raise AssertionError("failed pkg command accepted")
     print("PASS_G11_PUBLISHED_SOURCE_SHAPES=1")
 
 if __name__ == "__main__":

@@ -7,6 +7,11 @@ on:
       - scripts/test-purge-os-zapret2-restyle.py
       - scripts/stage2-opnsense-real-native-purge.py
       - .github/workflows/g01-native-disposable-purge.yml
+  push:
+    branches: [draft/tz6v5-s10-integration-repair]
+    paths:
+      - scripts/stage2-opnsense-real-native-purge.py
+      - .github/workflows/g01-native-disposable-purge.yml
   workflow_dispatch:
     inputs:
       dry_source_only:
@@ -37,7 +42,7 @@ jobs:
           python3.13 scripts/test-purge-os-zapret2-restyle.py -v
           python3.13 scripts/test-g10a-packaged-purge.py -v
       - name: Isolated FreeBSD 15 / OPNsense 26.7 genuine pkg install then full destructive G01 purge
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_source_only != true) }}
+        if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_source_only != true) }}
         uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
         with:
           release: "26.7"
@@ -50,6 +55,7 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             GITHUB_ACTIONS=true ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1 ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1 ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" ZAPRET2_STAGE0_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" /usr/local/bin/python3 scripts/stage2-opnsense-real-native-clean-install.py
             GITHUB_ACTIONS=true ZAPRET2_NATIVE_BUILD_CI=1 ZAPRET2_G01_DISPOSABLE_NATIVE=1 ZAPRET2_PURGE_DISPOSABLE_GUEST=1 ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}" /usr/local/bin/python3 scripts/stage2-opnsense-real-native-purge.py

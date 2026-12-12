@@ -36,6 +36,19 @@ class MultipartUploadTests(unittest.TestCase):
         self.name = modern_name
         self.assertEqual(self.read(), self.body)
 
+    def test_large_list_separate_purpose_and_exact_bytes(self):
+        self.body = b"example.org\n" * 50000
+        self.name.write_bytes(self.body)
+        with self.assertRaises(UploadRefused):
+            self.read()  # original found size cap stays unchanged
+        args = (self.name, len(self.body), hashlib.sha256(self.body).hexdigest(), self.uid)
+        self.assertEqual(read_qualified(*args, test_parent=self.root, form_list=True), self.body)
+        with self.assertRaises(UploadRefused):
+            read_qualified(self.name, 1048577, args[2], self.uid, test_parent=self.root, form_list=True)
+        self.name.write_bytes(b"x" + self.body[1:])
+        with self.assertRaises(UploadRefused):
+            read_qualified(*args, test_parent=self.root, form_list=True)
+
     def test_wrong_digest(self):
         with self.assertRaises(UploadRefused):
             self.read(digest="0" * 64)

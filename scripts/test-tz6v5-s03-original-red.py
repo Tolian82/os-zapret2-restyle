@@ -36,8 +36,8 @@ PRODUCER = HERE / "test-p2e-original-shared-build.py"
 SCHEMA = 1
 EXPECTED_RED = (
     "AUTO_LEARNING_FAIL_THRESHOLD_MISSING",
-    "CLI_GLOBAL_HELP_UNIMPLEMENTED",
-    "CLI_RELOAD_HELP_UNIMPLEMENTED",
+    # The historical direct generator is not the final sealed owner.
+    # CLI help is now an independently mandatory positive S11-C probe.
     "REFERENCE_MANIFEST_UNAVAILABLE",
 )
 # S05a has turned the original native status JSON/FD9 RED into physically
@@ -207,7 +207,13 @@ def help_probe(argv: list[str]) -> dict:
             env=env, capture_output=True, text=True, timeout=12,
             cwd=ROOT, check=False)
         need(not path.exists(), "HELP_OR_UNSUPPORTED_CLI_MUTATED_FD9_FILE")
+        wanted = ("start|stop|restart|reload|status" if argv == ["--help"]
+                  else "Usage: zapret_service.sh reload")
+        need(result.returncode == 0 and wanted in result.stdout and
+             not result.stderr and (argv == ["--help"] or "--check [--json]" in result.stdout),
+             "S03_CURRENT_HELP_CONTRACT_REFUSED")
         return {"argv": argv, "rc": result.returncode,
+                "usage_valid": True,
                 "stdout_bytes": len(result.stdout.encode()),
                 "stderr_bytes": len(result.stderr.encode()),
                 "no_fd9_io": True}
@@ -320,10 +326,7 @@ def capture(*, native_status: bool = False) -> dict:
     got_red = []
     if learning["fail_threshold_one_count"] != learning["learning_count"]:
         got_red.append("AUTO_LEARNING_FAIL_THRESHOLD_MISSING")
-    if help_global["rc"] != 0:
-        got_red.append("CLI_GLOBAL_HELP_UNIMPLEMENTED")
-    if help_reload["rc"] != 0:
-        got_red.append("CLI_RELOAD_HELP_UNIMPLEMENTED")
+    # Actual help_probe above fails closed if the now-implemented CLI regresses.
     if not matrix["ordered_auto_voice"]["manifest_reference_only"]:
         got_red.append("REFERENCE_MANIFEST_UNAVAILABLE")
     native = disposable_native_status() if native_status else None
@@ -372,6 +375,13 @@ def verify(report: dict, target: bool) -> None:
               "empty_strategy_all", "large_manual_list",
               "youtube_explicit_list"} == set(cases),
          "ORIGINAL_MATRIX_INCOMPLETE")
+    help_rows = report.get("help", [])
+    need(isinstance(help_rows, list) and len(help_rows) == 2 and
+         [row.get("argv") for row in help_rows] == [["--help"], ["reload", "--help"]] and
+         all(row.get("rc") == 0 and row.get("usage_valid") is True and
+             row.get("no_fd9_io") is True and row.get("stderr_bytes") == 0 and
+             row.get("stdout_bytes", 0) > 0 for row in help_rows),
+         "S03_CURRENT_HELP_EVIDENCE_MISSING")
     red = sorted(report.get("observed_red", []))
     if target:
         if red:

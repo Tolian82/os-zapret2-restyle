@@ -71,13 +71,13 @@ final class SharedApplyFoundIntent
                 'cross_source_validated' => false, 'commit_authorized' => false];
     }
 
-    public static function metadata(array $data): array
+    public static function metadata(array $data, bool $list = false): array
     {
         if (array_keys($data) !== ['path', 'size', 'sha256', 'owner_uid'] ||
             !is_string($data['path']) ||
             preg_match(self::UPLOAD_PATH, $data['path']) !== 1 ||
             !is_int($data['size']) || $data['size'] < 1 ||
-            $data['size'] > self::MAX_JSON ||
+            $data['size'] > ($list ? 1048576 : self::MAX_JSON) ||
             !is_string($data['sha256']) ||
             preg_match(self::SHA, $data['sha256']) !== 1 ||
             !is_int($data['owner_uid']) || $data['owner_uid'] < 0) {
@@ -92,13 +92,16 @@ final class SharedApplyFoundIntent
      * This structural first gate is portable; the second checks PHP's
      * actual uploaded-file table and pins file content.
      */
-    public static function httpFileShape(array $files): ?array
+    public static function httpFileShape(array $files, ?string $listField = null): ?array
     {
         if ($files === []) {
             return null; // ordinary Strategies Apply is unchanged
         }
-        if (array_keys($files) !== ['found_intent'] ||
-            !is_array($entry = $files['found_intent'])) {
+        $field = $listField === null ? 'found_intent' : 'list_' . $listField;
+        $filename = $listField === null ? 'found-intent.json' : $field . '.txt';
+        $maximum = $listField === null ? self::MAX_JSON : 1048576;
+        if (array_keys($files) !== [$field] ||
+            !is_array($entry = $files[$field])) {
             throw new \InvalidArgumentException('Untrusted found upload field');
         }
         $allowed = ['name', 'type', 'tmp_name', 'error', 'size', 'full_path'];
@@ -112,13 +115,13 @@ final class SharedApplyFoundIntent
                 throw new \InvalidArgumentException('Incomplete PHP upload');
             }
         }
-        if ($entry['name'] !== 'found-intent.json' ||
+        if ($entry['name'] !== $filename ||
             !is_string($entry['tmp_name']) ||
             !is_int($entry['error']) || $entry['error'] !== UPLOAD_ERR_OK ||
             !is_int($entry['size']) || $entry['size'] < 1 ||
-            $entry['size'] > self::MAX_JSON ||
+            $entry['size'] > $maximum ||
             (isset($entry['full_path']) &&
-             $entry['full_path'] !== 'found-intent.json') ||
+             $entry['full_path'] !== $filename) ||
             (isset($entry['type']) && !is_string($entry['type']))) {
             throw new \InvalidArgumentException('Untrusted native PHP upload');
         }
@@ -129,9 +132,10 @@ final class SharedApplyFoundIntent
     }
 
     /** Read once within the original authenticated HTTP request. No writes. */
-    public static function uploadedMetadata(array $files): ?array
+    public static function uploadedMetadata(array $files, ?string $listField = null,
+                                            ?string &$content = null): ?array
     {
-        $file = self::httpFileShape($files);
+        $file = self::httpFileShape($files, $listField);
         if ($file === null) {
             return null;
         }
@@ -167,7 +171,7 @@ final class SharedApplyFoundIntent
         }
         try {
             $opened = fstat($fp);
-            $bytes = stream_get_contents($fp, self::MAX_JSON + 1);
+            $bytes = stream_get_contents($fp, ($listField === null ? self::MAX_JSON : 1048576) + 1);
             $finished = fstat($fp);
         } finally {
             fclose($fp);
@@ -181,20 +185,29 @@ final class SharedApplyFoundIntent
             throw new \InvalidArgumentException('Native PHP upload changed');
         }
         // Root independently verifies owner, nofollow inode, size and SHA.
+        if ($listField !== null) $content = $bytes;
         return self::metadata([
             'path' => $path, 'size' => $file['size'],
             'sha256' => hash('sha256', $bytes), 'owner_uid' => $before['uid'],
-        ]);
+        ], $listField !== null);
     }
 
     /** Synchronously called only by original native FD9 request stage. */
     public static function consume(array $metadata, string $configRevision): array
     {
-        $data = self::metadata($metadata);
+        return self::validateJson(self::readUpload($metadata), $configRevision);
+    }
+
+    /** Same synchronous upload reader, with a separate bounded list purpose. */
+    public static function readUpload(array $metadata, bool $list = false): string
+    {
+        $data = self::metadata($metadata, $list);
         $pipes = [];
+        $command = [self::PYTHON, self::READER, $data['path'], (string)$data['size'],
+            $data['sha256'], (string)$data['owner_uid']];
+        if ($list) $command[] = 'form-list';
         $process = @proc_open(
-            [self::PYTHON, self::READER, $data['path'], (string)$data['size'],
-             $data['sha256'], (string)$data['owner_uid']],
+            $command,
             [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'],
              2 => ['file', '/dev/null', 'a']],
             $pipes, null, ['LC_ALL' => 'C', 'PATH' => '/usr/bin:/bin:/usr/local/bin']
@@ -202,10 +215,11 @@ final class SharedApplyFoundIntent
         if (!is_resource($process)) {
             throw new \RuntimeException('found-intent-upload-reader');
         }
-        $raw = stream_get_contents($pipes[1], self::MAX_JSON + 1);
+        $raw = stream_get_contents($pipes[1], $data['size'] + 1);
         fclose($pipes[1]);
         $status = proc_close($process);
-        if ($status !== 0 || !is_string($raw) || strlen($raw) !== $data['size']) {
+        if ($status !== 0 || !is_string($raw) || strlen($raw) !== $data['size'] ||
+            !hash_equals($data['sha256'], hash('sha256', $raw))) {
             $reason = $status === 69 && is_string($raw) ? trim($raw) : '';
             if (!in_array($reason, ['metadata', 'path', 'directory', 'inode',
                     'missing', 'reader', 'changed'], true)) {
@@ -213,6 +227,6 @@ final class SharedApplyFoundIntent
             }
             throw new \RuntimeException('found-intent-upload-' . $reason);
         }
-        return self::validateJson($raw, $configRevision);
+        return $raw;
     }
 }

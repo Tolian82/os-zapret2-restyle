@@ -1,5 +1,66 @@
 #!/bin/sh
 
+# S11-C: public option grammar BEFORE backend imports, FD9, Config, PID or IPFW.
+# This validates syntax only. No second lifecycle owner or physical path.
+# Explicit force is restricted to verified original bound Auto owners.
+zapret_cli_usage()
+{
+    case "${1:-}" in
+        start|stop|restart)
+            printf 'Usage: zapret_service.sh %s [--force|--help]\n' "$1"
+            printf '       --force: verified original bound Auto owner only\n'
+            ;;
+        reload)
+            printf 'Usage: zapret_service.sh reload [--check [--json]|--help]\n'
+            printf '       reload: request reread of the verified running generation\n'
+            ;;
+        status)
+            printf 'Usage: zapret_service.sh status [--json]\n'
+            ;;
+        *)
+            printf '%s\n' 'Usage: zapret_service.sh start|stop|restart|reload|status [OPTIONS]'
+            printf '%s\n' '       Use COMMAND --help for supported options.'
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    --help)
+        [ "$#" -eq 1 ] || { echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64; }
+        zapret_cli_usage
+        exit 0
+        ;;
+    start|stop|restart|reload|status)
+        if [ "${2:-}" = --help ]; then
+            [ "$#" -eq 2 ] || { echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64; }
+            zapret_cli_usage "$1"
+            exit 0
+        fi
+        case "$1" in
+            start|stop|restart)
+                case "$#:${2:-}" in
+                    1:|2:--configd-receipt|2:--force) ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+            reload)
+                case "$#:${2:-}:${3:-}" in
+                    1::) _reload_format=request ;;
+                    2:--check:) _reload_format=plain ;;
+                    3:--check:--json) _reload_format=json ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+            status)
+                case "$#:${2:-}" in
+                    1:|2:--json) ;;
+                    *) echo 'ERROR: INVALID_ARGUMENT' >&2; exit 64 ;;
+                esac
+                ;;
+        esac
+        ;;
+esac
+
 SCRIPT_DIR="${SCRIPT_DIR:-/usr/local/opnsense/scripts/OPNsense/Zapret}"
 BACKEND_DIR="${BACKEND_DIR:-${SCRIPT_DIR}/backend}"
 PYTHON_RUNTIME="${PYTHON_RUNTIME:-${SCRIPT_DIR}/python_runtime.sh}"
@@ -314,6 +375,15 @@ strategy_lab_semantic_evidence()
     _strategy_lab_semantic_config_hash=$(strategy_lab_semantic_hash_file \
         "${CONFIG}") || return 1
     _strategy_lab_semantic_firewall_hash=$(strategy_lab_semantic_firewall_hash) || return 1
+    # Preserve the original forensic raw argv hash. The optional schema3
+    # witness is a *separate*, fully read-only original-FD9/P2c proof,
+    # not a global relaxation of the Stage90 semantic comparison.
+    _strategy_lab_semantic_bound_auto=null
+    if [ "${_strategy_lab_semantic_state}" = RUNNING ]; then
+        _strategy_lab_semantic_bound_auto=$("${PYTHON_RUNTIME}" \
+            "${BACKEND_DIR}/strategy_lab_semantic_witness.py" 2>/dev/null) || return 1
+        [ -n "${_strategy_lab_semantic_bound_auto}" ] || return 1
+    fi
 
     printf '{"schema":1,"source":"zapret_service","state":"%s",' \
         "${_strategy_lab_semantic_state}"
@@ -321,52 +391,212 @@ strategy_lab_semantic_evidence()
         "${_strategy_lab_semantic_child}" "${_strategy_lab_semantic_supervisor}"
     printf '"runtime_args_hash":"%s","effective_config_hash":"%s",' \
         "${_strategy_lab_semantic_args_hash}" "${_strategy_lab_semantic_config_hash}"
-    printf '"normal_firewall_hash":"%s"}\n' \
-        "${_strategy_lab_semantic_firewall_hash}"
+    printf '"normal_firewall_hash":"%s","bound_auto":%s}\n' \
+        "${_strategy_lab_semantic_firewall_hash}" "${_strategy_lab_semantic_bound_auto}"
 }
 
-strategy_lab_internal_dispatch()
+strategy_lab_cold_running_service()
+{
+    [ "$#" -eq 0 ] || return 64
+    # The existing durable store attests original FD9, real new kernel,
+    # exact retired predecessor and publishes the single original Start intent.
+    # A failed/uncertain action MUST NOT enter any other executor.
+    _lab_cold_old=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        authorize-cold-running) || return $?
+    case "$_lab_cold_old" in ''|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_lab_cold_old}" -eq 32 ] || return 69
+    shared_apply_saved_start_public_service "$_lab_cold_old" || return $?
+    # The existing successor must be actually RUNNING and directly linked.
+    # Receipt-only recovery is separate; it cannot issue a physical Start.
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        complete-cold-running || return 70
+}
+
+# One boot dispatcher, under the same original FD9 for selection, retirement,
+# single Start and receipt. Only explicit no-pending permits normal Boot.
+strategy_lab_cold_boot_service()
+{
+    [ "$#" -eq 0 ] || return 64
+    _lab_boot_route=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+        cold-boot-route) || return 69
+    case "$_lab_boot_route" in
+        none) return 3 ;;
+        stopped)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-stopped || return 69
+            ;;
+        running-start)
+            wan_first_service require || return $?
+            # The existing terminal-only executor verifies an already ready
+            # archive or completes only exactly ACKed retirement. No P1 replay.
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                repair-cold-acked || return 69
+            strategy_lab_cold_running_service || return 70
+            ;;
+        running-receipt)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-running || return 70
+            ;;
+        running-nonauto-start)
+            wan_first_service require || return $?
+            _lab_nonauto_id=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                authorize-cold-nonauto) || return 69
+            case "$_lab_nonauto_id" in ''|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_lab_nonauto_id}" -eq 32 ] || return 69
+            _lab_nonauto_owner=$(shared_apply_inspect_service) || return 69
+            case "$_lab_nonauto_owner" in
+                "committed $_lab_nonauto_id strategies"|"committed $_lab_nonauto_id voice") ;;
+                *) return 69 ;;
+            esac
+            # Reuse the already guarded ordinary unbound Common Start.
+            # No Auto retirement or alternate physical executor.
+            shared_apply_boot_service "$_lab_nonauto_owner" start || return 70
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-nonauto-running || return 70
+            ;;
+        running-nonauto-receipt)
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" \
+                complete-cold-nonauto-running || return 70
+            ;;
+        *) return 69 ;;
+    esac
+    return 0
+}
+
+# C4: seal the existing single-use Lab intent only at the admitted physical
+# transition boundary, under the same inherited FD9. Preflight refusal must
+# not consume an intent for a Stop/Start that could never be attempted.
+strategy_lab_authorize_transition_service()
+{
+    case "${1:-}" in stop|start) ;; *) return 64 ;; esac
+    if [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 1 ]; then
+        "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" authorize \
+            "${STRATEGY_LAB_DURABLE_KIND:-}" "${JOB_ID:-}" "$1" >/dev/null || return 69
+    fi
+}
+
+ordinary_service_owner_service()
+{
+    # Selection only: callers still hold original FD9 and their own admission,
+    # recovery and receipt checks. A failed inspect never becomes legacy.
+    case "$#:${1:-}" in
+        1:terminal|1:package|1:committed|1:recovery) ;;
+        *) return 64 ;;
+    esac
+    if ! shared_apply_has_record_service; then
+        [ "$1" != committed ] || return 69
+        printf '%s\n' legacy
+        return 0
+    fi
+    if [ "$1" = recovery ]; then
+        _ordinary_selected=$(shared_apply_inspect_service --running-auto-recovery) || return 69
+    else
+        _ordinary_selected=$(shared_apply_inspect_service) || return 69
+    fi
+    case "$_ordinary_selected" in
+        committed\ *) printf '%s\n' "$_ordinary_selected" ;;
+        none|restored)
+            case "$1" in
+                terminal) printf '%s\n' legacy ;;
+                recovery) printf '%s\n' "$_ordinary_selected" ;;
+                *) return 69 ;;
+            esac
+            ;;
+        *)
+            [ "$1" = recovery ] || return 69
+            printf '%s\n' "$_ordinary_selected"
+            ;;
+    esac
+}
+
+ordinary_inherited_lifecycle_dispatch()
 {
     : "${PKG_UPDATE_RECORD:=/var/db/zapret2/pkg-update/operation.json}"
     strategy_lab_lock_owner_valid || {
         echo "ERROR: Strategy Lab internal lifecycle action has no lock owner" >&2
         return 77
     }
-    # The Lab's inherited-FD9 internal actions bypass the ordinary service
-    # wrapper. They must honor the SAME native package-update transaction.
+    # Setup already owns setup.lock -> original FD9. Distinguish that
+    # context from a durable Lab job before any observation or actuator.
+    # The historical STRATEGY_LAB_LIFECYCLE_OWNER flag is still the shared
+    # inherited-FD9 transport marker for installed setup/extra resources.
+    case "${1:-}" in
+        upstream-service-status|upstream-service-stop|upstream-service-start)
+            [ "$#" -eq 1 ] || return 64
+            [ "${SETUP_TRANSACTION_LOCK_OWNER:-0}" = 1 ] &&
+            [ "${STRATEGY_LAB_DURABLE_OWNER:-0}" = 0 ] || return 75
+            case "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}:${UPSTREAM_RECOVERY_LIFECYCLE_OWNER:-0}" in
+                1:0|0:1) ;;
+                *) return 75 ;;
+            esac
+            ;;
+        *)
+            # Never use the Lab/extra-resource context as an alternate
+            # setup transport or consume Lab intent from an installer.
+            [ "${UPSTREAM_RUNTIME_LIFECYCLE_OWNER:-0}:${UPSTREAM_RECOVERY_LIFECYCLE_OWNER:-0}" = 0:0 ] || return 75
+            ;;
+    esac
+    # Inherited-FD9 actions bypass the ordinary service wrapper, but honor
+    # the SAME native package-update transaction.
     if [ -e "${PKG_UPDATE_RECORD}" ] || [ -L "${PKG_UPDATE_RECORD}" ]; then
-        case "${1:-}" in strategy-lab-status|strategy-lab-evidence) ;;
+        case "${1:-}" in strategy-lab-status|upstream-service-status|strategy-lab-evidence) ;;
             *) echo "ERROR: protected package update requires review" >&2
                return 69 ;;
         esac
     fi
 
-    # Strategy Lab already owns inherited lockf fd 9 and calls these
-    # privileged internal actions directly. Do not let its stop/start
-    # bypass the pending whole-runtime/IPFW journal guard simply because
-    # no new service_with_lifecycle_lock invocation occurs.
+    # Both admitted contexts borrow original FD9. Share the same guarded
+    # physical owner selection and actuators; never re-enter the public CLI.
+    # The legacy-named native journal gate remains the original policy;
+    # only a durable Lab job may record a Lab transition intent.
     case "${1:-}" in
-        strategy-lab-status)
+        strategy-lab-status|upstream-service-status)
             service_dispatch status
             ;;
         strategy-lab-evidence)
             strategy_lab_semantic_evidence
             ;;
-        strategy-lab-stop)
-            if shared_apply_has_record_service; then
-                _lab_owner=$(shared_apply_inspect_service) || return 69
+        strategy-lab-stop|upstream-service-stop)
+            _lab_owner=$(ordinary_service_owner_service terminal) || return 69
+            if [ "$_lab_owner" != legacy ]; then
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
+                        strategy_lab_authorize_transition_service stop || return $?
                         shared_apply_stop_service "$_lab_owner"
                         return $?
                         ;;
-                    none|restored) ;;
                     *) return 69 ;;
                 esac
             fi
             preflight_shared_apply_journal || return 69
+            strategy_lab_authorize_transition_service stop || return $?
             stop_service
+            ;;
+        extra-resources-native-build-auto-recovery|extra-resources-native-build-auto-cold|extra-resources-native-join-auto-recovery)
+            [ "$#" -eq 2 ] || return 64
+            [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+            [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] &&
+            [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" != 1 ] || return 75
+            case "$2" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#2}" -eq 32 ] || return 69
+            case "$1" in
+                extra-resources-native-build-auto-recovery)
+                    shared_apply_auto_remove_recovery_build_service "$2" ;;
+                extra-resources-native-build-auto-cold)
+                    shared_apply_auto_remove_cold_build_service "$2" ;;
+                extra-resources-native-join-auto-recovery)
+                    (
+                        _auto_remove_join_queue=/var/db/zapret2-auto-detect/worker.lock
+                        [ -f "$_auto_remove_join_queue" ] && [ ! -L "$_auto_remove_join_queue" ] || exit 70
+                        exec 3<>"$_auto_remove_join_queue" || exit 70
+                        /usr/bin/lockf -s -t 0 3 || exit 70
+                        shared_apply_native_config auto-remove-recovery-join "$2" strategies --queue-fd=3
+                    ) ;;
+            esac ;;
+        extra-resources-native-retire-auto-trial)
+            [ "$#" -eq 2 ] || return 64
+            extra_resources_native_retire_auto_trial_service "$2"
             ;;
         extra-resources-native-recover-prepared)
             [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
@@ -395,30 +625,47 @@ strategy_lab_internal_dispatch()
             [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
             extra_resources_native_build_saved_service
             ;;
-        strategy-lab-start)
-            # Internal Strategy Lab start inherits FD9. A direct caller must
-            # not bypass the external launcher WAN-first gate before ANY
+        strategy-lab-cold-running)
+            shift
+            strategy_lab_cold_running_service "$@"
+            ;;
+        strategy-lab-start|upstream-service-start)
+            # Internal Start inherits FD9. A direct caller must not bypass
+            # the external launcher WAN-first gate before ANY
             # common/legacy engine or IPFW owner restoration.
             wan_first_service require || return $?
-            if shared_apply_has_record_service; then
-                _lab_owner=$(shared_apply_inspect_service) || return 69
+            _lab_owner=$(ordinary_service_owner_service terminal) || return 69
+            if [ "$_lab_owner" != legacy ]; then
                 case "$_lab_owner" in
                     committed\ *)
                         preflight_shared_apply_journal strategy-lab-native || return 69
-                        shared_apply_boot_service "$_lab_owner"
+                        strategy_lab_authorize_transition_service start || return $?
+                        # Reuse verified saved Start for bound Strategies Auto.
+                        # Voice and older Common Boot keep their existing route.
+                        case "$_lab_owner" in
+                            committed\ *\ strategies)
+                                shared_apply_boot_service "$_lab_owner" start ;;
+                            *) shared_apply_boot_service "$_lab_owner" ;;
+                        esac
                         return $?
                         ;;
-                    none|restored) ;;
                     *) return 69 ;;
                 esac
             fi
             preflight_shared_apply_journal || return 69
+            strategy_lab_authorize_transition_service start || return $?
             start_service
             ;;
         *)
             return 64
             ;;
     esac
+}
+
+strategy_lab_internal_dispatch()
+{
+    # Compatibility entry for existing Lab and extra-resource callers.
+    ordinary_inherited_lifecycle_dispatch "$@"
 }
 
 run_strategy_lab_worker()
@@ -435,8 +682,9 @@ run_strategy_lab_worker()
     }
 
     STRATEGY_LAB_LIFECYCLE_OWNER=1
+    STRATEGY_LAB_DURABLE_OWNER=1
     STRATEGY_LAB_SERVICE_SCRIPT="$0"
-    export STRATEGY_LAB_LIFECYCLE_OWNER STRATEGY_LAB_SERVICE_SCRIPT
+    export STRATEGY_LAB_LIFECYCLE_OWNER STRATEGY_LAB_DURABLE_OWNER STRATEGY_LAB_SERVICE_SCRIPT
     exec "${_strategy_lab_worker}" "${_strategy_lab_job_id}"
 }
 
@@ -541,6 +789,34 @@ shared_apply_workspace()
 }
 shared_apply_native_config()
 {
+    # Bound retired Found rollback needs the original P2a BEFORE the
+    # native Config lock. The Python parent invokes this SAME PHP owner.
+    if [ "$#" -eq 3 ] && [ "$1" = found-recover ] && [ "$3" = strategies ]; then
+        "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-found-original "$2"
+        return $?
+    fi
+    if [ "$#" -eq 3 ] && [ "$1" = running-bound-recover ]; then
+        case "$3" in voice|strategies) ;; *) return 69 ;; esac
+        "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-running-original "$2"
+        return $?
+    fi
+    if [ "$#" -eq 3 ] && [ "$1" = stopped-bound-recover ] && [ "$3" = strategies ]; then
+        "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" recover-stopped-original "$2"
+        return $?
+    fi
+    if [ "$#" -eq 3 ] && [ "$3" = strategies ]; then
+        case "$1" in
+            changed-auto-apply|changed-auto-recover|saved-start-locked-reconcile)
+                (
+                    _changed_queue=/var/db/zapret2-auto-detect/worker.lock
+                    [ -f "$_changed_queue" ] && [ ! -L "$_changed_queue" ] || exit 70
+                    exec 3<>"$_changed_queue" || exit 70
+                    /usr/bin/lockf -s -t 0 3 || exit 70
+                    /usr/local/bin/php "${SCRIPT_DIR}/shared_apply_config.php" "$@" --queue-fd=3
+                )
+                return $? ;;
+        esac
+    fi
     /usr/local/bin/php "${SCRIPT_DIR}/shared_apply_config.php" "$@"
 }
 shared_apply_json_field()
@@ -618,6 +894,22 @@ shared_apply_recover_saved_service()
 # An interrupted ACTIVATING can be closed only when every observed
 # resource is still the previous *sealed common* release, i.e. no mutation
 # took effect. Never infer safety from empty IPFW/processes alone.
+# Bound stage deletion and terminal fsync share original P2a/Config/FD9.
+# Only rc 3 from the positively identified unbound journal selects legacy.
+shared_apply_bound_pristine_service()
+{
+    [ "$#" -eq 2 ] || return 70
+    [ -x "${PYTHON_RUNTIME}" ] || return 70
+    if "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+        recover-activating "$1" "$2" --bound-only; then
+        return 0
+    else
+        _bound_pristine_rc=$?
+    fi
+    [ "$_bound_pristine_rc" -eq 3 ] && return 3
+    return 70
+}
+
 shared_apply_recover_activating_pristine_service()
 {
     [ "$#" -eq 1 ] || return 64
@@ -670,6 +962,21 @@ shared_apply_recover_activating_pristine_service()
         [ ! -L "$_shared_pristine_new_dir/release" ] || return 69
         atomic_verify_tree "$_shared_pristine_new_dir/release" "$_shared_pristine_stage" || return 69
         shared_apply_bundle_service verify "$_shared_pristine_id" || return 69
+        # Recheck immutable operation pins and saved old Config at the
+        # existing physical stage-removal boundary, not just entry.
+        preflight_shared_apply_journal common-recover-activating || return 69
+    fi
+    # A bound owner also uses this route if a prior crash already removed
+    # its stage. Never retry another actuator after an uncertain WAL write.
+    if shared_apply_bound_pristine_service "$_shared_pristine_id" "$_shared_pristine_old"; then
+        [ ! -e "$_shared_pristine_stage" ] && [ ! -L "$_shared_pristine_stage" ] || return 70
+        printf "recovered-pristine-id=%s\n" "$_shared_pristine_id"
+        return 0
+    else
+        _shared_pristine_bound_rc=$?
+    fi
+    [ "$_shared_pristine_bound_rc" -eq 3 ] || return 70
+    if [ -e "$_shared_pristine_stage" ] || [ -L "$_shared_pristine_stage" ]; then
         atomic_remove_tree "$_shared_pristine_stage" || return 70
         [ ! -e "$_shared_pristine_stage" ] && [ ! -L "$_shared_pristine_stage" ] || return 70
     fi
@@ -744,6 +1051,20 @@ shared_apply_recover_activated_cold_service()
     fi
     _apply_engine=0
     apply_runtime_attest_engine_inventory || return 69
+    # Bound installed-new recovery uses the original PHP Config owner
+    # for physical IPFW/tree rollback and terminal WAL closure. Only an
+    # exact unbound journal (rc3) can still enter the legacy actuator.
+    if [ "$_shared_cold_phase" != config-saved ]; then
+        if [ ! -x "${PYTHON_RUNTIME}" ]; then return 70; fi
+        if "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+            "finish-$_shared_cold_phase" "$_shared_cold_id" "$_shared_cold_old" --bound-only; then
+            printf "recovered-%s-id=%s\n" "$_shared_cold_phase" "$_shared_cold_id"
+            return 0
+        else
+            _shared_cold_bound_rc=$?
+        fi
+        [ "$_shared_cold_bound_rc" -eq 3 ] || return 70
+    fi
     # On power loss before native Config save, ACTIVATED may contain a whole
     # new release and its exact uncommitted IPFW rules/stage tables. No
     # process may be live. Recover only a verified common predecessor: first
@@ -766,6 +1087,9 @@ shared_apply_recover_activated_cold_service()
            supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE"; then return 69; fi
         _apply_engine=0
         apply_runtime_attest_engine_inventory || return 69
+        if [ "$_shared_cold_phase" != config-saved ]; then
+            preflight_shared_apply_journal "common-recover-$_shared_cold_phase" || return 69
+        fi
         if firewall_shared_runtime verify-staged \
             "$_shared_cold_old_root/release" "$_shared_cold_new_root/release"; then
             # The existing IPFW transaction proves exact active new rules,
@@ -795,6 +1119,9 @@ shared_apply_recover_activated_cold_service()
         atomic_verify_tree "$_shared_cold_new_root/release" "$ACTIVE_DIR" || return 69
         shared_apply_bundle_service verify "$_shared_cold_old" || return 69
         # Existing common atomic helper preserves failed candidate in BACKUP_ROOT.
+        if [ "$_shared_cold_phase" != config-saved ]; then
+            preflight_shared_apply_journal "common-recover-$_shared_cold_phase" || return 69
+        fi
         atomic_install_tree "$_shared_cold_old_root/release" "$ACTIVE_DIR" "$BACKUP_ROOT" >/dev/null || return 70
     fi
     atomic_verify_tree "$_shared_cold_old_root/release" "$ACTIVE_DIR" || return 70
@@ -878,6 +1205,19 @@ shared_apply_recover_activating_parked_service()
     shared_apply_bundle_service verify "$_parked_old" || return 69
     atomic_verify_tree "$_parked_new_root/release" "$_parked_stage" || return 69
     atomic_verify_tree "$_parked_old_root/release" "$_parked_previous" || return 69
+    preflight_shared_apply_journal common-recover-activating || return 69
+    # Bound parked recovery must keep Config locked through the copy
+    # and the original journal fsync. Only a proven unbound owner may
+    # enter the legacy atomic installer below.
+    if [ ! -x "${PYTHON_RUNTIME}" ]; then return 70; fi
+    if "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+        finish-activating "$_parked_id" "$_parked_old" --bound-only; then
+        printf "recovered-parked-id=%s\n" "$_parked_id"
+        return 0
+    else
+        _parked_bound_rc=$?
+    fi
+    [ "$_parked_bound_rc" -eq 3 ] || return 70
     atomic_install_tree "$_parked_old_root/release" "$ACTIVE_DIR" "$BACKUP_ROOT" >/dev/null || return 70
     atomic_verify_tree "$_parked_old_root/release" "$ACTIVE_DIR" || return 70
     atomic_verify_tree "$_parked_new_root/release" "$_parked_stage" || return 70
@@ -917,8 +1257,112 @@ shared_apply_recover_prepared_service()
 # tiny native boot dispatcher, not a second runtime or Config persistence.
 shared_apply_inspect_service()
 {
+    case "$#:${1:-}" in 0:|1:--running-auto-recovery) ;; *) return 64 ;; esac
     [ -x "${PYTHON_RUNTIME}" ] || return 69
-    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" inspect
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" inspect "$@"
+}
+
+# The original RUNNING WAL has its own PHP/FD4 recovery. Do not select
+# any of the STOPPED-only physical recovery actuators on refusal.
+shared_apply_recover_running_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    IFS=' ' read -r _running_phase _running_id _running_page _running_old _running_old_page <<EOF_RUNNING
+$1
+EOF_RUNNING
+    case "$_running_phase" in
+        running-activating|running-activated|running-config-saved) _running_recover_action=running-bound-recover ;;
+        stopped-activating|stopped-activated|stopped-config-saved) _running_recover_action=stopped-bound-recover ;;
+        linked-learning-activating|linked-learning-activated|linked-learning-epoch-finalizing) _running_recover_action=changed-auto-recover ;;
+        *) return 69 ;;
+    esac
+    if [ "$_running_recover_action" = running-bound-recover ]; then
+        case "$_running_page:$_running_old_page" in
+            strategies:strategies|voice:strategies|voice:voice|strategies:voice) ;;
+            *) return 69 ;;
+        esac
+    else
+        [ "$_running_page:$_running_old_page" = strategies:strategies ] || return 69
+    fi
+    [ "$1" = "$_running_phase $_running_id $_running_page $_running_old $_running_old_page" ] || return 69
+    case "$_running_id:$_running_old" in *[!a-f0-9:]*) return 69 ;; esac
+    [ "${#_running_id}" -eq 32 ] && [ "${#_running_old}" -eq 32 ] &&
+        [ "$_running_id" != "$_running_old" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _running_reply=$(shared_apply_native_config "$_running_recover_action" "$_running_id" "$_running_page") || return 70
+    case "$_running_reply" in
+        "{\"result\":\"restored\",\"id\":\"$_running_id\"}")
+            case "$_running_phase" in *-config-saved|linked-learning-epoch-finalizing) return 70 ;; esac
+            _running_expected="committed $_running_old $_running_old_page" ;;
+        "{\"result\":\"committed\",\"id\":\"$_running_id\"}")
+            case "$_running_phase" in *-activating) return 70 ;; esac
+            _running_expected="committed $_running_id $_running_page" ;;
+        *) return 70 ;;
+    esac
+    _running_owner=$(shared_apply_inspect_service) || return 70
+    [ "$_running_owner" = "$_running_expected" ] || return 70
+    printf '%s\n' "$_running_owner"
+}
+
+shared_apply_resume_running_service()
+{
+    case "$#:${2:-}" in 2:start|2:reconfigure) ;; *) return 64 ;; esac
+    _running_resume_owner=$(shared_apply_recover_running_service "$1") || return $?
+    _running_resume_id=$(printf '%s\n' "$_running_resume_owner" | cut -d ' ' -f 2)
+    _running_resume_page=$(printf '%s\n' "$_running_resume_owner" | cut -d ' ' -f 3)
+    case "$_running_resume_page" in voice|strategies) ;; *) return 70 ;; esac
+    [ "$_running_resume_owner" = "committed $_running_resume_id $_running_resume_page" ] || return 70
+    _running_resume_saved=$(shared_apply_native_config saved "$_running_resume_id" "$_running_resume_page") || return 70
+    _running_resume_enabled=$(printf '%s\n' "$_running_resume_saved" | shared_apply_json_field '
+        select(keys==["enabled","result","snapshot"] and .result=="committed" and
+               (.snapshot|test("^[a-f0-9]{64}$"))) | .enabled | select(.=="0" or .=="1")') || return 70
+    [ "$(shared_apply_inspect_service)" = "$_running_resume_owner" ] || return 70
+    if [ "$_running_resume_enabled" = 1 ]; then
+        # The existing bound Start proves a healthy warm owner without
+        # signals, or activates the exact cold selected owner once.
+        shared_apply_boot_service "$_running_resume_owner" start
+        return $?
+    fi
+    # Saved OFF is a successful reconciliation, never a successful Start.
+    # Require exact physical STOPPED, both saved-model observations and
+    # the same terminal owner; no firewall load or launcher action.
+    [ "$(preflight_shared_apply_journal common-bound-inert-stop "$_running_resume_id" "$_running_resume_page")" = bound-inert-stop=stopped ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    [ "$(shared_apply_native_config saved "$_running_resume_id" "$_running_resume_page")" = "$_running_resume_saved" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "$_running_resume_owner" ] || return 70
+    printf 'native-common-boot-stopped=%s\n' "$_running_resume_id"
+    [ "$2" = reconfigure ] || return 69
+}
+
+# The managed-file recovery has no whole-tree or IPFW rollback fallback.
+shared_apply_recover_managed_cold_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    IFS=' ' read -r _managed_phase _managed_id _managed_page _managed_old _managed_old_page <<EOF
+$1
+EOF
+    case "$_managed_phase:$_managed_page" in
+        managed-writing:strategies|managed-config-saving:strategies) ;;
+        *) return 69 ;;
+    esac
+    [ "$1" = "$_managed_phase $_managed_id $_managed_page $_managed_old $_managed_old_page" ] || return 69
+    case "$_managed_id:$_managed_old" in *[!a-f0-9:]*) return 69 ;; esac
+    [ "${#_managed_id}" -eq 32 ] && [ "${#_managed_old}" -eq 32 ] || return 69
+    case "$_managed_old_page" in strategies|voice) ;; *) return 69 ;; esac
+
+    _managed_receipt=$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+        recover-managed "$_managed_id" "$_managed_old") || return 70
+    case "$_managed_receipt" in
+        "managed-restored=$_managed_id") _managed_expected="committed $_managed_old $_managed_old_page" ;;
+        "managed-committed=$_managed_id")
+            [ "$_managed_phase" = managed-config-saving ] || return 70
+            _managed_expected="committed $_managed_id $_managed_page"
+            ;;
+        *) return 70 ;;
+    esac
+    _managed_owner=$(shared_apply_inspect_service) || return 70
+    [ "$_managed_owner" = "$_managed_expected" ] || return 70
+    printf '%s\n' "$_managed_owner"
 }
 
 # Stop exactly the committed common owner, using the original FD9 lifecycle.
@@ -986,8 +1430,61 @@ shared_apply_callback_monitor_service()
     [ "$_cb_monitor" = "$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE")" ] || return 69
 }
 
+# Fixed best-effort refusal diagnostics in the existing supervisor log.
+# No user input, PID, path, Config, second journal or authority. The
+# callback can outlive its monitor, so do not depend on its stdout pipe.
+shared_apply_callback_refusal_log()
+{
+    case "${1:-}" in
+        LOCK_BUSY|OWNER|MONITOR|PREIMAGE|STOP_MONITOR|STOP_CHILD|ZERO|EXIT_PROOF|IPFW|FINAL|RECORD) ;;
+        *) return 0 ;;
+    esac
+    if [ -f "$SUPERVISOR_LOG" ] && [ ! -L "$SUPERVISOR_LOG" ]; then
+        printf 'S13_RUNTIME_CALLBACK_REFUSAL=%s\n' "$1" 2>/dev/null >> "$SUPERVISOR_LOG" || :
+    fi
+    return 0
+}
+
+# Read-only positive admission after completed Auto ACK: the sealed old
+# HOSTLIST is NOT byte-for-byte identical to its original P1/ACK postimage.
+# This is only the existing original FD9 operator Stop, not another writer,
+# a shell-supplied digest, Restart, Force, callback or Remove authorization.
+shared_apply_stop_acked_tree_guard_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "$_shared_stop_operator" = 1 ] &&
+    [ "$_shared_stop_remove" = 0 ] &&
+    [ "$_shared_stop_force" = 0 ] &&
+    [ -z "$_shared_stop_pending_auto" ] &&
+    [ "$_shared_stop_bound" = 1 ] &&
+    [ "$_shared_stop_page" = strategies ] || return 69
+    case "$1:$_shared_stop_resume" in
+        before:0)
+            preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"
+            ;;
+        before:1)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-continuation=qualified ]
+            ;;
+        before:2)
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-finalization "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-finalization=qualified ]
+            ;;
+        before:3|after:0|after:1|after:2|after:3)
+            [ "$1" != after ] || [ "$_shared_stop_cleanup" = 1 ] || return 69
+            _shared_stop_ack_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+            [ "$_shared_stop_ack_receipt" = native-common-stop-cleanup=inspect ]
+            ;;
+        *) return 69 ;;
+    esac
+}
+
 shared_apply_stop_service()
 {
+    _shared_callback_point=MONITOR
     [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
     # The original supervisor's *live* PID+birth+exact pinned-child argv
     # supplies post-ready provenance after daemon(8) has removed its child
@@ -995,6 +1492,37 @@ shared_apply_stop_service()
     # The two-argument path preserves the old private direct-Stop API, but
     # the public runtime-failure dispatch NEVER permits it as a callback.
     _shared_stop_failed_pid=
+    _shared_stop_operator=0
+    _shared_stop_remove=0
+    _shared_stop_force=0
+    _shared_stop_force_result=
+    _shared_stop_pending_auto=
+    _shared_stop_cleanup_only=0
+    if [ "$#" -eq 2 ] && [ "${2#pending-auto:}" != "$2" ]; then
+        # Private joined Apply only, both IDs revalidated against actual WAL.
+        _shared_stop_pending_auto="${2#pending-auto:}"
+        case "$_shared_stop_pending_auto" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_stop_pending_auto}" -eq 32 ] || return 69
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = remove-rollback ]; then
+        # Dedicated resource rollback, never an operator or force request.
+        _shared_stop_remove=1
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
+        _shared_stop_operator=1
+        _shared_stop_force=1
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = resume-cleanup ]; then
+        # Private Start/Boot continuation of an already authorized Stop.
+        # Never a new Stop request, operator force or process signal.
+        _shared_stop_cleanup_only=1
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = operator-stop ]; then
+        # Only explicit public Stop passes this internal selector. No
+        # restart, Apply, Lab, callback or automatic escalation.
+        _shared_stop_operator=1
+        set -- "$1"
+    fi
     if [ "$#" -eq 2 ]; then
         _shared_stop_failed_pid="$2"
         case "$_shared_stop_failed_pid" in ""|*[!0-9]*) return 69 ;; esac
@@ -1008,6 +1536,7 @@ shared_apply_stop_service()
             [ "$_shared_stop_failed_pid" = "$_shared_stop_recorded_pid" ] || return 69
         fi
     fi
+    _shared_callback_point=PREIMAGE
     case "$1" in committed\ *) ;; *) return 69 ;; esac
     _shared_stop_id=$(printf "%s\n" "$1" | cut -d " " -f 2)
     _shared_stop_page=$(printf "%s\n" "$1" | cut -d " " -f 3)
@@ -1015,18 +1544,171 @@ shared_apply_stop_service()
     case "$_shared_stop_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_stop_id}" -eq 32 ] || return 69
     case "$_shared_stop_page" in voice|strategies) ;; *) return 69 ;; esac
-    preflight_shared_apply_journal common-apply || return 69
+    if [ "$_shared_stop_remove" = 1 ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        _shared_stop_remove_scope=$(preflight_shared_apply_journal common-auto-remove-stop-scope \
+            "$_shared_stop_id") || return 69
+    fi
+    # Only the exact committed journal owner may be stopped. A stale sealed
+    # work directory with otherwise identical compiled files is not authority.
+    # This is read-only under the original FD9, NOT a new Config writer.
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        _shared_stop_pending_phase=$(preflight_shared_apply_journal common-pending-auto-stop-classify \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 69
+        case "$_shared_stop_pending_phase" in
+            pending-auto-stop=warm|pending-auto-stop=continuation|pending-auto-stop=finalization) ;;
+            pending-auto-stop=cleanup)
+                # No signals, no old sealed-tree equality after P1. The
+                # existing exact suffix/P1/ACK coordinator proves everything.
+                _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-retire \
+                    "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+                [ "$_shared_stop_pending_reply" = pending-auto-stop=retired ] || return 70
+                printf 'pending-auto-retired=%s\n' "$_shared_stop_id"
+                return 0 ;;
+            *) return 69 ;;
+        esac
+    else
+        _shared_stop_current=$(shared_apply_inspect_service) || return 69
+        [ "$_shared_stop_current" = "$1" ] || return 69
+    fi
+    if [ "$_shared_stop_cleanup_only" = 1 ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        # Revalidate the exact committed exited Auto owner and durable
+        # checkpoint in the existing original Stop authority. A force
+        # intent, foreign owner or unknown IPFW suffix cannot qualify.
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=inspect ] || return 70
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-resume "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=resume ] || return 70
+        shared_apply_retire_stopped_original_service || return 70
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-finish "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=finish ] || return 70
+        [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+        printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+        return 0
+    fi
+    # Explicit idempotent operator Stop AFTER genuine original P1 + physical
+    # terminal ACK. The old sealed release differs only in proved managed
+    # HOSTLIST postimages; never skip full tree, Found, stopped PID/epoch,
+    # empty owned IPFW, complete N archive or original journal readbacks.
+    # This is a read-only POSITIVE gate under the inherited original FD9.
+    # Automatic Restart, callbacks, force, partial Stop and Voice cannot
+    # borrow this route. The separate pinned Remove rollback is the only
+    # private graceful exception. Refusal retains fail-closed behavior.
+    if { [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; } &&
+       [ "$_shared_stop_force" = 0 ] &&
+       [ "$_shared_stop_page" = strategies ]; then
+        _shared_stop_noop=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-terminal-noop "$_shared_stop_id" 2>/dev/null) ||
+            _shared_stop_noop=
+        if [ "$_shared_stop_noop" = native-common-stop-noop=qualified ]; then
+            printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+            return 0
+        fi
+    fi
+    # The public original explicit Stop cannot be fenced by common-apply
+    # merely because its genuine active Auto owner has immutable schema2.
+    # This read-only positive gate never replaces original Stop; all native
+    # process/IPFW/epoch checks below remain mandatory and in the same FD9.
+    _shared_stop_bound=0
+    _shared_stop_inert=0
+    _shared_stop_inert_callback=0
+    _shared_stop_resume=0
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        _shared_stop_bound=1
+        case "$_shared_stop_pending_phase" in
+            pending-auto-stop=warm) ;;
+            pending-auto-stop=continuation) _shared_stop_resume=1 ;;
+            pending-auto-stop=finalization) _shared_stop_resume=2 ;;
+            *) return 69 ;;
+        esac
+    elif [ "$_shared_stop_force" = 1 ] ||
+       ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        if [ "$#" -eq 3 ]; then
+            # Only the original monitor callback may select this scope.
+            # No fallback to Auto, ordinary Stop or force on a refusal.
+            [ "$(preflight_shared_apply_journal common-bound-inert-exit \
+                "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=qualified ] || return 69
+            _shared_stop_inert=1
+            _shared_stop_inert_callback=1
+        else
+        [ "$#" -eq 1 ] || return 69
+        if [ "$_shared_stop_force" = 0 ] &&
+           _shared_stop_inert_pre=$(preflight_shared_apply_journal common-bound-inert-stop \
+                "$_shared_stop_id" "$_shared_stop_page" 2>/dev/null); then
+            case "$_shared_stop_inert_pre" in
+                bound-inert-stop=stopped)
+                    printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+                    return 0 ;;
+                bound-inert-stop=running) _shared_stop_inert=1 ;;
+                *) return 69 ;;
+            esac
+        elif preflight_shared_apply_journal common-bound-auto-stop "$_shared_stop_id"; then
+            :
+        elif [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; then
+            # An interrupted graceful Stop may have removed its monitor
+            # but not its original child. Only the separate complete
+            # original FD9 partial-owner gate can admit a retry.
+            if [ "$_shared_stop_force" = 1 ] &&
+               _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                   common-bound-auto-stop-force-live "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-force=live ] || return 69
+                _shared_stop_resume=1
+            elif [ "$_shared_stop_force" = 1 ] &&
+                 _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                     common-bound-auto-stop-force-dead "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-force=dead ] || return 69
+                _shared_stop_resume=4
+            elif _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id" 2>/dev/null); then
+                [ "$_shared_stop_resume_proof" = native-common-stop-continuation=qualified ] || return 69
+                _shared_stop_resume=1
+            else
+                # Child and supervisor already exited. Only the complete
+                # previous scoped kernel image + immutable epoch can
+                # authorize finishing the original Stop, without signals.
+                if _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                    common-bound-auto-stop-finalization "$_shared_stop_id" 2>/dev/null); then
+                    [ "$_shared_stop_resume_proof" = native-common-stop-finalization=qualified ] || return 69
+                    _shared_stop_resume=2
+                else
+                    _shared_stop_resume_proof=$(preflight_shared_apply_journal \
+                        common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+                    [ "$_shared_stop_resume_proof" = native-common-stop-cleanup=inspect ] || return 69
+                    _shared_stop_resume=3
+                fi
+            fi
+        else
+            return 69
+        fi
+        [ "$_shared_stop_inert" = 1 ] || _shared_stop_bound=1
+        fi
+    fi
     shared_apply_require_tools || return 69
     shared_apply_bundle_service verify "$_shared_stop_id" || return 69
-    _shared_stop_saved=$(shared_apply_native_config saved \
-        "$_shared_stop_id" "$_shared_stop_page") || return 69
-    _shared_stop_confirmed=$(printf "%s\n" "$_shared_stop_saved" |
-        shared_apply_json_field '.result | select(.=="committed")') || return 69
+    # S12-A: Stop the VERIFIED PREVIOUS owner, not the newly edited candidate.
+    # Immutable sealed work, journal, active tree, native process/epoch and
+    # scoped IPFW remain authoritative. A changed mutable native Config must
+    # not strand a proven own engine. No rebuild and no replacement Start.
     _shared_stop_dir=$(shared_apply_workspace "$_shared_stop_id") || return 69
     [ -d "$_shared_stop_dir/release" ] && [ ! -L "$_shared_stop_dir/release" ] || return 69
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
     # Check the entire installed tree, not merely the managed IPFW manifest.
-    atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
+    # Cleanup retry already passed the native full-tree/owner inspect gate;
+    # resume rechecks that gate before and after the original IPFW action.
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # The exact phase-specific FD9/P2a/Config/ACK projection replaces
+        # the INCORRECT old literal equality, not the integrity requirement.
+        shared_apply_stop_acked_tree_guard_service before || return 69
+    elif [ "$_shared_stop_resume" != 3 ]; then
+        atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 69
+    fi
     _shared_stop_engine=0
     _shared_stop_monitor=0
     launcher_is_running "$CHILD_PIDFILE" && _shared_stop_engine=1
@@ -1035,6 +1717,11 @@ shared_apply_stop_service()
         # Exact old PID no longer runs. The monitor may still be delivering
         # the callback, but a healthy/replaced engine invalidates it.
         [ "$_shared_stop_engine" = 0 ] || return 69
+    elif [ "$_shared_stop_resume" = 1 ]; then
+        [ "$_shared_stop_engine:$_shared_stop_monitor" = 1:0 ] || return 69
+    elif [ "$_shared_stop_resume" = 2 ] || [ "$_shared_stop_resume" = 3 ] ||
+         [ "$_shared_stop_resume" = 4 ]; then
+        [ "$_shared_stop_engine:$_shared_stop_monitor" = 0:0 ] || return 69
     else
         [ "$_shared_stop_engine" = "$_shared_stop_monitor" ] || return 69
     fi
@@ -1052,11 +1739,23 @@ shared_apply_stop_service()
         _shared_stop_grep_status=$?
         [ "$_shared_stop_grep_status" -eq 1 ] || return 69
     fi
+    if [ "$_shared_stop_resume" != 0 ] || [ "$_shared_stop_force" = 1 ] ||
+       [ -n "$_shared_stop_pending_auto" ]; then
+        [ "$_shared_stop_observer:${_apply_native_schema:-}" = 1:3 ] || return 69
+    fi
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        case "$_shared_stop_pending_phase:$_shared_stop_engine:$_shared_stop_monitor" in
+            pending-auto-stop=warm:1:1|pending-auto-stop=continuation:1:0|pending-auto-stop=finalization:0:0) ;;
+            *) return 69 ;;
+        esac
+    fi
     # A missing PID file is not evidence of an empty engine inventory.
     # The same exact-binary census already protects common Apply.
     _apply_engine="$_shared_stop_engine"
     apply_runtime_attest_engine_inventory || return 69
-    if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ]; then
+    if [ "$_shared_stop_engine" = 0 ] && [ -z "$_shared_stop_failed_pid" ] &&
+       [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ] &&
+       [ "$_shared_stop_resume" != 4 ]; then
         # An already stopped common runtime is idempotent only with an
         # empty, independently verified plugin-owned kernel range.
         firewall_shared_runtime verify "$ACTIVE_DIR" - || return 69
@@ -1066,15 +1765,26 @@ shared_apply_stop_service()
         printf "native-common-stopped=%s\n" "$_shared_stop_id"
         return 0
     fi
-    # Verify the exact installed owner BEFORE stopping its process.
-    firewall_shared_runtime verify - "$ACTIVE_DIR" || return 69
+    # A journaled cleanup retry has its own exact remaining-suffix proof.
+    # All other paths still require the complete original IPFW image.
+    if [ "$_shared_stop_resume" != 3 ]; then
+        firewall_shared_runtime verify - "$ACTIVE_DIR" || return 69
+    fi
     # A live original observer may be stopped ONLY with its existing
     # immutable postlaunch PID/birth epoch already verified. The later
     # post-Stop path checks exact old owner again with NO live dvtws2.
     # Normal Stop remains an explicitly requested engine transition, never
     # a minute-worker rotation or periodic packet pause.
     if [ "$_shared_stop_engine" = 1 ]; then
-        if [ "$_shared_stop_observer" = 1 ]; then
+        if [ "$_shared_stop_resume" = 1 ]; then
+            # Already qualified as the original immutable post-monitor
+            # child; the RUNNING witness requires a monitor by definition.
+            :
+        elif [ -n "$_shared_stop_pending_auto" ]; then
+            # The exact pending warm gate is the original FD9 epoch proof.
+            [ "$(preflight_shared_apply_journal common-pending-auto-stop-warm \
+                "$_shared_stop_pending_auto" "$_shared_stop_id")" = pending-auto-stop=warm ] || return 69
+        elif [ "$_shared_stop_observer" = 1 ]; then
             _shared_stop_epoch=$("$PYTHON_RUNTIME" \
                 "$BACKEND_DIR/auto_detect_minute.py" --pre-retire) || return 69
             # Only the exact sealed active schema may authorize stopping
@@ -1096,8 +1806,98 @@ shared_apply_stop_service()
     if [ "$_shared_stop_monitor" = 1 ]; then
         _shared_stop_old_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 69
     fi
+    # Close journal-to-signal window; an untrusted WAL cannot authorize TERM.
+    if [ "$_shared_stop_remove" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-stop-scope "$_shared_stop_id")" = \
+            "$_shared_stop_remove_scope" ] || return 69
+    fi
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        _shared_stop_pending_action="${_shared_stop_pending_phase#pending-auto-stop=}"
+        [ "$(preflight_shared_apply_journal "common-pending-auto-stop-$_shared_stop_pending_action" \
+            "$_shared_stop_pending_auto" "$_shared_stop_id")" = "$_shared_stop_pending_phase" ] || return 69
+    else
+        _shared_stop_current=$(shared_apply_inspect_service) || return 69
+        [ "$_shared_stop_current" = "$1" ] || return 69
+    fi
+    # The inert owner uses the same physical Stop pair, not the Auto
+    # continuation/retirement path. Re-prove it without reading saved Config.
+    if [ "$_shared_stop_inert_callback" = 1 ]; then
+        [ "$_shared_stop_observer:$_shared_stop_engine:$_shared_stop_monitor" = 0:0:1 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-inert-exit \
+            "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=qualified ] || return 69
+    elif [ "$_shared_stop_inert" = 1 ]; then
+        [ "$_shared_stop_observer:$_shared_stop_engine:$_shared_stop_monitor" = 0:1:1 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+            "$_shared_stop_id" "$_shared_stop_page")" = bound-inert-stop=running ] || return 69
+    fi
+    _shared_stop_continuation=
+    if [ "$_shared_stop_resume" = 4 ]; then
+        _shared_stop_force_result=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-force-complete "$_shared_stop_id") || return 70
+        [ "$_shared_stop_force_result" = native-common-stop-force=recovered ] || return 70
+    elif [ "$_shared_stop_resume" != 2 ] && [ "$_shared_stop_resume" != 3 ]; then
+    _shared_callback_point=STOP_MONITOR
     supervisor_stop "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" || return 70
-    launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    _shared_callback_point=STOP_CHILD
+    # Explicit force delegates the original launcher TERM and, only on
+    # its typed timeout with the same complete owner, the protected signal.
+    if [ "$_shared_stop_force" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
+        _shared_stop_force_result=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-force-execute "$_shared_stop_id") || return 70
+        case "$_shared_stop_force_result" in
+            native-common-stop-force=graceful|native-common-stop-force=killed|native-common-stop-force=recovered) ;;
+            *) return 70 ;;
+        esac
+    else
+    # S12-B2a: re-attest the existing sealed Auto epoch AFTER monitor Stop
+    # and BEFORE normal child TERM.
+    if [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_engine" = 1 ]; then
+        if [ -n "$_shared_stop_pending_auto" ]; then
+            _shared_stop_continuation=$(preflight_shared_apply_journal common-pending-auto-stop-continuation \
+                "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+            [ "$_shared_stop_continuation" = pending-auto-stop=continuation ] || return 70
+        else
+            _shared_stop_continuation=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+            [ "$_shared_stop_continuation" = native-common-stop-continuation=qualified ] || return 70
+        fi
+    fi
+    if [ -n "$_shared_stop_continuation" ]; then
+        if launcher_stop "$CHILD_PIDFILE" 5 classify-timeout; then
+            :
+        else
+            _shared_stop_launcher_rc=$?
+            if [ "$_shared_stop_launcher_rc" -eq 2 ]; then
+                # Only the original immutable owner can qualify the observed
+                # timeout. No journal write, force signal, or terminal receipt.
+                if [ -n "$_shared_stop_pending_auto" ]; then
+                    [ "$(preflight_shared_apply_journal common-pending-auto-stop-continuation \
+                        "$_shared_stop_pending_auto" "$_shared_stop_id")" = pending-auto-stop=continuation ] || return 70
+                else
+                    _shared_stop_timeout=$(preflight_shared_apply_journal \
+                        common-bound-auto-stop-continuation "$_shared_stop_id") || return 70
+                    [ "$_shared_stop_timeout" = native-common-stop-continuation=qualified ] || return 70
+                fi
+                common_error "native common Stop: qualified engine TERM timeout"
+            fi
+            return 70
+        fi
+    elif [ "$_shared_stop_inert_callback" = 1 ]; then
+        # The child was proved absent; never send TERM from this callback.
+        # Only its still-exact stale PID file may be removed.
+        if kill -0 "$_shared_stop_failed_pid" 2>/dev/null; then return 70; fi
+        [ ! -L "$CHILD_PIDFILE" ] || return 70
+        if [ -e "$CHILD_PIDFILE" ]; then
+            [ -f "$CHILD_PIDFILE" ] &&
+            [ "$(common_pidfile_read "$CHILD_PIDFILE")" = "$_shared_stop_failed_pid" ] || return 70
+            rm -f "$CHILD_PIDFILE" || return 70
+        fi
+    else
+        launcher_stop "$CHILD_PIDFILE" 5 || return 70
+    fi
+    fi
+    fi
+    _shared_callback_point=ZERO
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&
@@ -1108,17 +1908,73 @@ shared_apply_stop_service()
     # survived the PID-based stop (or appeared as an orphan).
     _apply_engine=0
     apply_runtime_attest_engine_inventory || return 70
+    if [ -n "$_shared_stop_pending_auto" ]; then
+        # Exactly the existing Stop pair above, followed by the durable
+        # exited intent and original suffix/retirement coordinator. No
+        # ordinary Stop finish may clear the RUNNING Apply obligation.
+        _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-cleanup-begin \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+        [ "$_shared_stop_pending_reply" = pending-auto-stop=cleanup-begin ] || return 70
+        _shared_stop_pending_reply=$(preflight_shared_apply_journal common-pending-auto-stop-retire \
+            "$_shared_stop_pending_auto" "$_shared_stop_id") || return 70
+        [ "$_shared_stop_pending_reply" = pending-auto-stop=retired ] || return 70
+        printf 'pending-auto-retired=%s\n' "$_shared_stop_id"
+        return 0
+    fi
+    if [ "$_shared_stop_resume" = 2 ]; then
+        # Re-attest the exited owner immediately before the existing
+        # firewall actuator. No signal or PID file removal on this route.
+        _shared_stop_finalization=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-finalization "$_shared_stop_id") || return 70
+        [ "$_shared_stop_finalization" = native-common-stop-finalization=qualified ] || return 70
+    fi
+    _shared_callback_point=EXIT_PROOF
+    if [ "$_shared_stop_inert_callback" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-exited \
+            "$_shared_stop_id" "$_shared_stop_page" "$2" "$3")" = bound-inert-exit=exited ] || return 70
+    fi
+    _shared_callback_point=IPFW
     # Common IPFW transaction installs an empty rule set, then commits
     # removal only for objects attested to this precise common release.
     # Failure retains committed ownership; no blind rule/table sweep.
-    firewall_shared_runtime install "$ACTIVE_DIR" - || return 70
-    firewall_shared_runtime commit "$ACTIVE_DIR" - || return 70
+    _shared_stop_cleanup=0
+    if [ "$_shared_stop_bound" = 1 ] &&
+       { [ "$_shared_stop_operator" = 1 ] || [ "$_shared_stop_remove" = 1 ]; }; then
+        # The same original journal pins the exact exited owner BEFORE
+        # the first deletion. Retry uses the existing install/commit
+        # backend, with only the independently verified remaining suffix.
+        if [ "$_shared_stop_resume" != 3 ] &&
+           [ "$_shared_stop_force_result" != native-common-stop-force=killed ] &&
+           [ "$_shared_stop_force_result" != native-common-stop-force=recovered ]; then
+            _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+                common-bound-auto-stop-cleanup-begin "$_shared_stop_id") || return 70
+            [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=begin ] || return 70
+        fi
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-resume "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=resume ] || return 70
+        _shared_stop_cleanup=1
+    else
+        firewall_shared_runtime install "$ACTIVE_DIR" - || return 70
+        firewall_shared_runtime commit "$ACTIVE_DIR" - || return 70
+    fi
+    _shared_callback_point=FINAL
     # COMMIT removed the reversible kernel stage; do not report successful
     # Stop if an old monitor survives, a child respawns, the installed
     # traffic/IPSET release drifts, or IPFW changes at this boundary.
     # No blind retry or fabricated rollback after the irreversible commit.
     [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 70
-    atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
+    # The native cleanup-resume gate just re-attested the full projected
+    # tree, original exited owner and empty kernel under the same FD9.
+    if [ "$_shared_stop_operator" = 1 ] && [ "$_shared_stop_remove" = 0 ] &&
+       [ "$_shared_stop_force" = 0 ] && [ -z "$_shared_stop_pending_auto" ] &&
+       [ "$_shared_stop_bound" = 1 ] && [ "$_shared_stop_page" = strategies ]; then
+        # AFTER original IPFW cleanup, re-prove the same post-ACK tree,
+        # exact exited PID/epoch, journal and empty owned kernel.
+        shared_apply_stop_acked_tree_guard_service after || return 70
+    elif [ "$_shared_stop_resume" != 3 ]; then
+        atomic_verify_tree "$_shared_stop_dir/release" "$ACTIVE_DIR" || return 70
+    fi
     if supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" ||
        launcher_is_running "$CHILD_PIDFILE" ||
        { [ -n "$_shared_stop_old_monitor_pid" ] &&
@@ -1132,7 +1988,42 @@ shared_apply_stop_service()
     if [ "$_shared_stop_observer" = 1 ]; then
         shared_apply_retire_stopped_original_service || return 70
     fi
+    if [ "$_shared_stop_cleanup" = 1 ]; then
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-finish "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=finish ] || return 70
+    fi
+    if [ "$_shared_stop_inert" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+            "$_shared_stop_id" "$_shared_stop_page")" = bound-inert-stop=stopped ] || return 70
+    fi
+    # Additive fixed diagnostic only after the entire original Stop verified.
+    [ -z "$_shared_stop_continuation" ] || printf '%s\n' "$_shared_stop_continuation"
+    case "$_shared_stop_resume" in
+        1) printf '%s\n' native-common-stop-resumed=qualified ;;
+        2) printf '%s\n' native-common-stop-finalization=qualified ;;
+        3) printf '%s\n' native-common-stop-cleanup-resumed=qualified ;;
+    esac
+    [ -z "$_shared_stop_force_result" ] || printf '%s\n' "$_shared_stop_force_result"
     printf "native-common-stopped=%s\n" "$_shared_stop_id"
+}
+# Private joined retirement/handoff; not registered as a public command.
+# Fresh intent is written by the original caller only after detached seal.
+# A resume never rewrites intent or repeats a completed retirement.
+shared_apply_running_auto_retire_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1:$2" in *[!a-f0-9:]*|:*|*:) return 69 ;; esac
+    [ "${#1}" -eq 32 ] && [ "${#2}" -eq 32 ] && [ "$1" != "$2" ] || return 69
+    _running_retire_candidate="$1"
+    _running_retire_previous="$2"
+    _running_retire_receipt=$(shared_apply_stop_service "committed $_running_retire_previous strategies" \
+        "pending-auto:$_running_retire_candidate") || return $?
+    [ "$_running_retire_receipt" = "pending-auto-retired=$_running_retire_previous" ] || return 70
+    _running_retire_handoff=$(preflight_shared_apply_journal common-pending-auto-stop-handoff \
+        "$_running_retire_candidate" "$_running_retire_previous") || return 70
+    [ "$_running_retire_handoff" = pending-auto-stop=prepared ] || return 70
+    printf 'running-auto-prepared=%s\n' "$_running_retire_candidate"
 }
 # Reapply the saved COMMON candidate after reboot, without changing Config.
 # Every boot must prove the same completed journal, release and native saved
@@ -1188,9 +2079,24 @@ shared_apply_boot_receipt_verified_service()
     [ "$_shared_boot_receipt_valid" = verified ]
 }
 
+# Existing Boot calls public Start. The read-only cleanup witness must
+# positively identify an interrupted Stop before that Start may delegate
+# to the canonical Stop continuation. Unknown evidence leaves the normal
+# (still fail-closed) Start admission unchanged.
+shared_apply_boot_pending_cleanup_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    [ "$1" = "committed $2 strategies" ] || return 69
+    _shared_boot_cleanup_probe=$(preflight_shared_apply_journal \
+        common-bound-auto-stop-cleanup-inspect "$2" 2>/dev/null) || return 69
+    [ "$_shared_boot_cleanup_probe" = native-common-stop-cleanup=inspect ] || return 70
+    _shared_boot_cleanup_result=$(shared_apply_stop_service "$1" resume-cleanup) || return 70
+    [ "$_shared_boot_cleanup_result" = "native-common-stopped=$2" ] || return 70
+}
+
 shared_apply_boot_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    case "$#:${2:-}" in 1:|2:start|2:reconfigure) ;; *) return 64 ;; esac
     case "$1" in committed\ *) ;; *) return 69 ;; esac
     _shared_boot_id=$(printf "%s\n" "$1" | cut -d " " -f 2)
     _shared_boot_page=$(printf "%s\n" "$1" | cut -d " " -f 3)
@@ -1198,7 +2104,71 @@ shared_apply_boot_service()
     case "$_shared_boot_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_boot_id}" -eq 32 ] || return 69
     case "$_shared_boot_page" in voice|strategies) ;; *) return 69 ;; esac
-    preflight_shared_apply_journal common-apply || return 69
+    _shared_boot_inert=0
+    _shared_boot_common_admitted=0
+    if [ "${2:-}" = reconfigure ]; then
+        if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+            _shared_boot_common_admitted=1
+        else
+            _shared_boot_saved_state=$(preflight_shared_apply_journal common-bound-inert-saved-state \
+                "$_shared_boot_id" "$_shared_boot_page") || return 69
+            case "$_shared_boot_saved_state" in
+                bound-inert-saved=off-stopped)
+                    # Saved OFF plus exact STOPPED: no WAN, no Config save,
+                    # no launcher or IPFW mutation. Explicit Start remains refused.
+                    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+                    printf 'native-common-boot=%s\n' "$_shared_boot_id"
+                    return 0 ;;
+                bound-inert-saved=on-running|bound-inert-saved=on-stopped)
+                    set -- "$1" start ;;
+                *) return 69 ;;
+            esac
+        fi
+    fi
+    if [ "${2:-}" = start ]; then
+        if ! preflight_shared_apply_journal common-apply 2>/dev/null; then
+            if [ "$_shared_boot_page" = strategies ]; then
+                _shared_boot_cleanup_rc=0
+                shared_apply_boot_pending_cleanup_service "$1" "$_shared_boot_id" ||
+                    _shared_boot_cleanup_rc=$?
+                # No positive checkpoint: ordinary Start retains all
+                # its original fences. Once admitted, a failed recovery
+                # can NEVER fall through to any Start.
+                case "$_shared_boot_cleanup_rc" in 0|69) ;; *) return 70 ;; esac
+            fi
+            _shared_boot_preflight=$(preflight_shared_apply_journal common-bound-start \
+                "$_shared_boot_id" "$_shared_boot_page") || return 69
+            case "$_shared_boot_preflight" in
+                bound-start=running)
+                    # A lost terminal receipt can leave a late diagnostic
+                    # after a genuine successful inert Start. Clear it only
+                    # through the original exact running-owner verifier.
+                    if [ "$(preflight_shared_apply_journal common-bound-inert-stop \
+                            "$_shared_boot_id" "$_shared_boot_page" 2>/dev/null)" = bound-inert-stop=running ]; then
+                        "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
+                            runtime-exit-clear "$_shared_boot_id" >/dev/null || return 70
+                    fi
+                    printf 'native-common-boot=%s\n' "$_shared_boot_id"
+                    return 0 ;;
+                bound-start=stopped)
+                    # Exact stopped inert owner may reuse its sealed runtime;
+                    # Auto must instead open a new original learning epoch.
+                    if _shared_boot_inert_pre=$(preflight_shared_apply_journal common-bound-inert-stop \
+                            "$_shared_boot_id" "$_shared_boot_page" 2>/dev/null); then
+                        [ "$_shared_boot_inert_pre" = bound-inert-stop=stopped ] || return 69
+                        _shared_boot_inert=1
+                    else
+                        [ "$_shared_boot_page" = strategies ] || return 69
+                        shared_apply_saved_start_public_service "$_shared_boot_id"
+                        return $?
+                    fi ;;
+                *) return 69 ;;
+            esac
+        fi
+    else
+        [ "$_shared_boot_common_admitted" = 1 ] ||
+            preflight_shared_apply_journal common-apply || return 69
+    fi
     shared_apply_bundle_service verify "$_shared_boot_id" || return 69
     _shared_boot_saved=$(shared_apply_native_config saved "$_shared_boot_id" "$_shared_boot_page") || return 69
     _shared_boot_mode=$(printf "%s\n" "$_shared_boot_saved" |
@@ -1223,6 +2193,8 @@ shared_apply_boot_service()
     supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" && _shared_boot_monitor=1
     [ "$_shared_boot_engine" = "$_shared_boot_monitor" ] || return 69
     if [ "$_shared_boot_engine" = 1 ]; then
+        # A stopped inert admission cannot silently become a running no-op.
+        [ "$_shared_boot_inert" = 0 ] || return 69
         [ "$_shared_boot_mode" = 1 ] || return 69
         [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
         atomic_verify_tree "$_shared_boot_dir/release" "$ACTIVE_DIR" || return 69
@@ -1317,6 +2289,11 @@ shared_apply_boot_service()
         prepare_firewall_prerequisites || return 70
     fi
 
+    if [ "$_shared_boot_inert" = 1 ]; then
+        [ "$_shared_boot_mode:$_shared_boot_prior_observer" = 1:0 ] || return 69
+        [ "$(preflight_shared_apply_journal common-bound-start \
+            "$_shared_boot_id" "$_shared_boot_page")" = bound-start=stopped ] || return 69
+    fi
     # A partial failure is never a successful boot.
     apply_runtime_activate "$_shared_boot_dir/release" "$_shared_boot_mode" || {
         echo "native-common-boot-guard=ordinary-activate" >&2
@@ -1346,6 +2323,10 @@ shared_apply_boot_service()
         # rollback or print a successful boot receipt after uncertain state.
         common_error "native common boot: committed runtime or IPFW not verified"
         return 70
+    fi
+    if [ "$_shared_boot_inert" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-start \
+            "$_shared_boot_id" "$_shared_boot_page")" = bound-start=running ] || return 70
     fi
     if [ "$_shared_boot_mode" = 1 ]; then
         "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
@@ -1383,13 +2364,143 @@ shared_apply_unbound_root_preflight_service()
     done
     return 0
 }
+# S10 narrow positive path. The inherited original FD9 shell has just
+# built this exact GUI request and retained its original producer scalars.
+# Only a disabled List/All Found candidate with an attested STOPPED schema1
+# predecessor may reach the existing PHP FD4/P2 P1-and-Config writer.
+shared_apply_execute_bound_stopped_found_service()
+{
+    [ "$#" -eq 1 ] &&
+    [ "${_shared_run_page:-}" = strategies ] &&
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] &&
+    [ -n "${_shared_run_encoded:-}" ] || return 69
+    _bound_id="$1"
+    _bound_work=$(shared_apply_workspace "$_bound_id") || return 69
+    _bound_route=$(preflight_shared_apply_journal common-bound-stopped-execute "$_bound_id") || return 69
+    case "$_bound_route" in
+        bound-stopped-schema=1|bound-stopped-schema=2) ;;
+        *) return 69 ;;
+    esac
+    shared_apply_bundle_service verify "$_bound_id" || return 69
+    _bound_native=$(shared_apply_native_config preflight "$_bound_id" strategies) || return 69
+    _bound_mode=$(printf '%s\n' "$_bound_native" |
+        shared_apply_json_field '.enabled | select(.=="0")') || return 69
+    _bound_candidate=$(printf '%s\n' "$_bound_native" |
+        shared_apply_json_field '.candidate | select(test("^[a-f0-9]{64}$"))') || return 69
+    [ "$_bound_mode" = 0 ] || return 69
+    if [ -f "$_bound_work/release/auto-detect-source-map.json" ]; then
+        shared_apply_original_source_gate "$_bound_id" "$_bound_candidate" --sealed ||
+            return 69
+    else
+        shared_apply_original_source_gate "$_bound_id" --sealed || return 69
+    fi
+    # Pass the SAME producer's original NUL frame; not a second config writer
+    # or a synthetic traffic.input. The native PHP worker requires pipe stdin
+    # and hands the byte-identical frame to its inherited FD5 child.
+    _bound_save=$(
+        {
+            printf 'S10C2B1_ORIGINAL_INPUT_V1\0'
+            printf '%s\0' "${TRAFFIC_ARGS:-}" "${YOUTUBE_DOMAINS:-}" "${USER_DOMAINS:-}" \
+                "${TELEGRAM_IPS:-}" "${DISCORD_IPS:-}" "${X_IPS:-}" \
+                "${SIP_IPS:-}" "${CUSTOM_IPS:-}" "${EXCLUDE_DOMAINS:-}" \
+                "${EXCLUDE_IPSET:-}" "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
+        } | {
+            case "$_bound_route" in
+                bound-stopped-schema=1)
+                    shared_apply_native_config found-bound-save "$_bound_id" strategies 0 ;;
+                bound-stopped-schema=2)
+                    "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        bound-retired-save-original "$_bound_id" ;;
+                *) return 69 ;;
+            esac
+        }
+    ) || return 70
+    printf '%s\n' "$_bound_save" | /usr/local/bin/jq -e \
+        --arg expected "$_bound_candidate" \
+        'select(.result=="found-config-saved-nonterminal" and
+            .snapshot==$expected and .applied==false and
+            .commit_authorized==false and .requires_review==false)' \
+        >/dev/null || return 70
+    # Original Config locked readback, both root pins, exact three P1
+    # post-images, old/new active tree, no PID/IPFW, then original WAL commit.
+    case "$_bound_route" in
+        bound-stopped-schema=1)
+            _bound_terminal=$(shared_apply_native_config found-bound-finish "$_bound_id" strategies) ||
+                return 70 ;;
+        bound-stopped-schema=2)
+            _bound_terminal=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                bound-retired-finish-original "$_bound_id") || return 70 ;;
+        *) return 70 ;;
+    esac
+    printf '%s\n' "$_bound_terminal" | /usr/local/bin/jq -e \
+        'select(.result=="committed" and .mode=="0")' >/dev/null || return 70
+    _bound_saved=$(shared_apply_native_config saved "$_bound_id" strategies) || return 70
+    printf '%s\n' "$_bound_saved" | /usr/local/bin/jq -e \
+        --arg expected "$_bound_candidate" \
+        'select(.result=="committed" and .enabled=="0" and .snapshot==$expected)' \
+        >/dev/null || return 70
+    printf 'applied-id=%s\n' "$_bound_id"
+}
+
+# Existing STOPPED ordinary owner, mode-only Strategies Apply: preserve the
+# original pre-S10 transaction. No WAL alone is not evidence of ownership.
+# Never use this route for a clean first enable or an immutable-root owner.
+shared_apply_existing_stopped_legacy_auto_service()
+{
+    [ "${_shared_run_page:-}" = strategies ] &&
+    [ -n "${_shared_run_encoded:-}" ] &&
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ] &&
+    [ "${HOSTLIST_MODE:-}" = auto ] &&
+    [ "$_shared_apply_base" != "$_shared_apply_candidate" ] &&
+    [ "$_shared_apply_fields" = hostlist.mode ] &&
+    ! shared_apply_has_record_service || return 69
+    [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
+    for _legacy_marker in voice-plan.json manifest.json .manifest.json.pending auto-detect-source-map.json auto-detect-generation.json; do
+        [ ! -e "$ACTIVE_DIR/$_legacy_marker" ] &&
+        [ ! -L "$ACTIVE_DIR/$_legacy_marker" ] || return 69
+    done
+    for _legacy_item in dvtws.args tcp-ports.txt udp-ports.txt; do
+        [ -f "$ACTIVE_DIR/$_legacy_item" ] &&
+        [ ! -L "$ACTIVE_DIR/$_legacy_item" ] || return 69
+    done
+    _legacy_work_parent=${_shared_apply_root%/*}
+    [ -d "$_legacy_work_parent" ] && [ ! -L "$_legacy_work_parent" ] || return 69
+    for _legacy_work in "$_legacy_work_parent"/* "$_legacy_work_parent"/.[!.]* "$_legacy_work_parent"/..?*; do
+        [ -e "$_legacy_work" ] || [ -L "$_legacy_work" ] || continue
+        [ "$_legacy_work" = "$_shared_apply_root" ] || return 69
+    done
+    for _legacy_pid in "$CHILD_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
+        [ -n "$_legacy_pid" ] && [ ! -e "$_legacy_pid" ] &&
+        [ ! -L "$_legacy_pid" ] || return 69
+    done
+    validator_validate_runtime_modes "$ACTIVE_DIR" || return 69
+    apply_runtime_observer_retirement_preflight || return 69
+    # Original candidate validation, full process census and empty IPFW
+    # probes still follow, before PREPARED and any physical mutation.
+    return 0
+}
+
 shared_apply_execute_service()
 {
-    [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = after-retirement ]; } || return 64
+    [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && { [ "$3" = after-retirement ] || [ "$3" = first-retry ]; }; } || return 64
     case "$1" in ""|*[!a-f0-9]*) return 64 ;; esac
     [ "${#1}" -eq 32 ] || return 64
     case "$2" in voice|strategies) ;; *) return 64 ;; esac
-    preflight_shared_apply_journal common-apply || return 69
+    # This is NOT a generalized bound-root activation. The gate admits
+    # only one genuine disabled STOPPED Found successor from the same GUI
+    # producer; all other traffic still meets the original unbound fence.
+    if [ "${3:-}" = first-retry ]; then
+        [ "$2" = strategies ] &&
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] &&
+        [ "${_shared_run_page:-}" = strategies ] &&
+        preflight_shared_apply_journal common-first-retry-execute "$1" || return 69
+    else
+        if preflight_shared_apply_journal common-bound-stopped-execute "$1" >/dev/null 2>&1; then
+            shared_apply_execute_bound_stopped_found_service "$1"
+            return $?
+        fi
+        preflight_shared_apply_journal common-apply || return 69
+    fi
     shared_apply_require_tools || return 69
     _shared_apply_id="$1"
     _shared_apply_page="$2"
@@ -1441,6 +2552,25 @@ shared_apply_execute_service()
     _shared_apply_fields=$(printf "%s\n" "$_shared_apply_preview" |
         shared_apply_json_field '.fields | if length==0 then "-" else join(",") end') || return 69
     _shared_apply_enabled="$_shared_apply_mode"
+    # The combined original Apply now retains the exact generator scalars.
+    # Recheck their parity against the sealed release and freshly read
+    # Config candidate BEFORE runtime probing, retirement or journal writes.
+    # A standalone legacy build/execute has no same-shell receipt and still
+    # follows its existing unbound fence; this check grants no activation.
+    if [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ]; then
+        if [ -f "$_shared_apply_root/release/auto-detect-source-map.json" ]; then
+            shared_apply_original_source_gate "$_shared_apply_id" \
+                "$_shared_apply_candidate" --sealed || {
+                printf '%s\n' preflight-rejected=seal
+                return 0
+            }
+        else
+            shared_apply_original_source_gate "$_shared_apply_id" --sealed || {
+                printf '%s\n' preflight-rejected=seal
+                return 0
+            }
+        fi
+    fi
     if [ "$_shared_found_scope" = found ] &&
        ! launcher_is_running "$CHILD_PIDFILE" &&
        [ "${3:-}" != after-retirement ]; then
@@ -1449,6 +2579,20 @@ shared_apply_execute_service()
         case ",$_shared_apply_fields," in
             *,general.enabled,*) ;;
             *) _shared_apply_mode=0 ;;
+        esac
+    fi
+    _shared_first_auto=0
+    _shared_first_inert=0
+    # Only the genuine first combined Strategies Apply selects the bound
+    # schema1 coordinator. No migration of existing unbound owners.
+    if [ "$#" -eq 2 ] &&
+       [ "$_shared_found_scope:$_shared_apply_page:${_shared_run_page:-}" = ordinary:strategies:strategies ] &&
+       [ -n "${_shared_run_encoded:-}" ] &&
+       [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ] &&
+       [ "$_shared_apply_base" != "$_shared_apply_candidate" ] &&
+       [ "$_shared_apply_fields" != - ] && ! shared_apply_has_record_service; then
+        case "${HOSTLIST_MODE:-}" in
+            all|list) _shared_first_inert=1 ;;
         esac
     fi
     # Re-read the original source-to-native profile mapping after seal.
@@ -1477,6 +2621,39 @@ shared_apply_execute_service()
                     printf '%s\n' preflight-rejected=observer-generation
                     return 0
                 fi
+                # Only the genuine combined first Strategies Apply can
+                # select the bound Auto executor. Never admit a standalone
+                # execute, a Found/retired/old owner, or legacy schema3 Start.
+                if { [ "$#" -eq 2 ] || [ "${3:-}" = first-retry ]; } &&
+                   [ "$_shared_found_scope" = ordinary ] &&
+                   [ "$_shared_apply_page" = strategies ] &&
+                   [ "${_shared_run_page:-}" = strategies ] &&
+                   [ -n "${_shared_run_encoded:-}" ] &&
+                   [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ] &&
+                   [ "${HOSTLIST_MODE:-}" = auto ] &&
+                   [ "$_shared_apply_base" != "$_shared_apply_candidate" ] &&
+                   { ! shared_apply_has_record_service || [ "${3:-}" = first-retry ]; }; then
+                    case ",$_shared_apply_fields," in
+                        *,general.enabled,*) _shared_first_auto=1 ;;
+                    esac
+                fi
+                if [ "$_shared_first_auto" != 1 ]; then
+                    # Do not disable a previously supported ordinary Apply or
+                    # saved-unchanged Boot of an existing unbound owner merely
+                    # because first bound Auto now has a separate executor.
+                    # This is still the ORIGINAL unbound path, not a fallback
+                    # from failed binding. Both the journal and candidate
+                    # root fences have already passed; the old full physical
+                    # owner/epoch probes below remain mandatory.
+                    if [ "$_shared_found_scope" != ordinary ] ||
+                       [ "$_shared_apply_page" != strategies ] ||
+                       [ "$#" -ne 2 ] ||
+                       { ! preflight_shared_apply_journal common-existing-unbound-auto &&
+                         ! shared_apply_existing_stopped_legacy_auto_service; }; then
+                        printf '%s\n' preflight-rejected=bound-auto-required
+                        return 0
+                    fi
+                fi
                 ;;
             *) printf '%s\n' preflight-rejected=observer-generation; return 0 ;;
         esac
@@ -1488,6 +2665,10 @@ shared_apply_execute_service()
         printf '%s\n' preflight-rejected=observer-generation
         return 0
     fi
+    if [ "${3:-}" = first-retry ] && [ "$_shared_first_auto" != 1 ]; then
+        printf '%s\n' preflight-rejected=bound-auto-required
+        return 0
+    fi
     # Reject an active old/legacy owner, partial monitor, foreign IPFW, or
     # invalid candidate BEFORE any durable phase is recorded. This must be
     # purely read-only. The mutating activation repeats the exact probe.
@@ -1495,6 +2676,30 @@ shared_apply_execute_service()
     # when no kernel or Config change has even been attempted.
     if ! apply_runtime_probe "$_shared_apply_root/release" "$_shared_apply_mode"; then
         printf '%s\n' preflight-rejected=runtime-preflight
+        return 0
+    fi
+    if [ "$_shared_first_inert" = 1 ] && [ "$_apply_engine" != 0 ]; then
+        printf '%s\n' preflight-rejected=runtime-preflight
+        return 0
+    fi
+    # §5.2: classify STOPPED + Enabled OFF before any durable/mutating
+    # phase. Only the combined GUI Apply can emit the typed SAVE_ONLY
+    # receipt; standalone execute, Found recovery and explicit Restart
+    # retain their existing contract.
+    _shared_apply_save_only=0
+    if [ "$#" -eq 2 ] &&
+       [ "$_shared_found_scope:$_shared_apply_mode:$_shared_apply_enabled:$_apply_engine" = ordinary:0:0:0 ] &&
+       [ "${_shared_run_id:-}" = "$_shared_apply_id" ] &&
+       [ "${_shared_run_page:-}" = "$_shared_apply_page" ] &&
+       [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_apply_id" ]; then
+        ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
+        _shared_apply_save_only=1
+    fi
+    # First bound Auto may not retire or signal a predecessor. The original
+    # Python quiescent proof repeats the stricter complete cold inventory.
+    if [ "$_shared_first_auto" = 1 ] &&
+       { [ "$_apply_engine" != 0 ] || { [ "${3:-}" != first-retry ] && shared_apply_has_record_service; }; }; then
+        printf '%s\n' preflight-rejected=bound-auto-required
         return 0
     fi
     # A previously RUNNING original observer must finish its old PID-bound
@@ -1562,7 +2767,11 @@ shared_apply_execute_service()
         printf '%s\n' preflight-rejected=manifest-unbound
         return 0
     fi
-    if [ "$_shared_found_scope" = found ]; then
+    if [ "${3:-}" = first-retry ]; then
+        # The original source-gate child writes PREPARED only after the
+        # archived P2a -> Config FD4 proof. Never call generic record here.
+        [ "$_shared_first_auto" = 1 ] || return 69
+    elif [ "$_shared_found_scope" = found ]; then
         if ! shared_apply_native_config found-save "$_shared_apply_id" \
             strategies "$_shared_apply_mode" >/dev/null; then
             _found_pending=$(shared_apply_pending_found_service) || return 70
@@ -1575,6 +2784,38 @@ shared_apply_execute_service()
     else
         shared_apply_record_service prepared "$_shared_apply_id" "$_shared_apply_page" \
             "$_shared_apply_base" "$_shared_apply_candidate" "$_shared_apply_fields" || return 69
+    fi
+    if [ "$_shared_first_inert" = 1 ]; then
+        # Same original PREPARED and FD9 -> bound root -> PHP Config
+        # transaction. Never fall into legacy activation on refusal.
+        shared_apply_original_source_gate "$_shared_apply_id" \
+            "$_shared_apply_candidate" --first-inert-apply
+        return $?
+    fi
+    if [ "$_shared_first_auto" = 1 ]; then
+        # The existing original scalar frame is the ONLY source. From the
+        # durable PREPARED onward a failure is uncertain: do not retry,
+        # report a preflight rejection, or fall into the legacy actuator.
+        if ! shared_apply_original_source_gate "$_shared_apply_id" \
+            "$_shared_apply_candidate" --first-auto-apply; then
+            # Existing execution-status channel, not a second WAL. Only
+            # the fixed original source-gate refusal token is retained.
+            orchestrator_fail_stage "$STAGE_FILE" 8 8 source-gate "$_shared_original_gate_reason" || :
+            common_error "shared Apply: first bound Auto requires review: $_shared_original_gate_reason"
+            return 70
+        fi
+        _shared_first_owner=$(shared_apply_inspect_service) || return 70
+        [ "$_shared_first_owner" = "committed $_shared_apply_id $_shared_apply_page" ] || return 70
+        printf 'applied-id=%s\n' "$_shared_apply_id"
+        return 0
+    fi
+    if [ "$_shared_apply_save_only" = 1 ]; then
+        # The existing transaction still owns every Config/tree/WAL step.
+        # Emit a typed receipt ONLY after its terminal commit; internal
+        # Config JSON is not part of this bounded public success frame.
+        shared_apply_activate_and_commit_service --save-only >/dev/null || return $?
+        printf 'apply-decision=SAVE_ONLY\napplied-id=%s\n' "$_shared_apply_id"
+        return 0
     fi
     shared_apply_activate_and_commit_service
 }
@@ -1596,6 +2837,8 @@ shared_apply_record_current_service()
 
 shared_apply_activate_and_commit_service()
 {
+    [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --save-only ] &&
+        [ "$_shared_found_scope:$_shared_apply_mode:$_shared_apply_enabled" = ordinary:0:0 ]; } || return 64
     # Last no-mutation fence. If an immutable root appeared AFTER PREPARED
     # (or after a Found-file save), retain the original uncertain journal
     # rather than executing the old unbound launcher. Do not auto-clean it.
@@ -1605,7 +2848,7 @@ shared_apply_activate_and_commit_service()
     fi
     shared_apply_record_current_service activating "$_shared_apply_id" "$_shared_apply_page" \
         "$_shared_apply_base" "$_shared_apply_candidate" "$_shared_apply_fields" || return 69
-    if ! apply_runtime_activate "$_shared_apply_root/release" "$_shared_apply_mode" "$_shared_apply_id" "$_shared_apply_candidate"; then
+    if ! APPLY_EXPECT_SAVE_ONLY="${1:+1}" apply_runtime_activate "$_shared_apply_root/release" "$_shared_apply_mode" "$_shared_apply_id" "$_shared_apply_candidate"; then
         # activate() may have restored internally, or may have failed between
         # irreversible observations. Never claim a verified rollback merely
         # because a shell status is zero or APPLY_PHASE was reset.
@@ -1619,7 +2862,11 @@ shared_apply_activate_and_commit_service()
                 no-live-pid|stability-unverified)
                     "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
                         record-early-start "$_shared_apply_id" \
-                        "$APPLY_EARLY_ENGINE_FAILURE" >/dev/null || return 70
+                        "$APPLY_EARLY_ENGINE_FAILURE" \
+                        ${APPLY_EARLY_ENGINE_STDERR_CODE:+"$APPLY_EARLY_ENGINE_STDERR_CODE"} >/dev/null || return 70
+                    "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                        ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" \
+                        "$APPLY_EARLY_ENGINE_FAILURE" || return 70
                     ;;
             esac
             # Emit the private marker only after the SAME original FD9
@@ -1628,8 +2875,10 @@ shared_apply_activate_and_commit_service()
             if [ "${APPLY_IPFW_ATTACH_FAILURE:-}" = rule-add-rejected ] &&
                [ -z "${APPLY_EARLY_ENGINE_FAILURE:-}" ]; then
                 "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
-                    record-ipfw-attach "$_shared_apply_id" rule-add-rejected >/dev/null || return 70
-                printf '%s\n' 'ipfw-attach-failure=rule-add-rejected'
+                    record-ipfw-attach "$_shared_apply_id" rule-add-rejected \
+                    ${APPLY_IPFW_ATTACH_STDERR_CODE:+"$APPLY_IPFW_ATTACH_STDERR_CODE"} >/dev/null || return 70
+                "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                    ordinary-apply-failure "$_shared_apply_id" "$_shared_apply_page" rule-add-rejected || return 70
             fi
         fi
         printf '%s\n' 'shared-apply-guard=activate' >&2
@@ -1754,7 +3003,9 @@ shared_apply_activate_and_commit_service()
         atomic_verify_tree "$_shared_apply_root/release" "$ACTIVE_DIR" &&
         apply_runtime_probe "$_shared_apply_root/release" "$_shared_apply_mode" &&
         [ "$_shared_apply_final_engine" = "$_shared_apply_mode" ] &&
-        [ "$_shared_apply_final_monitor" = "$_shared_apply_mode" ]
+        [ "$_shared_apply_final_monitor" = "$_shared_apply_mode" ] &&
+        { [ "${1:-}" != --save-only ] ||
+          ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE"; }
     }; then
         # No rollback after IPFW COMMIT / native Config::save: retain the
         # durable transaction and force review instead of false success.
@@ -1844,6 +3095,15 @@ shared_apply_recover_found_service()
             printf 'apply-restored=%s\n' "$_shared_apply_id"
             return 0
             ;;
+        committed)
+            # The original bound locked finisher has already checked the
+            # exact Config/P1/root/physical evidence. Never invoke legacy.
+            printf '%s\n' "$_found_recovery" | /usr/local/bin/jq -e \
+                'select(.mode=="0")' >/dev/null || return 70
+            [ "$(shared_apply_inspect_service)" = "committed $1 strategies" ] || return 70
+            printf 'applied-id=%s\n' "$1"
+            return 0
+            ;;
         found-config-saved) ;;
         *) return 70 ;;
     esac
@@ -1866,11 +3126,14 @@ shared_apply_run_after_found_retirement()
 {
     [ "$#" -eq 1 ] || return 64
     _found_old_owner="$1"
-    _found_rebuilt=$(
-        _shared_found_rebuild_running=1
-        shared_apply_build_service "$_shared_run_encoded"
-    ) || _found_rebuilt=
-    _found_new_receipt=$(printf '%s\n' "$_found_rebuilt" | tail -n 1)
+    # Rebuild in this same FD9 shell as the subsequent execute. The
+    # after-retirement build still has its original scoped mode override.
+    if _shared_found_rebuild_running=1 shared_apply_build_service \
+        "$_shared_run_encoded" >/dev/null; then
+        _found_new_receipt="${_shared_build_receipt:-}"
+    else
+        _found_new_receipt=
+    fi
     case "$_found_new_receipt" in
         prepared-id=*)
             _found_new_result=$(shared_apply_execute_service "${_found_new_receipt#prepared-id=}" \
@@ -2004,14 +3267,10 @@ shared_apply_auto_restart_tick_service()
     _auto_restart_due="$1"
     # Config is always the authority, never a cron argument or environment.
     # An absent/stopped common owner means no involuntary engine startup.
-    if ! shared_apply_has_record_service; then
-        printf '%s\n' auto-restart=inactive
-        return 0
-    fi
-    _auto_restart_owner=$(shared_apply_inspect_service) || return 69
+    _auto_restart_owner=$(ordinary_service_owner_service terminal) || return 69
     case "$_auto_restart_owner" in
         committed\ *) ;;
-        none|restored)
+        legacy)
             printf '%s\n' auto-restart=inactive
             return 0
             ;;
@@ -2050,10 +3309,15 @@ shared_apply_auto_restart_tick_service()
     # WAN-first BEFORE the scheduled stop: never tear down a working
     # service only to discover that its selected WAN cannot be started.
     wan_first_service require || return $?
-    shared_apply_stop_service "$_auto_restart_owner" || return 70
-    # This is the user-authorized normal restart, with original FD9 and
-    # same rollback-aware common boot. No custom process/IPFW manipulation.
-    shared_apply_boot_service "$_auto_restart_owner" || return 70
+    # Schedule and operator share the ordinary Restart dispatcher. This
+    # caller never supplies force or re-enters the public CLI.
+    case "$_auto_restart_owner" in
+        committed\ *\ strategies|committed\ *\ voice)
+            shared_apply_restart_service "$_auto_restart_owner" || return 70
+            ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
     printf '%s\n' auto-restart=completed
 }
 
@@ -2061,6 +3325,80 @@ shared_apply_auto_restart_tick_service()
 # Apply buttons: stage → installed native template → full release →
 # seal → native Config/runtime/IPFW transaction, all under the same lock.
 # Both operations still revalidate native Config and bundle content.
+shared_apply_no_change_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 64 ;; esac
+    [ "${#1}" -eq 32 ] || return 64
+    case "$2" in strategies|voice) ;; *) return 64 ;; esac
+    # Only the combined GUI Apply calls this before any PREPARED record.
+    # rc=3 selects the existing Apply for other scopes, never a retry.
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] || return 69
+    shared_apply_has_record_service || return 3
+    preflight_shared_apply_journal common-apply >/dev/null 2>&1 || return 3
+    _nc_owner=$(ordinary_service_owner_service terminal) || return 69
+    case "$_nc_owner" in legacy) return 3 ;; committed\ *) ;; *) return 69 ;; esac
+    _nc_id=$(printf '%s\n' "$_nc_owner" | cut -d ' ' -f 2)
+    _nc_page=$(printf '%s\n' "$_nc_owner" | cut -d ' ' -f 3)
+    case "$_nc_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_nc_id}" -eq 32 ] && [ "$_nc_id" != "$1" ] || return 69
+    case "$_nc_page" in strategies|voice) ;; *) return 69 ;; esac
+    [ "$_nc_owner" = "committed $_nc_id $_nc_page" ] || return 69
+    _nc_new=$(shared_apply_workspace "$1") || return 69
+    _nc_old=$(shared_apply_workspace "$_nc_id") || return 69
+    shared_apply_unbound_root_preflight_service "$_nc_new" || return 69
+    shared_apply_bundle_service verify "$1" || return 69
+    [ "$(shared_apply_json_field '.page' < "$_nc_new/plan.json")" = "$2" ] || return 69
+    _nc_scope=$(shared_apply_json_field '
+        if has("found_intent") or has("found_batch") or .changed_fields != []
+        then "other" else "unchanged" end' < "$_nc_new/plan.json") || return 69
+    case "$_nc_scope" in other) return 3 ;; unchanged) ;; *) return 69 ;; esac
+    # Native OptionField may be a selected-option dictionary. Use the same
+    # original generator scalar that is verified against the sealed release.
+    case "${HOSTLIST_MODE:-}" in all|list) ;; *) return 3 ;; esac
+    _nc_preview=$(shared_apply_native_config preflight "$1" "$2") || return 69
+    _nc_digest=$(printf '%s\n' "$_nc_preview" | shared_apply_json_field '
+        select(.result=="prepared" and .changes==0 and .fields==[] and
+               .base==.candidate and .snapshot==.candidate and
+               (.enabled=="0" or .enabled=="1")) |
+        .candidate | select(test("^[a-f0-9]{64}$"))') || return 69
+    _nc_enabled=$(printf '%s\n' "$_nc_preview" | shared_apply_json_field '.enabled') || return 69
+    # TZ6v5 5.2: OFF must select STOP/SAVE_ONLY, never NO_CHANGE.
+    [ "$_nc_enabled" = 1 ] || return 3
+    shared_apply_original_source_gate "$1" --sealed || return 69
+    shared_apply_bundle_service verify "$_nc_id" || return 69
+    _nc_saved=$(shared_apply_native_config saved "$_nc_id" "$_nc_page") || return 69
+    _nc_saved_digest=$(printf '%s\n' "$_nc_saved" | shared_apply_json_field '
+        select(.result=="committed" and (.enabled=="0" or .enabled=="1")) |
+        .snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+    [ "$_nc_digest" = "$_nc_saved_digest" ] || return 69
+    # A byte-different detached release may contain real list changes even
+    # when Config fields are unchanged. Keep the existing Apply decision.
+    atomic_verify_tree "$_nc_old/release" "$_nc_new/release" || return 3
+    _nc_state=$(shared_apply_status_observe_service) || return 69
+    # STOPPED + Enabled ON selects START in the existing Apply executor.
+    case "$_nc_state" in ready) ;; stopped) return 3 ;; *) return 69 ;; esac
+    atomic_verify_tree "$_nc_old/release" "$ACTIVE_DIR" || return 69
+    [ "$(shared_apply_inspect_service)" = "$_nc_owner" ] || return 69
+    [ "$(shared_apply_native_config saved "$_nc_id" "$_nc_page")" = "$_nc_saved" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = "$_nc_state" ] || return 69
+    # Retain the original committed ID. No Config save, WAL replacement,
+    # active tree mutation, engine signal or IPFW change.
+    printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$_nc_id"
+}
+
+# Diagnostics only, fixed labels, no arguments/paths/Config or new durable
+# operation state. Never change the existing refusal status if syslog fails.
+shared_apply_voice_trace_service()
+{
+    [ "$#" -eq 1 ] || return 0
+    case "$1" in
+        stage-refused|stage-recheck-refused|php-stage-refused|detached-gate-refused|prepare-refused|build-refused|source-refused|source-receipt-refused) ;;
+        *) return 0 ;;
+    esac
+    /usr/bin/logger -p daemon.err -t zapret2-s13-voice "S13_VOICE_APPLY_TRACE=$1" 2>/dev/null || true
+}
+
 shared_apply_run_service()
 {
     [ "$#" -eq 2 ] || return 64
@@ -2073,19 +3411,144 @@ shared_apply_run_service()
         if [ -n "$_found_pending" ]; then
             # Resolve the interrupted operation first. This click must not
             # dispatch a second candidate after an uncertain earlier Apply.
+            # One original FD9 recovery dispatcher chooses the branch under
+            # native Config lock and inherited P2a when required. Failure
+            # is not permission to invoke another physical route.
             shared_apply_recover_found_service "$_found_pending" >/dev/null || return 70
             printf 'apply-recovered=%s\n' "$_found_pending"
             return 0
         fi
+        _shared_existing_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 69
+        case "$_shared_existing_pending" in
+            running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-restored\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+                # Reconcile the original obligation only. Do not execute
+                # a second candidate or report the new Apply as successful.
+                _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
+                shared_apply_running_auto_resume_service "$_shared_existing_pending" >/dev/null || return 70
+                printf 'apply-recovered=%s\n' "$_shared_existing_id"
+                return 0 ;;
+            running-activating\ *|running-activated\ *|running-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
+                _shared_existing_id=$(printf '%s\n' "$_shared_existing_pending" | cut -d ' ' -f 2)
+                shared_apply_recover_running_service "$_shared_existing_pending" >/dev/null || return 70
+                printf 'apply-recovered=%s\n' "$_shared_existing_id"
+                return 0 ;;
+        esac
     fi
-    preflight_shared_apply_journal common-apply || return 69
-    _shared_run_report=$(shared_apply_build_service "$_shared_run_encoded") || return $?
-    _shared_run_receipt=$(printf "%s\n" "$_shared_run_report" | tail -n 1)
+    _shared_run_retry=
+    _shared_run_bound_no_change=
+    _shared_run_bound_list=
+    _shared_run_bound_stopped=
+    _shared_run_bound_gui=
+    if [ "$_shared_run_page" = strategies ] && shared_apply_has_record_service &&
+       [ "$(shared_apply_inspect_service)" = restored ]; then
+        _shared_retry_old=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" first-retry-context) || return 69
+        case "$_shared_retry_old" in
+            none) ;;
+            ""|*[!a-f0-9]*) return 69 ;;
+            *)
+                [ "${#_shared_retry_old}" -eq 32 ] || return 69
+                _shared_retry_receipt=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" archive-first-restored "$_shared_retry_old") || return 70
+                [ "$_shared_retry_receipt" = "first-restored-archived=$_shared_retry_old" ] || return 70
+                _shared_run_retry=first-retry
+                ;;
+        esac
+    fi
+    if [ "$_shared_run_retry" = first-retry ]; then
+        preflight_shared_apply_journal common-first-retry-stage || return 69
+    else
+        if preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+            :
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
+            _shared_run_bound_stopped=bound-list-stopped
+        elif preflight_shared_apply_journal common-bound-stopped-stage >/dev/null 2>&1; then
+            if [ "$_shared_run_page" = strategies ]; then
+                _shared_run_bound_gui=bound-stopped-gui
+            fi
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-no-change-stage >/dev/null 2>&1; then
+            _shared_run_bound_no_change=bound-no-change
+        elif [ "$_shared_run_page" = strategies ] &&
+             preflight_shared_apply_journal common-bound-list-running-stage >/dev/null 2>&1; then
+            _shared_run_bound_list=bound-list
+        elif preflight_shared_apply_journal common-bound-voice-running-stage "$_shared_run_page" >/dev/null; then
+            _shared_run_bound_list="bound-voice:$_shared_run_page"
+        else
+            [ "$_shared_run_page" != voice ] || shared_apply_voice_trace_service stage-refused
+            return 69
+        fi
+    fi
+    # Do not put the original producer in a command-substitution subshell:
+    # its loaded scalars are the same-source input for the final FD9 gate.
+    # The build helper returns its bounded receipt separately from stdout.
+    shared_apply_build_service "$_shared_run_encoded" ${_shared_run_retry:+first-retry} ${_shared_run_bound_no_change:+bound-no-change} ${_shared_run_bound_list:+"$_shared_run_bound_list"} ${_shared_run_bound_stopped:+bound-list-stopped} ${_shared_run_bound_gui:+bound-stopped-gui} >/dev/null || {
+        _shared_voice_build_rc=$?
+        case "$_shared_run_bound_list" in bound-voice:*) shared_apply_voice_trace_service build-refused ;; esac
+        return "$_shared_voice_build_rc"
+    }
+    _shared_run_receipt="${_shared_build_receipt:-}"
     case "$_shared_run_receipt" in
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
             # Nothing reached shared_apply_execute_service: no Config save,
             # runtime handoff, IPFW mutation or durable operation was started.
             printf '%s\n' "$_shared_run_receipt"
+            return 0
+            ;;
+        retired-enable-id=*)
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
+            _shared_retired_id=${_shared_run_receipt#retired-enable-id=}
+            case "$_shared_retired_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_retired_id}" -eq 32 ] &&
+                [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_retired_id" ] || return 69
+            extra_resources_block_pending_start_service || return 69
+            wan_first_service require || return $?
+            shared_apply_original_source_gate "$_shared_retired_id" --bound-retired-enable-apply
+            return $?
+            ;;
+        retired-disable-id=*)
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
+            _shared_retired_id=${_shared_run_receipt#retired-disable-id=}
+            case "$_shared_retired_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_retired_id}" -eq 32 ] &&
+                [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_retired_id" ] || return 69
+            shared_apply_original_source_gate "$_shared_retired_id" --bound-retired-disable-apply
+            return $?
+            ;;
+        running-changed-auto-id=*)
+            [ "$_shared_run_bound_no_change" = bound-no-change ] && [ "$_shared_run_page" = strategies ] || return 69
+            shared_apply_running_changed_auto_service "${_shared_run_receipt#running-changed-auto-id=}" "$_shared_run_encoded"
+            return $? ;;
+        changed-auto-id=*)
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] && [ "$_shared_run_page" = strategies ] || return 69
+            shared_apply_changed_auto_service "${_shared_run_receipt#changed-auto-id=}"
+            return $? ;;
+        saved-start-id=*)
+            # A detached exact saved ON Auto candidate is not an ordinary
+            # Apply transaction. Use that very candidate in the original
+            # linked saved Start, under this same FD9, without restaging.
+            [ "$_shared_run_bound_gui" = bound-stopped-gui ] || return 69
+            _shared_auto_start_id=${_shared_run_receipt#saved-start-id=}
+            case "$_shared_auto_start_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_auto_start_id}" -eq 32 ] || return 69
+            _shared_auto_start_owner=$(shared_apply_inspect_service) || return 69
+            _shared_auto_start_old=$(printf '%s\n' "$_shared_auto_start_owner" | cut -d ' ' -f 2)
+            case "$_shared_auto_start_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_shared_auto_start_old}" -eq 32 ] &&
+                [ "$_shared_auto_start_owner" = "committed $_shared_auto_start_old strategies" ] &&
+                [ "$_shared_auto_start_old" != "$_shared_auto_start_id" ] || return 69
+            extra_resources_block_pending_start_service || return 69
+            wan_first_service require || return $?
+            _shared_auto_start_rc=0
+            _shared_auto_start_reply=$(shared_apply_saved_start_public_service \
+                "$_shared_auto_start_old" "$_shared_auto_start_id") || _shared_auto_start_rc=$?
+            if [ "$_shared_auto_start_rc" -ne 0 ]; then
+                case "$_shared_auto_start_rc:$_shared_auto_start_reply" in
+                    70:zapret-api-apply-diagnostic-v1=*) printf '%s\n' "$_shared_auto_start_reply" ;;
+                esac
+                return "$_shared_auto_start_rc"
+            fi
+            [ "$_shared_auto_start_reply" = "native-common-boot=$_shared_auto_start_id" ] || return 70
+            printf 'apply-decision=START\napplied-id=%s\n' "$_shared_auto_start_id"
             return 0
             ;;
         prepared-id=*) ;;
@@ -2094,27 +3557,873 @@ shared_apply_run_service()
     _shared_run_id="${_shared_run_receipt#prepared-id=}"
     case "$_shared_run_id" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_shared_run_id}" -eq 32 ] || return 69
+    if [ "$_shared_run_bound_stopped" = bound-list-stopped ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        _shared_stopped_work=$(shared_apply_workspace "$_shared_run_id") || return 69
+        # A genuine P1 edit keeps its established disabled Found executor;
+        # unchanged previews never create a Found write merely to Apply.
+        _shared_stopped_found=$(shared_apply_json_field '
+            if has("found_intent") and has("found_batch") then
+                if any(.found_batch[]; .before != .after) then "write" else "unchanged" end
+            elif has("found_intent") or has("found_batch") then "invalid"
+            else "unchanged" end' < "$_shared_stopped_work/plan.json") || return 69
+        case "$_shared_stopped_found" in
+            write)
+                shared_apply_execute_bound_stopped_found_service "$_shared_run_id"
+                return $? ;;
+            unchanged) ;;
+            *) return 69 ;;
+        esac
+        shared_apply_original_source_gate "$_shared_run_id" --bound-list-stopped-apply
+        return $?
+    fi
+    if [ "$_shared_run_bound_list" = "bound-voice:$_shared_run_page" ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        shared_apply_original_source_gate "$_shared_run_id" --bound-voice-lineage-apply "$_shared_run_page" || {
+            _shared_voice_source_rc=$?
+            shared_apply_voice_trace_service source-refused
+            return "$_shared_voice_source_rc"
+        }
+        return 0
+    fi
+    if [ "$_shared_run_bound_list" = bound-list ]; then
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        # The same sealed original input frame selects and invokes S10.
+        # No physical executor fallback on any refused or uncertain outcome.
+        shared_apply_original_source_gate "$_shared_run_id" --bound-list-apply || return $?
+        return 0
+    fi
+    if [ "$_shared_run_bound_no_change" = bound-no-change ]; then
+        # The detached build has no physical authority; do not fall back
+        # to an executor on a failed or changed bound candidate.
+        [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        _shared_nc_receipt=$(preflight_shared_apply_journal common-bound-no-change-sealed "$_shared_run_id") || return 69
+        _shared_nc_old="${_shared_nc_receipt#bound-no-change-owner=}"
+        [ "$_shared_nc_receipt" = "bound-no-change-owner=$_shared_nc_old" ] || return 69
+        case "$_shared_nc_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_nc_old}" -eq 32 ] && [ "$_shared_nc_old" != "$_shared_run_id" ] || return 69
+        printf 'apply-decision=NO_CHANGE\napplied-id=%s\n' "$_shared_nc_old"
+        return 0
+    fi
+    # Only ordinary GUI Apply may select NO_CHANGE. Explicit Restart,
+    # first retry, Found recovery and standalone execute keep their routes.
+    if [ -z "$_shared_run_retry" ]; then
+        _shared_no_change_rc=0
+        shared_apply_no_change_service "$_shared_run_id" "$_shared_run_page" || _shared_no_change_rc=$?
+        case "$_shared_no_change_rc" in
+            0) return 0 ;;
+            3) ;;
+            *) return "$_shared_no_change_rc" ;;
+        esac
+    fi
     # The root PHP worker verifies plan.page against the requested page
     # BEFORE checking the candidate snapshot, and again before Config::save.
-    shared_apply_execute_service "$_shared_run_id" "$_shared_run_page"
+    shared_apply_execute_service "$_shared_run_id" "$_shared_run_page" ${_shared_run_retry:+first-retry}
+}
+# S11 private pre-Start *preparation*, not a lifecycle command.
+# Retain the same original shell source scalars from orchestrator_build_release
+# through PREPARED and S10 immutable bind; an independently invoked renderer
+# cannot supply this original producer's NUL frame.
+# Exact STOPPED changed Auto transaction; no saved-Start fallback, no
+# second Config save or physical attempt on a lost receipt.
+# RUNNING Auto schedule edit: same saved Config writer and physical
+# actuator as STOPPED changed Auto, but a durable retirement obligation
+# precedes the fresh immutable P1-preserving successor.
+shared_apply_running_changed_auto_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in ""|*[!A-Za-z0-9_-]*) return 69 ;; esac
+    [ "${#2}" -le 65536 ] || return 69
+    _running_apply_initial="$1"
+    _running_apply_encoded="$2"
+    _running_apply_new=
+    extra_resources_block_pending_start_service || return 69
+    wan_first_service require || return $?
+    shared_apply_prepare_service "$_running_apply_initial" bound-running-changed-auto >/dev/null || return $?
+    case "${_shared_prepare_receipt:-}" in
+        "prepared-id=$_running_apply_initial") ;;
+        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0 ;;
+        *) return 69 ;;
+    esac
+    _running_apply_old="${_shared_running_changed_owner:-}"
+    case "$_running_apply_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_apply_old}" -eq 32 ] &&
+        [ "$_running_apply_old" != "$_running_apply_initial" ] || return 69
+    # From the first durable intent onward failures are not preflight
+    # rejections. Never report success for a recovered failed Apply.
+    if [ "$(preflight_shared_apply_journal common-pending-auto-stop-intent \
+            "$_running_apply_initial" "$_running_apply_old")" = pending-auto-stop=intent ] &&
+       [ "$(shared_apply_running_auto_retire_service "$_running_apply_initial" "$_running_apply_old")" = \
+            "running-auto-prepared=$_running_apply_initial" ] &&
+       shared_apply_running_auto_rebuild_service "$_running_apply_initial" "$_running_apply_encoded" >/dev/null; then
+        _running_apply_new="${_running_rebuild_id:-}"
+        case "$_running_apply_new" in ""|*[!a-f0-9]*) return 70 ;; esac
+        if [ "${#_running_apply_new}" -eq 32 ] &&
+           [ "$_running_apply_new" != "$_running_apply_initial" ] &&
+           [ "$_running_apply_new" != "$_running_apply_old" ] &&
+           [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_apply_new" ] &&
+           [ "$(preflight_shared_apply_journal common-running-auto-rebuild-record \
+                "$_running_apply_initial" "$_running_apply_new")" = running-auto-rebuild-record=prepared ] &&
+           shared_apply_original_source_gate "$_running_apply_new" --changed-auto-bind &&
+           shared_apply_changed_auto_commit_service "$_running_apply_new" RESTART; then
+            return 0
+        fi
+    fi
+    # Read the actual durable state after the joined child returned.
+    # Recovery uses the old intent or the fresh transferred ID only.
+    _running_apply_pending=$(shared_apply_inspect_service --running-auto-recovery) || return 70
+    case "$_running_apply_pending" in
+        "running-auto-retiring $_running_apply_initial strategies $_running_apply_old"|"running-auto-prepared $_running_apply_initial strategies"|"running-auto-restore-required $_running_apply_initial strategies")
+            shared_apply_running_auto_resume_service "$_running_apply_pending" >/dev/null || return 70 ;;
+        "running-auto-prepared ${_running_apply_new:-} strategies"|"running-auto-restore-required ${_running_apply_new:-} strategies"|"running-auto-linked-activating ${_running_apply_new:-} strategies"|"running-auto-linked-activated ${_running_apply_new:-} strategies"|"running-auto-linked-epoch-finalizing ${_running_apply_new:-} strategies")
+            shared_apply_running_auto_resume_service "$_running_apply_pending" >/dev/null || return 70 ;;
+        # A lost terminal receipt still does not authorize another Apply.
+        "committed $_running_apply_old strategies"|"committed ${_running_apply_new:-} strategies") ;;
+        *) return 70 ;;
+    esac
+    return 70
+}
+
+# One original PHP stage and renderer, retaining source fields in this
+# same shell. The native rebuild gate proves exact original plan/XML.
+shared_apply_running_auto_rebuild_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    _running_rebuild_id=
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in ""|*[!A-Za-z0-9_-]*) return 69 ;; esac
+    [ "${#2}" -le 65536 ] || return 69
+    _running_rebuild_stage=$(/usr/local/bin/php "$SCRIPT_DIR/shared_apply_request.php" stage "$2") || return 69
+    case "$_running_rebuild_stage" in
+        prepared-id=*) _running_rebuild_id="${_running_rebuild_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_running_rebuild_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_rebuild_id}" -eq 32 ] && [ "$_running_rebuild_id" != "$1" ] || return 69
+    shared_apply_prepare_service "$_running_rebuild_id" "bound-running-auto-rebuild:$1" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_rebuild_id" ] || return 69
+}
+
+# Same original PHP commit, shared by STOPPED START and RUNNING RESTART.
+shared_apply_changed_auto_commit_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    case "$2" in START|RESTART) ;; *) return 69 ;; esac
+    _changed_reply=$(shared_apply_native_config changed-auto-apply "$1" strategies) || return 70
+    _changed_snapshot=$(printf '%s\n' "$_changed_reply" | shared_apply_json_field '
+        select(keys==["applied","change_count","result","saved","snapshot"] and
+        .result=="saved" and .saved==true and .applied==false and .change_count==1) |
+        .snapshot | select(test("^[a-f0-9]{64}$"))') || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $1 strategies" ] &&
+    [ "$(shared_apply_native_config saved "$1" strategies)" = "{\"result\":\"committed\",\"snapshot\":\"$_changed_snapshot\",\"enabled\":\"1\"}" ] &&
+    [ "$(preflight_shared_apply_journal common-bound-start "$1" strategies)" = bound-start=running ] &&
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'apply-decision=%s\napplied-id=%s\n' "$2" "$1"
+}
+
+shared_apply_changed_auto_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _changed_id="$1"
+    extra_resources_block_pending_start_service || return 69
+    wan_first_service require || return $?
+    shared_apply_prepare_service "$_changed_id" bound-changed-auto >/dev/null || return $?
+    case "${_shared_prepare_receipt:-}" in
+        "prepared-id=$_changed_id") ;;
+        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0 ;;
+        *) return 69 ;;
+    esac
+    # The original FD9 persists PREPARED and the same original source NUL
+    # frame binds the genuine candidate; keep both in this caller.
+    if [ "$(preflight_shared_apply_journal common-bound-changed-auto-record "$_changed_id")" = bound-changed-auto-record=prepared ] &&
+       shared_apply_original_source_gate "$_changed_id" --changed-auto-bind &&
+       shared_apply_changed_auto_commit_service "$_changed_id" START; then
+        return 0
+    fi
+    # Original Config classification decides rollback/commit. Even an
+    # exact recovered result never turns a failed public request into PASS.
+    _changed_pending=$(shared_apply_inspect_service) || return 70
+    case "$_changed_pending" in
+        "prepared $_changed_id strategies")
+            shared_apply_recover_prepared_service "$_changed_pending" >/dev/null || return 70 ;;
+        "linked-learning-activating $_changed_id strategies "*|"linked-learning-activated $_changed_id strategies "*|"linked-learning-epoch-finalizing $_changed_id strategies "*)
+            shared_apply_recover_running_service "$_changed_pending" >/dev/null || return 70 ;;
+    esac
+    return 70
+}
+
+shared_apply_saved_start_bind_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 64 ;; esac
+    [ "${#1}" -eq 32 ] || return 64
+    _s11_id=$1
+    _s11_old=$(shared_apply_inspect_service) || return 69
+    case "$_s11_old" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _s11_old_id=$(printf '%s\n' "$_s11_old" | cut -d ' ' -f 2)
+    case "$_s11_old_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_old_id}" -eq 32 ] && [ "$_s11_old_id" != "$_s11_id" ] || return 69
+    _s11_stopped=$(preflight_shared_apply_journal common-bound-start "$_s11_old_id" strategies) || return 69
+    [ "$_s11_stopped" = bound-start=stopped ] || return 69
+    wan_first_service require || return $?
+    # The original PHP has already placed fresh detached candidate.xml and
+    # plan.json. This call must stay in the current shell: no $(...) child.
+    shared_apply_prepare_service "$_s11_id" >/dev/null || {
+        echo 'S11_SAVED_BIND_REFUSED=build-command' >&2
+        return 69
+    }
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_s11_id" ] || {
+        echo 'S11_SAVED_BIND_REFUSED=build-receipt' >&2
+        return 69
+    }
+    # The saved-Start-specific original prepare path has already verified
+    # this completed seal and linked retired owner before exposing its
+    # exact in-memory receipt. Do not repeat that expensive read-only gate
+    # here: the ORIGINAL PREPARED writer below re-attests the full seal,
+    # retired owner, Config and source twice immediately before its WAL CAS.
+    [ "${_shared_saved_start_build:-0}" = 1 ] || {
+        echo 'S11_SAVED_BIND_REFUSED=sealed-build-scope' >&2
+        return 69
+    }
+    _s11_prepared=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
+        native-gate common-bound-saved-start-record "$_s11_id") || {
+        echo 'S11_SAVED_BIND_REFUSED=original-wal' >&2
+        return 70
+    }
+    [ "$_s11_prepared" = bound-saved-start-record=prepared ] || {
+        echo 'S11_SAVED_BIND_REFUSED=prepared-receipt' >&2
+        return 70
+    }
+    # Original thirteen-source-field frame, native setup-bound engine, S10
+    # stage + original atomic manifest writer + same original PREPARED WAL.
+    shared_apply_original_source_gate "$_s11_id" --saved-start-bind || {
+        echo 'S11_SAVED_BIND_REFUSED=native-s10-source' >&2
+        # The original source gate already sanitizes its fixed refusal code.
+        # configd workers need not inherit the disposable CI environment.
+        printf 'S11_SAVED_BIND_SOURCE_REASON=%s\n' "${_shared_original_gate_reason:-UNCLASSIFIED_PARITY_REFUSAL}" >&2
+        return 70
+    }
+    # Exact original FD9 -> inherited P2a/FD3 -> native Config/FD4.
+    # Never acquire P2a while PHP holds Config. The scoped child borrows
+    # FD9; both children must join before this original caller returns.
+    _s11_locked=$(
+        (
+            _s11_p2a=/var/db/zapret2-auto-detect/worker.lock
+            [ -f "$_s11_p2a" ] && [ ! -L "$_s11_p2a" ] || exit 70
+            exec 3<>"$_s11_p2a" || exit 70
+            /usr/bin/lockf -s -t 0 3 || exit 70
+            shared_apply_native_config saved-start-locked-preflight \
+                "$_s11_id" strategies --queue-fd=3
+        )
+    ) || {
+        echo 'S11_SAVED_BIND_REFUSED=original-fd3-fd4' >&2
+        return 70
+    }
+    [ "$_s11_locked" = "{\"result\":\"saved-start-locked-attested\",\"id\":\"$_s11_id\"}" ] || {
+        echo 'S11_SAVED_BIND_REFUSED=original-locked-receipt' >&2
+        return 70
+    }
+    printf 'bound-saved-start-bind=%s\n' "$_s11_id"
+}
+# Public bound Start reuses the already accepted private bind/execute.
+# This is orchestration, not a second physical actuator or Config writer.
+shared_apply_saved_start_stage_service()
+{
+    [ "$#" -eq 0 ] && [ -x /usr/local/bin/php ] || return 69
+    /usr/local/bin/php "$SCRIPT_DIR/shared_apply_request.php" saved-unchanged
+}
+# Private original renderer for recovery, not a Start permit. Reuse
+# saved-unchanged PHP stage and the same source frame/seal in this shell.
+shared_apply_running_auto_recovery_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _running_recovery_failed="$1"
+    _running_recovery_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_running_recovery_stage" in
+        prepared-id=*) _running_recovery_id="${_running_recovery_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_running_recovery_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_recovery_id}" -eq 32 ] &&
+        [ "$_running_recovery_id" != "$_running_recovery_failed" ] || return 69
+    shared_apply_prepare_service "$_running_recovery_id" "bound-running-auto-recovery:$_running_recovery_failed" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_recovery_id" ] || return 69
+    printf 'running-auto-recovery-sealed=%s\n' "$_running_recovery_id"
+}
+
+# Private detached recovery renderer only; the actual Remove WAL stays
+# tree-restored. No source receipt authorizes a fresh Start by itself.
+shared_apply_auto_remove_recovery_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+        [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _auto_remove_recovery_trial="$1"
+    _auto_remove_recovery_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_auto_remove_recovery_stage" in
+        prepared-id=*) _auto_remove_recovery_id="${_auto_remove_recovery_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_auto_remove_recovery_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_auto_remove_recovery_id}" -eq 32 ] &&
+        [ "$_auto_remove_recovery_id" != "$_auto_remove_recovery_trial" ] || return 69
+    shared_apply_prepare_service "$_auto_remove_recovery_id" "bound-auto-remove-recovery:$_auto_remove_recovery_trial" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_auto_remove_recovery_id" ] || return 69
+    printf 'auto-remove-recovery-sealed=%s\n' "$_auto_remove_recovery_id"
+}
+# Cold Remove detached builder, never a public Start admission.
+shared_apply_auto_remove_cold_build_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+        [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    _auto_remove_cold_prior="$1"
+    _auto_remove_cold_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_auto_remove_cold_stage" in
+        prepared-id=*) _auto_remove_cold_id="${_auto_remove_cold_stage#prepared-id=}" ;;
+        *) return 69 ;;
+    esac
+    case "$_auto_remove_cold_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_auto_remove_cold_id}" -eq 32 ] &&
+        [ "$_auto_remove_cold_id" != "$_auto_remove_cold_prior" ] || return 69
+    shared_apply_prepare_service "$_auto_remove_cold_id" "bound-auto-remove-cold:$_auto_remove_cold_prior" >/dev/null || return $?
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_auto_remove_cold_id" ] || return 69
+    printf 'auto-remove-cold-sealed=%s\n' "$_auto_remove_cold_id"
+}
+shared_apply_saved_start_join_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    (
+        _s11_join_p2a=/var/db/zapret2-auto-detect/worker.lock
+        [ -f "$_s11_join_p2a" ] && [ ! -L "$_s11_join_p2a" ] || exit 70
+        exec 3<>"$_s11_join_p2a" || exit 70
+        /usr/bin/lockf -s -t 0 3 || exit 70
+        shared_apply_native_config saved-start-locked-execute "$1" strategies --queue-fd=3
+    )
+}
+# Recover the saved ON/Auto owner after original RUNNING replacement was
+# interrupted before activation. One joined Start, no generic rollback,
+# Config save or second physical actuator. Original FD9 remains inherited.
+shared_apply_running_auto_resume_bind_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#1}" -eq 32 ] || return 69
+    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$1" --resume-saved-start-bind >/dev/null
+}
+shared_apply_running_auto_resume_service()
+{
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = start ]; } || return 64
+    _running_resume_context="${2:-}"
+    IFS=' ' read -r _running_resume_phase _running_resume_failed _running_resume_page _running_resume_prior <<EOF_AUTO_RECOVERY
+$1
+EOF_AUTO_RECOVERY
+    case "$_running_resume_failed" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_running_resume_failed}" -eq 32 ] &&
+        [ "$_running_resume_page" = strategies ] || return 69
+    case "$_running_resume_phase" in
+        running-auto-retiring)
+            case "$_running_resume_prior" in ""|*[!a-f0-9]*) return 69 ;; esac
+            [ "${#_running_resume_prior}" -eq 32 ] &&
+                [ "$_running_resume_prior" != "$_running_resume_failed" ] &&
+                [ "$1" = "running-auto-retiring $_running_resume_failed strategies $_running_resume_prior" ] || return 69 ;;
+        running-auto-prepared|running-auto-restore-required|running-auto-recovery-unbound-prepared|running-auto-recovery-bound-prepared|running-auto-recovery-restored|running-auto-recovery-activating|running-auto-recovery-activated|running-auto-recovery-epoch-finalizing|running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+            [ "$1" = "$_running_resume_phase $_running_resume_failed strategies" ] || return 69 ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_inspect_service --running-auto-recovery)" = "$1" ] || return 69
+    case "$_running_resume_phase" in
+        running-auto-recovery-activating|running-auto-recovery-activated|running-auto-recovery-epoch-finalizing)
+            # Finish only the existing pinned RUNNING successor; never
+            # recreate a recovery generation or re-enter physical Start.
+            _running_resume_outcome=$(shared_apply_native_config saved-start-locked-reconcile "$_running_resume_failed" strategies) || return 70
+            [ "$_running_resume_outcome" = "{\"result\":\"committed\",\"id\":\"$_running_resume_failed\"}" ] &&
+                [ "$(shared_apply_inspect_service)" = "committed $_running_resume_failed strategies" ] &&
+                [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_failed" strategies)" = bound-start=running ] &&
+                [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+            printf 'native-common-boot=%s\n' "$_running_resume_failed"
+            return 0 ;;
+        running-auto-linked-activating|running-auto-linked-activated|running-auto-linked-epoch-finalizing)
+            # Original PHP classifies the saved image under FD3/FD4.
+            # Only exact restored-base or committed-candidate receipts
+            # select further action; no reactivation of the changed ID.
+            _running_resume_outcome=$(shared_apply_native_config changed-auto-recover "$_running_resume_failed" strategies) || return 70
+            case "$_running_resume_outcome" in
+                "{\"result\":\"committed\",\"id\":\"$_running_resume_failed\"}")
+                    [ "$(shared_apply_inspect_service)" = "committed $_running_resume_failed strategies" ] &&
+                    [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_failed" strategies)" = bound-start=running ] &&
+                    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+                    printf 'native-common-boot=%s\n' "$_running_resume_failed"
+                    return 0 ;;
+                "{\"result\":\"restored\",\"id\":\"$_running_resume_failed\"}")
+                    [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+                        "running-auto-restore-required $_running_resume_failed strategies" ] || return 70
+                    _running_resume_phase=running-auto-restore-required ;;
+                *) return 70 ;;
+            esac ;;
+    esac
+    if [ "$_running_resume_phase" = running-auto-retiring ]; then
+        # A still-exact RUNNING predecessor can cancel the abandoned
+        # intent without any signal or new generation. Select exactly one
+        # branch from the native observer; a failed warm cancellation is
+        # never permission to fall through to a destructive Stop.
+        _running_resume_stop=$(preflight_shared_apply_journal common-pending-auto-stop-classify \
+            "$_running_resume_failed" "$_running_resume_prior") || return 70
+        case "$_running_resume_stop" in
+            pending-auto-stop=warm)
+                [ "$(preflight_shared_apply_journal common-running-auto-recovery-cancel "$_running_resume_failed")" = \
+                    "running-auto-recovery-cancelled=$_running_resume_prior" ] || return 70
+                [ "$(shared_apply_inspect_service)" = "committed $_running_resume_prior strategies" ] || return 70
+                [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_prior" strategies)" = bound-start=running ] || return 70
+                [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+                printf 'native-common-boot=%s\n' "$_running_resume_prior"
+                return 0 ;;
+            pending-auto-stop=continuation|pending-auto-stop=finalization|pending-auto-stop=cleanup) ;;
+            *) return 70 ;;
+        esac
+        # The existing pending Stop independently reattests continuation/
+        # exited/cleanup. It cannot replay completed signals or retirement.
+        [ "$(shared_apply_running_auto_retire_service "$_running_resume_failed" "$_running_resume_prior")" = \
+            "running-auto-prepared=$_running_resume_failed" ] || return 70
+        _running_resume_phase=running-auto-prepared
+        [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+            "running-auto-prepared $_running_resume_failed strategies" ] || return 70
+    fi
+    if [ "$_running_resume_phase" = running-auto-prepared ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-abort "$_running_resume_failed")" = \
+            running-auto-recovery-abort=restore-required ] || return 70
+        _running_resume_phase=running-auto-restore-required
+    fi
+    if [ "$_running_resume_phase" = running-auto-recovery-restored ]; then
+        # A new Start invocation only. Never rearm inside the failed Apply
+        # or reconfigure, nor loop on another failed joined Start.
+        [ "$_running_resume_context" = start ] || return 70
+    fi
+    wan_first_service require || return $?
+    if [ "$_running_resume_phase" = running-auto-recovery-restored ]; then
+        _running_resume_new="$_running_resume_failed"
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-rearm "$_running_resume_new")" = \
+            running-auto-recovery-rearm=prepared ] || return 70
+    elif [ "$_running_resume_phase" = running-auto-recovery-unbound-prepared ]; then
+        # The transferred seal already exists. Bind the SAME ID.
+        _running_resume_new="$_running_resume_failed"
+        # A cold kernel may not yet have IPFW loaded. Only public Start
+        # of this exact unbound recovery may prepare it, AFTER full
+        # read-only retired-owner/Config/seal/ACK proof under original FD9.
+        # The original bind then repeats the strict loaded-kernel proof.
+        if [ "$_running_resume_context" = start ] &&
+           shared_apply_ipfw_kernel_absent_service; then
+            [ "$(preflight_shared_apply_journal common-running-auto-recovery-cold-preflight "$_running_resume_new")" = \
+                running-auto-recovery-cold=qualified ] || return 70
+            prepare_firewall_prerequisites || {
+                /usr/bin/logger -p daemon.err -t zapret2-s13-boot 'S13_BOOT_REFUSAL=cold-prepare' 2>/dev/null || true
+                return 70
+            }
+        fi
+        shared_apply_running_auto_resume_bind_service "$_running_resume_new" || {
+            /usr/bin/logger -p daemon.err -t zapret2-s13-boot 'S13_BOOT_REFUSAL=resume-bind' 2>/dev/null || true
+            return 70
+        }
+    elif [ "$_running_resume_phase" = running-auto-recovery-bound-prepared ]; then
+        # PREPARED cannot itself authorize a replay. The joined executor
+        # reattests both original locks, immutable roots and absence of
+        # candidate process/epoch/rename residue before its first launch.
+        _running_resume_new="$_running_resume_failed"
+    else
+        [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+            "running-auto-restore-required $_running_resume_failed strategies" ] || return 70
+        # Do not use command substitution here: the original renderer sets
+        # the thirteen native source fields in this very shell for S10 bind.
+        _running_recovery_id=
+        shared_apply_running_auto_recovery_build_service "$_running_resume_failed" >/dev/null || return $?
+        _running_resume_new="$_running_recovery_id"
+        case "$_running_resume_new" in ""|*[!a-f0-9]*) return 70 ;; esac
+        [ "${#_running_resume_new}" -eq 32 ] &&
+            [ "$_running_resume_new" != "$_running_resume_failed" ] &&
+            [ "${_shared_prepare_receipt:-}" = "prepared-id=$_running_resume_new" ] || return 70
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-record "$_running_resume_failed" "$_running_resume_new")" = \
+            running-auto-recovery-record=prepared ] || return 70
+        shared_apply_original_source_gate "$_running_resume_new" --saved-start-bind || return 70
+    fi
+    [ "$(shared_apply_inspect_service --running-auto-recovery)" = \
+        "running-auto-recovery-bound-prepared $_running_resume_new strategies" ] || return 70
+    _running_resume_reply=$(shared_apply_saved_start_join_service "$_running_resume_new") || return 70
+    # The SAME canonical PHP receipt and independent original RUNNING
+    # observation used for ordinary saved Start. A restored/uncertain reply
+    # never becomes success or permits another actuator in this invocation.
+    _running_resume_expected=$(printf '%s' '{"result":"saved-start-committed","id":"'"$_running_resume_new"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$_running_resume_new"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$_running_resume_new"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}')
+    [ "$_running_resume_reply" = "$_running_resume_expected" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $_running_resume_new strategies" ] || return 70
+    [ "$(preflight_shared_apply_journal common-bound-start "$_running_resume_new" strategies)" = bound-start=running ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'native-common-boot=%s\n' "$_running_resume_new"
+}
+# S11-C/S14: exact canonical PHP typed outcomes, with current WAL evidence
+# for extended diagnostics. No raw stderr or second physical action.
+shared_apply_saved_start_failure_code_service()
+{
+    [ "$#" -eq 2 ] || return 69
+    _s11_failure_reply="$1"
+    _s11_failure_id="$2"
+    case "$_s11_failure_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_failure_id}" -eq 32 ] &&
+    [ "${#_s11_failure_reply}" -le 1024 ] || return 69
+    for _s11_failure_case in \
+        'D16 1 no-live-pid ENGINE_START_NO_LIVE_PID engine-start-no-live-pid' \
+        'D16 70 no-live-pid ENGINE_START_NO_LIVE_PID engine-start-no-live-pid' \
+        'D16 1 stability-unverified ENGINE_START_STABILITY_UNVERIFIED engine-start-stability-unverified' \
+        'D16 70 stability-unverified ENGINE_START_STABILITY_UNVERIFIED engine-start-stability-unverified' \
+        'D17 1 rule-add-rejected IPFW_ATTACH_FAILED ipfw-attach-failed'; do
+        set -- $_s11_failure_case
+        _s11_failure_expected=$(printf '{"result":"saved-start-restored-failure","id":"%s","stage":"%s","activation_exit_status":%s,"cause":"%s","lifecycle_result":{"schema":1,"action":"start","operation_id":"%s","code":"%s","stage":"%s","exit_status":70,"runtime_before":"STOPPED","runtime_after":"STOPPED","active_generation":null,"verification":"verified","stderr_excerpt":null,"log_ref":null}}' \
+            "$_s11_failure_id" "$1" "$2" "$3" "$_s11_failure_id" "$4" "$1")
+        if [ "$_s11_failure_reply" = "$_s11_failure_expected" ]; then
+            printf '%s\n' "$5"
+            return 0
+        fi
+    done
+    # Extended PHP receipt: re-read the original WAL under the same FD9.
+    # The reader accepts only the exact canonical payload and current event.
+    case "$_s11_failure_reply" in
+        *'"log_ref":"original-shared-apply-journal:'*)
+            printf '%s' "$_s11_failure_reply" | "$PYTHON_RUNTIME" \
+                "$BACKEND_DIR/status_error_original.py" verify-saved-start-receipt "$_s11_failure_id"
+            return $? ;;
+    esac
+    return 69
+}
+shared_apply_saved_start_public_service()
+{
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
+    _s11_public_old="$1"
+    case "$_s11_public_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_public_old}" -eq 32 ] || return 69
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 69
+    _s11_public_pre=$(preflight_shared_apply_journal common-bound-start "$_s11_public_old" strategies) || return 69
+    [ "$_s11_public_pre" = bound-start=stopped ] || return 69
+    if [ "$#" -eq 2 ]; then
+        # The GUI has already staged the original candidate and proved
+        # exact unchanged saved Auto. Bind repeats the full original
+        # saved-start build gate; no second PHP stage or new writer.
+        _s11_public_new="$2"
+    else
+        _s11_public_stage=$(shared_apply_saved_start_stage_service) || return 69
+        case "$_s11_public_stage" in
+            prepared-id=*) _s11_public_new=${_s11_public_stage#prepared-id=} ;;
+            *) return 69 ;;
+        esac
+    fi
+    case "$_s11_public_new" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_public_new}" -eq 32 ] && [ "$_s11_public_old" != "$_s11_public_new" ] || return 69
+    # The existing original prepare/render/source/seal/record path owns
+    # this candidate. Do not use shared-apply-run or acquire a second FD9.
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 69
+    _s11_public_bind=$(shared_apply_saved_start_bind_service "$_s11_public_new") || return $?
+    [ "$_s11_public_bind" = "bound-saved-start-bind=$_s11_public_new" ] || return 70
+    # Joined PHP retains original Config FD4 while the same native
+    # saved-Start executor activates and commits or restores. On any error,
+    # preserve the original journal; never invoke a second launch.
+    _s11_public_join_rc=0
+    _s11_public_reply=$(shared_apply_saved_start_join_service "$_s11_public_new") ||
+        _s11_public_join_rc=$?
+    if [ "$_s11_public_join_rc" -ne 0 ]; then
+        # PHP's original FD4 join may qualify exactly one RESTORED/STOPPED
+        # cause. Unknown, pending, malformed or mismatched replies have
+        # no public cause and are always rc70.
+        if [ "$_s11_public_join_rc" -eq 70 ]; then
+            _s11_public_cause=$(shared_apply_saved_start_failure_code_service \
+                "$_s11_public_reply" "$_s11_public_new") || return 70
+            [ "$(shared_apply_inspect_service)" = "committed $_s11_public_old strategies" ] || return 70
+            _s11_public_restored=$(preflight_shared_apply_journal common-bound-start \
+                "$_s11_public_old" strategies) || return 70
+            [ "$_s11_public_restored" = bound-start=stopped ] || return 70
+            [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+            case "${_service_receipt_action:-}" in
+                start|restart)
+                    printf 'zapret-api-lifecycle-v1:%s:refused:%s\n' \
+                        "$_service_receipt_action" "$_s11_public_cause"
+                    # Only the already WAL-verified extended receipt can match.
+                    case "$_s11_public_reply" in
+                        *'"log_ref":"original-shared-apply-journal:'*)
+                            printf 'zapret-api-lifecycle-diagnostic-v1=%s\n' "$_s11_public_reply" ;;
+                    esac ;;
+                *)
+                    # Only the detached Strategies Apply caller supplies a
+                    # second ID. Boot, Lab, force and CLI keep their output.
+                    if [ "$#" -eq 2 ] && [ -z "${_service_receipt_action:-}" ]; then
+                        case "$_s11_public_reply" in
+                            *'"log_ref":"original-shared-apply-journal:'*)
+                                printf '%s' "$_s11_public_reply" | "$PYTHON_RUNTIME" \
+                                    "$BACKEND_DIR/status_error_original.py" project-saved-start-apply-receipt "$_s11_public_new" || return 70 ;;
+                        esac
+                    fi
+                    printf 'ERROR: %s\n' "$_s11_public_cause" >&2 ;;
+            esac
+        fi
+        return 70
+    fi
+    _s11_public_expected=$(printf '%s' '{"result":"saved-start-committed","id":"'"$_s11_public_new"'","lifecycle_result":{"schema":1,"action":"start","operation_id":"'"$_s11_public_new"'","code":"TERMINAL_RUNNING_CONFIRMED","stage":"before-after-state","exit_status":0,"runtime_before":"STOPPED","runtime_after":"RUNNING","active_generation":"'"$_s11_public_new"'","verification":"verified","stderr_excerpt":null,"log_ref":null}}')
+    [ "$_s11_public_reply" = "$_s11_public_expected" ] || return 70
+    [ "$(shared_apply_inspect_service)" = "committed $_s11_public_new strategies" ] || return 70
+    _s11_public_after=$(preflight_shared_apply_journal common-bound-start "$_s11_public_new" strategies) || return 70
+    [ "$_s11_public_after" = bound-start=running ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf 'native-common-boot=%s\n' "$_s11_public_new"
+}
+# S11: explicit force Start may remove only a proven original blocker.
+# Healthy RUNNING is idempotent. No pending-force recovery or legacy fallback.
+shared_apply_start_force_bound_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    case "$1" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _s11_force_old=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    case "$_s11_force_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s11_force_old}" -eq 32 ] || return 69
+    [ "$1" = "committed $_s11_force_old strategies" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _s11_force_pre=$(preflight_shared_apply_journal common-bound-force-start \
+        "$_s11_force_old" strategies) || return 69
+    case "$_s11_force_pre" in
+        bound-force-start=running)
+            [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+            printf 'native-common-boot=%s\n' "$_s11_force_old"
+            return 0 ;;
+        bound-force-start=stopped)
+            ;;
+        bound-force-start=blocked)
+            shared_apply_stop_service "$1" operator-force || return $?
+            ;;
+        *) return 69 ;;
+    esac
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_saved_start_public_service "$_s11_force_old"
+}
+# Unbound All/List Restart must preserve the old RUNNING preimage, rather
+# than making a cold Boot whose rollback can only restore STOPPED.
+shared_apply_restart_unchanged_service()
+{
+    case "$#:${4:-}" in 3:|4:bound-list) ;; *) return 64 ;; esac
+    _restart_unchanged_owner="$1"
+    _restart_unchanged_release="$2"
+    _restart_unchanged_digest="$3"
+    case "$_restart_unchanged_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_restart_unchanged_digest}" -eq 64 ] || return 69
+    _restart_unchanged_stage=$(shared_apply_saved_start_stage_service) || return 69
+    case "$_restart_unchanged_stage" in
+        prepared-id=*) _restart_unchanged_id=${_restart_unchanged_stage#prepared-id=} ;;
+        *) return 69 ;;
+    esac
+    case "$_restart_unchanged_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_restart_unchanged_id}" -eq 32 ] || return 69
+    case "$_restart_unchanged_owner" in "committed $_restart_unchanged_id "*) return 69 ;; esac
+    # Keep the original generator scalars in this FD9 shell. The new
+    # operation uses the existing Apply journal and its RUNNING preimage.
+    shared_apply_prepare_service "$_restart_unchanged_id" ${4:+"$4"} >/dev/null || return 69
+    [ "${_shared_prepare_receipt:-}" = "prepared-id=$_restart_unchanged_id" ] || return 69
+    shared_apply_bundle_service verify "$_restart_unchanged_id" || return 69
+    _restart_unchanged_work=$(shared_apply_workspace "$_restart_unchanged_id") || return 69
+    atomic_verify_tree "$_restart_unchanged_release" "$_restart_unchanged_work/release" || return 69
+    _restart_unchanged_preview=$(shared_apply_native_config preflight \
+        "$_restart_unchanged_id" strategies) || return 69
+    _restart_unchanged_proof=$(printf '%s\n' "$_restart_unchanged_preview" | shared_apply_json_field '
+        select(.result=="prepared" and .enabled=="1" and .changes==0 and
+               .fields==[] and .base==.candidate and .snapshot==.candidate) | .candidate') || return 69
+    [ "$_restart_unchanged_proof" = "$_restart_unchanged_digest" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$_restart_unchanged_owner" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    atomic_verify_tree "$_restart_unchanged_release" "$ACTIVE_DIR" || return 69
+    # No preliminary Stop: the original transactional Apply records the
+    # previous RUNNING state and owns Stop, activation and rollback. Never
+    # try a second executor on a failed or uncertain Apply receipt.
+    if [ "${4:-}" = bound-list ]; then
+        _restart_unchanged_result=$(shared_apply_original_source_gate "$_restart_unchanged_id" --bound-list-restart) || return 70
+        [ "$_restart_unchanged_result" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$_restart_unchanged_id")" ] || return 70
+    else
+        _restart_unchanged_result=$(shared_apply_execute_service "$_restart_unchanged_id" strategies) || return 70
+        shared_apply_boot_receipt_verified_service "$_restart_unchanged_result" "$_restart_unchanged_id" || return 70
+    fi
+    [ "$(shared_apply_inspect_service)" = "committed $_restart_unchanged_id strategies" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+    printf '%s\n' "$_restart_unchanged_result"
+}
+
+# One original FD9 Restart policy for operator and scheduler.
+shared_apply_restart_service()
+{
+    case "$#:${2:-}" in 1:|2:operator-force) ;; *) return 64 ;; esac
+    case "$1" in committed\ *\ strategies|committed\ *\ voice) ;; *) return 69 ;; esac
+    _ordinary_restart_id=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    _ordinary_restart_page=$(printf '%s\n' "$1" | cut -d ' ' -f 3)
+    case "$_ordinary_restart_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_ordinary_restart_id}" -eq 32 ] || return 69
+    [ "$1" = "committed $_ordinary_restart_id $_ordinary_restart_page" ] || return 69
+    # Bound and explicit force retain the exact original qualified route.
+    # Never choose legacy Boot after any failed bound operation.
+    if [ "$#" -eq 2 ] || ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        shared_apply_restart_bound_service "$@"
+        return $?
+    fi
+    # Ordinary Restart is not Start. Verify the saved ON intent and exact
+    # RUNNING owner before any physical stop, including scheduled callers.
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    _ordinary_restart_saved=$(shared_apply_native_config saved \
+        "$_ordinary_restart_id" "$_ordinary_restart_page") || return 69
+    [ "$(printf '%s\n' "$_ordinary_restart_saved" | \
+        shared_apply_json_field '.enabled | select(.=="1")')" = 1 ] || return 69
+    [ "$(printf '%s\n' "$_ordinary_restart_saved" | \
+        shared_apply_json_field '.result | select(.=="committed")')" = committed ] || return 69
+    wan_first_service require || return $?
+    shared_apply_bundle_service verify "$_ordinary_restart_id" || return 69
+    _ordinary_restart_work=$(shared_apply_workspace "$_ordinary_restart_id") || return 69
+    # Saved getNodes() OptionField values retain the selected-option map
+    # when the field was not edited. Accept that same unambiguous model
+    # representation, as well as an explicitly submitted scalar; never
+    # infer a mode from an unknown, missing or multiply selected option.
+    _ordinary_restart_mode=$(shared_apply_json_field '
+        .candidate.hostlist.mode |
+        if type=="string" then .
+        elif type=="object" and length>0 then
+            to_entries |
+            if all(.[]; (.value|type)=="object" and
+                (.value.selected| .==0 or .==1 or .==false or .==true or .=="0" or .=="1")) then
+                map(select(.value.selected| .==1 or .==true or .=="1")) |
+                select(length==1) | .[0].key
+            else empty end
+        else empty end |
+        select(.=="all" or .=="list" or .=="auto")' \
+        < "$_ordinary_restart_work/plan.json") || return 69
+    case "$_ordinary_restart_mode" in
+        all|list)
+            _ordinary_restart_digest=$(printf '%s\n' "$_ordinary_restart_saved" | \
+                shared_apply_json_field '.snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+            shared_apply_restart_unchanged_service "$1" "$_ordinary_restart_work/release" \
+                "$_ordinary_restart_digest"
+            return $?
+            ;;
+        auto) ;;
+        *) return 69 ;;
+    esac
+    # Preserve the existing unbound Auto retirement path. The generic
+    # non-Auto rollback cannot recreate a retired producer epoch.
+    shared_apply_stop_service "$1" || return $?
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_boot_service "$1" || return $?
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+}
+
+# S12: full operator Restart for the qualified bound Strategies Auto owner.
+# The original FD9 dispatcher already owns the lock. Only the accepted
+# physical Stop and public saved Start may mutate runtime on this route.
+shared_apply_restart_bound_service()
+{
+    case "$#:${2:-}" in 1:|2:operator-force) ;; *) return 64 ;; esac
+    case "$1" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _s12_restart_old=$(printf '%s\n' "$1" | cut -d ' ' -f 2)
+    case "$_s12_restart_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_s12_restart_old}" -eq 32 ] || return 69
+    [ "$1" = "committed $_s12_restart_old strategies" ] || return 69
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 69
+    _s12_restart_pre=$(preflight_shared_apply_journal common-bound-start \
+        "$_s12_restart_old" strategies) || return 69
+    [ "$_s12_restart_pre" = bound-start=running ] || return 69
+    [ "$(shared_apply_status_observe_service)" = ready ] || return 69
+    # The normal inert Restart uses the same original transactional
+    # executor as structural Apply, but proves the exact saved release
+    # unchanged. Do NOT stop it first or save Config a second time.
+    if [ "$#" -eq 1 ] &&
+       _s13_restart_inert=$(preflight_shared_apply_journal common-bound-inert-stop "$_s12_restart_old" strategies 2>/dev/null); then
+        [ "$_s13_restart_inert" = bound-inert-stop=running ] || return 69
+        preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+        _s13_restart_saved=$(shared_apply_native_config saved "$_s12_restart_old" strategies) || return 69
+        _s13_restart_digest=$(printf '%s\n' "$_s13_restart_saved" | shared_apply_json_field '
+            select(keys==["enabled","result","snapshot"] and .result=="committed" and .enabled=="1") |
+            .snapshot | select(test("^[a-f0-9]{64}$"))') || return 69
+        wan_first_service require || return $?
+        shared_apply_bundle_service verify "$_s12_restart_old" || return 69
+        _s13_restart_work=$(shared_apply_workspace "$_s12_restart_old") || return 69
+        shared_apply_restart_unchanged_service "$1" "$_s13_restart_work/release" "$_s13_restart_digest" bound-list
+        return $?
+    fi
+    # The linked Auto Restart requires its own positive schema2 evidence.
+    # No force-inert or automatic fallback on an attempted transaction.
+    preflight_shared_apply_journal common-bound-auto-stop "$_s12_restart_old" >/dev/null || return 69
+    # Force is an explicit operator choice, never an automatic retry.
+    # The same Stop actuator still owns graceful TERM, escalation and cleanup.
+    shared_apply_stop_service "$1" "${2:-operator-stop}" || return $?
+    [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+    [ "$(shared_apply_status_observe_service)" = stopped ] || return 70
+    shared_apply_saved_start_public_service "$_s12_restart_old"
 }
 # One FD9 operation now stages a submitted native request AND builds its
 # entire detached shared runtime. No kernel, Config save, or engine changes.
 shared_apply_build_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    _shared_build_receipt=
+    _shared_retired_disable_build=0
+    _shared_retired_enable_build=0
+    _shared_prepare_receipt=
+    [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && { [ "$2" = first-retry ] || [ "$2" = bound-no-change ] || [ "$2" = bound-list ] || [ "$2" = bound-list-stopped ] || [ "$2" = bound-stopped-gui ] || [ "$2" = bound-voice:voice ] || [ "$2" = bound-voice:strategies ]; }; } || return 64
     case "$1" in
         ""|*[!A-Za-z0-9_-]*) return 64 ;;
     esac
     [ "${#1}" -le 65536 ] || return 64
-    preflight_shared_apply_journal common-apply || return 69
+    if [ "${2:-}" = first-retry ]; then
+        preflight_shared_apply_journal common-first-retry-stage || return 69
+        _shared_stage_action=stage-first-retry
+    elif [ "${2:-}" = bound-no-change ]; then
+        preflight_shared_apply_journal common-bound-no-change-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-list ]; then
+        preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
+        preflight_shared_apply_journal common-bound-voice-running-stage "${2#bound-voice:}" >/dev/null || {
+            shared_apply_voice_trace_service stage-recheck-refused
+            return 69
+        }
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-list-stopped ]; then
+        preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    elif [ "${2:-}" = bound-stopped-gui ]; then
+        preflight_shared_apply_journal common-bound-stopped-stage >/dev/null || return 69
+        _shared_stage_action=stage
+    else
+        preflight_shared_apply_journal common-apply >/dev/null 2>&1 ||
+            preflight_shared_apply_journal common-bound-stopped-stage || return 69
+        _shared_stage_action=stage
+    fi
     [ -x /usr/local/bin/php ] || return 69
     _shared_stage_result=$(/usr/local/bin/php \
-        "${SCRIPT_DIR}/shared_apply_request.php" stage "$1") || return 69
+        "${SCRIPT_DIR}/shared_apply_request.php" "$_shared_stage_action" "$1") || {
+        case "${2:-}" in bound-voice:*) shared_apply_voice_trace_service php-stage-refused ;; esac
+        return 69
+    }
     case "$_shared_stage_result" in
         prepared-id=*) _shared_stage_id="${_shared_stage_result#prepared-id=}" ;;
         preflight-rejected=root-gate|preflight-rejected=bootstrap|preflight-rejected=model|preflight-rejected=decode|preflight-rejected=candidate|preflight-rejected=wan-required|preflight-rejected=candidate-plan|preflight-rejected=candidate-validation|preflight-rejected=candidate-xml|preflight-rejected=candidate-size|preflight-rejected=workspace|preflight-rejected=found-intent|preflight-rejected=found-intent-config-changed|preflight-rejected=found-intent-upload-*|preflight-rejected=found-batch|preflight-rejected=found-youtube-line-*|preflight-rejected=found-user-line-*|preflight-rejected=found-auto-line-*)
-            printf '%s\n' "$_shared_stage_result"
+            _shared_build_receipt="$_shared_stage_result"
+            printf '%s\n' "$_shared_build_receipt"
             return 0
             ;;
         *) return 69 ;;
@@ -2123,15 +4432,67 @@ shared_apply_build_service()
         *[!a-f0-9]*|"") return 69 ;;
     esac
     [ "${#_shared_stage_id}" -eq 32 ] || return 69
-    _shared_build_result=$(shared_apply_prepare_service "$_shared_stage_id") || return $?
-    _shared_build_last=$(printf '%s\n' "$_shared_build_result" | tail -n 1)
-    case "$_shared_build_last" in
-        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
-            printf '%s\n' "$_shared_build_last"
+    if [ "${2:-}" = bound-no-change ]; then
+        # Only exact detached unchanged or the narrow schedule delta.
+        # Neither read-only gate grants physical authority.
+        if preflight_shared_apply_journal common-bound-no-change-build "$_shared_stage_id" >/dev/null 2>&1; then
+            shared_apply_prepare_service "$_shared_stage_id" bound-no-change >/dev/null || return $?
+        else
+            _shared_running_stage=$(preflight_shared_apply_journal common-running-auto-changed-build "$_shared_stage_id") || return 69
+            case "$_shared_running_stage" in running-auto-changed-owner=*) ;; *) return 69 ;; esac
+            _shared_build_receipt="running-changed-auto-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
             return 0
+        fi
+    elif [ "${2:-}" = bound-stopped-gui ]; then
+        # Preserve the existing disabled Found admission. Only after a
+        # read-only ordinary prepare refusal may the same fresh candidate
+        # qualify as exact unchanged saved Auto. No mutation has happened.
+        if preflight_shared_apply_journal common-bound-prepare "$_shared_stage_id" >/dev/null 2>&1; then
+            shared_apply_prepare_service "$_shared_stage_id" >/dev/null || return $?
+        elif _shared_retired_gate=$(preflight_shared_apply_journal common-bound-retired-disable-build "$_shared_stage_id" 2>/dev/null); then
+            [ "$_shared_retired_gate" = bound-retired-disable-build=qualified ] || return 69
+            _shared_retired_disable_build=1
+            shared_apply_prepare_service "$_shared_stage_id" bound-retired-disable >/dev/null || return $?
+        elif _shared_retired_gate=$(preflight_shared_apply_journal common-bound-retired-enable-build "$_shared_stage_id" 2>/dev/null); then
+            [ "$_shared_retired_gate" = bound-retired-enable-build=qualified ] || return 69
+            _shared_retired_enable_build=1
+            shared_apply_prepare_service "$_shared_stage_id" bound-retired-enable >/dev/null || return $?
+        elif _shared_staged_auto=$(preflight_shared_apply_journal common-bound-saved-start-build "$_shared_stage_id" 2>/dev/null); then
+            [ "$_shared_staged_auto" = bound-saved-start-build=qualified ] || return 69
+            _shared_build_receipt="saved-start-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
+            return 0
+        else
+            _shared_staged_auto=$(preflight_shared_apply_journal common-bound-changed-auto-build "$_shared_stage_id") || return 69
+            [ "$_shared_staged_auto" = bound-changed-auto-build=qualified ] || return 69
+            _shared_build_receipt="changed-auto-id=$_shared_stage_id"
+            printf '%s\n' "$_shared_build_receipt"
+            return 0
+        fi
+    else
+        shared_apply_prepare_service "$_shared_stage_id" ${2:+"$2"} >/dev/null || {
+            _shared_voice_prepare_rc=$?
+            case "${2:-}" in bound-voice:*) shared_apply_voice_trace_service prepare-refused ;; esac
+            return "$_shared_voice_prepare_rc"
+        }
+    fi
+    case "${_shared_prepare_receipt:-}" in
+        preflight-rejected=render|preflight-rejected=runtime-build|preflight-rejected=seal)
+            _shared_build_receipt="$_shared_prepare_receipt"
             ;;
+        "prepared-id=$_shared_stage_id")
+            if [ "$_shared_retired_disable_build" = 1 ]; then
+                _shared_build_receipt="retired-disable-id=$_shared_stage_id"
+            elif [ "$_shared_retired_enable_build" = 1 ]; then
+                _shared_build_receipt="retired-enable-id=$_shared_stage_id"
+            else
+                _shared_build_receipt="$_shared_prepare_receipt"
+            fi
+            ;;
+        *) return 69 ;;
     esac
-    printf "prepared-id=%s\n" "$_shared_stage_id"
+    printf '%s\n' "$_shared_build_receipt"
 }
 # Finalize only the public runtime root before sealing this private FD9 bundle.
 # The parent shared-work directory, candidate.xml and plan remain root-only.
@@ -2147,6 +4508,48 @@ shared_apply_finalize_release_modes()
 # digest comes exclusively from the original native PHP preflight.
 # Nothing is retained in a second input directory or passed in process argv.
 # This does not act on Config, P1, runtime, IPFW or any engine process.
+shared_apply_finish_stopped_choice_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    [ "$2" != preflight-rejected=runtime-preflight ] || {
+        printf '%s\n' "$2"
+        return 0
+    }
+    _stopped_choice_owner=$(shared_apply_inspect_service) || return 69
+    case "$_stopped_choice_owner" in committed\ *\ strategies) ;; *) return 69 ;; esac
+    _stopped_choice_id=$(printf '%s\n' "$_stopped_choice_owner" | cut -d ' ' -f 2)
+    case "$_stopped_choice_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_stopped_choice_id}" -eq 32 ] &&
+        [ "$_stopped_choice_owner" = "committed $_stopped_choice_id strategies" ] || return 69
+    if [ "$_stopped_choice_id" = "$1" ]; then
+        # Changed Apply is already physically committed by the original
+        # transaction. Do not call saved Start, even if the receipt is bad.
+        case "$2" in
+            "$(printf 'apply-decision=START\napplied-id=%s' "$1")")
+                _stopped_expected=on-running ;;
+            "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")")
+                _stopped_expected=off-stopped ;;
+            *) return 70 ;;
+        esac
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$1" strategies)" = "bound-inert-saved=$_stopped_expected" ] &&
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] || return 70
+        printf '%s\n' "$2"
+    elif [ "$2" = "start-required=$_stopped_choice_id" ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$_stopped_choice_id" strategies)" = bound-inert-saved=on-stopped ] || return 69
+        _stopped_choice_boot=$(shared_apply_boot_service "$_stopped_choice_owner" start) || return 70
+        [ "$_stopped_choice_boot" = "native-common-boot=$_stopped_choice_id" ] || return 70
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] &&
+        [ "$(preflight_shared_apply_journal common-bound-start "$_stopped_choice_id" strategies)" = bound-start=running ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$_stopped_choice_id"
+    elif [ "$2" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$_stopped_choice_id")" ]; then
+        [ "$(preflight_shared_apply_journal common-bound-inert-saved-state "$_stopped_choice_id" strategies)" = bound-inert-saved=off-stopped ] || return 69
+        [ "$(shared_apply_inspect_service)" = "$_stopped_choice_owner" ] || return 69
+        printf '%s\n' "$2"
+    else
+        return 70
+    fi
+}
+
 shared_apply_original_source_gate()
 {
     [ "$#" -ge 1 ] && [ "$#" -le 3 ] &&
@@ -2163,10 +4566,83 @@ shared_apply_original_source_gate()
             "${SIP_IPS:-}" "${CUSTOM_IPS:-}" \
             "${EXCLUDE_DOMAINS:-}" "${EXCLUDE_IPSET:-}" \
             "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
-        } | "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
+        } | if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
+               [ "${2:-}" = --bound-voice-lineage-apply ] ||
+               [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
+               [ "${2:-}" = --bound-retired-enable-apply ] ||
+               [ "${3:-}" = --first-inert-apply ]; then
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1
+        else
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" "$@" 2>&1 >/dev/null
+        fi
     )
     _shared_original_gate_rc=$?
-    [ "$_shared_original_gate_rc" -eq 0 ] && return 0
+    if [ "$_shared_original_gate_rc" -eq 0 ]; then
+        if [ "${2:-}" = --bound-retired-enable-apply ]; then
+            case "$_shared_original_gate_output" in
+                "$(printf 'apply-decision=START\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
+                    printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
+                *) return 70 ;;
+            esac
+        elif [ "${2:-}" = --bound-retired-disable-apply ]; then
+            case "$_shared_original_gate_output" in
+                "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
+                    printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
+                *) return 70 ;;
+            esac
+        elif [ "${2:-}" = --bound-list-stopped-apply ] ||
+           [ "${3:-}" = --first-inert-apply ]; then
+            if [ "${3:-}" = --first-inert-apply ]; then
+                case "$_shared_original_gate_output" in
+                    "$(printf 'apply-decision=START\napplied-id=%s' "$1")"|"$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")") ;;
+                    *) return 70 ;;
+                esac
+            fi
+            shared_apply_finish_stopped_choice_service "$1" "$_shared_original_gate_output"
+            return $?
+        elif [ "${2:-}" = --bound-list-restart ]; then
+            [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] || return 70
+            printf '%s\n' "$_shared_original_gate_output"
+        elif [ "${2:-}" = --bound-voice-lineage-apply ]; then
+            case "$_shared_original_gate_output" in
+                "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")"|preflight-rejected=runtime-preflight)
+                    printf '%s\n' "$_shared_original_gate_output"; return 0 ;;
+                *) shared_apply_voice_trace_service source-receipt-refused; return 70 ;;
+            esac
+        elif [ "${2:-}" = --bound-list-apply ]; then
+            if [ "$_shared_original_gate_output" = preflight-rejected=runtime-preflight ]; then
+                printf '%s\n' "$_shared_original_gate_output"
+                return 0
+            fi
+            _shared_list_receipt_id="${_shared_original_gate_output##*applied-id=}"
+            case "$_shared_list_receipt_id" in ""|*[!a-f0-9]*) return 70 ;; esac
+            [ "${#_shared_list_receipt_id}" -eq 32 ] || return 70
+            if [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RELOAD\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=SAVE_ONLY\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=RESTART\napplied-id=%s' "$1")" ] ||
+               [ "$_shared_original_gate_output" = "$(printf 'apply-decision=STOP\napplied-id=%s' "$1")" ] ||
+               { [ "$_shared_list_receipt_id" != "$1" ] &&
+                 [ "$_shared_original_gate_output" = "$(printf 'apply-decision=NO_CHANGE\napplied-id=%s' "$_shared_list_receipt_id")" ]; }; then
+                printf '%s\n' "$_shared_original_gate_output"
+            else
+                return 70
+            fi
+        fi
+        return 0
+    fi
+    if [ "$_shared_original_gate_rc" -eq 70 ] && [ "${3:-}" = --first-inert-apply ]; then
+        _first_inert_cause=
+        case "$_shared_original_gate_output" in
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_NO_LIVE_PID) _first_inert_cause=no-live-pid ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_STABILITY_UNVERIFIED) _first_inert_cause=stability-unverified ;;
+            ORIGINAL_SOURCE_GATE_REFUSAL=S14_FIRST_INERT_IPFW_ATTACH_FAILED) _first_inert_cause=rule-add-rejected ;;
+        esac
+        if [ -n "$_first_inert_cause" ]; then
+            "$PYTHON_RUNTIME" "$BACKEND_DIR/status_error_original.py" \
+                ordinary-apply-failure "$1" strategies "$_first_inert_cause" || return 70
+            return 70
+        fi
+    fi
     case "$_shared_original_gate_output" in
         ORIGINAL_SOURCE_GATE_REFUSAL=*)
             _shared_original_gate_reason=${_shared_original_gate_output#ORIGINAL_SOURCE_GATE_REFUSAL=}
@@ -2177,6 +4653,33 @@ shared_apply_original_source_gate()
                 _shared_original_gate_reason=UNCLASSIFIED_PARITY_REFUSAL
             ;;
     esac
+    if [ "${2:-}" = --bound-list-apply ] || [ "${2:-}" = --bound-list-restart ] ||
+       [ "${2:-}" = --bound-voice-lineage-apply ]; then
+        printf '%s\n' "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
+        if [ "${2:-}" = --bound-voice-lineage-apply ]; then
+            # The Python entrypoint emits only its fixed refusal vocabulary.
+            /usr/bin/logger -p daemon.err -t zapret2-s13-voice \
+                "S13_RUNNING_APPLY_REFUSAL=$_shared_original_gate_reason" 2>/dev/null || true
+        fi
+    fi
+    if [ "${2:-}" = --bound-list-stopped-apply ] || [ "${2:-}" = --bound-retired-disable-apply ] ||
+       [ "${2:-}" = --bound-retired-enable-apply ]; then
+        # Only the already-filtered finite refusal token reaches stderr.
+        # This is not a second journal and cannot authorize recovery.
+        printf '%s\n' "S13_STOPPED_APPLY_REFUSAL=$_shared_original_gate_reason" >&2
+        # The joined Python/PHP worker has returned. Reconcile only the
+        # SAME operation under the still-held FD9, never replay Apply.
+        # A recovered old/new owner does not turn a failed request into
+        # success. Unknown or partially owned physical images stay fenced.
+        _stopped_pending=$(shared_apply_inspect_service) || return 70
+        case "$_stopped_pending" in
+            "prepared $1 strategies")
+                shared_apply_recover_prepared_service "$_stopped_pending" >/dev/null || return 70 ;;
+            "stopped-activating $1 strategies "*|"stopped-activated $1 strategies "*|"stopped-config-saved $1 strategies "*)
+                shared_apply_recover_running_service "$_stopped_pending" >/dev/null || return 70 ;;
+        esac
+        return 70
+    fi
     return "$_shared_original_gate_rc"
 }
 # Prepare one complete Voice+Strategies release from the detached OPNsense
@@ -2185,17 +4688,93 @@ shared_apply_original_source_gate()
 # shared-work directory; no arbitrary file paths can reach this command.
 shared_apply_prepare_service()
 {
-    [ "$#" -eq 1 ] || return 64
+    _shared_prepare_receipt=
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
+    _shared_auto_remove_recovery=
+    _shared_auto_remove_cold=
+    _shared_running_auto_recovery=
+    _shared_running_auto_rebuild=
+    _shared_running_changed_owner=
+    case "${2:-}" in
+        "") [ "$#" -eq 1 ] || return 64 ;;
+        first-retry|bound-no-change|bound-list|bound-voice:voice|bound-voice:strategies|bound-list-stopped|bound-retired-disable|bound-retired-enable|bound-changed-auto|bound-running-changed-auto) ;;
+        bound-running-auto-rebuild:*)
+            _shared_running_auto_rebuild="${2#bound-running-auto-rebuild:}"
+            case "$_shared_running_auto_rebuild" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_running_auto_rebuild}" -eq 32 ] || return 64 ;;
+        bound-auto-remove-cold:*)
+            _shared_auto_remove_cold="${2#bound-auto-remove-cold:}"
+            case "$_shared_auto_remove_cold" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_auto_remove_cold}" -eq 32 ] || return 64 ;;
+        bound-auto-remove-recovery:*)
+            _shared_auto_remove_recovery="${2#bound-auto-remove-recovery:}"
+            case "$_shared_auto_remove_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_auto_remove_recovery}" -eq 32 ] || return 64 ;;
+        bound-running-auto-recovery:*)
+            _shared_running_auto_recovery="${2#bound-running-auto-recovery:}"
+            case "$_shared_running_auto_recovery" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#_shared_running_auto_recovery}" -eq 32 ] || return 64 ;;
+        *) return 64 ;;
+    esac
     case "$1" in
         *[!a-f0-9]*|"") return 64 ;;
     esac
     [ "${#1}" -eq 32 ] || return 64
-    preflight_shared_apply_journal common-apply || return 69
+    # The original FD9 has three distinct private build admissions:
+    # unbound ordinary, disabled stopped Found, and *saved-unchanged*
+    # sealed STOPPED Auto successor. The last is only an inert build; public
+    # Start, generic record and runtime activation remain fenced.
+    _shared_saved_start_build=0
+    if [ -n "$_shared_running_auto_rebuild" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-rebuild-build \
+            "$_shared_running_auto_rebuild" "$1")" = running-auto-rebuild-candidate=qualified ] || return 69
+    elif [ "${2:-}" = bound-running-changed-auto ]; then
+        _shared_running_build=$(preflight_shared_apply_journal common-running-auto-changed-build "$1") || return 69
+        _shared_running_changed_owner="${_shared_running_build#running-auto-changed-owner=}"
+        case "$_shared_running_changed_owner" in ""|*[!a-f0-9]*) return 69 ;; esac
+        [ "${#_shared_running_changed_owner}" -eq 32 ] || return 69
+    elif [ -n "$_shared_auto_remove_cold" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-cold-build \
+            "$_shared_auto_remove_cold" "$1")" = auto-remove-cold-candidate=qualified ] || return 69
+    elif [ -n "$_shared_auto_remove_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-recovery-build \
+            "$_shared_auto_remove_recovery" "$1")" = auto-remove-recovery-candidate=qualified ] || return 69
+    elif [ -n "$_shared_running_auto_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-build \
+            "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || return 69
+    elif [ "${2:-}" = bound-changed-auto ]; then
+        preflight_shared_apply_journal common-bound-changed-auto-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = first-retry ]; then
+        preflight_shared_apply_journal common-first-retry-prepare "$1" || return 69
+    elif [ "${2:-}" = bound-no-change ]; then
+        preflight_shared_apply_journal common-bound-no-change-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-list ]; then
+        preflight_shared_apply_journal common-bound-list-running-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-voice:voice ] || [ "${2:-}" = bound-voice:strategies ]; then
+        preflight_shared_apply_journal common-bound-voice-running-build "$1" "${2#bound-voice:}" >/dev/null || {
+            shared_apply_voice_trace_service detached-gate-refused
+            return 69
+        }
+    elif [ "${2:-}" = bound-list-stopped ]; then
+        preflight_shared_apply_journal common-bound-list-stopped-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-retired-disable ]; then
+        preflight_shared_apply_journal common-bound-retired-disable-build "$1" >/dev/null || return 69
+    elif [ "${2:-}" = bound-retired-enable ]; then
+        preflight_shared_apply_journal common-bound-retired-enable-build "$1" >/dev/null || return 69
+    elif preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        :
+    elif preflight_shared_apply_journal common-bound-prepare "$1" >/dev/null 2>&1; then
+        :
+    else
+        preflight_shared_apply_journal common-bound-saved-start-build "$1" || return 69
+        _shared_saved_start_build=1
+    fi
     [ -x "${PYTHON_RUNTIME}" ] || return 69
     _shared_work="/var/db/zapret2/shared-work/$1"
     [ -d "$_shared_work" ] && [ ! -L "$_shared_work" ] || return 69
     "${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_render.py" render "$1" || {
-        printf '%s\n' preflight-rejected=render
+        _shared_prepare_receipt=preflight-rejected=render
+        printf '%s\n' "$_shared_prepare_receipt"
         return 0
     }
     _shared_template="$_shared_work/templates/usr/local/etc/zapret2/zapret.conf"
@@ -2210,20 +4789,26 @@ shared_apply_prepare_service()
         elif has("found_intent") or has("found_batch") then "invalid"
         else "ordinary" end
     ' "$_shared_work/plan.json") || {
-        printf '%s\n' preflight-rejected=runtime-build
+        _shared_prepare_receipt=preflight-rejected=runtime-build
+        printf '%s\n' "$_shared_prepare_receipt"
         return 0
     }
     _shared_found_build_id=
     case "$_shared_found_build_scope" in
         planned) _shared_found_build_id="$1" ;;
         ordinary) ;;
-        *) printf '%s\n' preflight-rejected=runtime-build; return 0 ;;
+        *)
+            _shared_prepare_receipt=preflight-rejected=runtime-build
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+            ;;
     esac
     orchestrator_build_release \
         "$_shared_template" "$ZAPRET_DIR" "$ACTIVE_DIR" \
         "$_shared_work" "$_shared_work/release" "$STAGE_FILE" \
         shared-candidate "$_shared_work/candidate.xml" "$_shared_found_build_id" || {
-        printf '%s\n' preflight-rejected=runtime-build
+        _shared_prepare_receipt=preflight-rejected=runtime-build
+        printf '%s\n' "$_shared_prepare_receipt"
         return 0
     }
     # The original FD9 and native PHP candidate must agree BEFORE seal.
@@ -2237,12 +4822,14 @@ shared_apply_prepare_service()
         _shared_auto_page=$(/usr/local/bin/jq -er \
             '.page | select(.=="voice" or .=="strategies")' \
             "$_shared_work/plan.json") || {
-            printf '%s\n' preflight-rejected=runtime-build
+            _shared_prepare_receipt=preflight-rejected=runtime-build
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
         _shared_auto_preflight=$(shared_apply_native_config preflight \
             "$1" "$_shared_auto_page") || {
-            printf '%s\n' preflight-rejected=runtime-build
+            _shared_prepare_receipt=preflight-rejected=runtime-build
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
         _shared_auto_mode=$(printf "%s\n" "$_shared_auto_preflight" |
@@ -2254,7 +4841,8 @@ shared_apply_prepare_service()
         # that exact identity BEFORE any schema2/schema3 promotion or seal.
         shared_apply_original_source_gate "$1" "$_shared_auto_digest" || {
             orchestrator_fail_stage "$STAGE_FILE" 8 8 source-gate "${_shared_original_gate_reason:-UNCLASSIFIED_PARITY_REFUSAL}" || return 69
-            printf '%s\n' preflight-rejected=runtime-build
+            _shared_prepare_receipt=preflight-rejected=runtime-build
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
         if [ "$_shared_found_build_scope" = planned ] &&
@@ -2271,14 +4859,16 @@ shared_apply_prepare_service()
             _shared_target_mode=$(/usr/local/bin/jq -er \
                 '.mode | select(.=="auto" or .=="list" or .=="all")' \
                 "$_shared_work/release/auto-detect-source-map.json") || {
-                printf '%s\n' preflight-rejected=runtime-build
+                _shared_prepare_receipt=preflight-rejected=runtime-build
+                printf '%s\n' "$_shared_prepare_receipt"
                 return 0
             }
             if [ "$_shared_target_mode" = auto ]; then
                 _shared_learning_preflight=$("$PYTHON_RUNTIME" \
                     "$BACKEND_DIR/auto_detect_origin_map.py" preflight-learning \
                     "$_shared_work" "$_shared_auto_digest") || {
-                    printf '%s\n' preflight-rejected=runtime-build
+                    _shared_prepare_receipt=preflight-rejected=runtime-build
+                    printf '%s\n' "$_shared_prepare_receipt"
                     return 0
                 }
                 # No eligible per-profile HOSTLIST means no learning epoch.
@@ -2289,14 +4879,16 @@ shared_apply_prepare_service()
                         .evidence == "TZ6V4_ORIGINAL_FD9_LEARNING_PREFLIGHT_NONACTIVATING") |
                      .learning_native_numbers | select(type == "array" and length > 0 and length <= 255)' \
                     >/dev/null; then
-                    printf '%s\n' preflight-rejected=runtime-build
+                    _shared_prepare_receipt=preflight-rejected=runtime-build
+                    printf '%s\n' "$_shared_prepare_receipt"
                     return 0
                 fi
                 if ! "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_origin_map.py" \
                     promote-learning "$_shared_work" "$_shared_auto_digest" >/dev/null ||
                    ! "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_origin_map.py" \
                     verify-learning-active "$_shared_work" "$_shared_auto_digest" >/dev/null; then
-                    printf '%s\n' preflight-rejected=runtime-build
+                    _shared_prepare_receipt=preflight-rejected=runtime-build
+                    printf '%s\n' "$_shared_prepare_receipt"
                     return 0
                 fi
             else
@@ -2306,7 +4898,8 @@ shared_apply_prepare_service()
                     preview "$_shared_work" "$_shared_auto_digest" >/dev/null ||
                    ! "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_origin_map.py" \
                     promote "$_shared_work" "$_shared_auto_digest" >/dev/null; then
-                    printf '%s\n' preflight-rejected=runtime-build
+                    _shared_prepare_receipt=preflight-rejected=runtime-build
+                    printf '%s\n' "$_shared_prepare_receipt"
                     return 0
                 fi
             fi
@@ -2316,7 +4909,8 @@ shared_apply_prepare_service()
         # no synthetic candidate digest. Same single preseal read-only gate.
         shared_apply_original_source_gate "$1" || {
             orchestrator_fail_stage "$STAGE_FILE" 8 8 source-gate "${_shared_original_gate_reason:-UNCLASSIFIED_PARITY_REFUSAL}" || return 69
-            printf '%s\n' preflight-rejected=runtime-build
+            _shared_prepare_receipt=preflight-rejected=runtime-build
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
     fi
@@ -2324,11 +4918,13 @@ shared_apply_prepare_service()
     # The native shared candidate needs the same normalization BEFORE SEAL.
     shared_apply_finalize_release_modes "$_shared_work/release" || {
         orchestrator_fail_stage "$STAGE_FILE" 8 8 release-modes VALIDATION_FAILED || return 69
-        printf '%s\n' preflight-rejected=runtime-build
+        _shared_prepare_receipt=preflight-rejected=runtime-build
+        printf '%s\n' "$_shared_prepare_receipt"
         return 0
     }
     shared_apply_bundle_service seal "$1" || {
-        printf '%s\n' preflight-rejected=seal
+        _shared_prepare_receipt=preflight-rejected=seal
+        printf '%s\n' "$_shared_prepare_receipt"
         return 0
     }
     # S10c2b3a: verify the SAME source + final ORIGINAL native refs AFTER
@@ -2336,15 +4932,71 @@ shared_apply_prepare_service()
     # candidate to the existing FD9 Apply. No journal, Config or IPFW write.
     if [ -f "$_shared_work/release/auto-detect-source-map.json" ]; then
         shared_apply_original_source_gate "$1" "$_shared_auto_digest" --sealed || {
-            printf '%s\n' preflight-rejected=seal
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
     else
         shared_apply_original_source_gate "$1" --sealed || {
-            printf '%s\n' preflight-rejected=seal
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
             return 0
         }
     fi
+    if [ -n "$_shared_running_auto_rebuild" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-rebuild-sealed \
+            "$_shared_running_auto_rebuild" "$1")" = running-auto-rebuild-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "${2:-}" = bound-running-changed-auto ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-changed-sealed "$1")" = \
+            "running-auto-changed-owner=$_shared_running_changed_owner" ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_auto_remove_cold" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-cold-sealed \
+            "$_shared_auto_remove_cold" "$1")" = auto-remove-cold-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_auto_remove_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-auto-remove-recovery-sealed \
+            "$_shared_auto_remove_recovery" "$1")" = auto-remove-recovery-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ -n "$_shared_running_auto_recovery" ]; then
+        [ "$(preflight_shared_apply_journal common-running-auto-recovery-sealed \
+            "$_shared_running_auto_recovery" "$1")" = running-auto-recovery-candidate=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "${2:-}" = bound-changed-auto ]; then
+        [ "$(preflight_shared_apply_journal common-bound-changed-auto-sealed "$1")" = bound-changed-auto-sealed=qualified ] || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    elif [ "$_shared_saved_start_build" = 1 ]; then
+        # The same original FD9 must verify the finished seal against the
+        # completed predecessor projection before exposing ANY build receipt.
+        # A failed projection remains inert, without WAL or launcher fallback.
+        preflight_shared_apply_journal common-bound-saved-start-sealed "$1" || {
+            _shared_prepare_receipt=preflight-rejected=seal
+            printf '%s\n' "$_shared_prepare_receipt"
+            return 0
+        }
+    fi
+    # In-memory receipt of this very producer, never a physical permit.
+    # Standalone prepare retains its old stdout contract.
+    _shared_prepare_receipt="prepared-id=$1"
 }
 # Original common owner is defined by the one shared Apply journal. Before
 # Remove Stop, independently attest saved Config, sealed release, exact active
@@ -2437,9 +5089,34 @@ extra_resources_native_audit_service()
 # engine start, Config save, or private activation machinery.
 extra_resources_native_build_saved_service()
 {
+    [ "$#" -eq 0 ] || return 64
     [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
     [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
-    preflight_shared_apply_journal common-apply || return 69
+    # The original resource journal and actual quarantine must already
+    # own the still-selected old release. These are build admissions only.
+    _extra_build_context=$("${PYTHON_RUNTIME}" \
+        "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context) || return 69
+    set -- $_extra_build_context
+    [ "$#" -eq 4 ] && [ "$1" = remove-trial-owner ] || return 69
+    _extra_build_old="$2"
+    _extra_build_page="$3"
+    _extra_build_digest="$4"
+    case "$_extra_build_old" in ""|*[!a-f0-9]*) return 69 ;; esac
+    case "$_extra_build_page" in voice|strategies) ;; *) return 69 ;; esac
+    case "$_extra_build_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_extra_build_old}" -eq 32 ] && [ "${#_extra_build_digest}" -eq 64 ] &&
+        [ "$_extra_build_context" = "remove-trial-owner $_extra_build_old $_extra_build_page $_extra_build_digest" ] || return 69
+    _extra_build_route=ordinary
+    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        [ "$_extra_build_page" = strategies ] || return 69
+        if preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
+            _extra_build_route=bound-list-stopped
+        else
+            preflight_shared_apply_journal common-bound-stopped-stage >/dev/null || return 69
+            [ "$(preflight_shared_apply_journal common-bound-start "$_extra_build_old" strategies)" = bound-start=stopped ] || return 69
+            _extra_build_route=bound-auto
+        fi
+    fi
     [ -x /usr/local/bin/php ] || return 69
     _extra_saved_report=$(/usr/local/bin/php \
         "${SCRIPT_DIR}/shared_apply_request.php" saved-unchanged) || return 69
@@ -2448,8 +5125,17 @@ extra_resources_native_build_saved_service()
         *) return 69 ;;
     esac
     case "$_extra_saved_id" in ""|*[!a-f0-9]*) return 69 ;; esac
-    [ "${#_extra_saved_id}" -eq 32 ] || return 69
-    _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $?
+    [ "${#_extra_saved_id}" -eq 32 ] && [ "$_extra_saved_id" != "$_extra_build_old" ] || return 69
+    case "$_extra_build_route" in
+        ordinary)
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $? ;;
+        bound-list-stopped)
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id" bound-list-stopped) || return $? ;;
+        bound-auto)
+            [ "$(preflight_shared_apply_journal common-bound-saved-start-build "$_extra_saved_id")" = bound-saved-start-build=qualified ] || return 69
+            _extra_build_report=$(shared_apply_prepare_service "$_extra_saved_id") || return $? ;;
+        *) return 69 ;;
+    esac
     _extra_build_last=$(printf '%s\n' "$_extra_build_report" | tail -n 1)
     case "$_extra_build_last" in preflight-rejected=*) return 69 ;; esac
     shared_apply_bundle_service verify "$_extra_saved_id" || return 69
@@ -2457,9 +5143,26 @@ extra_resources_native_build_saved_service()
         "$_extra_saved_id" strategies) || return 69
     _extra_saved_fields=$(printf '%s\n' "$_extra_saved_preflight" | \
         shared_apply_json_field '.changes | select(.==0)') || return 69
+    _extra_saved_empty=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.fields | select(length==0) | length') || return 69
     _extra_saved_mode=$(printf '%s\n' "$_extra_saved_preflight" | \
         shared_apply_json_field '.enabled | select(.=="1")') || return 69
-    [ "$_extra_saved_fields" = 0 ] && [ "$_extra_saved_mode" = 1 ] || return 69
+    _extra_saved_base=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.base | select(test("^[a-f0-9]{64}$"))') || return 69
+    _extra_saved_candidate=$(printf '%s\n' "$_extra_saved_preflight" | \
+        shared_apply_json_field '.candidate | select(test("^[a-f0-9]{64}$"))') || return 69
+    [ "$_extra_saved_fields" = 0 ] && [ "$_extra_saved_empty" = 0 ] &&
+        [ "$_extra_saved_mode" = 1 ] && [ "$_extra_saved_base" = "$_extra_build_digest" ] &&
+        [ "$_extra_saved_candidate" = "$_extra_build_digest" ] || return 69
+    case "$_extra_build_route" in
+        ordinary) preflight_shared_apply_journal common-apply || return 69 ;;
+        bound-list-stopped)
+            preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null || return 69 ;;
+        bound-auto)
+            [ "$(preflight_shared_apply_journal common-bound-saved-start-sealed "$_extra_saved_id")" = bound-saved-start-sealed=qualified ] || return 69 ;;
+        *) return 69 ;;
+    esac
+    [ "$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context)" = "$_extra_build_context" ] || return 69
     printf 'prepared-id=%s\n' "$_extra_saved_id"
 }
 
@@ -2507,7 +5210,15 @@ extra_resources_native_trial_service()
     [ "$#" -eq 0 ] || return 64
     [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
     [ "${EXTRA_RESOURCES_NATIVE_REMOVE_TRIAL:-0}" = 1 ] || return 75
-    preflight_shared_apply_journal common-apply || return 69
+    _extra_trial_route=ordinary
+    if ! preflight_shared_apply_journal common-apply >/dev/null 2>&1; then
+        if preflight_shared_apply_journal common-bound-list-stopped-stage >/dev/null 2>&1; then
+            _extra_trial_route=bound-list-stopped
+        else
+            preflight_shared_apply_journal common-bound-stopped-stage >/dev/null || return 69
+            _extra_trial_route=bound-auto
+        fi
+    fi
     shared_apply_require_tools || return 69
     _extra_trial_context=$("${PYTHON_RUNTIME}" \
         "${BACKEND_DIR}/shared_apply_operation.py" remove-trial-context) || return 69
@@ -2575,6 +5286,29 @@ extra_resources_native_trial_service()
     [ "$_extra_trial_fields" = 0 ] &&
     [ "$_extra_trial_mode" = 1 ] || return 69
     apply_runtime_probe "$_extra_trial_root/release" 1 || return 69
+    if [ "$_extra_trial_route" = bound-list-stopped ] || [ "$_extra_trial_route" = bound-auto ]; then
+        # The joined coordinator owns the resource pin, PREPARED, FD4 and
+        # original activation. A refused or lost receipt belongs to the
+        # existing resource rollback, never the legacy abort actuator.
+        [ "$_extra_trial_old_page" = strategies ] || return 69
+        case "$_extra_trial_route" in
+            bound-list-stopped) _extra_trial_action=--inert-remove-trial ;;
+            bound-auto) _extra_trial_action=--auto-remove-trial ;;
+            *) return 69 ;;
+        esac
+        _extra_trial_bound_reply=$("${PYTHON_RUNTIME}" \
+            "${BACKEND_DIR}/neutral_shared_apply_source_gate.py" \
+            "$_extra_trial_id" "$_extra_trial_action") || return 70
+        [ "$_extra_trial_bound_reply" = "native-remove-applied=$_extra_trial_id" ] || return 70
+        [ "$(shared_apply_inspect_service)" = "committed $_extra_trial_id strategies" ] || return 70
+        [ "$(shared_apply_status_observe_service)" = ready ] || return 70
+        printf '%s\n' "$_extra_trial_bound_reply"
+        return 0
+    fi
+    # Correlate this exact verified sealed candidate before the sole native
+    # WAL records PREPARED. Same-Config foreign generations never qualify.
+    [ "$("${PYTHON_RUNTIME}" "${BACKEND_DIR}/shared_apply_operation.py" \
+        remove-pin-trial "$_extra_trial_id")" = "remove-trial-bound=$_extra_trial_id" ] || return 69
     # Only the original Apply's single durable journal can own new dvtws2.
     shared_apply_record_service prepared "$_extra_trial_id" strategies \
         "$_extra_trial_base" "$_extra_trial_candidate" - || return 69
@@ -2668,6 +5402,26 @@ shared_apply_record_service()
 # Native committed owners need the existing read-only full-runtime/IPFW
 # witness, never legacy PID-plus-any-divert status.
 
+# Private completed Auto Remove retirement, not a Start or WAL rollback.
+extra_resources_native_retire_auto_trial_service()
+{
+    [ "$#" -eq 1 ] || return 64
+    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 75
+    _extra_retire_id="$1"
+    case "$_extra_retire_id" in ""|*[!a-f0-9]*) return 69 ;; esac
+    [ "${#_extra_retire_id}" -eq 32 ] || return 69
+    _extra_retire_before=$(preflight_shared_apply_journal common-auto-remove-stop-scope \
+        "$_extra_retire_id") || return 69
+    _extra_retire_reply=$(shared_apply_stop_service \
+        "committed $_extra_retire_id strategies" remove-rollback) || return 70
+    [ "$(printf '%s\n' "$_extra_retire_reply" | tail -n 1)" = "native-common-stopped=$_extra_retire_id" ] || return 70
+    _extra_retire_after=$(preflight_shared_apply_journal common-auto-remove-stop-retired \
+        "$_extra_retire_id") || return 70
+    [ "$_extra_retire_after" = "$_extra_retire_before" ] || return 70
+    printf 'native-auto-remove-retired=%s\n' "$_extra_retire_id"
+}
+
 # Cold interruption at PREPARED: original Apply has durably recorded the
 # candidate but has NOT invoked apply_runtime_activate. Reuse the canonical
 # common recover-prepared under original FD9 only after proving the EXACT old
@@ -2686,6 +5440,20 @@ extra_resources_native_recover_prepared_service()
     case "$_extra_prepared_old_page" in strategies|voice) ;; *) return 69 ;; esac
     case "$_extra_prepared_old_hash" in ""|*[!a-f0-9]*) return 69 ;; esac
     [ "${#_extra_prepared_old_hash}" -eq 64 ] || return 69
+    # Bound recovery must never select the legacy prepared actuator.
+    _extra_bound_route=$("${PYTHON_RUNTIME}" \
+        "${BACKEND_DIR}/auto_detect_effective_known.py" dispatch-inert-remove-recovery \
+        "$_extra_prepared_old_id" "$_extra_prepared_old_page" "$_extra_prepared_old_hash") || return 69
+    case "$_extra_bound_route" in
+        native-remove-bound=restored)
+            printf '%s\n' "native-remove-prepared-restored=$_extra_prepared_old_id"
+            return 0 ;;
+        native-remove-bound=not-needed)
+            printf '%s\n' native-remove-prepared=not-needed
+            return 0 ;;
+        native-remove-bound=legacy) ;;
+        *) return 69 ;;
+    esac
     _extra_prepared_probe=$("${PYTHON_RUNTIME}" \
         "${BACKEND_DIR}/shared_apply_operation.py" remove-prepared-context) || return 69
     if [ "$_extra_prepared_probe" = "remove-prepared none" ]; then
@@ -2836,7 +5604,10 @@ extra_resources_native_restore_previous_service()
         # active tree may be brought back using the normal common boot path.
         [ -d "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
         atomic_verify_tree "$_extra_restore_work/release" "$ACTIVE_DIR" || return 69
-        shared_apply_boot_service "committed $_extra_restore_id $_extra_restore_page" || return 70
+        # Use the existing explicit bound Start preflight, not the
+        # legacy common-apply gate that intentionally refuses immutable
+        # owners. The resource worker has already returned original inodes.
+        shared_apply_boot_service "committed $_extra_restore_id $_extra_restore_page" start || return 70
     else
         # A completed trial may already have stopped. Verify its exact
         # release BEFORE the existing actuator touches processes or IPFW.
@@ -3296,8 +6067,8 @@ pkg_update_prepare_service()
     if [ "${_pkg_prev_running}" = running ]; then
         # The live original common/Voice generation has its own complete
         # owner, observer retirement and IPFW proof. Never call legacy Stop.
-        if shared_apply_has_record_service; then
-            _pkg_current_owner=$(shared_apply_inspect_service) || return 69
+        _pkg_current_owner=$(ordinary_service_owner_service package) || return 69
+        if [ "$_pkg_current_owner" != legacy ]; then
             case "${_pkg_current_owner}" in
                 committed\ *) shared_apply_stop_service "${_pkg_current_owner}" || return 70 ;;
                 *) return 69 ;;
@@ -3369,10 +6140,14 @@ pkg_update_finish_service()
         # Restore uses the same WAN-first rule as ordinary Start.
         wan_first_service require || return 69
         extra_resources_block_pending_start_service || return 69
-        if shared_apply_has_record_service; then
-            _pkg_new_owner=$(shared_apply_inspect_service) || return 69
+        _pkg_new_owner=$(ordinary_service_owner_service package) || return 69
+        if [ "$_pkg_new_owner" != legacy ]; then
             case "${_pkg_new_owner}" in
-                committed\ *) shared_apply_boot_service "${_pkg_new_owner}" || {
+                committed\ *) shared_apply_boot_service "${_pkg_new_owner}" start || {
+                    # Original Start-mode gate is mandatory for bound Auto:
+                    # verified STOPPED -> one linked saved Start, never a
+                    # historical Boot bypass or legacy process fallback.
+                    # Keep the exact existing failure stage/record for review.
                     # Fixed diagnostic only; never expose saved Config or shell trace.
                     echo "pkg-update-finish-failed=boot" >&2
                     return 70
@@ -3401,6 +6176,51 @@ pkg_update_finish_service()
         "$2" "$3" || return 70
     echo "zapret-pkg-update-committed=1"
     return 0
+}
+
+shared_apply_first_running_base_stop_service()
+{
+    # Private joined child of the original FD9 + native Config FD4 owner.
+    # Both variants share exactly one process-only Stop boundary.
+    _first_stop_scope=first-running-base
+    if [ "${1:-}" = --inert-remove ]; then
+        shift
+        _first_stop_scope=inert-remove-pending
+    fi
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
+    if [ "$#" -eq 3 ]; then
+        [ "$3" = --inherited-queue ] || return 64
+    fi
+    case "$1" in ""|*[!a-f0-9]*) return 64 ;; esac
+    [ "${#1}" -eq 32 ] || return 64
+    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+    [ "${#2}" -eq 64 ] || return 64
+    [ -x "$PYTHON_RUNTIME" ] || return 69
+    _first_stop_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+        "guard-$_first_stop_scope-shell" "$@") || return 70
+    case "$_first_stop_guard" in "$_first_stop_scope-shell=qualified:"*:*) ;; *) return 70 ;; esac
+    _first_stop_pids=${_first_stop_guard#"$_first_stop_scope-shell=qualified:"}
+    case "$_first_stop_pids" in *:*:*) return 70 ;; esac
+    _first_stop_child=${_first_stop_pids%%:*}
+    _first_stop_monitor=${_first_stop_pids#*:}
+    for _first_stop_pid in "$_first_stop_child" "$_first_stop_monitor"; do
+        case "$_first_stop_pid" in ""|*[!0-9]*) return 70 ;; esac
+        [ "$_first_stop_pid" -gt 1 ] 2>/dev/null || return 70
+    done
+    [ "$_first_stop_child" != "$_first_stop_monitor" ] || return 70
+    [ "$(common_pidfile_read "$CHILD_PIDFILE")" = "$_first_stop_child" ] || return 70
+    [ "$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE")" = "$_first_stop_monitor" ] || return 70
+    # Close the original guard-to-signal window: reattest birth/argv/kernel.
+    _first_stop_immediate=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+        "guard-$_first_stop_scope-shell" "$@") || return 70
+    [ "$_first_stop_immediate" = "$_first_stop_guard" ] || return 70
+    # Only the original service Stop helpers send signals, never this Python guard.
+    orchestrator_stop_processes "$SUPERVISOR_DAEMON_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" \
+        "$CHILD_PIDFILE" 5 || return 70
+    _first_stop_after=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+        "guard-$_first_stop_scope-stopped" "$@") || return 70
+    [ "$_first_stop_after" = "$_first_stop_scope-stopped=qualified" ] || return 70
+    printf '%s\n' "$_first_stop_scope-physical=stopped"
 }
 
 service_dispatch()
@@ -3472,9 +6292,390 @@ service_dispatch()
         shared-apply-prepare)
             shared_apply_prepare_service "${2:-}"
             ;;
+        shared-apply-saved-start-bind)
+            [ "$#" -eq 2 ] || return 64
+            shared_apply_saved_start_bind_service "$2"
+            ;;
         shared-apply-record)
             shift
             shared_apply_record_service "$@"
+            ;;
+        shared-apply-first-running-base-physical|shared-apply-inert-remove-stop-physical)
+            # Never acquire a second FD9 or allow unbound public Stop.
+            [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || return 64
+            _first_stop_action="$1"
+            shift
+            if [ "$_first_stop_action" = shared-apply-inert-remove-stop-physical ]; then
+                shared_apply_first_running_base_stop_service --inert-remove "$@"
+            else
+                shared_apply_first_running_base_stop_service "$@"
+            fi
+            ;;
+        shared-apply-saved-start-physical|shared-apply-changed-auto-physical|shared-apply-auto-remove-recovery-physical|shared-apply-auto-remove-cold-physical)
+            # Private inherited FD9/FD3/FD4 only, never acquire another lock.
+            [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ] || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _s11_guard_verb=guard-saved-start-shell
+            _s11_guard_expected=saved-start-shell=qualified
+            case "$1" in
+                shared-apply-changed-auto-physical) _s11_guard_verb=guard-changed-auto-shell ;;
+                shared-apply-auto-remove-cold-physical)
+                    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+                    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+                    _s11_guard_verb=guard-auto-remove-cold-shell
+                    _s11_guard_expected=auto-remove-cold-shell=claimed ;;
+                shared-apply-auto-remove-recovery-physical)
+                    [ "${EXTRA_RESOURCES_SETUP_LOCK_OWNER:-0}" = 1 ] &&
+                    [ "${EXTRA_RESOURCES_NATIVE_REMOVE_RESTORE:-0}" = 1 ] || return 69
+                    _s11_guard_verb=guard-auto-remove-recovery-shell
+                    _s11_guard_expected=auto-remove-recovery-shell=claimed ;;
+            esac
+            _s11_physical_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                "$_s11_guard_verb" "$2" "$3" "$4" "$5") || return 69
+            [ "$_s11_physical_guard" = "$_s11_guard_expected" ] || return 69
+            _s11_physical_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            # Same original actuator and launcher; native child must not
+            # inherit Config FD4. FD3/FD9 are closed by existing launcher.
+            if apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" 1 "$2" "$3" "$5" >/dev/null 4<&-; then
+                :
+            else
+                _s11_activation_rc=$?
+                # The existing actuator owns these fixed causes. Preserve
+                # its rc before another command; it is NOT dvtws2's exit code.
+                case "${APPLY_ACTIVATION_STEP:-}:${_s11_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                    D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                divert4-permission-denied|divert4-operation-not-permitted)
+                                    printf 'saved-start-physical=failed:D16:%s:%s:stderr=%s\n' \
+                                        "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                *) printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE" ;;
+                            esac
+                        else
+                            printf 'saved-start-physical=failed:D16:%s:%s\n' "$_s11_activation_rc" "$APPLY_EARLY_ENGINE_FAILURE"
+                        fi ;;
+                    D17:1::rule-add-rejected)
+                        # Only this joined saved Start parser accepts the
+                        # optional diagnostic; other resource/changed routes
+                        # retain their original exact protocol.
+                        if [ "$1" = shared-apply-saved-start-physical ]; then
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|\
+                                no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    printf 'saved-start-physical=failed:D17:1:rule-add-rejected:stderr=%s\n' \
+                                        "$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                *) printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected ;;
+                            esac
+                        else
+                            printf '%s\n' saved-start-physical=failed:D17:1:rule-add-rejected
+                        fi ;;
+                    *) printf '%s\n' saved-start-physical=failed ;;
+                esac
+                # Preserve the existing joined coordinator's failure rc.
+                return 70
+            fi
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_NEW_RUNNING" = 1 ] && [ "$APPLY_OLD_RUNNING" = 0 ] &&
+            [ "$APPLY_IPFW_INSTALLED" = 1 ] &&
+            [ "$APPLY_BACKUP" = "$_s11_physical_backup" ] &&
+            [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
+            printf '%s\n' saved-start-physical=activated
+            ;;
+        shared-apply-stopped-bound-restore-physical|shared-apply-changed-auto-restore-physical)
+            [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _stopped_restore_verb=guard-stopped-bound-restore-shell
+            if [ "$1" = shared-apply-changed-auto-restore-physical ]; then
+                [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ] || return 64
+                _stopped_restore_verb=guard-changed-auto-restore-shell
+            fi
+            _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                "$_stopped_restore_verb" "$2" "$3" ${4:+--inherited-queue}) || return 69
+            [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
+            apply_runtime_clear
+            APPLY_PHASE=activated
+            APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+            APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            APPLY_OLD=-
+            APPLY_OLD_RUNNING=0
+            APPLY_NEW_RUNNING=1
+            APPLY_NEW="$ACTIVE_DIR"
+            APPLY_IPFW_INSTALLED=1
+            apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
+            [ "$APPLY_PHASE" = idle ] || return 70
+            printf '%s\n' stopped-bound-physical=restored
+            ;;
+        shared-apply-running-bound-restore-physical)
+            # Original inherited FD9 and FD4, exact base Config witness and
+            # durable staged receipt. No new Stop/Start executor.
+            case "${4:-}" in
+                --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
+                    # Original parent retains the one P2 OFD through this
+                    # joined D15 rollback. The guard checks it, not a token.
+                    [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#2}" -eq 32 ] || return 64
+                    case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#3}" -eq 64 ] || return 64
+                    [ -x "$PYTHON_RUNTIME" ] || return 69
+                    _running_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        guard-running-bound-restore-shell "$2" "$3" "$4" ${5:+"$5"}) || return 69
+                    [ "$_running_restore_guard" = running-bound-restore-shell=quiescent ] || return 69
+                    # Never inherit the GUI lock into the engine/supervisor.
+                    # Closing this copy leaves the original parent locked.
+                    case "$4" in
+                        --found-fd=5) exec 5<&- ;;
+                        --found-fd=6) exec 6<&- ;;
+                        --found-fd=7) exec 7<&- ;;
+                        --found-fd=8) exec 8<&- ;;
+                    esac
+                    apply_runtime_clear
+                    APPLY_PHASE=installed
+                    APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+                    APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                    APPLY_OLD="$APPLY_BACKUP"
+                    APPLY_OLD_RUNNING=1
+                    APPLY_NEW_RUNNING=1
+                    APPLY_NEW=-
+                    apply_runtime_restore quiescent >/dev/null 3<&- 4<&- || return 70
+                    [ "$APPLY_PHASE" = idle ] || return 70
+                    printf '%s\n' running-bound-physical=restored
+                    return 0
+                    ;;
+            esac
+            [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            _running_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-running-bound-restore-shell "$2" "$3" ${4:+"$4"}) || return 69
+            apply_runtime_clear
+            case "$_running_restore_guard" in
+                running-bound-restore-shell=1) APPLY_NEW_RUNNING=1; APPLY_NEW="$ACTIVE_DIR" ;;
+                running-bound-restore-shell=0) APPLY_NEW_RUNNING=0; APPLY_NEW=- ;;
+                *) return 69 ;;
+            esac
+            APPLY_PHASE=activated
+            APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+            APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            APPLY_OLD="$APPLY_BACKUP"
+            APPLY_OLD_RUNNING=1
+            APPLY_IPFW_INSTALLED=1
+            apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
+            [ "$APPLY_PHASE" = idle ] || return 70
+            printf '%s\n' running-bound-physical=restored
+            ;;
+        shared-apply-running-bound-physical)
+            # Original inherited FD9, Config FD4 and optional P2a FD3.
+            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            case "$4" in 0|1) ;; *) return 64 ;; esac
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            printf '%s\n' S13_RUNNING_TRACE=SH01 >&2
+            _running_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-running-bound-shell "$2" "$3" "$4" ${5:+"$5"}) || return 69
+            [ "$_running_bound_guard" = running-bound-shell=qualified ] || return 69
+            printf '%s\n' S13_RUNNING_TRACE=SH02 >&2
+            _running_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            # One existing physical transaction. Never a Stop+Boot fallback.
+            apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- || {
+                case "$APPLY_ACTIVATION_STEP" in
+                    D14|D15|D16|D17|D18|D19|D20)
+                        printf '%s\n' "S13_RUNNING_TRACE=SH${APPLY_ACTIVATION_STEP#D}" >&2 ;;
+                esac
+                return 70
+            }
+            printf '%s\n' S13_RUNNING_TRACE=SH03 >&2
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_OLD_RUNNING" = 1 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
+            [ "$APPLY_IPFW_INSTALLED" = 1 ] &&
+            [ "$APPLY_BACKUP" = "$_running_bound_backup" ] &&
+            [ "$APPLY_OLD" = "$_running_bound_backup" ] || return 70
+            case "$4:$APPLY_NEW" in
+                "1:$ACTIVE_DIR"|0:-) ;;
+                *) return 70 ;;
+            esac
+            printf '%s\n' running-bound-physical=activated
+            ;;
+        shared-apply-stopped-bound-physical)
+            # Same original FD9/FD4 physical actuator, not public Start.
+            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            case "$4" in 0|1) ;; *) return 64 ;; esac
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            printf '%s\n' S13_STOPPED_TRACE=SH01 >&2
+            _stopped_bound_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-stopped-bound-shell "$2" "$3" "$4" ${5:+--inherited-queue}) || {
+                    printf '%s\n' S13_STOPPED_TRACE=SX01 >&2
+                    return 69
+                }
+            [ "$_stopped_bound_guard" = stopped-bound-shell=qualified ] || {
+                printf '%s\n' S13_STOPPED_TRACE=SX02 >&2
+                return 69
+            }
+            printf '%s\n' S13_STOPPED_TRACE=SH02 >&2
+            _stopped_bound_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+            _stopped_bound_save=
+            [ "$4" != 0 ] || _stopped_bound_save=1
+            # The preceding native guard proves exact retired history
+            # while borrowing the parent's P2a. Carry that SAME FD into
+            # the original preflight when the active tree is retired Auto.
+            # The inert idle-queue path keeps its original closed-FD call.
+            _stopped_activation_rc=0
+            if [ "$#" -eq 5 ] &&
+               [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+               [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ]; then
+                if [ "$4" = 0 ]; then
+                    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 \
+                        apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" --inherited-queue >/dev/null 4<&- ||
+                        _stopped_activation_rc=$?
+                else
+                    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=0 APPLY_EXPECT_RETIRED_INERT_START=1 \
+                        apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" --inherited-queue >/dev/null 4<&- ||
+                        _stopped_activation_rc=$?
+                fi
+            else
+                APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY="$_stopped_bound_save" \
+                    apply_runtime_activate "/var/db/zapret2/shared-work/$2/release" "$4" "$2" "$3" >/dev/null 3<&- 4<&- ||
+                    _stopped_activation_rc=$?
+            fi
+            if [ "$_stopped_activation_rc" -ne 0 ]; then
+                    # These are finite observations from the original
+                    # actuator, not engine exit codes or recovery authority.
+                    _stopped_diag_marker=
+                    _stopped_diag_code=-
+                    case "${APPLY_ACTIVATION_STEP:-}:${_stopped_activation_rc}:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                        D16:1:no-live-pid:|D16:70:no-live-pid:)
+                            _stopped_diag_marker=SX21 ;;
+                        D16:1:stability-unverified:|D16:70:stability-unverified:)
+                            _stopped_diag_marker=SX22 ;;
+                        D17:1::rule-add-rejected)
+                            _stopped_diag_marker=SX23 ;;
+                        *)
+                            case "$APPLY_ACTIVATION_STEP" in
+                                D14|D15|D16|D17|D18|D19|D20)
+                                    printf '%s\n' "S13_STOPPED_TRACE=SX${APPLY_ACTIVATION_STEP#D}" >&2 ;;
+                                *) printf '%s\n' S13_STOPPED_TRACE=SX00 >&2 ;;
+                            esac ;;
+                    esac
+                    if [ -n "$_stopped_diag_marker" ]; then
+                        printf 'S13_STOPPED_TRACE=%s\n' "$_stopped_diag_marker" >&2
+                        case "$_stopped_diag_marker" in
+                            SX21|SX22)
+                                case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                    hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|\
+                                    divert4-permission-denied|divert4-operation-not-permitted)
+                                        _stopped_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                                esac ;;
+                            SX23)
+                                case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                    invalid-argument|operation-not-permitted|permission-denied|\
+                                    no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                        _stopped_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                                esac ;;
+                        esac
+                        if [ "$4" = 1 ]; then
+                            printf 'S13_STOPPED_DIAGNOSTIC=%s:%s:%s\n' \
+                                "$_stopped_diag_marker" "$_stopped_activation_rc" "$_stopped_diag_code" >&2
+                        fi
+                    fi
+                    return 70
+            fi
+            printf '%s\n' S13_STOPPED_TRACE=SH03 >&2
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_NEW_RUNNING" = "$4" ] &&
+            [ "$APPLY_IPFW_INSTALLED" = "$4" ] &&
+            [ "$APPLY_BACKUP" = "$_stopped_bound_backup" ] &&
+            [ "$APPLY_OLD" = - ] || {
+                printf '%s\n' S13_STOPPED_TRACE=SX03 >&2
+                return 70
+            }
+            case "$4:$APPLY_NEW" in
+                "1:$ACTIVE_DIR"|0:-) ;;
+                *) printf '%s\n' S13_STOPPED_TRACE=SX04 >&2; return 70 ;;
+            esac
+            printf '%s\n' stopped-bound-physical=activated
+            ;;
+        shared-apply-first-enabled-physical)
+            # This private action is not part of the normal service lock
+            # router; it REQUIRES original inherited FD9 and Config FD4.
+            printf '%s\n' S10_FIRST_TRACE=D12 >&2
+            [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || return 64
+            if [ "$#" -eq 5 ]; then
+                [ "$5" = --inherited-queue ] || return 64
+            fi
+            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#2}" -eq 32 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 64 ] || return 64
+            [ -x "$PYTHON_RUNTIME" ] || return 69
+            shift
+            _first_enabled_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                guard-first-enabled-shell "$@") || return 70
+            [ "$_first_enabled_guard" = first-enabled-shell=qualified ] || return 70
+            printf '%s\n' S10_FIRST_TRACE=D13 >&2
+            # FD4 must not enter the long-lived engine/supervisor. The
+            # original PHP parent still holds its Config flock, and both
+            # original daemon launches already close the original FD9.
+            # After shift: operation, candidate digest, WAN, optional queue.
+            # Both physical variants use the same actuator. No other Start.
+            if [ "$#" -eq 4 ]; then
+                set -- "/var/db/zapret2/shared-work/$1/release" 1 "$1" "$2" "$4"
+            else
+                set -- "/var/db/zapret2/shared-work/$1/release" 1 "$1"
+            fi
+            _first_enabled_rc=0
+            apply_runtime_activate "$@" >/dev/null 4<&- || _first_enabled_rc=$?
+            if [ "$_first_enabled_rc" -ne 0 ]; then
+                case "$APPLY_ACTIVATION_STEP" in
+                    D14|D15|D16|D17|D18|D19|D20)
+                        printf '%s\n' "S10_FIRST_TRACE=$APPLY_ACTIVATION_STEP" >&2 ;;
+                esac
+                # Only first inert physical failure. Auto retains its own
+                # original recovery scope. Never forward raw engine stderr.
+                if [ "$#" -eq 3 ]; then
+                    _first_diag_code=-
+                    case "${APPLY_ACTIVATION_STEP:-}:$_first_enabled_rc:${APPLY_EARLY_ENGINE_FAILURE:-}:${APPLY_IPFW_ATTACH_FAILURE:-}" in
+                        D16:1:no-live-pid:|D16:70:no-live-pid:|D16:1:stability-unverified:|D16:70:stability-unverified:)
+                            case "${APPLY_EARLY_ENGINE_STDERR_CODE:-}" in
+                                hostlists-load|ipset-load|out-of-memory|divert4-address-in-use|divert4-permission-denied|divert4-operation-not-permitted)
+                                    _first_diag_code="$APPLY_EARLY_ENGINE_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D16:%s:%s:%s\n' "$_first_enabled_rc" "$APPLY_EARLY_ENGINE_FAILURE" "$_first_diag_code" >&2 ;;
+                        D17:1::rule-add-rejected)
+                            case "${APPLY_IPFW_ATTACH_STDERR_CODE:-}" in
+                                invalid-argument|operation-not-permitted|permission-denied|no-buffer-space|out-of-memory|file-exists|no-such-process)
+                                    _first_diag_code="$APPLY_IPFW_ATTACH_STDERR_CODE" ;;
+                            esac
+                            printf 'S10_FIRST_DIAGNOSTIC=D17:1:rule-add-rejected:%s\n' "$_first_diag_code" >&2 ;;
+                    esac
+                fi
+                return 70
+            fi
+            printf '%s\n' S10_FIRST_TRACE=D20 >&2
+            [ "$APPLY_PHASE" = activated ] &&
+            [ "$APPLY_NEW_RUNNING" = 1 ] && [ "$APPLY_OLD_RUNNING" = 0 ] &&
+            [ "$APPLY_IPFW_INSTALLED" = 1 ] &&
+            [ -z "$APPLY_BACKUP" ] && [ "$APPLY_OLD" = - ] &&
+            [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
+            printf '%s\n' first-enabled-physical=activated
             ;;
         extra-resources-preview-saved)
             extra_resources_preview_saved_service
@@ -3687,34 +6888,62 @@ stop_legacy_without_python_service()
 # Old public start/stop/restart callers never request a receipt.
 service_api_terminal_receipt()
 {
-    [ "$#" -eq 2 ] || return 64
+    # Standalone legacy inert tests use two arguments. The actual private
+    # original-FD9 bridge provides a third argument: the read-only state
+    # observed AFTER lock acquisition but BEFORE any lifecycle mutation.
+    [ "$#" -eq 2 ] || [ "$#" -eq 3 ] || return 64
     _service_api_verb="$1"
     _service_api_rc="$2"
     [ "$_service_api_rc" -eq 0 ] || return "$_service_api_rc"
+    _service_api_before=
+    if [ "$#" -eq 3 ]; then
+        case "$3" in
+            RUNNING|STOPPED|UNKNOWN) _service_api_before="$3" ;;
+            *) return 70 ;;
+        esac
+    fi
     _service_api_state_rc=0
     shared_apply_status_service >/dev/null 2>&1 || _service_api_state_rc=$?
     case "$_service_api_verb:$_service_api_state_rc" in
-        stop:1)
-            printf '%s\n' zapret-api-lifecycle-v1:stop:stopped
-            return 0
-            ;;
-        restart:0)
-            printf '%s\n' zapret-api-lifecycle-v1:restart:running
-            return 0
-            ;;
-        start:0)
-            printf '%s\n' zapret-api-lifecycle-v1:start:running
-            return 0
-            ;;
+        stop:1) _service_api_terminal=zapret-api-lifecycle-v1:stop:stopped ;;
+        restart:0) _service_api_terminal=zapret-api-lifecycle-v1:restart:running ;;
+        start:0) _service_api_terminal=zapret-api-lifecycle-v1:start:running ;;
         *)
             # rc=0 from a dispatcher is NOT a terminal runtime witness.
             return 70
             ;;
     esac
+    # The second bounded marker follows only a verified terminal status;
+    # nothing is printed if any physical verification failed. A previous
+    # UNKNOWN never masquerades as a proven before/after transition.
+    if [ -n "$_service_api_before" ]; then
+        printf 'zapret-api-lifecycle-before-v1:%s:%s\n' \
+            "$_service_api_verb" "$_service_api_before"
+    fi
+    printf '%s\n' "$_service_api_terminal"
+    return 0
 }
 
 service_with_lifecycle_lock()
 {
+    # Only the existing dispatcher's known pre-signal branches can emit
+    # these refusals. Keep the 12-field result even if Python is unavailable.
+    # No owner, native exit cause or generation is inferred from a refusal.
+    service_reload_guard_receipt()
+    {
+        [ "$#" -eq 1 ] || return 64
+        case "$1" in
+            FD9_BUSY|RELOAD_LOCK_UNVERIFIED) _reload_guard_rc=75; _reload_guard_stage=lock ;;
+            RELOAD_LOCK_UNAVAILABLE) _reload_guard_rc=1; _reload_guard_stage=lock ;;
+            RELOAD_LAB_UNVERIFIED|RELOAD_PKG_PENDING|RELOAD_RESOURCES_PENDING|RELOAD_RUNTIME_UNAVAILABLE)
+                _reload_guard_rc=69; _reload_guard_stage=preflight ;;
+            *) return 64 ;;
+        esac
+        printf '{"schema":1,"action":"reload","operation_id":null,"code":"%s","stage":"%s","exit_status":%s,"runtime_before":"UNKNOWN","runtime_after":"UNKNOWN","active_generation":null,"verification":"refused","stderr_excerpt":null,"log_ref":null}\n' \
+            "$1" "$_reload_guard_stage" "$_reload_guard_rc"
+        return "$_reload_guard_rc"
+    }
+
     # Local completion is defined WITHIN the original extracted FD9 function,
     # so cold/status and shell-source witnesses remain self-contained.
     # It is used only from already-existing Common/Recovery Start returns.
@@ -3723,10 +6952,35 @@ service_with_lifecycle_lock()
         [ "$#" -eq 1 ] || return 64
         _service_complete_rc="$1"
         if [ -n "$_service_receipt_action" ]; then
-            service_api_terminal_receipt "$_service_receipt_action" "$_service_complete_rc"
+            service_api_terminal_receipt "$_service_receipt_action" "$_service_complete_rc" "$_service_before_state"
             return $?
         fi
         return "$_service_complete_rc"
+    }
+
+    service_first_recover_pending()
+    {
+        [ "$#" -eq 1 ] || return 70
+        IFS=' ' read -r _first_phase _first_id _first_page <<EOF_FIRST
+$1
+EOF_FIRST
+        case "$_first_phase" in activating-first|activated-first|config-saved-first|epoch-finalizing-first) ;; *) return 70 ;; esac
+        [ "$1" = "$_first_phase $_first_id $_first_page" ] || return 70
+        _first_stage=${_first_phase%-first}
+        case "$_first_id" in ""|*[!a-f0-9]*) return 70 ;; esac
+        [ "${#_first_id}" -eq 32 ] || return 70
+        case "$_first_page" in strategies|voice) ;; *) return 70 ;; esac
+        _first_receipt=$("$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
+            "recover-first-$_first_stage" "$_first_id") || return 70
+        case "$_first_stage:$_first_receipt" in
+            "activating:first-activating-restored=$_first_id"|"activated:first-activated-restored=$_first_id")
+                [ "$(shared_apply_inspect_service)" = restored ] || return 70 ;;
+            "activated:first-activated-committed=$_first_id"|"config-saved:first-config-saved-committed=$_first_id"|"epoch-finalizing:first-epoch-finalizing-committed=$_first_id")
+                [ "$(shared_apply_inspect_service)" = "committed $_first_id $_first_page" ] || return 70 ;;
+            *) return 70 ;;
+        esac
+        # Recovery never reports that a new Start has run.
+        return 69
     }
 
     # This function is also sourced alone by native fail-closed shell tests.
@@ -3737,7 +6991,19 @@ service_with_lifecycle_lock()
     # Start/Stop/Restart dispatcher, not an independent lifecycle implementation.
     # The private parameter is stripped before any normal guarded operation.
     _service_receipt_action=
-    if [ "$#" -eq 2 ] && [ "$2" = "--configd-receipt" ]; then
+    _service_force_stop=0
+    _service_force_restart=0
+    _service_force_start=0
+    if [ "$#" -eq 2 ] && [ "$1" = start ] && [ "$2" = --force ]; then
+        _service_force_start=1
+        set -- start
+    elif [ "$#" -eq 2 ] && [ "$1" = stop ] && [ "$2" = --force ]; then
+        _service_force_stop=1
+        set -- stop
+    elif [ "$#" -eq 2 ] && [ "$1" = restart ] && [ "$2" = --force ]; then
+        _service_force_restart=1
+        set -- restart
+    elif [ "$#" -eq 2 ] && [ "$2" = "--configd-receipt" ]; then
         case "$1" in
             start|stop|restart)
                 _service_receipt_action="$1"
@@ -3748,6 +7014,10 @@ service_with_lifecycle_lock()
     fi
 
     [ -x "${LOCKF_BIN}" ] || {
+        if [ "${1:-}" = reload ]; then
+            service_reload_guard_receipt RELOAD_LOCK_UNAVAILABLE
+            return $?
+        fi
         echo "ERROR: required lock utility is missing: ${LOCKF_BIN}" >&2
         return 1
     }
@@ -3805,6 +7075,14 @@ service_with_lifecycle_lock()
             :
         else
             _service_fd9_refusal_rc=$?
+            if [ "${1:-}" = reload ]; then
+                if [ "${_service_fd9_refusal_rc}" -eq 75 ]; then
+                    service_reload_guard_receipt FD9_BUSY
+                else
+                    service_reload_guard_receipt RELOAD_LOCK_UNVERIFIED
+                fi
+                return $?
+            fi
             # S05c2a: only an actual native lockf timeout (rc75) may
             # produce a bounded refusal for the private configd bridge.
             # This is NOT a terminal receipt, success or durable journal.
@@ -3816,18 +7094,155 @@ service_with_lifecycle_lock()
             fi
             return 75
         fi
+        # Package hooks need a read-only pending-obligation check even when
+        # ordinary Status reports STOPPED. No Stop or restart intent here.
+        if [ "${1:-}" = strategy-lab-package-check ]; then
+            [ "$#" -eq 1 ] || return 64
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" pending
+            return $?
+        fi
+        if [ "${1:-}" = strategy-lab-cold-boot ]; then
+            [ "$#" -eq 1 ] || return 64
+            strategy_lab_cold_boot_service
+            return $?
+        fi
+        # C4-B1: the compatibility STOPPED-only command resolves a genuine
+        # post-reboot STOPPED Lab obligation, with the SAME original FD9.
+        # The original durable backend independently verifies the new kernel,
+        # exact saved journal, zero Lab/ordinary residue and identical semantic
+        # STOPPED state before sealing its existing restoration receipt.
+        # No Start, Stop, Config or IPFW mutation is authorized here. A
+        # RUNNING, same-boot, corrupt or ambiguous obligation stays blocked.
+        if [ "${1:-}" = strategy-lab-cold-stopped ]; then
+            [ "$#" -eq 1 ] || return 64
+            "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" complete-cold-stopped
+            return $?
+        fi
+        # Original FD9 also protects unresolved Lab obligations. The
+        # volatile active/latest pointers are not authority. With no durable
+        # directory there is no new Python dependency on ordinary Stop.
+        # A cold pending owner currently refuses activation; do not guess a
+        # reboot recovery or issue a blind second Start.
+        if [ -e /var/db/zapret2-restyle/strategy-lab ] ||
+           [ -L /var/db/zapret2-restyle/strategy-lab ] ||
+           [ -L /var/db/zapret2-restyle ]; then
+            case "${1:-}" in
+                status|telegram-voice-status|native-voice-lifecycle-inspect) ;;
+                strategy-lab-recover)
+                    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" recover-owner "${2:-}" >/dev/null || return 69
+                    ;;
+                *)
+                    "${PYTHON_RUNTIME}" "${BACKEND_DIR}/strategy_lab_durable.py" pending >/dev/null || {
+                        if [ "${1:-}" = reload ]; then
+                            service_reload_guard_receipt RELOAD_LAB_UNVERIFIED
+                            return $?
+                        fi
+                        echo 'ERROR: STRATEGY_LAB_DURABLE_PENDING_OR_UNVERIFIED' >&2
+                        return 69
+                    }
+                    ;;
+            esac
+        fi
+        # S11-C: original FD9 is already held. Capture an independent
+        # read-only pre-action state from the same existing native observer.
+        # This must happen before any recovery, Stop, Start or Restart.
+        # An incomplete/foreign/stale result is UNKNOWN, not STOPPED.
+        _service_before_state=UNKNOWN
+        if [ -n "$_service_receipt_action" ]; then
+            _service_before_text=
+            _service_before_rc=0
+            if _service_before_text=$(shared_apply_status_service 2>/dev/null); then
+                :
+            else
+                _service_before_rc=$?
+            fi
+            case "$_service_before_rc:$_service_before_text" in
+                '0:zapret is running') _service_before_state=RUNNING ;;
+                '1:zapret is not running') _service_before_state=STOPPED ;;
+                '0:zapret is running as pid '*)
+                    _service_before_pid=${_service_before_text#zapret is running as pid }
+                    case "$_service_before_pid" in
+                        ''|*[!0-9]*) ;;
+                        *) _service_before_state=RUNNING ;;
+                    esac
+                    ;;
+                *) : ;;
+            esac
+        fi
         # The original FD9 owns the durable guarded-package state.
         if [ -e "${PKG_UPDATE_RECORD}" ] || [ -L "${PKG_UPDATE_RECORD}" ]; then
             case "${1:-}" in
                 status|stop|pkg-update-finish|pkg-update-postinstall|pkg-update-continue-prepare) ;;
+                reload) service_reload_guard_receipt RELOAD_PKG_PENDING; return $? ;;
                 *) echo "ERROR: protected package update requires review" >&2
                    return 69 ;;
             esac
         fi
+        # Explicit Reload stays within the SAME original FD9 after the
+        # existing Lab and protected pkg guards. Never enter Start recovery.
+        if [ "${1:-}" = reload ]; then
+            [ "$#" -eq 1 ] || return 64
+            extra_resources_block_pending_start_service || {
+                service_reload_guard_receipt RELOAD_RESOURCES_PENDING
+                return $?
+            }
+            "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 || {
+                service_reload_guard_receipt RELOAD_RUNTIME_UNAVAILABLE
+                return $?
+            }
+            PYTHONDONTWRITEBYTECODE=1 "${PYTHON_RUNTIME}" "${BACKEND_DIR}/reload_request.py"
+            return $?
+        fi
         # WAN-first before any native Start or Restart mutation. A strict
         # action-bound private refusal comes only from original WAN source.
         case "${1:-}" in
-            start) service_wan_first_private start require || return $? ;;
+            start)
+                # A pending FIRST_BASE may have saved Enabled=OFF and no WAN.
+                # Admit only original recovery, never a new Start without WAN.
+                if [ "$_service_force_start" = 0 ] &&
+                   shared_apply_has_record_service &&
+                   "${PYTHON_RUNTIME}" --check >/dev/null 2>&1 &&
+                   _first_pending=$(shared_apply_inspect_service); then
+                    case "$_first_pending" in
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
+                            _wan_response=
+                            if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
+                                extra_resources_block_pending_start_service || return 69
+                                _first_found_pending=$(shared_apply_pending_found_service) || return 70
+                                [ -z "$_first_found_pending" ] || return 70
+                                [ "$(shared_apply_inspect_service)" = "$_first_pending" ] || return 70
+                                shared_apply_resume_running_service "$_first_pending" start
+                                service_api_complete "$?"
+                                return $?
+                            fi
+                            ;;
+                        prepared-first-retry\ *)
+                            _wan_response=
+                            if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
+                                extra_resources_block_pending_start_service || return 69
+                                _first_found_pending=$(shared_apply_pending_found_service) || return 70
+                                [ -z "$_first_found_pending" ] || return 70
+                                [ "$(shared_apply_inspect_service)" = "$_first_pending" ] || return 70
+                                shared_apply_recover_prepared_service "prepared ${_first_pending#prepared-first-retry }" || return 70
+                                [ "$(shared_apply_inspect_service)" = restored ] || return 70
+                                return 69
+                            fi
+                            ;;
+                        activated-first\ *)
+                            _wan_response=
+                            if wan_first_service if-start && [ "$_wan_response" = wan-not-required ]; then
+                                extra_resources_block_pending_start_service || return 69
+                                _first_found_pending=$(shared_apply_pending_found_service) || return 70
+                                [ -z "$_first_found_pending" ] || return 70
+                                [ "$(shared_apply_inspect_service)" = "$_first_pending" ] || return 70
+                                service_first_recover_pending "$_first_pending"
+                                return $?
+                            fi
+                            ;;
+                    esac
+                fi
+                service_wan_first_private start require || return $?
+                ;;
             restart) service_wan_first_private restart if-start || return $? ;;
             reconfigure) wan_first_service if-start || return $? ;;
             telegram-voice-enable) wan_first_service require || return $? ;;
@@ -3846,10 +7261,11 @@ service_with_lifecycle_lock()
         # fail before any Config or IPFW mutation.
         if [ "${1:-}" = stop ] &&
            ! "${PYTHON_RUNTIME}" --check >/dev/null 2>&1; then
+            [ "$_service_force_stop" = 0 ] || return 69
             stop_legacy_without_python_service
             _service_pythonless_rc=$?
             if [ -n "$_service_receipt_action" ]; then
-                service_api_terminal_receipt "$_service_receipt_action" "$_service_pythonless_rc"
+                service_api_terminal_receipt "$_service_receipt_action" "$_service_pythonless_rc" "$_service_before_state"
                 return $?
             fi
             return "$_service_pythonless_rc"
@@ -3860,6 +7276,11 @@ service_with_lifecycle_lock()
         case "${1:-}" in
             start|reconfigure)
                 extra_resources_block_pending_start_service || return 69
+                if [ "$_service_force_start" = 1 ]; then
+                    _shared_owner=$(ordinary_service_owner_service committed) || return 69
+                    shared_apply_start_force_bound_service "$_shared_owner"
+                    return $?
+                fi
                 # A committed common owner gets the common native boot path,
                 # never the old template/engine builder. Pending/foreign
                 # evidence still blocks start before any kernel mutation.
@@ -3877,10 +7298,24 @@ service_with_lifecycle_lock()
                             *) return 70 ;;
                         esac
                     fi
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                    _shared_owner=$(ordinary_service_owner_service recovery) || return 69
                     case "$_shared_owner" in
                         committed\ *)
-                            shared_apply_boot_service "$_shared_owner"
+                            shared_apply_boot_service "$_shared_owner" "$1"
+                            service_api_complete "$?"
+                            return $?
+                            ;;
+                        running-auto-retiring\ *|running-auto-prepared\ *|running-auto-restore-required\ *|running-auto-recovery-unbound-prepared\ *|running-auto-recovery-bound-prepared\ *|running-auto-recovery-restored\ *|running-auto-recovery-activating\ *|running-auto-recovery-activated\ *|running-auto-recovery-epoch-finalizing\ *|running-auto-linked-activating\ *|running-auto-linked-activated\ *|running-auto-linked-epoch-finalizing\ *)
+                            if [ "$1" = start ]; then
+                                shared_apply_running_auto_resume_service "$_shared_owner" start
+                            else
+                                shared_apply_running_auto_resume_service "$_shared_owner"
+                            fi
+                            service_api_complete "$?"
+                            return $?
+                            ;;
+                        running-activating\ *|running-activated\ *|running-config-saved\ *|stopped-activating\ *|stopped-activated\ *|stopped-config-saved\ *|linked-learning-activating\ *|linked-learning-activated\ *|linked-learning-epoch-finalizing\ *)
+                            shared_apply_resume_running_service "$_shared_owner" "$1"
                             service_api_complete "$?"
                             return $?
                             ;;
@@ -3890,6 +7325,16 @@ service_with_lifecycle_lock()
                             # Never invoke legacy start after native save.
                             shared_apply_recover_saved_service "$_shared_owner"
                             service_api_complete "$?"
+                            return $?
+                            ;;
+                        managed-writing\ *|managed-config-saving\ *)
+                            _shared_owner=$(shared_apply_recover_managed_cold_service "$_shared_owner") || return $?
+                            shared_apply_boot_service "$_shared_owner"
+                            service_api_complete "$?"
+                            return $?
+                            ;;
+                        activating-first\ *|activated-first\ *|config-saved-first\ *|epoch-finalizing-first\ *)
+                            service_first_recover_pending "$_shared_owner"
                             return $?
                             ;;
                         activated\ *)
@@ -3910,9 +7355,19 @@ service_with_lifecycle_lock()
                             # before the phase record reached ACTIVATED.
                             # Each path independently proves Config, owner,
                             # installed tree, process census and scoped IPFW.
-                            if ! shared_apply_recover_activating_pristine_service "$_shared_owner"; then
-                                if ! shared_apply_recover_activated_cold_service "$_shared_owner"; then
-                                    shared_apply_recover_activating_parked_service "$_shared_owner" || return 69
+                            if shared_apply_recover_activating_pristine_service "$_shared_owner"; then
+                                :
+                            else
+                                _shared_recovery_rc=$?
+                                # A failed/uncertain physical mutation must
+                                # never select another recovery actuator.
+                                [ "$_shared_recovery_rc" -eq 69 ] || return "$_shared_recovery_rc"
+                                if shared_apply_recover_activated_cold_service "$_shared_owner"; then
+                                    :
+                                else
+                                    _shared_recovery_rc=$?
+                                    [ "$_shared_recovery_rc" -eq 69 ] || return "$_shared_recovery_rc"
+                                    shared_apply_recover_activating_parked_service "$_shared_owner" || return $?
                                 fi
                             fi
                             _shared_owner=$(shared_apply_inspect_service) || return 69
@@ -3925,6 +7380,12 @@ service_with_lifecycle_lock()
                                 restored) ;;
                                 *) return 69 ;;
                             esac
+                            ;;
+                        prepared-first-retry\ *)
+                            shared_apply_recover_prepared_service "prepared ${_shared_owner#prepared-first-retry }" || return 70
+                            [ "$(shared_apply_inspect_service)" = restored ] || return 70
+                            # Restoring the canceled first owner is not Start.
+                            return 69
                             ;;
                         prepared\ *)
                             shared_apply_recover_prepared_service "$_shared_owner" || return 69
@@ -3950,53 +7411,80 @@ service_with_lifecycle_lock()
                 preflight_shared_apply_journal || return 69
                 ;;
             stop|restart)
+                if [ "$_service_force_stop" = 1 ]; then
+                    # No legacy, unbound, pending-package or callback fallback.
+                    [ ! -e "$PKG_UPDATE_RECORD" ] && [ ! -L "$PKG_UPDATE_RECORD" ] || return 69
+                    _shared_owner=$(ordinary_service_owner_service committed) || return 69
+                    case "$_shared_owner" in
+                        committed\ *) shared_apply_stop_service "$_shared_owner" operator-force; return $? ;;
+                        *) return 69 ;;
+                    esac
+                fi
                 if [ "${1:-}" = restart ]; then
                     extra_resources_block_pending_start_service || return 69
+                    if [ "$_service_force_restart" = 1 ]; then
+                        # No fallback, recovery-as-Restart, or old Boot. The
+                        # existing bound helper admits only exact RUNNING.
+                        _shared_owner=$(ordinary_service_owner_service committed) || return 69
+                        shared_apply_restart_service "$_shared_owner" operator-force
+                        return $?
+                    fi
                 fi
                 # A committed common owner has the same native stop/restart
                 # behavior whether it was applied now or restored at boot.
                 # A pending record never falls through to the legacy engine.
-                if shared_apply_has_record_service; then
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                _shared_owner=$(ordinary_service_owner_service terminal) || return 69
+                if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
-                            shared_apply_stop_service "$_shared_owner" || return $?
-                            _service_common_rc=0
                             if [ "${1:-}" = restart ]; then
-                                shared_apply_boot_service "$_shared_owner"
-                                _service_common_rc=$?
-                            fi
-                            if [ -n "$_service_receipt_action" ]; then
-                                service_api_terminal_receipt "$_service_receipt_action" "$_service_common_rc"
+                                shared_apply_restart_service "$_shared_owner"
+                                service_api_complete "$?"
                                 return $?
                             fi
-                            return "$_service_common_rc"
+                            shared_apply_stop_service "$_shared_owner" operator-stop || return $?
+                            service_api_complete 0
+                            return $?
                             ;;
-                        none|restored) ;;
                         *) return 69 ;;
                     esac
                 fi
                 preflight_shared_apply_journal || return 69
+                # Legacy compatibility reconfigure may only replace a
+                # verified RUNNING owner for an explicit Restart. A saved
+                # Enabled value is not evidence that the service is running.
+                if [ "${1:-}" = restart ]; then
+                    shared_apply_status_service >/dev/null 2>&1 || return 69
+                fi
                 ;;
             runtime-failure)
                 # Common committed runtime must NOT execute the old blind
                 # orchestrator cleanup. Bind the callback to its original
                 # child PID; stale callbacks after a new Apply are rejected.
-                if shared_apply_has_record_service; then
-                    _shared_owner=$(shared_apply_inspect_service) || return 69
+                _shared_owner=$(ordinary_service_owner_service terminal) || {
+                    shared_apply_callback_refusal_log OWNER
+                    return 69
+                }
+                if [ "$_shared_owner" != legacy ]; then
                     case "$_shared_owner" in
                         committed\ *)
                             [ "$#" -eq 4 ] || return 69
                             # Original live monitor must match the exact
                             # child PID pinned at start; kernel/Config/seal
                             # must still qualify before any cleanup.
-                            shared_apply_stop_service "$_shared_owner" "$3" "$4" || return $?
+                            shared_apply_stop_service "$_shared_owner" "$3" "$4" || {
+                                _callback_rc=$?
+                                shared_apply_callback_refusal_log "$_shared_callback_point"
+                                return "$_callback_rc"
+                            }
                             _exit_owner_id=$(printf '%s\n' "$_shared_owner" | cut -d ' ' -f 2)
                             "$PYTHON_RUNTIME" "$BACKEND_DIR/shared_apply_operation.py" \
-                                runtime-exit-record "$_exit_owner_id" >/dev/null || return 70
+                                runtime-exit-record "$_exit_owner_id" >/dev/null || {
+                                shared_apply_callback_refusal_log RECORD
+                                return 70
+                            }
                             return 0
                             ;;
-                        none|restored) ;;
                         *) return 69 ;;
                     esac
                 fi
@@ -4032,13 +7520,12 @@ service_with_lifecycle_lock()
                 # Under the inherited FD9, a committed native owner can be
                 # temporarily stopped/restored only by native common service
                 # actions. Pending or foreign owners remain fail-closed.
-                if shared_apply_has_record_service; then
-                    _lab_launch_owner=$(shared_apply_inspect_service) || return 69
+                _lab_launch_owner=$(ordinary_service_owner_service terminal) || return 69
+                if [ "$_lab_launch_owner" != legacy ]; then
                     case "$_lab_launch_owner" in
                         committed\ *)
-                            preflight_shared_apply_journal strategy-lab-native || return 69
+                            preflight_shared_apply_journal strategy-lab-launch || return 69
                             ;;
-                        none|restored) preflight_shared_apply_journal || return 69 ;;
                         *) return 69 ;;
                     esac
                 else
@@ -4049,12 +7536,42 @@ service_with_lifecycle_lock()
         service_dispatch "$@"
         _service_dispatch_rc=$?
         if [ -n "$_service_receipt_action" ]; then
-            service_api_terminal_receipt "$_service_receipt_action" "$_service_dispatch_rc"
+            service_api_terminal_receipt "$_service_receipt_action" "$_service_dispatch_rc" "$_service_before_state"
             return $?
         fi
         return "$_service_dispatch_rc"
     )
 }
+
+# Existing CLI rc remains unchanged. This is only the configd stdout
+# boundary, not a lifecycle owner, journal reader or recovery dispatcher.
+service_shared_apply_transport()
+{
+    _apply_transport_rc=0
+    _apply_transport_output=$(service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@") ||
+        _apply_transport_rc=$?
+    case "$_apply_transport_rc" in
+        0)
+            [ -z "$_apply_transport_output" ] || printf '%s\n' "$_apply_transport_output"
+            return $? ;;
+        70)
+            # PHP still validates the entire exact schema and page.
+            # Refuse mixed, multiline, oversized or non-diagnostic output.
+            case "$_apply_transport_output" in
+                *'
+'*) ;;
+                zapret-api-apply-diagnostic-v1=*)
+                    if [ "${#_apply_transport_output}" -le 1024 ]; then
+                        printf '%s\n' "$_apply_transport_output"
+                    fi ;;
+                ipfw-attach-failure=rule-add-rejected)
+                    printf '%s\n' "$_apply_transport_output" ;;
+            esac ;;
+        75) echo "ERROR: another zapret lifecycle operation is already running" >&2 ;;
+    esac
+    return "$_apply_transport_rc"
+}
+
 
 case "${1:-}" in
     pkg-update-continue)
@@ -4071,19 +7588,11 @@ case "${1:-}" in
         exit $?
         ;;
     reload)
-        # S05f1: observational only. S08/S09 semantic diff and sealed refs
-        # are not available yet: never infer RELOAD_SAFE or perform a restart.
-        if [ "$#" -eq 1 ]; then
-            echo 'ERROR: RELOAD_NOT_SUPPORTED' >&2
-            exit 69
-        fi
-        if [ "$#" -eq 2 ] && [ "$2" = --check ]; then
-            _reload_format=plain
-        elif [ "$#" -eq 3 ] && [ "$2" = --check ] && [ "$3" = --json ]; then
-            _reload_format=json
-        else
-            echo 'ERROR: INVALID_ARGUMENT' >&2
-            exit 64
+        # Public grammar was resolved before backend imports. Bare Reload
+        # takes the existing FD9; --check remains the separate read-only path.
+        if [ "$_reload_format" = request ]; then
+            service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
+            exit $?
         fi
         [ -r "${BACKEND_DIR}/reload_check_readonly.py" ] || {
             echo 'ERROR: RELOAD_CHECK_UNAVAILABLE' >&2
@@ -4104,10 +7613,6 @@ case "${1:-}" in
         case "$#" in
             1) service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@" ;;
             2)
-                [ "$2" = --json ] || {
-                    echo "ERROR: INVALID_ARGUMENT" >&2
-                    exit 64
-                }
                 [ -r "${BACKEND_DIR}/status_readonly.py" ] || {
                     echo "ERROR: STATUS_UNAVAILABLE" >&2
                     exit 69
@@ -4115,14 +7620,20 @@ case "${1:-}" in
                 PYTHONDONTWRITEBYTECODE=1 "${PYTHON_RUNTIME}" "${BACKEND_DIR}/status_readonly.py"
                 exit $?
                 ;;
-            *)
-                echo "ERROR: INVALID_ARGUMENT" >&2
-                exit 64
-                ;;
         esac
         ;;
-    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-recover-prepared|extra-resources-native-restore-previous)
+    upstream-service-status|upstream-service-stop|upstream-service-start)
+        ordinary_inherited_lifecycle_dispatch "$@"
+        ;;
+    strategy-lab-status|strategy-lab-evidence|strategy-lab-stop|strategy-lab-start|strategy-lab-cold-running|extra-resources-native-build-saved|extra-resources-native-trial|extra-resources-native-previous-owner|extra-resources-native-retire-auto-trial|extra-resources-native-recover-prepared|extra-resources-native-restore-previous|extra-resources-native-build-auto-recovery|extra-resources-native-build-auto-cold|extra-resources-native-join-auto-recovery)
         strategy_lab_internal_dispatch "$@"
+        ;;
+    strategy-lab-package-check|strategy-lab-cold-boot|strategy-lab-cold-stopped)
+        # Native boot-only completion: acquired original FD9, no nested lock.
+        # No owner or filename comes from argv or caller environment.
+        [ "$#" -eq 1 ] || exit 64
+        service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
+        exit $?
         ;;
     strategy-lab|strategy-lab-circular|strategy-lab-recover)
         service_with_lifecycle_lock "${STRATEGY_LAB_LOCK_TIMEOUT}" "$@"
@@ -4133,16 +7644,26 @@ case "${1:-}" in
         fi
         exit "${_service_status}"
         ;;
+    shared-apply-run|shared-apply-wan)
+        # configd script_output uses errors:no for these two actions so
+        # qualified rc70 failure stdout can reach the same-request API.
+        # Never pass success-looking partial stdout from a failed command.
+        service_shared_apply_transport "$@"
+        exit $?
+        ;;
     runtime-failure)
         # A callback from the previous supervisor can arrive while stop or
         # reconfigure already owns the runtime. Do not queue stale cleanup
         # behind that operation and risk tearing down the replacement runtime.
         service_with_lifecycle_lock 0 "$@"
         _service_status=$?
-        [ "${_service_status}" -ne 75 ] || exit 0
+        [ "${_service_status}" -ne 75 ] || {
+            shared_apply_callback_refusal_log LOCK_BUSY
+            exit 0
+        }
         exit "${_service_status}"
         ;;
-    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-build|shared-apply-execute|shared-apply-run|shared-apply-wan|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
+    start|stop|restart|reconfigure|auto-detect-minute|auto-restart-tick|telegram-voice-status|native-voice-lifecycle-inspect|native-voice-candidate-preflight|native-voice-preview-draft|strategy-preview|telegram-voice-enable|telegram-voice-disable|shared-apply-record|shared-apply-prepare|shared-apply-saved-start-bind|shared-apply-build|shared-apply-execute|shared-apply-recover-reviewed-legacy|shared-apply-recover-reviewed-native|pkg-update-prepare|pkg-update-postinstall|pkg-update-finish|pkg-update-continue-prepare|extra-resources-install|extra-resources-recover|extra-resources-remove|extra-resources-remove-plan|extra-resources-native-audit|remove-test|remove-test-fail|remove-test-interrupt|remove-test-commit-interrupt|extra-resources-recover-test|upstream-recover-mutating|upstream-install)
         service_with_lifecycle_lock "${LIFECYCLE_LOCK_TIMEOUT}" "$@"
         _service_status=$?
         if [ "${_service_status}" -eq 75 ]; then

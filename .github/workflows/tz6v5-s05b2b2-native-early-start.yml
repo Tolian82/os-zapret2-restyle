@@ -11,6 +11,8 @@ on:
       - scripts/test-tz6v5-s05b2b2-original-producer.sh
       - scripts/test-tz6v5-s05b2b2-early-journal.py
       - scripts/tz6v5-s05b2b2-early-start-native.py
+  push:
+    branches: ['ci/native/s14-early/**', 'ci/native/s14-ipfw/**']
   workflow_dispatch:
 
 permissions:
@@ -22,6 +24,7 @@ concurrency:
 
 jobs:
   original_early:
+    if: github.event_name != 'push' || (github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced)
     name: S05b2b2 genuine early dvtws2 fault and original FD9 journal
     runs-on: ubuntu-latest
     timeout-minutes: 85
@@ -34,7 +37,16 @@ jobs:
           python-version: "3.13"
       - name: Fast source and original writer contract before native VM
         run: |
-          python3.13 -m py_compile scripts/tz6v5-s05b2b2-early-start-native.py
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            case "$GITHUB_REF" in
+              "refs/heads/ci/native/s14-early/$GITHUB_SHA"|"refs/heads/ci/native/s14-ipfw/$GITHUB_SHA") ;;
+              *) exit 69 ;;
+            esac
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+          python3.13 -m pip install idna
+          python3.13 -m py_compile scripts/tz6v5-s05b2b2-early-start-native.py scripts/stage5-native-protected-update.py
           python3.13 scripts/tz6v5-s05b2b2-early-start-native.py --self-test
           python3.13 scripts/test-tz6v5-s05b2b2-early-journal.py
           sh scripts/test-tz6v5-s05b2b2-original-producer.sh
@@ -52,7 +64,8 @@ jobs:
             set -eu
             /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
             pkg update -f
-            pkg install -y git ca_root_nss jq gmake pkgconf luajit
+            pkg install -y git ca_root_nss jq pkgconf luajit
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             export GITHUB_ACTIONS=true
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
             export ZAPRET2_NATIVE_BUILD_CI=1
@@ -63,4 +76,10 @@ jobs:
             export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.event.pull_request.head.sha || github.sha }}"
             export ZAPRET2_STAGE0_PROJECT_SHA="$ZAPRET2_NATIVE_PROJECT_SHA"
             export PYTHONDONTWRITEBYTECODE=1
-            /usr/local/bin/python3 scripts/tz6v5-s05b2b2-early-start-native.py hot
+            case "${{ github.ref }}" in
+              refs/heads/ci/native/s14-ipfw/*)
+                export ZAPRET2_S14_D17_DISPOSABLE_NATIVE=1
+                /usr/local/bin/python3 scripts/tz6v5-s05b2b2-early-start-native.py hot-d17 ;;
+              *)
+                /usr/local/bin/python3 scripts/tz6v5-s05b2b2-early-start-native.py hot ;;
+            esac

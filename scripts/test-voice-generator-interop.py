@@ -195,6 +195,89 @@ class GeneratorInteropTests(unittest.TestCase):
             with self.assertRaisesRegex(IPFWAdapterError, "traffic changed"):
                 shared_release_manifest(release)
 
+    def test_large_inactive_ipset_manifest_through_original_common_build(self):
+        # G06: an accepted large OFF draft must not break the next ordinary
+        # Apply at blobs, final exclusions or the original firewall witness.
+        import hashlib
+        import xml.etree.ElementTree as ET
+        from ipset_policy import LISTS, MAX_MANIFEST_BYTES, batch
+        from global_exclusions import ExclusionError, attest_manifest, main as apply_exclusions
+
+        for maximum in (False, True):
+            with self.subTest(maximum=maximum), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                release = root / "release"
+                managed = release / "managed"
+                managed.mkdir(parents=True)
+                inputs = root / "inputs"
+                inputs.mkdir()
+                model = fixtures.fixture(False)
+                hosts = model.find("./OPNsense/Zapret/hostlist")
+                values = {}
+                for index, name in enumerate(LISTS):
+                    if maximum or name == "discord":
+                        count = 4096 if maximum else 3000
+                        seed = 0x5a5a + index if maximum else 0x5a5a
+                        value = "".join(f"2001:db8:{seed:x}:{i:x}:1234:5678:9abc:def0\n"
+                                        for i in range(0x1000, 0x1000 + count))
+                    else:
+                        value = ""
+                    values[name] = value
+                    (inputs / f"{name}.txt").write_text(value)
+                    field = "excludeipset" if name == "exclude" else name + "ips"
+                    item = hosts.find(field)
+                    if item is None:
+                        item = ET.SubElement(hosts, field)
+                    item.text = value
+                xml = root / "candidate.xml"
+                ET.ElementTree(model).write(xml, encoding="utf-8")
+                manifest_file = release / "ipset-manifest.json"
+                batch(inputs, managed, manifest_file)
+                size = manifest_file.stat().st_size
+                self.assertGreater(size, 1_048_576 if maximum else 65536)
+                self.assertLessEqual(size, MAX_MANIFEST_BYTES)
+                before = manifest_file.read_bytes()
+                ordinary = "--filter-tcp=443\n--filter-l7=tls\n"
+                ordinary_file = release / "traffic-user.conf"
+                ordinary_file.write_text(ordinary)
+                bundle = stage.compile_bundle(xml, managed, ACTIVE_ROOT, "vtnet1",
+                                              19000, 19099, 989, ordinary_file,
+                                              expected_logical_wan="WAN")
+                stage.stage_common_runtime(release, ACTIVE_ROOT, bundle)
+                self.assertEqual([], json.loads((release / "voice-plan.json").read_text())["profiles"])
+                domain = managed / "hostlist-exclude.txt"
+                domain.write_text("")
+                ipset = managed / "ipset-exclude.txt"
+                args = release / "dvtws.args"
+                args.write_text(generate_native_argv(root / "generator", bundle["traffic.conf"]))
+                (release / "tcp-ports.txt").write_text("443\n")
+                (release / "udp-ports.txt").write_text("")
+                self.assertEqual(0, apply_exclusions(["apply", str(args), str(domain),
+                    str(ACTIVE_ROOT / "managed/hostlist-exclude.txt"), str(ipset),
+                    str(ACTIVE_ROOT / "managed/ipset-exclude.txt"), str(ACTIVE_ROOT),
+                    str(release), str(ACTIVE_ROOT.parent)]))
+                actual = shared_release_manifest(release)
+                self.assertEqual({}, actual["tables"])
+                self.assertEqual([19000], sorted(actual["rules"]))
+                self.assertEqual(before, manifest_file.read_bytes())
+                self.assertEqual(values["discord"], (managed / "ipset-discord.txt").read_text())
+                self.assertEqual(hashlib.sha256(before).hexdigest(),
+                    json.loads((release / "voice-plan.json").read_text())["source"]["ipset_manifest_sha256"])
+                print(f"LARGE_IPSET_MANIFEST_BYTES={size}")
+                # Digest-bound witness must still refuse post-build changes.
+                manifest_file.write_bytes(before + b" ")
+                with self.assertRaises(IPFWAdapterError):
+                    shared_release_manifest(release)
+                # The derived bound is finite, not an unlimited JSON reader.
+                manifest_file.write_bytes(before + b" " * (MAX_MANIFEST_BYTES - size + 1))
+                with self.assertRaisesRegex(stage.VoiceStageError, "manifest is missing or unsafe"):
+                    stage.compile_bundle(xml, managed, ACTIVE_ROOT, "vtnet1",
+                                         19000, 19099, 989, ordinary_file)
+                with self.assertRaisesRegex(ExclusionError, "unsafe prepared IPSET manifest"):
+                    attest_manifest(release, ipset)
+                with self.assertRaises(IPFWAdapterError):
+                    shared_release_manifest(release)
+
     def test_old_poc_or_ordinary_stun_conflict_fails_before_generator(self):
         with tempfile.TemporaryDirectory() as tmp:
             for number, bad in enumerate((

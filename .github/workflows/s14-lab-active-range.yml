@@ -1,0 +1,111 @@
+name: S14 native Lab active IPFW scoped read-only witness
+
+on:
+  push:
+    branches: ['ci/native/s14-lab-range/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: s14-lab-range-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.event.sender.id == 309637356 && github.event.created && !github.event.deleted && !github.event.forced
+    name: G08 actual Source and S14 numeric range static preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exact-SHA scope and finite parser
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-lab-range/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --check HEAD^ HEAD
+          git diff --quiet HEAD^ HEAD -- src/
+          python3.13 -m py_compile scripts/stage2-opnsense-g08-prestart-lab.py scripts/stage2-opnsense-g09-stage60.py
+          python3.13 scripts/stage2-opnsense-g08-prestart-lab.py --self-test
+          python3.13 scripts/stage2-opnsense-g09-stage60.py --self-test
+          sh -n src/opnsense/scripts/OPNsense/Zapret/strategy_lab/firewall.sh
+
+  native:
+    needs: source
+    name: OPNsense 26.7 real G09 Stage50/60 active Lab 19100..19131
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Exact-SHA narrow native admission
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/ci/native/s14-lab-range/$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet "$GITHUB_SHA^" "$GITHUB_SHA" -- src/
+      - name: Real disposable OPNsense 26.7 G05 G03 and active Lab range witness
+        uses: vmactions/opnsense-vm@abaa977e3dbc77a0d1eeed4d82c8d9914b018235
+        with:
+          release: '26.7'
+          sync: tar
+          copyback: false
+          disable-cache: true
+          cpu: 2
+          mem: 4096
+          run: |
+            set -eu
+            /usr/local/bin/python3 scripts/stage0-opnsense-guest-readonly.py
+            # Reuse the previously qualified OPNsense-signed G07 archive:
+            # stock catalogue lacks gmake; never enable a FreeBSD fallback.
+            export GITHUB_ACTIONS=true
+            archive_dir=$(mktemp -d /tmp/g07-archive.XXXXXXXX)
+            trap 'rm -rf "$archive_dir"' EXIT
+            archive_rc=0
+            archive_log=$(/usr/local/bin/python3 scripts/g07-archive-preflight.py --handoff-dir "$archive_dir" 2>&1) || archive_rc=$?
+            printf '%s\n' "$archive_log"
+            archive_marker='G07_CATALOGUE_CONTEXT_COMPLETE; NO_PRODUCT_TEST'
+            if [ "$archive_rc" -ne 78 ] ||
+               [ "$(printf '%s\n' "$archive_log" | tail -n 1)" != "$archive_marker" ] ||
+               [ "$(printf '%s\n' "$archive_log" | grep -Fxc "$archive_marker")" -ne 1 ] ||
+               [ "$(printf '%s\n' "$archive_log" | grep -Fxc 'G07_CATALOGUE_CONTEXT=PASS')" -ne 1 ] ||
+               [ ! -f "$archive_dir/OPNsense.conf" ] || [ -L "$archive_dir/OPNsense.conf" ]; then
+              echo S14_LAB_ARCHIVE_HANDOFF_REFUSED >&2
+              exit 1
+            fi
+            export REPOS_DIR="$archive_dir" REPO_AUTOUPDATE=false
+            unset archive_log archive_rc archive_marker
+            echo S14_LAB_ARCHIVE_HANDOFF=PASS
+            export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1
+            export ZAPRET2_STAGE2_REAL_CLEAN_INSTALL=1
+            export ZAPRET2_NATIVE_BUILD_CI=1
+            export ZAPRET2_G05_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G03_DISPOSABLE_NATIVE=1
+            export ZAPRET2_G08_NATIVE_PRESTART=1
+            export ZAPRET2_G09_NATIVE_STAGE60=1
+            export ZAPRET2_S14_LAB_IPFW_ACTIVE_WITNESS=1
+            export ZAPRET2_NATIVE_PROJECT_SHA="${{ github.sha }}"
+            export ZAPRET2_STAGE0_PROJECT_SHA="${{ github.sha }}"
+            # Existing G09 Stage50/60, real native negative control and
+            # original Stage90/99; no traffic manipulation or engine probe.
+            export STRATEGY_LAB_SINGLE_CANDIDATE_TIMEOUT=1
+            export STRATEGY_LAB_EXPANSION_CANDIDATE_TIMEOUT=1
+            export STRATEGY_LAB_CANDIDATE_TERMINATION_RESERVE=1
+            export STRATEGY_LAB_CANDIDATE_CLEANUP_RESERVE=2
+            export STRATEGY_LAB_STAGE60_TIMEOUT=110
+            export STRATEGY_LAB_STANDARD_BUDGET=240
+            STRATEGY_LAB_TEST_PYTHON=/usr/local/bin/python3 sh scripts/test-strategy-lab-stage60-model-c-production.sh
+            /usr/local/bin/python3 scripts/stage2-opnsense-g09-stage60.py run

@@ -64,14 +64,14 @@ case "${1:-}" in
             *) exit 64 ;;
         esac
         ;;
-    strategy-lab-status)
+    upstream-service-status)
         case "$(cat "${TEST_SERVICE_STATE}")" in
             running) exit 0 ;;
             stopped) exit 1 ;;
             *) exit 2 ;;
         esac
         ;;
-    strategy-lab-start)
+    upstream-service-start)
         printf '%s\n' started >> "${TEST_RECOVERY_SERVICE_CALLS}"
         if [ "${TEST_START_FAIL:-0}" = 1 ] &&
            [ "$(cat "${TEST_GIT_RELEASE_STATE}")" = v1.0.3 ]; then
@@ -80,7 +80,7 @@ case "${1:-}" in
         printf '%s\n' running > "${TEST_SERVICE_STATE}"
         exit 0
         ;;
-    strategy-lab-stop)
+    upstream-service-stop)
         printf '%s\n' stopped >> "${TEST_RECOVERY_SERVICE_CALLS}"
         [ "${TEST_STOP_FAIL:-0}" != 1 ] || exit 70
         printf '%s\n' stopped > "${TEST_SERVICE_STATE}"
@@ -96,7 +96,7 @@ case "${1:-}" in
     upstream-recover-mutating)
         [ "${SETUP_TRANSACTION_LOCK_OWNER:-0}" = 1 ] || exit 75
         printf '%s\n' native-fd9 >> "${TEST_RECOVERY_SERVICE_CALLS}"
-        ( UPSTREAM_RECOVERY_LIFECYCLE_OWNER=1 \
+        ( STRATEGY_LAB_LIFECYCLE_OWNER=1 UPSTREAM_RECOVERY_LIFECYCLE_OWNER=1 \
             "${TEST_TRANSACTION}" recover-mutating-under-parent-lock ) \
             9>"${TEST_LIFECYCLE_LOCK}"
         ;;
@@ -677,8 +677,11 @@ TEST_START_FAIL=0
 # Real production entrypoint and setup must agree about inherited FD9.
 grep -Fq 'upstream-install)' "${ROOT_DIR}/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh" ||
     fail "native upstream-install dispatcher is missing"
-grep -Fq 'strategy-lab-stop' "${TRANSACTION}" ||
+grep -Fq 'upstream-service-stop' "${TRANSACTION}" ||
     fail "upstream mutation does not invoke native stop under FD9"
+if grep -Eq 'strategy-lab-(start|stop|status)' "${TRANSACTION}" "${ROOT_DIR}/src/opnsense/scripts/OPNsense/Zapret/setup.sh"; then
+    fail "upstream setup still uses Lab lifecycle transport"
+fi
 grep -Fq 'install-under-native-lock' "${TRANSACTION}" ||
     fail "upstream transaction does not demand inherited FD9"
 grep -Fq 'UPSTREAM_RUNTIME_LIFECYCLE_OWNER' "${ROOT_DIR}/src/opnsense/scripts/OPNsense/Zapret/setup.sh" ||

@@ -15,7 +15,7 @@ from urllib.parse import unquote
 CORE_SHA = 'ac08367416c1d66dea87df0ef0de24c315b5d5bc'
 PLUGINS_SHA = '79a5f88b7b27a706c10511ea5587c9d0e0dbdced'
 REPO_CONTEXT = '/opnsense/FreeBSD:15:amd64/26.7/latest/All/'
-REQUIRED = ('opnsense', 'python313', 'php85', 'pkg', 'git', 'jq', 'luajit', 'pkgconf', 'gmake')
+REQUIRED = ('opnsense', 'python313', 'php85', 'pkg', 'git', 'jq', 'luajit', 'pkgconf')
 
 
 class PackageHrefParser(HTMLParser):

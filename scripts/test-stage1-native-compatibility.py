@@ -80,7 +80,7 @@ class Stage1NativePolicyTests(unittest.TestCase):
                 "PLUGIN_ABI": TARGET["opnsense_product_abi"],
                 "PLUGIN_HASH": "f"*40, "PLUGIN_WWW": native.PROJECT_URL,
                 "PLUGIN_PYTHON": "313",
-                "PLUGIN_DEPENDS": "python313 gmake pkgconf luajit git jq ca_root_nss",
+                "PLUGIN_DEPENDS": "python313 pkgconf luajit git jq ca_root_nss",
                 "PLUGIN_DEVEL": ""}
         deps = {n: {} for n in vars["PLUGIN_DEPENDS"].split()}
         with patch.object(native.private.old, "mkvar",
@@ -169,6 +169,14 @@ class Stage1NativePolicyTests(unittest.TestCase):
             'EXPECTED = "FreeBSD:16:amd64"\n',
             "src/opnsense/static-image.png": "binary fixture",
         }), [])
+
+    def test_historical_archive_witness_is_not_a_production_policy(self):
+        fixture = "scripts/g07-archive-preflight.py"
+        self.assertEqual(guard.classify_path(fixture), "fixture")
+        self.assertEqual(guard.scan_changed({fixture: 'URL = "FreeBSD:15:amd64/26.7/MINT"'}), [])
+        with self.assertRaisesRegex(guard.Refusal, "DUPLICATE_FREEBSD_ABI"):
+            guard.scan_changed({"scripts/g07-archive-production.py":
+                                'ABI = "FreeBSD:15:amd64"'})
 
     def test_changed_line_guard_does_not_rewrite_untouched_legacy_fixture(self):
         before = 'ABI = "FreeBSD:15:amd64"\nold = True\n'

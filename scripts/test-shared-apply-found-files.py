@@ -71,6 +71,230 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
             }
         return rows
 
+    def test_original_p2_descriptor_is_borrowed_by_joined_child(self):
+        # Actual kernel flock and joined shell->Python child. No native
+        # runtime, privileged files or mocked descriptor operations.
+        from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+        path = self.root / "original-p2.lock"
+        path.touch(mode=0o600)
+        child = ("import os,sys; from pathlib import Path; "
+                 "sys.path.insert(0,sys.argv[1]); "
+                 "from auto_detect_destination_commit import "
+                 "_assert_inherited_destination_fd; "
+                 "_assert_inherited_destination_fd(int(sys.argv[3]),"
+                 "Path(sys.argv[2]),os.geteuid())")
+        def joined(fd):
+            return _run_bound_restore_joined(("/bin/sh","-c",'exec "$@"',"p2-child",
+                sys.executable,"-c",child,str(BACKEND),str(path),str(fd)),
+                pass_fds=(fd,),budget=10,capture_output=True)
+        lock = destination.exclusive_destination_lock
+        with lock(path,self.uid) as inherited:
+            self.assertIs(type(inherited),int)
+            self.assertEqual(joined(inherited).returncode,0)
+            foreign = os.open(path,os.O_RDONLY)
+            try:
+                self.assertNotEqual(joined(foreign).returncode,0)
+                with self.assertRaisesRegex(DestinationRefused,"foreign_gui_open_description"):
+                    destination._assert_inherited_destination_fd(foreign,path,self.uid)
+            finally:
+                os.close(foreign)
+            other = self.root / "foreign-p2.lock"
+            other.touch(mode=0o600)
+            foreign = os.open(other,os.O_RDONLY)
+            try:
+                self.assertNotEqual(joined(foreign).returncode,0)
+            finally:
+                os.close(foreign)
+            # Child success and refusal did not unlock the original parent.
+            with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                with lock(path,self.uid):
+                    self.fail("second P2 acquired")
+            self.assertEqual(joined(inherited).returncode,0)
+        unlocked = os.open(path,os.O_RDONLY)
+        try:
+            self.assertNotEqual(joined(unlocked).returncode,0)
+            with self.assertRaisesRegex(DestinationRefused,"inherited_gui_was_not_locked"):
+                destination._assert_inherited_destination_fd(unlocked,path,self.uid)
+        finally:
+            os.close(unlocked)
+        with lock(path,self.uid) as inherited:
+            self.assertEqual(joined(inherited).returncode,0)
+            path.rename(self.root / "parked-lock")
+            path.touch(mode=0o600)
+            self.assertNotEqual(joined(inherited).returncode,0)
+
+    def test_original_d15_joined_actuator_keeps_p2_until_terminal(self):
+        from contextlib import ExitStack, contextmanager, redirect_stdout
+        from dataclasses import replace
+        from io import StringIO
+        import subprocess
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        from shared_apply_operation import _config_observation_witness, committed_owner
+        import auto_detect_effective_known as effective
+        real_lock = destination.exclusive_destination_lock
+        real_borrow = destination._assert_inherited_destination_fd
+        real_files = destination._attest_found_restored_locked
+        real_restore = destination._restore_found_preimages_locked
+        real_sync = os.fsync
+
+        for changed in (True, False):
+            with self.subTest(changed_config=changed), ExitStack() as stack:
+                for name, path in self.targets.items():
+                    path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32,page="strategies",base="e"*64,candidate="a"*64,changed_fields=[])
+                detail = dict(id="b"*32,page="strategies",base=prior["candidate"],
+                    candidate="c"*64 if changed else prior["candidate"],
+                    changed_fields=["hostlist.youtubedomains"] if changed else [])
+                raw = json.dumps(dict(page="strategies",result="prepared",dependencies=detail["base"],
+                    changed_fields=detail["changed_fields"],found_intent=dict(
+                        config_revision=detail["base"],commit_authorized=False),found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1,generation=owner["id"],root_sha256=root,
+                        seal_sha256="1"*64,candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("actuator-" + str(changed)),owner=self.uid)
+                prepared = store.prepare_found(detail,raw,lambda _: True,runtime_mode="1")
+                prepared = store._persist_record({**prepared,"previous":prior,
+                    "manifest":pin(detail,"2"*64),"previous_manifest":pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                proof = LockedRunningPredecessor(detail["id"],prior["id"],"3"*64,detail["base"],
+                    "5"*64,running,None,executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+                quiescent = RunningBoundCutoverReceipt(detail["id"],"2"*64,detail["base"],
+                    "8"*64,"5"*64,True,None,None,"native-managed-kernel-prior-quiescent")
+                replacement = replace(proof,running=replace(running,pid=201,started="replacement"))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                active = store._begin_running_found_files(prepared,raw,config_fd=4,
+                    config_digest=detail["base"],observe=lambda: (proof,None))
+                if changed:
+                    _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                        detail=detail,plan_bytes=raw,uid=self.uid,attest=lambda *_: True,
+                        bound_attest=lambda current: store.read()==current)
+                    self.assertEqual(store.read()["phase"],"found-files-written")
+                witness = _config_observation_witness(detail,active["found"]["plan_sha256"],detail["base"])
+                p2 = self.root / ("actuator-p2-" + str(changed))
+                config_path = self.root / ("actuator-config-" + str(changed))
+                config_path.write_bytes(b"original config fixture")
+                config = stack.enter_context(config_path.open("r+b"))
+                # FD4 is the native shell ABI. Reserve it in the fixture
+                # so the WAL's own fsync can never be confused with Config.
+                try:
+                    os.fstat(4)
+                except OSError:
+                    stack.enter_context(config_path.open("r+b"))
+                os.fstat(4)
+                locks, acquisitions, children = [], [], []
+                restored_runtime = False
+                @contextmanager
+                def lock(path,uid,**kwargs):
+                    self.assertFalse(locks,"recursive P2")
+                    self.assertEqual((path,uid),(p2,0))
+                    with real_lock(path,self.uid,**kwargs) as fd:
+                        acquisitions.append(fd)
+                        locks.append(fd)
+                        try:
+                            yield fd
+                        finally:
+                            locks.pop()
+                def borrow(fd,path,uid):
+                    self.assertEqual((path,uid),(p2,0))
+                    self.assertEqual(len(locks),1)
+                    return real_borrow(fd,path,self.uid)
+                def context(*args,**kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return store,store.read(),raw,rows,self.targets,lambda:True
+                def local_files(batch,targets,current,*,uid):
+                    self.assertEqual((len(locks),uid),(1,0))
+                    return real_files(batch,targets,current,uid=self.uid)
+                def local_restore(*args,**kwargs):
+                    self.assertEqual((len(locks),kwargs["uid"]),(1,0))
+                    return real_restore(*args,**{**kwargs,"uid":self.uid})
+                def physical(current,**kwargs):
+                    self.assertEqual((len(locks),current,kwargs["found_prelaunch"]),(1,store.read(),True))
+                    if restored_runtime:
+                        self.assertEqual(kwargs["stage"],"rollback-restored")
+                        return replacement
+                    self.assertEqual(kwargs["stage"],"rollback-quiescent")
+                    return quiescent
+                def sync(fd):
+                    if fd == 4:
+                        self.assertEqual(len(locks),1)
+                        return real_sync(config.fileno())
+                    return real_sync(fd)
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=lock))
+                stack.enter_context(patch.object(destination,"_assert_inherited_destination_fd",side_effect=borrow))
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",side_effect=context))
+                stack.enter_context(patch.object(destination,"_attest_found_restored_locked",side_effect=local_files))
+                stack.enter_context(patch.object(destination,"_restore_found_preimages_locked",side_effect=local_restore))
+                stack.enter_context(patch("neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                    side_effect=physical))
+                stack.enter_context(patch("neutral_shared_apply_source_gate._read",
+                    return_value=b'{"capture":{"wan":"wan"}}'))
+                wan = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                    return_value="wan"))
+                stack.enter_context(patch("shared_apply_operation.os.fsync",side_effect=sync))
+                def child(command,*,pass_fds,budget,capture_output):
+                    nonlocal restored_runtime
+                    self.assertEqual(len(locks),1)
+                    self.assertEqual(command[2:5],("shared-apply-running-bound-restore-physical",detail["id"],witness))
+                    borrowed = int(command[5][-1])
+                    self.assertIn(borrowed,range(5,9))
+                    self.assertEqual(pass_fds,(9,4,borrowed))
+                    self.assertEqual((budget,capture_output),(120,True))
+                    real_borrow(borrowed,p2,self.uid)
+                    with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                        with real_lock(p2,self.uid):
+                            self.fail("child can acquire second P2")
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        rc = effective.main(["guard-running-bound-restore-shell",*command[3:]])
+                    self.assertEqual((rc,output.getvalue()),(0,"running-bound-restore-shell=quiescent\n"))
+                    children.append(command)
+                    if len(children)==1:
+                        return subprocess.CompletedProcess(command,70,b"",b"failure")
+                    restored_runtime = True
+                    return subprocess.CompletedProcess(command,0,b"running-bound-physical=restored\n",b"")
+                joined = stack.enter_context(patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",
+                    side_effect=child))
+                def run(image=witness):
+                    return destination._run_running_found_quiescent_restore_locked(detail["id"],image,config_fd=4)
+                before = store.read()
+                with self.assertRaisesRegex(DestinationRefused,"restore_base_scope"):
+                    run("9"*64)
+                wan.return_value="opt1"
+                with self.assertRaisesRegex(DestinationRefused,"restore_wan_changed"):
+                    run()
+                wan.return_value="wan"
+                self.assertEqual(store.read(),before)
+                joined.assert_not_called()
+                with self.assertRaisesRegex(DestinationRefused,"restore_outcome_uncertain"):
+                    run()
+                self.assertEqual(joined.call_count,1)
+                pending=store.read()
+                self.assertEqual(pending["phase"],"found-restoring")
+                self.assertEqual(pending["running_predecessor"],active["running_predecessor"])
+                self.assert_old()
+                self.assertEqual(locks,[])
+                # A subsequent explicit recovery may retry only after the
+                # same zero-process/old-IPFW proof has been re-established.
+                before_acquisitions=len(acquisitions)
+                result=run()
+                self.assertEqual(len(acquisitions),before_acquisitions+1)
+                self.assertEqual((joined.call_count,locks),(2,[]))
+                self.assertEqual(result,{**{k:v for k,v in pending.items()
+                    if k not in ("found","running_predecessor")},"phase":"restored"})
+                self.assertEqual(store.read(),result)
+                self.assertEqual(committed_owner(result),prior)
+                self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                self.assert_old()
+                with real_lock(p2,self.uid):
+                    pass
+
     def test_lossless_php_uint64_native_identity_preserves_preimage_pin(self):
         # Python native st_dev/st_ino can exceed PHP_INT_MAX on FreeBSD.
         # The root PHP response must preserve exact decimal digits, not
@@ -182,6 +406,37 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
         self.assert_old()
         self.assertEqual(journal.read()["phase"], "found-files-writing")
 
+    def test_stage_identity_drift_after_ready_leaves_original_destination(self):
+        journal, _, _, apply = self.journaled()
+        original_advance = journal.advance_found_stage
+        target = self.targets["youtube"]
+        original_identity = destination._file_identity(target.lstat())
+        replacement = self.root / "replacement.tmp"
+        replacement.write_text(self.new["youtube"])
+        replacement.chmod(0o600)
+        observed = {}
+
+        def advance_then_drift(detail, raw, name, phase, pin, attest):
+            original_advance(detail, raw, name, phase, pin, attest)
+            if name == "youtube" and phase == "ready":
+                temp = target.with_name(pin["temp"])
+                replacement.replace(temp)
+                observed["path"] = temp
+                observed["identity"] = destination._file_identity(temp.lstat())
+
+        journal.advance_found_stage = advance_then_drift
+        with self.assertRaises(DestinationRefused):
+            apply()
+        self.assert_old()
+        self.assertEqual(destination._file_identity(target.lstat()), original_identity)
+        self.assertEqual(destination._file_identity(observed["path"].lstat()),
+                         observed["identity"])
+        current = journal.read()
+        self.assertEqual(current["phase"], "found-files-writing")
+        stage = current["found"]["stages"]["youtube"]
+        self.assertEqual(stage["state"], "ready")
+        self.assertNotEqual(stage["pin"]["inode"], observed["identity"][1])
+
     def test_stage_installed_fsync_failure_keeps_ambiguous_wal(self):
         journal, _, _, apply = self.journaled()
         original_advance = journal.advance_found_stage
@@ -260,6 +515,580 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
         return destination._recover_found_preimages_locked(
             json.loads(body)["found_batch"], self.targets, store=journal,
             record=journal.read(), plan_bytes=body, uid=self.uid, attest=attest)
+
+    def restore_files_only(self, journal, body, attest=lambda: True):
+        return destination._restore_found_preimages_locked(
+            json.loads(body)["found_batch"], self.targets, store=journal,
+            record=journal.read(), plan_bytes=body, uid=self.uid, attest=attest)
+
+    def test_file_rollback_checkpoint_stays_nonterminal_until_existing_finish(self):
+        journal, _, body, apply = self.journaled(runtime_mode="1")
+        apply()
+        pending = self.restore_files_only(journal, body)
+        self.assert_old()
+        self.assertEqual(pending, journal.read())
+        self.assertEqual(pending["phase"], "found-restoring")
+        self.assertEqual(set(pending["found"]["restoring"]), set(SHARED_FOUND_NAMES))
+        self.assertFalse(journal.advisory()["safe_to_mutate"])
+        # A second recovery observation must not replace any restored file.
+        image = {name: destination._target_identity(path.stat())
+                 for name, path in self.targets.items()}
+        self.assertEqual(self.restore_files_only(journal, body), pending)
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+        self.assertEqual(self.recover(journal, body)["phase"], "restored")
+        self.assertNotIn("found", journal.read())
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+
+    def test_file_rollback_checkpoint_refuses_foreign_replacement_before_finish(self):
+        journal, _, body, apply = self.journaled()
+        apply()
+        pending = self.restore_files_only(journal, body)
+        # A same-byte but foreign inode after rollback is not a completion.
+        foreign = self.root / "foreign-restored"
+        foreign.write_text(self.old["user"])
+        foreign.chmod(0o600)
+        foreign.replace(self.targets["user"])
+        image = {name: destination._target_identity(path.stat())
+                 for name, path in self.targets.items()}
+        with self.assertRaisesRegex(DestinationRefused, "foreign_found_source_image"):
+            self.recover(journal, body)
+        self.assertEqual(journal.read(), pending)
+        self.assertFalse(journal.advisory()["safe_to_mutate"])
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+
+    def test_running_found_original_wal_retains_both_obligations(self):
+        from contextlib import ExitStack
+        from copy import deepcopy
+        from shared_apply_operation import _validate_record, native_lifecycle_gate
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken)
+
+        actual_destination_lock = destination.exclusive_destination_lock
+        for changed in (True, False):
+            with self.subTest(changed_config=changed), ExitStack() as stack:
+                # Real file writes and original atomic WAL, disposable only.
+                # Native lock, root and physical observations are mocked;
+                # this is not admission of a native RUNNING transaction.
+                for name, path in self.targets.items():
+                    path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32, page="strategies", base="e"*64,
+                             candidate="a"*64, changed_fields=[])
+                d = dict(id="b"*32, page="strategies", base=prior["candidate"],
+                         candidate="c"*64 if changed else prior["candidate"],
+                         changed_fields=["hostlist.youtubedomains"] if changed else [])
+                body = json.dumps(dict(page="strategies", result="prepared",
+                    dependencies=d["base"], changed_fields=d["changed_fields"],
+                    found_intent=dict(config_revision=d["base"], commit_authorized=False),
+                    found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1, generation=owner["id"], root_sha256=root,
+                        seal_sha256="1"*64, candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("mixed-" + str(changed)), owner=self.uid)
+                prepared = store.prepare_found(d, body, lambda _: True, runtime_mode="1")
+                prepared = store._persist_record({**prepared, "previous": prior,
+                    "manifest": pin(d,"2"*64), "previous_manifest": pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                proof = LockedRunningPredecessor(d["id"],prior["id"],"3"*64,
+                    d["base"],"5"*64,running,None,
+                    executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                original = (store.root / "operation.json").read_bytes()
+                from dataclasses import replace
+                with self.assertRaises(SharedOperationError):
+                    calls = iter(((proof,None),(replace(proof,release_sha256="7"*64),None)))
+                    store._begin_running_found_files(prepared,body,config_fd=4,
+                        config_digest=d["base"],observe=lambda: next(calls))
+                self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                # Exercise the actual joined preparation continuation
+                # with native observations substituted, real files/WAL.
+                import neutral_shared_apply_source_gate as gate
+                from neutral_effective_diff import EffectiveSnapshot, EffectiveDecision
+                from contextlib import ExitStack as LocalStack
+                source = gate.SourceGateReceipt("list","1"*64,(),
+                    effective=EffectiveSnapshot("2"*64,"3"*64,(),(),0),
+                    requested_enabled=True)
+                witness = gate.FoundPreparedSourceReceipt(source,prepared["found"]["plan_sha256"],
+                    d["base"],d["candidate"])
+                semantic = gate.FoundSemanticReceipt(d["id"],prior["id"],"2"*64,"3"*64,
+                    witness.plan_sha256,"ready",True,EffectiveDecision("RESTART_REQUIRED",(),()),False)
+                def continue_semantic(w, fd, *, config_digest, continue_locked):
+                    self.assertEqual((w,fd,config_digest),(witness,4,d["base"]))
+                    return continue_locked(semantic,store,prepared,body,rows,self.targets,lambda:True)
+                def check_preimages(verified, targets, **kwargs):
+                    for name, row in verified.items():
+                        now, st = destination._target(targets[name],self.uid)
+                        self.assertEqual((now,(st.st_dev,st.st_ino,st.st_ctime_ns,
+                            st.st_mtime_ns,st.st_size)),(row[0],row[2]))
+                with LocalStack() as joined:
+                    joined.enter_context(patch.object(gate,"_with_native_found_prepared_semantic",
+                        side_effect=continue_semantic))
+                    joined.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",
+                        side_effect=check_preimages))
+                    native = joined.enter_context(patch(
+                        "neutral_schema3_previous_physical._attest_running_found_prepared_locked",
+                        return_value=(proof,None)))
+                    joined.enter_context(patch.object(destination,"exclusive_destination_lock",
+                        side_effect=AssertionError("recursive P2")))
+                    native.side_effect = RuntimeError("foreign executable")
+                    with self.assertRaisesRegex(RuntimeError,"foreign executable"):
+                        gate._begin_native_running_found_prepared_fd9(witness,4,config_digest=d["base"])
+                    self.assertEqual(store.read(),prepared)
+                    self.assert_old()
+                    # Compare the outer proof with every observation by the
+                    # original writer, before any durable transition. A/B/B
+                    # used to pin B and refuse only at the final readback.
+                    drift = (
+                        ("release", (replace(proof, release_sha256="7"*64), None)),
+                        ("birth", (replace(proof, running=replace(running, started="changed")), None)),
+                        ("idle", (proof, "8"*64)),
+                    )
+                    for label, different in drift:
+                        for when in (1, 2):
+                            with self.subTest(drift=label, observation=when):
+                                # Isolate each negative case so a RED write
+                                # cannot contaminate the subsequent cases.
+                                original_store = store
+                                try:
+                                    store = SharedApplyOperation(self.root / (
+                                        f"drift-{changed}-{label}-{when}"), owner=self.uid)
+                                    store._persist_record(prepared)
+                                    self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                                    native.side_effect = [(proof,None)]*when + [different]*4
+                                    with self.assertRaises((SharedOperationError, gate.OriginalSourceGateRefused)):
+                                        gate._begin_native_running_found_prepared_fd9(witness,4,config_digest=d["base"])
+                                    self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                                    self.assertEqual(store.read(),prepared)
+                                    self.assert_old()
+                                finally:
+                                    store = original_store
+                    native.side_effect = None
+                    active, actual = gate._begin_native_running_found_prepared_fd9(
+                        witness,4,config_digest=d["base"])
+                    self.assertEqual(actual,proof)
+                    self.assertGreaterEqual(native.call_count,4)
+                self.assertEqual(active["phase"],"activating")
+                self.assertEqual(active["found"],prepared["found"])
+                self.assertEqual(store.read(),active)
+                marker = active["running_predecessor"]
+                for key, value in (("runtime_mode","0"),("plan_sha256","x"*64)):
+                    malformed = deepcopy(active)
+                    malformed["found"][key] = value
+                    with self.assertRaises(SharedOperationError):
+                        _validate_record(malformed)
+                for phase in ("activated","config-saved","committed","restored"):
+                    with self.assertRaises(SharedOperationError):
+                        _validate_record({**active,"phase":phase})
+                for action in (None,"common-apply","common-recover-activating",
+                               "strategy-lab-launch"):
+                    self.assertFalse(native_lifecycle_gate(action,root=store.root)["safe_to_mutate"])
+                def bound(record):
+                    return store.read() == record and record["running_predecessor"] == marker
+                with self.assertRaises(DestinationRefused):
+                    _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                        detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True)
+                self.assertEqual(store.read(),active)
+                # Interrupted after the durable RUNNING pin, but before
+                # the first file intent. No staged inode may be invented.
+                prefix = SharedApplyOperation(self.root / ("prefix-" + str(changed)), owner=self.uid)
+                prefix._persist_record(active)
+                prefix_bytes = (prefix.root / "operation.json").read_bytes()
+                before_files = {name: destination._file_identity(path.stat())
+                                for name, path in self.targets.items()}
+                def prefix_bound(current):
+                    return prefix.read() == current and current["running_predecessor"] == marker
+                def rollback_prefix(current, targets=None, witness=prefix_bound):
+                    return destination._restore_found_preimages_locked(rows,
+                        self.targets if targets is None else targets, store=prefix,
+                        record=current, plan_bytes=body, uid=self.uid,
+                        attest=lambda: True, bound_attest=witness)
+                for invalid_witness in (None, lambda _: False):
+                    with self.assertRaises((DestinationRefused, SharedOperationError)):
+                        rollback_prefix(active, witness=invalid_witness)
+                    self.assertEqual((prefix.root / "operation.json").read_bytes(),prefix_bytes)
+                foreign = self.root / ("foreign-" + str(changed))
+                foreign.write_text(self.old["youtube"])
+                foreign.chmod(0o600)
+                with self.subTest(prefix_foreign=True):
+                    with self.assertRaisesRegex(DestinationRefused,"foreign_found_source_image"):
+                        rollback_prefix(active, targets={**self.targets,"youtube":foreign})
+                self.assertEqual((prefix.root / "operation.json").read_bytes(),prefix_bytes)
+                checkpoint = rollback_prefix(active)
+                self.assertEqual(checkpoint["phase"],"found-restoring")
+                self.assertEqual(checkpoint["found"]["stages"],{})
+                self.assertEqual(checkpoint["found"]["restoring"],{})
+                self.assertEqual(checkpoint["running_predecessor"],marker)
+                self.assertEqual(rollback_prefix(checkpoint),checkpoint)
+                self.assertEqual({name: destination._file_identity(path.stat())
+                                  for name, path in self.targets.items()},before_files)
+                self.assert_old()
+                with self.assertRaisesRegex(SharedOperationError,"runtime restoration"):
+                    prefix.record_found_rollback(checkpoint,body,complete=True,bound_attest=prefix_bound)
+                self.assertEqual(prefix.read(),checkpoint)
+                self.assertFalse(prefix.advisory()["safe_to_mutate"])
+                # The actual private coordinator must retain one P2 lock
+                # through both runtime and unchanged-file observations.
+                from contextlib import contextmanager
+                intact_store = SharedApplyOperation(self.root / ("intact-" + str(changed)), owner=self.uid)
+                intact_store._persist_record(active)
+                intact_bytes = (intact_store.root / "operation.json").read_bytes()
+                held = []
+                @contextmanager
+                def intact_lock(*args):
+                    self.assertFalse(held)
+                    held.append(True)
+                    try:
+                        yield
+                    finally:
+                        held.pop()
+                def observe_intact(current, **kwargs):
+                    self.assertEqual(held,[True])
+                    self.assertEqual(current,intact_store.read())
+                    return proof
+                def context(*args, **kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return intact_store,intact_store.read(),body,rows,self.targets,lambda:True
+                from auto_detect_effective_known import _verify_planned_preimages_locked as actual_preimages
+                actual_restore = destination._restore_found_preimages_locked
+                def local_preimages(verified, targets, *, owned_root, owner_uid):
+                    self.assertEqual((held,owner_uid),([True],0))
+                    return actual_preimages(verified,targets,owned_root=self.root,owner_uid=self.uid)
+                def local_restore(*args, **kwargs):
+                    self.assertEqual((held,kwargs["uid"]),([True],0))
+                    return actual_restore(*args,**{**kwargs,"uid":self.uid})
+                with ExitStack() as joined:
+                    joined.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",side_effect=local_preimages))
+                    joined.enter_context(patch.object(destination,"_restore_found_preimages_locked",side_effect=local_restore))
+                    joined.enter_context(patch.object(destination,"_read_native_found_wal_context",side_effect=context))
+                    joined.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=intact_lock))
+                    joined.enter_context(patch("auto_detect_effective_known.read_owned",
+                        side_effect=lambda *a,**k: {name:self.targets[name].read_text() for name in ("youtube","user")}))
+                    observed_intact = joined.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_intact))
+                    def restore_intact():
+                        return destination._restore_running_found_intact_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    observed_intact.side_effect = [proof,replace(proof,release_sha256="7"*64)]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    observed_intact.side_effect = RuntimeError("foreign process")
+                    with self.assertRaisesRegex(RuntimeError,"foreign process"):
+                        restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    observed_intact.side_effect = observe_intact
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            intact_store,active,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,RuntimeError,ValueError)):
+                            restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    result = restore_intact()
+                    self.assertEqual(result["phase"],"found-restoring")
+                    self.assertEqual(result["running_predecessor"],marker)
+                    self.assertEqual(restore_intact(),result)
+                    self.assertFalse(intact_store.advisory()["safe_to_mutate"])
+                    self.assertEqual(held,[])
+                    self.assertEqual({name: destination._file_identity(path.stat())
+                                      for name, path in self.targets.items()},before_files)
+                # Join the actual private prelaunch coordinator to the
+                # real disposable WAL/CAS. Only native root paths and
+                # physical observations are substituted, never the WAL.
+                from contextlib import contextmanager
+                from neutral_schema3_previous_physical import RunningBoundCutoverReceipt
+                locks = []
+                @contextmanager
+                def lock(*args):
+                    self.assertFalse(locks)
+                    locks.append(True)
+                    try:
+                        yield
+                    finally:
+                        locks.pop()
+                physical_receipt = RunningBoundCutoverReceipt(d["id"],"2"*64,
+                    d["base"],"8"*64,"5"*64,True,None,None,
+                    "native-managed-kernel-prior-quiescent")
+                def physical(current, **kwargs):
+                    self.assertEqual(locks,[True])
+                    self.assertEqual(current,store.read())
+                    return physical_receipt
+                def preimages(verified, targets, **kwargs):
+                    self.assertEqual(locks,[True])
+                    for name, row in verified.items():
+                        now, st = destination._target(targets[name],self.uid)
+                        # Same five-field before-image as the canonical
+                        # original P2 batch, not the extended security pin.
+                        identity = (st.st_dev, st.st_ino, st.st_ctime_ns,
+                                    st.st_mtime_ns, st.st_size)
+                        if (now != row[0] or identity != row[2]):
+                            raise DestinationRefused("test_preimage_drift")
+                def write(s, record, raw, batch, targets, attest, *, before_save, bound_attest):
+                    self.assertIsNone(before_save)
+                    self.assertEqual(locks,[True])
+                    return _locked_shared_found_apply_journal(batch,targets,store=s,
+                        detail=record["detail"],plan_bytes=raw,uid=self.uid,
+                        attest=lambda *_: attest(),bound_attest=bound_attest)
+                after = destination._attest_found_after_locked
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                    return_value=(store,active,body,rows,self.targets,lambda:True)))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=lock))
+                observed = stack.enter_context(patch(
+                    "neutral_schema3_previous_physical._attest_running_found_prelaunch_locked",
+                    side_effect=physical))
+                stack.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",
+                    side_effect=preimages))
+                writer = stack.enter_context(patch.object(destination,"_write_shared_found_files_locked",
+                    side_effect=write))
+                stack.enter_context(patch.object(destination,"_attest_found_after_locked",
+                    side_effect=lambda batch,targets,record,uid: after(batch,targets,record,uid=self.uid)))
+                stack.enter_context(patch("auto_detect_owned_sources.read_owned",
+                    side_effect=lambda *a,**k: {name:self.targets[name].read_text()
+                                               for name in ("youtube","user")}))
+                observed.side_effect = RuntimeError("foreign kernel")
+                with self.assertRaisesRegex(RuntimeError,"foreign kernel"):
+                    destination._write_running_found_prelaunch_locked(d["id"],
+                        config_fd=4,config_digest=d["base"])
+                self.assertEqual(store.read(),active)
+                self.assert_old()
+                writer.assert_not_called()
+                self.assertEqual(locks,[])
+                observed.side_effect = physical
+                receipt = destination._write_running_found_prelaunch_locked(d["id"],
+                    config_fd=4,config_digest=d["base"])
+                self.assertEqual(locks,[])
+                self.assertEqual(writer.call_count,1)
+                self.assertGreater(observed.call_count,3)
+                self.assertEqual(receipt["journal_phase"],"found-files-written")
+                written = store.read()
+                self.assertEqual(written["running_predecessor"],marker)
+                self.assertEqual(set(written["found"]["post"]),set(SHARED_FOUND_NAMES))
+                with self.assertRaises(SharedOperationError):
+                    store.advance_found_config("found-config-saving",d,body,
+                        lambda *_: True,bound_attest=bound)
+                with self.assertRaisesRegex(DestinationRefused,"runtime_recovery_required"):
+                    destination._recover_found_preimages_locked(rows,self.targets,store=store,
+                        record=written,plan_bytes=body,uid=self.uid,attest=lambda: True,bound_attest=bound)
+                self.assertEqual(store.read(),written)
+                self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                # Actual quiescent coordinator: the file writer has staged
+                # all three sources; no old/new engine may be live. Only
+                # physical edges and native owner UID are fixture substitutes.
+                def quiescent_context(*args, **kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return store,store.read(),body,rows,self.targets,lambda:True
+                actual_restore = destination._restore_found_preimages_locked
+                def local_restore_quiescent(*args, **kwargs):
+                    self.assertEqual((locks,kwargs["uid"]),([True],0))
+                    return actual_restore(*args,**{**kwargs,"uid":self.uid})
+                def quiescent_physical(current, **kwargs):
+                    self.assertEqual((locks,kwargs["stage"],kwargs["found_prelaunch"]),
+                        ([True],"rollback-quiescent",True))
+                    return physical(current,**kwargs)
+                with ExitStack() as quiescent:
+                    quiescent.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    quiescent.enter_context(patch.object(destination,"_restore_found_preimages_locked",
+                        side_effect=local_restore_quiescent))
+                    physical_observation = quiescent.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=quiescent_physical))
+                    before_wal = (store.root / "operation.json").read_bytes()
+                    def restore_quiescent():
+                        return destination._restore_running_found_quiescent_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    physical_observation.side_effect = RuntimeError("orphan process")
+                    with self.assertRaisesRegex(RuntimeError,"orphan process"):
+                        restore_quiescent()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),before_wal)
+                    physical_observation.side_effect = [physical_receipt,
+                        replace(physical_receipt,release_sha256="9"*64)]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        restore_quiescent()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),before_wal)
+                    self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                    physical_observation.side_effect = quiescent_physical
+                    restored = restore_quiescent()
+                    self.assertEqual(restore_quiescent(),restored)
+                    self.assertEqual(locks,[])
+                self.assert_old()
+                self.assertEqual(restored["phase"],"found-restoring")
+                self.assertEqual(restored["running_predecessor"],marker)
+                self.assertEqual(store.read(),restored)
+                # The completed file half and restored physical half must
+                # be proved together, without clearing either obligation.
+                restored_bytes = (store.root / "operation.json").read_bytes()
+                actual_files = destination._attest_found_restored_locked if hasattr(
+                    destination,"_attest_found_restored_locked") else None
+                def local_files(batch, targets, current, *, uid):
+                    self.assertEqual((locks,uid),([True],0))
+                    return actual_files(batch,targets,current,uid=self.uid)
+                # Guard the original D15 actuator using the actual parent
+                # P2 OFD; only native paths, Config and process/kernel edges
+                # are substituted. The guard must NOT recursively flock.
+                from shared_apply_operation import _config_observation_witness
+                config_witness = _config_observation_witness(d,restored["found"]["plan_sha256"],d["base"])
+                p2_path = self.root / ("d15-p2-" + str(changed))
+                real_assert = getattr(destination,"_assert_inherited_destination_fd",None)
+                with actual_destination_lock(p2_path,self.uid) as p2_fd, ExitStack() as guard:
+                    self.assertIs(type(p2_fd),int)
+                    cfg_fd = 100  # native Config observation is substituted here
+                    guard.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2_path))
+                    guard.enter_context(patch.object(destination,"_assert_inherited_destination_fd",
+                        side_effect=lambda fd,path,uid: real_assert(fd,path,self.uid)))
+                    guard.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    guard.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files))
+                    guard.enter_context(patch.object(destination,"exclusive_destination_lock",
+                        side_effect=AssertionError("recursive P2")))
+                    observed = guard.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=quiescent_physical))
+                    guard.enter_context(patch("neutral_shared_apply_source_gate._read",
+                        return_value=b'{"capture":{"wan":"wan"}}'))
+                    wan = guard.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                        return_value="wan"))
+                    locks.append(True)
+                    try:
+                        def qualify(witness=config_witness,fd=p2_fd):
+                            return destination._guard_running_found_quiescent_restore_locked(d["id"],witness,
+                                config_fd=cfg_fd,destination_fd=fd)
+                        self.assertEqual(qualify(),(restored,physical_receipt))
+                        with self.assertRaisesRegex(DestinationRefused,"restore_base_scope"):
+                            qualify("9"*64)
+                        with self.assertRaisesRegex(DestinationRefused,"gui_fd_scope"):
+                            qualify(fd=cfg_fd)
+                        separate = os.open(p2_path,os.O_RDONLY)
+                        try:
+                            with self.assertRaisesRegex(DestinationRefused,"foreign_gui_open_description"):
+                                qualify(fd=separate)
+                        finally:
+                            os.close(separate)
+                        wan.return_value = "opt1"
+                        with self.assertRaisesRegex(DestinationRefused,"quiescent_refused"):
+                            qualify()
+                        wan.return_value = "wan"
+                        observed.side_effect = [physical_receipt,replace(physical_receipt,release_sha256="9"*64)]
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            qualify()
+                        observed.side_effect = quiescent_physical
+                        with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                                store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                            with self.assertRaises((DestinationRefused,SharedOperationError)):
+                                qualify()
+                        self.assertEqual(qualify(),(restored,physical_receipt))
+                        with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                            with actual_destination_lock(p2_path,self.uid):
+                                self.fail("guard released parent's P2")
+                    finally:
+                        locks.pop()
+                self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                replacement = replace(proof,running=replace(running,pid=201,started="replacement"))
+                def observe_restored(current, **kwargs):
+                    self.assertEqual((locks,kwargs["stage"],kwargs["found_prelaunch"]),
+                        ([True],"rollback-restored",True))
+                    self.assertEqual(store.read(),current)
+                    return replacement
+                with ExitStack() as joined_restored:
+                    joined_restored.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    joined_restored.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files,create=True))
+                    physical_restored = joined_restored.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_restored))
+                    def observe_joined():
+                        return destination._attest_running_found_restored_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    self.assertEqual(observe_joined(),(restored,replacement))
+                    physical_restored.side_effect = [replacement,proof]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        observe_joined()
+                    physical_restored.side_effect = observe_restored
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            observe_joined()
+                    # Even a same-transaction temporary inode prevents a
+                    # completed-file receipt until it has been cleaned up.
+                    temp = self.targets["youtube"].with_name(restored["found"]["stages"]["youtube"]["pin"]["temp"])
+                    temp.write_text(self.new["youtube"])
+                    temp.chmod(0o600)
+                    try:
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            observe_joined()
+                    finally:
+                        temp.unlink()
+                    self.assertEqual(observe_joined(),(restored,replacement))
+                    self.assertEqual(locks,[])
+                self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                self.assert_old()
+                with self.assertRaisesRegex(SharedOperationError,"runtime restoration"):
+                    store.record_found_rollback(restored,body,complete=True,bound_attest=bound)
+                self.assertEqual(store.read(),restored)
+                self.assertFalse(store.advisory()["safe_to_mutate"])
+                self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+                # Finalization is a separate private continuation, not a
+                # permission exported by the read-only joined observer.
+                config_path = self.root / ("config-" + str(changed))
+                config_path.write_bytes(b"original config fixture")
+                with config_path.open("r+b") as config, ExitStack() as finish:
+                    fd = config.fileno()
+                    finish.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    finish.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files))
+                    observed = finish.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_restored))
+                    def terminal(image=d["base"]):
+                        return destination._finish_running_found_restored_locked(d["id"],
+                            config_fd=fd,config_digest=image)
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        terminal("8"*64)
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    observed.side_effect = [replacement,proof]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    observed.side_effect = observe_restored
+                    real_sync = os.fsync
+                    def broken_sync(descriptor):
+                        if descriptor == fd:
+                            self.assertEqual(locks,[True])
+                            raise OSError("config sync failed")
+                        return real_sync(descriptor)
+                    with patch("shared_apply_operation.os.fsync",side_effect=broken_sync):
+                        with self.assertRaisesRegex(OSError,"config sync failed"):
+                            terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    def guarded_sync(descriptor):
+                        self.assertEqual(locks,[True])
+                        return real_sync(descriptor)
+                    with patch("shared_apply_operation.os.fsync",side_effect=guarded_sync) as sync:
+                        result = terminal()
+                        self.assertIn(unittest.mock.call(fd),sync.call_args_list)
+                    self.assertEqual(locks,[])
+                    self.assertEqual(result,{**{k:v for k,v in restored.items()
+                        if k not in ("found","running_predecessor")},"phase":"restored"})
+                    self.assertEqual(store.read(),result)
+                    from shared_apply_operation import committed_owner, committed_manifest
+                    self.assertEqual(committed_owner(result),prior)
+                    self.assertEqual(committed_manifest(result),prepared["previous_manifest"])
+                    self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                    self.assert_old()
 
     def test_journal_rollback_resumes_after_partial_write_and_rollback_crash(self):
         journal, _, body, apply = self.journaled()
@@ -882,6 +1711,111 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform.startswith("freebsd") and os.geteuid() == 0,
                      "A native root requires a real FD9 parent, not a fixture")
+    def test_retired_bound_recovery_hands_same_existing_queue_to_original_php(self):
+        from types import SimpleNamespace
+        from auto_detect_effective_known import native_found_recover_original_fd9
+        from auto_detect_queue import DurableInbox, QueueSafetyError
+        import fcntl
+
+        producer = self.root / "producer"
+        producer.mkdir(mode=0o700)
+        (producer / "pending").mkdir(mode=0o700)
+        queue = DurableInbox(producer, owner_uid=self.uid)
+        queue.inbox.write_bytes(b"")
+        queue.inbox.chmod(0o600)
+        operation = "a" * 32
+        record = {"detail": {"id": operation, "page": "strategies"},
+                  "found": {}, "manifest": {"schema": 1}, "previous_manifest": {"schema": 2},
+                  "phase": "found-config-saving"}
+        store = SimpleNamespace(read=lambda: record)
+        calls = []
+
+        def run(args, **kwargs):
+            calls.append(args)
+            expected = ("found-bound-recover" if "previous_manifest" in record and
+                        record["phase"] != "prepared" else "found-recover")
+            self.assertEqual(args[2:5], [expected, operation, "strategies"])
+            if "previous_manifest" in record:
+                self.assertEqual(kwargs["pass_fds"], (queue.locked_fd, 9))
+                self.assertEqual(args[5], "--queue-fd=" + str(queue.locked_fd))
+                self.assertEqual(os.fstat(queue.locked_fd).st_ino, pin)
+                foreign = os.open(queue.lock, os.O_RDONLY)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(foreign, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(foreign)
+            else:
+                self.assertFalse(queue._held)
+                self.assertEqual(kwargs["pass_fds"], (9,))
+                self.assertEqual(len(args), 5)
+            return SimpleNamespace(returncode=70)
+
+        with patch("sys.platform", "freebsd15"), patch("os.geteuid", return_value=0), \
+                patch("pwd.getpwnam", return_value=SimpleNamespace(pw_gid=65534)), \
+                patch("voice_ipfw_adapter.require_lifecycle_lock"), \
+                patch("shared_apply_operation.SharedApplyOperation", return_value=store), \
+                patch("auto_detect_queue.DurableInbox", return_value=queue), \
+                patch("subprocess.run", side_effect=run):
+            with self.assertRaises(FileNotFoundError):
+                native_found_recover_original_fd9(operation)
+            self.assertFalse(queue.lock.exists())
+            with queue.exclusive():
+                pin = queue.lock.stat().st_ino
+                with self.assertRaises(QueueSafetyError):
+                    native_found_recover_original_fd9(operation)
+            self.assertEqual(calls, [])
+            self.assertEqual(native_found_recover_original_fd9(operation), 70)
+            self.assertFalse(queue._held)
+            record["phase"] = "found-config-saved"
+            self.assertEqual(native_found_recover_original_fd9(operation), 70)
+            self.assertFalse(queue._held)
+            record["phase"] = "prepared"
+            self.assertEqual(native_found_recover_original_fd9(operation), 70)
+            saved_pin = record.pop("manifest")
+            self.assertEqual(native_found_recover_original_fd9(operation), 70)
+            record["manifest"] = saved_pin
+            record["phase"] = "found-config-saving"
+            record.pop("previous_manifest")
+            self.assertEqual(native_found_recover_original_fd9(operation), 70)
+            self.assertEqual(len(calls), 5)
+            with self.assertRaises(RuntimeError):
+                native_found_recover_original_fd9("b" * 32)
+            self.assertEqual(len(calls), 5)
+
+    def test_bound_found_recovery_chooses_locked_image_without_fallback(self):
+        from types import SimpleNamespace
+        from auto_detect_effective_known import recover_native_bound_found_locked
+        op, base, candidate = "a" * 32, "b" * 64, "c" * 64
+        rec = {"detail": {"id": op, "base": base, "candidate": candidate},
+               "manifest": {"schema": 1}, "previous_manifest": {"schema": 2},
+               "found": {"runtime_mode": "0"}, "phase": "found-config-saving"}
+        store = SimpleNamespace(read=lambda: rec)
+        with patch("auto_detect_destination_commit._native_found_wal_context",
+                   return_value=(store, rec, None, None, None, lambda: True)), \
+             patch("auto_detect_effective_known.finish_native_bound_stopped_found_locked",
+                   return_value={"result": "committed", "mode": "0"}) as finish, \
+             patch("auto_detect_effective_known.advance_native_found_locked",
+                   return_value={"result": "restored"}) as rollback:
+            def run(digest, queue_fd=3):
+                return recover_native_bound_found_locked(op, digest, config_fd=4, queue_fd=queue_fd)
+            self.assertEqual(run(candidate)["result"], "committed")
+            finish.assert_called_once_with(op, candidate, config_fd=4, queue_fd=3)
+            rollback.assert_not_called()
+            self.assertEqual(run(base)["result"], "restored")
+            rollback.assert_called_once_with("recover-found-locked", op, base, config_fd=4, queue_fd=3)
+            for digest, fd in (("d"*64, 3), (candidate, None), (base, None)):
+                with self.assertRaises(RuntimeError):
+                    run(digest, fd)
+            rec["phase"] = "found-config-saved"
+            with self.assertRaises(RuntimeError):
+                run(base)
+            self.assertEqual(run(candidate)["result"], "committed")
+            finish.side_effect = RuntimeError("physical proof refused")
+            with self.assertRaises(RuntimeError):
+                run(candidate)
+            self.assertEqual(rollback.call_count, 1)
+
     def test_public_original_fd9_entry_refuses_non_native(self):
         with self.assertRaisesRegex(DestinationRefused,
                                     "original_native_fd9_required"):

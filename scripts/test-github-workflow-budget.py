@@ -181,6 +181,26 @@ class BudgetContracts(unittest.TestCase):
         self.assertIn('scripts/native-opnsense-package\\.py$',
                       (ROOT / '.github/workflows/ci.yml').read_text())
 
+    def test_frozen_native_cutover_witnesses_are_exact_manual_replays(self):
+        historical = {
+            'stage2-opnsense-native-provider-preflight.yml':
+                '1578b1383386d7c79e217c791c0c3d7ce2d7d0fa',
+            'stage2-opnsense-native-private-source.yml':
+                'f4cad48989a5f04bc9935b38ae15ead205bddda7',
+        }
+        for name, sha in historical.items():
+            body = (ROOT / '.github/workflows' / name).read_text()
+            self.assertIn('  workflow_dispatch:', body, name)
+            self.assertNotIn('  pull_request:', body, name)
+            self.assertIn('HISTORICAL_PROJECT_SHA: ' + sha, body, name)
+            self.assertIn('ref: ${{ env.HISTORICAL_PROJECT_SHA }}', body, name)
+            self.assertIn('ZAPRET2_STAGE0_PROJECT_SHA="${{ env.HISTORICAL_PROJECT_SHA }}"', body, name)
+        current = (ROOT / '.github/workflows/ci.yml').read_text()
+        for module in ('stage2-opnsense-native-provider-preflight',
+                       'stage2-opnsense-native-private-source'):
+            self.assertIn('scripts/' + module + r'\.py$', current)
+        self.assertIn('sh scripts/build-pkg.sh', current)
+
     def test_lab_fixture_change_only_uses_scoped_lab_ci_not_both_stage5_s3(self):
         # GH-069: a changed mock-backed Lab e2e fixture belongs to the fast
         # corrective matrix, NOT two unrelated S3 guests that fetch the

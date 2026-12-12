@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -75,10 +76,50 @@ def state_drift_classes(before, after):
     return classes
 
 
-def reload_preflight_witness(label, runtime):
+def reload_expected(label, runtime, generation=None):
+    if generation is not None:
+        if (label != "healthy-running-control" or runtime != "RUNNING" or
+                type(generation) is not str or re.fullmatch(r"[0-9a-f]{32}", generation) is None):
+            raise ValueError("S05F1_NATIVE_RELOAD_CONTROL_SCOPE")
+        return "RELOAD_SAFE", 0
+    return ("NOT_RUNNING", 1) if runtime == "STOPPED" else ("REFUSE", 2)
+
+
+def check_reload_reply(label, runtime, generation, json_mode, response):
+    expected, exit_code = reload_expected(label, runtime, generation)
+    if response.returncode != exit_code or response.stderr.strip():
+        raise ValueError("S05F1_NATIVE_RELOAD_RC_" + label)
+    if not json_mode:
+        if response.stdout != "reload-check=" + expected + "\n":
+            raise ValueError("S05F1_NATIVE_RELOAD_PLAIN_" + label)
+        return
+    try:
+        data = json.loads(response.stdout)
+    except ValueError:
+        raise ValueError("S05F1_NATIVE_RELOAD_NOT_JSON_" + label) from None
+    if not (type(data) is dict and response.stdout.count("\n") == 1 and
+            data.get("schema") == 1 and data.get("decision") == expected and
+            data.get("runtime_state") == runtime and
+            data.get("authorization") == "NONE" and
+            data.get("physical_transition_allowed") is False and
+            data.get("semantic_diff_verified") is (generation is not None)):
+        raise ValueError("S05F1_NATIVE_RELOAD_PROOF_" + label)
+    if generation is not None and not (
+            data.get("code") == "RELOAD_SAFE" and
+            data.get("reason") == "committed-reread-eligible" and
+            data.get("verification") == "verified" and
+            data.get("active_generation") == generation):
+        raise ValueError("S05F1_NATIVE_RELOAD_CONTROL_PROOF_" + label)
+    prohibited = ("--filter-", "/conf/", "token=", "password", "RESTART_REQUIRED")
+    if generation is None:
+        prohibited += ("RELOAD_SAFE",)
+    if any(text in response.stdout for text in prohibited):
+        raise ValueError("S05F1_NATIVE_RELOAD_LEAK_" + label)
+
+
+def reload_preflight_witness(label, runtime, *, generation=None):
     """Strict native physical no-write: reuse existing S05a OPNsense guests."""
-    expected = "NOT_RUNNING" if runtime == "STOPPED" else "REFUSE"
-    exit_code = 1 if expected == "NOT_RUNNING" else 2
+    expected, exit_code = reload_expected(label, runtime, generation)
     for json_mode in (False, True):
         before = s04.snapshot()
         response = s04.run([str(SERVICE), "reload", "--check"] +
@@ -90,31 +131,46 @@ def reload_preflight_witness(label, runtime):
                 "classes": state_drift_classes(before, after),
             }, sort_keys=True, separators=(",", ":")), file=sys.stderr)
         s04.need(before == after, "S05F1_NATIVE_RELOAD_WROTE_" + label)
-        s04.need(response.returncode == exit_code and response.stderr.strip() == "",
-                 "S05F1_NATIVE_RELOAD_RC_" + label)
-        if not json_mode:
-            s04.need(response.stdout == "reload-check=" + expected + "\n",
-                     "S05F1_NATIVE_RELOAD_PLAIN_" + label)
-            continue
+        # Fixed classifications only; never echo stdout, stderr, paths or model.
         try:
-            data = json.loads(response.stdout)
+            check_reload_reply(label, runtime, generation, json_mode, response)
         except ValueError:
-            raise s04.Refusal("S05F1_NATIVE_RELOAD_NOT_JSON_" + label) from None
-        s04.need(response.stdout.count("\n") == 1 and
-                 data.get("schema") == 1 and
-                 data.get("decision") == expected and
-                 data.get("runtime_state") == runtime and
-                 data.get("authorization") == "NONE" and
-                 data.get("physical_transition_allowed") is False and
-                 data.get("semantic_diff_verified") is False,
-                 "S05F1_NATIVE_RELOAD_NOT_FAIL_CLOSED_" + label)
-        s04.need(not any(text in response.stdout for text in
-                         ("--filter-", "/conf/", "token=", "password",
-                          "RELOAD_SAFE", "RESTART_REQUIRED")),
-                 "S05F1_NATIVE_RELOAD_LEAK_" + label)
+            print("S05F1_NATIVE_RELOAD_RECEIPT=" + json.dumps({
+                "case": label, "format": "json" if json_mode else "plain",
+                "expected": expected, "expected_rc": exit_code,
+                "actual_rc": response.returncode,
+                "stderr_present": bool(response.stderr.strip()),
+                "bound_control": generation is not None,
+            }, sort_keys=True, separators=(",", ":")), file=sys.stderr)
+            raise
 
 
-def status_witness(label, expected, *, preinstall=False, setup_refused=False):
+def healthy_reload_generation():
+    # The first current-format G04 Apply is required to produce a committed
+    # schema1 owner. Do not select the expected result from Reload itself.
+    journal = Path("/var/db/zapret2/shared-apply/operation.json")
+    s04.need(journal.is_file() and not journal.is_symlink(),
+             "S05F1_NATIVE_RELOAD_CONTROL_JOURNAL")
+    raw = journal.read_bytes()
+    record = json.loads(raw)
+    detail, pin = record.get("detail", {}), record.get("manifest", {})
+    generation = detail.get("id")
+    s04.need(record.get("phase") == "committed" and
+             not ({"found", "failure", "stop_force", "stop_cleanup"} & record.keys()) and
+             detail.get("page") == "strategies" and
+             type(generation) is str and
+             re.fullmatch(r"[0-9a-f]{32}", generation) is not None and
+             type(pin.get("schema")) is int and pin["schema"] == 1 and
+             type(detail.get("candidate")) is str and
+             re.fullmatch(r"[0-9a-f]{64}", detail["candidate"]) is not None and
+             pin.get("candidate_sha256") == detail["candidate"] and
+             journal.read_bytes() == raw,
+             "S05F1_NATIVE_RELOAD_CONTROL_BOUND_OWNER_REQUIRED")
+    return generation
+
+
+def status_witness(label, expected, *, preinstall=False, setup_refused=False,
+                   reload_generation=None):
     # Also retain the S04 real physical native classification witness.
     s04.witness(label, expected, preinstall=preinstall)
     reader = SOURCE if preinstall else SERVICE
@@ -173,7 +229,7 @@ def status_witness(label, expected, *, preinstall=False, setup_refused=False):
                      ("pid", "argv", "/conf/", "secret", "password", "token")),
              "S05A_JSON_LEAK")
     if not preinstall:
-        reload_preflight_witness(label, expected_runtime)
+        reload_preflight_witness(label, expected_runtime, generation=reload_generation)
     return {"case": label, "json_code": row["code"],
             "runtime": row["runtime_state"], "exit": desired_rc,
             "json_no_write": True, "reload_check_no_write": not preinstall}
@@ -276,7 +332,9 @@ def hot():
                "classification": "RUNNING_REQUIRES_ORIGINAL_OWNER_ATTESTATION"}
     plain_legacy(running)
     invalid_options()
-    rows = [status_witness("healthy-running-control", running)]
+    generation = healthy_reload_generation()
+    rows = [status_witness("healthy-running-control", running,
+                           reload_generation=generation)]
     s04.corrupt_config()
     rows.append(status_witness("running-invalid-config", {
         "plugin": "installed", "engine": "valid", "config": "invalid",
@@ -305,6 +363,43 @@ def drift_self_test():
              "S05A_DRIFT_DIAGNOSTIC_WRONG")
 
 
+def reload_contract_self_test():
+    from types import SimpleNamespace
+    generation = "a" * 32
+    label = "healthy-running-control"
+
+    def reply(decision="RELOAD_SAFE", rc=0, runtime="RUNNING", **changes):
+        row = dict(schema=1, decision=decision, code=decision,
+                   reason="committed-reread-eligible", runtime_state=runtime,
+                   authorization="NONE", physical_transition_allowed=False,
+                   semantic_diff_verified=decision == "RELOAD_SAFE",
+                   verification="verified", active_generation=generation)
+        row.update(changes)
+        return SimpleNamespace(returncode=rc, stdout=json.dumps(row) + "\n", stderr="")
+
+    check_reload_reply(label, "RUNNING", generation, True, reply())
+    check_reload_reply(label, "RUNNING", generation, False,
+                       SimpleNamespace(returncode=0, stdout="reload-check=RELOAD_SAFE\n", stderr=""))
+    check_reload_reply("running-invalid-config", "RUNNING", None, True,
+                       reply("REFUSE", 2, active_generation=None))
+    check_reload_reply("plugin-no-engine", "STOPPED", None, True,
+                       reply("NOT_RUNNING", 1, "STOPPED", active_generation=None))
+    for case, runtime, expected_generation, response in (
+            (label, "RUNNING", generation, reply(active_generation="b" * 32)),
+            (label, "RUNNING", generation, reply("REFUSE", 2)),
+            ("foreign-ipfw", "FOREIGN_OR_UNVERIFIED", None, reply()),
+            (label, "RUNNING", generation, reply(physical_transition_allowed=True)),
+            (label, "RUNNING", generation, reply(secret_value="token=x")),
+            ("foreign-ipfw", "RUNNING", generation, reply())):
+        try:
+            check_reload_reply(case, runtime, expected_generation, True, response)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("S05F1_NATIVE_RELOAD_FIXTURE_FALSE_ACCEPT")
+    print("PASS_S05F1_NATIVE_RELOAD_FIXTURE_CONTRACT_10_CASES")
+
+
 def main(argv):
     if argv == ["--self-test"]:
         # AST-based safety: do not reject string literals in this self-test.
@@ -316,6 +411,7 @@ def main(argv):
                          for node in ast.walk(tree)),
                  "S05A_NATIVE_TEST_MUTATING")
         drift_self_test()
+        reload_contract_self_test()
         print("PASS_S05A_NATIVE_SOURCE_GATE")
         return 0
     if len(argv) != 1 or argv[0] not in ("cold", "hot"):

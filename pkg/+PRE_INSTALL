@@ -139,6 +139,19 @@ if [ ! -x "${SERVICE_SCRIPT}" ]; then
     exit 0
 fi
 
+# STOPPED is a physical observation, not permission to discard a Lab
+# restoration obligation. Check the existing durable owner under original FD9.
+# Native pkg hook refusal is advisory for raw root pkg; the protected
+# updater remains the supported guarded replacement route.
+if [ -e /var/db/zapret2-restyle/strategy-lab ] ||
+   [ -L /var/db/zapret2-restyle/strategy-lab ] ||
+   [ -L /var/db/zapret2-restyle ]; then
+    if ! "${SERVICE_SCRIPT}" strategy-lab-package-check >/dev/null 2>&1; then
+        echo "ERROR: pending or unverified Strategy Lab restoration; resolve before package operation" >&2
+        exit 1
+    fi
+fi
+
 # Read the OLD service status before checking startup policy: a deliberately
 # STOPPED service does not require default-accept for a package-only update.
 read_service_status

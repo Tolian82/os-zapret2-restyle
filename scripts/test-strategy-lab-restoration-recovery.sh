@@ -42,22 +42,12 @@ case "${1:-}" in
         count=$((count + 1))
         printf '%s\n' "${count}" > "${MOCK_STARTS}"
         case "${MOCK_MODE}" in
-            recover)
-                if [ "${count}" -eq 1 ]; then
-                    printf '%s\n' INCOMPLETE > "${MOCK_STATE}"
-                    exit 1
-                fi
-                printf '%s\n' RUNNING > "${MOCK_STATE}"
-                exit 0
-                ;;
-            late-running)
-                printf '%s\n' RUNNING > "${MOCK_STATE}"
-                exit 1
-                ;;
-            fail-twice)
-                printf '%s\n' INCOMPLETE > "${MOCK_STATE}"
-                exit 1
-                ;;
+            success) printf '%s\n' RUNNING > "${MOCK_STATE}"; exit 0 ;;
+            incomplete) printf '%s\n' INCOMPLETE > "${MOCK_STATE}"; exit 1 ;;
+            late-running) printf '%s\n' RUNNING > "${MOCK_STATE}"; exit 1 ;;
+            stopped-failure) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 1 ;;
+            no-transition) printf '%s\n' STOPPED > "${MOCK_STATE}"; exit 0 ;;
+            delayed-running) printf '%s\n' RUNNING > "${MOCK_STATE}"; sleep 2; exit 0 ;;
             *) exit 64 ;;
         esac
         ;;
@@ -84,8 +74,8 @@ STRATEGY_LAB_TIMEOUT_BIN="${TIMEOUT}"
 unset STRATEGY_LAB_RESTORE_TIMEOUT 2>/dev/null || true
 . "${LIFECYCLE}"
 
-[ "${STRATEGY_LAB_RESTORE_TIMEOUT}" -ge 30 ] ||
-    fail 'restoration timeout is shorter than the bounded native startup path'
+[ "${STRATEGY_LAB_RESTORE_TIMEOUT}" -eq 120 ] ||
+    fail 'restoration timeout must cover the qualified native saved Start budget'
 
 reset_fixture()
 {
@@ -95,35 +85,69 @@ reset_fixture()
     : > "${TIMEOUT_LOG}"
 }
 
-reset_fixture
-export MOCK_MODE=recover
-strategy_lab_restore_running_state ||
-    fail 'one interrupted start was not normalized and recovered'
-[ "$(cat "${STATE}")" = RUNNING ] || fail 'recovery did not reach RUNNING'
-[ "$(cat "${STARTS}")" -eq 2 ] || fail 'recovery did not use exactly one second start attempt'
-[ "$(cat "${STOPS}")" -eq 1 ] || fail 'INCOMPLETE first attempt was not normalized exactly once'
-[ "$(grep -c '^45 strategy-lab-start$' "${TIMEOUT_LOG}")" -eq 2 ] ||
-    fail 'start attempts did not receive the full restoration timeout'
-[ "$(grep -c '^10 strategy-lab-stop$' "${TIMEOUT_LOG}")" -eq 1 ] ||
-    fail 'recovery normalization did not use the bounded stop action'
+check_case()
+{
+    reset_fixture
+    printf '%s\n' "$1" > "${STATE}"
+    export MOCK_MODE="$2"
+    if "$3" 2>"${TEST_ROOT}/restore.stderr"; then rc=0; else rc=$?; fi
+    [ "$rc:$(cat "${STARTS}"):$(cat "${STOPS}")" = "$4" ] ||
+        fail "$1/$2/$3: rc, Start or Stop count differs from $4"
+    [ "$(cat "${STATE}")" = "$5" ] ||
+        fail "$1/$2/$3: physical state changed unexpectedly"
+    expected_starts=$(printf '%s\n' "$4" | cut -d: -f2)
+    [ "$(grep -c '^120 strategy-lab-start$' "${TIMEOUT_LOG}" || true)" -eq "$expected_starts" ] ||
+        fail "$1/$2/$3: Start timeout or call count differs"
+    if grep -q 'strategy-lab-stop' "${TIMEOUT_LOG}"; then
+        fail "$1/$2/$3: unexpected automatic Stop"
+    fi
+    if [ "$3" = strategy_lab_restore_running_state ]; then
+        case "$1" in RUNNING) before=0 ;; STOPPED) before=1 ;; INCOMPLETE) before=2 ;; *) before=3 ;; esac
+        grep -Fxq "S13_LAB_RESTORE_BEFORE_RC=$before" "${TEST_ROOT}/restore.stderr" ||
+            fail 'initial status diagnostic missing'
+        if [ "$expected_starts" -eq 1 ]; then
+            case "$2" in success|no-transition) start_rc=0 ;; *) start_rc=1 ;; esac
+            grep -Fxq "S13_LAB_RESTORE_START_RC=$start_rc" "${TEST_ROOT}/restore.stderr" ||
+                fail 'first Start wrapper diagnostic missing'
+        elif grep -q '^S13_LAB_RESTORE_START_RC=' "${TEST_ROOT}/restore.stderr"; then
+            fail 'invented Start wrapper result'
+        fi
+    fi
+}
 
-reset_fixture
-export MOCK_MODE=late-running
-strategy_lab_restore_running_state ||
-    fail 'nonzero outer start result was rejected even though service reached RUNNING'
-[ "$(cat "${STATE}")" = RUNNING ] || fail 'late-running fixture did not remain RUNNING'
-[ "$(cat "${STARTS}")" -eq 1 ] || fail 'healthy late completion triggered an unnecessary retry'
-[ "$(cat "${STOPS}")" -eq 0 ] || fail 'healthy late completion was unnecessarily stopped'
+check_case STOPPED incomplete strategy_lab_restore_running_state 1:1:0 INCOMPLETE
+check_case STOPPED late-running strategy_lab_restore_running_state 1:1:0 RUNNING
+check_case STOPPED stopped-failure strategy_lab_restore_running_state 1:1:0 STOPPED
+check_case STOPPED no-transition strategy_lab_restore_running_state 1:1:0 STOPPED
+check_case STOPPED success strategy_lab_restore_running_state 0:1:0 RUNNING
+check_case RUNNING success strategy_lab_restore_running_state 0:0:0 RUNNING
+check_case INCOMPLETE success strategy_lab_restore_running_state 1:0:0 INCOMPLETE
+check_case UNKNOWN success strategy_lab_restore_running_state 1:0:0 UNKNOWN
+check_case STOPPED success strategy_lab_restore_stopped_state 0:0:0 STOPPED
+check_case RUNNING success strategy_lab_restore_stopped_state 1:0:0 RUNNING
+check_case INCOMPLETE success strategy_lab_restore_stopped_state 1:0:0 INCOMPLETE
 
-reset_fixture
-export MOCK_MODE=fail-twice
-if strategy_lab_restore_running_state; then
-    fail 'two failed starts were incorrectly accepted'
-fi
-[ "$(cat "${STARTS}")" -eq 2 ] || fail 'restoration performed an unbounded or incomplete retry sequence'
-[ "$(cat "${STOPS}")" -eq 2 ] || fail 'failed starts were not normalized after each attempt'
-[ "$(cat "${STATE}")" = STOPPED ] || fail 'final failed restoration was left INCOMPLETE'
+# Real timeout utility: the child publishes RUNNING before its final receipt.
+# Scaled deadlines exercise the exact production wrapper without sleeping 120s.
+STRATEGY_LAB_TIMEOUT_BIN=/usr/bin/timeout
+[ -x "${STRATEGY_LAB_TIMEOUT_BIN}" ] || fail 'real timeout utility unavailable'
+for limit in 1 5; do
+    reset_fixture
+    export MOCK_MODE=delayed-running
+    STRATEGY_LAB_RESTORE_TIMEOUT="$limit"
+    if strategy_lab_restore_running_state 2>"${TEST_ROOT}/restore.stderr"; then rc=0; else rc=$?; fi
+    [ "$(cat "${STARTS}"):$(cat "${STOPS}"):$(cat "${STATE}")" = '1:0:RUNNING' ] ||
+        fail 'delayed Start changed physical action count'
+    if [ "$limit" -eq 1 ]; then
+        [ "$rc" -eq 1 ] || fail 'expired Start was accepted'
+        grep -Fxq 'S13_LAB_RESTORE_START_RC=124' "${TEST_ROOT}/restore.stderr" || fail 'real timeout rc missing'
+        if grep -q '^S13_LAB_RESTORE_AFTER_RC=' "${TEST_ROOT}/restore.stderr"; then fail 'timeout was treated as success'; fi
+    else
+        [ "$rc" -eq 0 ] || fail 'bounded delayed Start was refused'
+        grep -Fxq 'S13_LAB_RESTORE_START_RC=0' "${TEST_ROOT}/restore.stderr" || fail 'completed wrapper rc missing'
+        grep -Fxq 'S13_LAB_RESTORE_AFTER_RC=0' "${TEST_ROOT}/restore.stderr" || fail 'RUNNING not verified'
+    fi
+done
 
 sh -n "${LIFECYCLE}"
-
-echo 'PASS: RUNNING restoration has sufficient bounded time, one recovery attempt, and safe failure normalization'
+echo 'PASS: Strategy Lab restoration delegates at most one verified STOPPED Start and refuses uncertain transitions without automatic Stop/retry'

@@ -7,6 +7,8 @@ from pathlib import Path
 import tempfile
 import unittest
 import re
+import shlex
+import subprocess
 import xml.etree.ElementTree as ET
 from stage2_source_revision import revision_from_makefile, version_from_file
 from unittest.mock import patch
@@ -49,8 +51,172 @@ class RealInstallContracts(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = "installed without hook"
             run.return_value.stderr = ""
-            with self.assertRaisesRegex(mod.Refusal, "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED"):
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
                 mod.pkg_add(Path("/tmp/not-a-real-pkg"))
+            self.assertIn('"hook_restart_intent_seen": false', str(caught.exception))
+            self.assertNotIn("not-a-real-pkg", str(caught.exception))
+
+    def test_postinstall_diagnostic_is_fixed_code_only(self):
+        with patch.object(mod, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "zapret-pkg-postinstall-restart-intent=0\nprivate.example"
+            run.return_value.stderr = (
+                "zapret-pkg-postinstall-template-rc=0\n"
+                "zapret-pkg-postinstall-template-reply=engine-err\n"
+                "ERROR: OPNsense POST_INSTALL plugin configuration failed\n"
+                "secret-service-argv")
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
+                mod.pkg_add(Path("/tmp/signed.pkg"))
+            safe = str(caught.exception)
+            self.assertIn('"hook_restart_intent_seen": true', safe)
+            self.assertIn('"template_command_rc": 0', safe)
+            self.assertIn('"template_command_reply": "engine-err"', safe)
+            self.assertIn("ERROR: OPNsense POST_INSTALL plugin configuration failed", safe)
+            self.assertNotIn("private.example", safe)
+            self.assertNotIn("secret-service-argv", safe)
+
+    def test_postinstall_diagnostic_rejects_unknown_marker_data(self):
+        with patch.object(mod, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "not a genuine hook success"
+            run.return_value.stderr = (
+                "zapret-pkg-postinstall-template-rc=999\n"
+                "zapret-pkg-postinstall-template-reply=private.example\n"
+                "secret-service-argv")
+            with self.assertRaisesRegex(mod.Refusal,
+                                        "ORIGINAL_POST_INSTALL_MESSAGE_NOT_OBSERVED") as caught:
+                mod.pkg_add(Path("/tmp/signed.pkg"))
+            safe = str(caught.exception)
+            self.assertIn('"template_command_rc": null', safe)
+            self.assertIn('"template_command_reply": "not-observed"', safe)
+            self.assertNotIn("private.example", safe)
+            self.assertNotIn("secret-service-argv", safe)
+
+    def test_real_postinstall_template_branch_refuses_and_redacts(self):
+        source = (HERE.parent / "pkg/+POST_INSTALL").read_text()
+        start = source.index('if [ "${template_result}" -ne 0 ] || '
+                             '[ "${template_output}" != "OK" ]; then')
+        end = source.index("restore_running_state=0", start)
+        branch = source[start:end]
+        self.assertNotIn("printf '%s\\n' \"${template_output}\"", branch)
+        cases = (
+            (0, "OK", 0, None, None),
+            (0, "ERR", 1, "engine-err", "template-rc=0"),
+            (3, "OK", 1, "unexpected-rc", "template-rc=3"),
+            (1, "Execute error: private.example", 1, "execute-error", "template-rc=1"),
+            (0, "unknown with secret-service-argv", 1, "other", "template-rc=0"),
+            (0, "", 1, "empty", "template-rc=0"),
+        )
+        for rc, response, wanted_rc, reply, marker in cases:
+            with self.subTest(response=response[:20], rc=rc):
+                script = ("template_result=" + str(rc) + "\n" +
+                          "template_output=" + shlex.quote(response) + "\n" +
+                          branch)
+                result = subprocess.run(["/bin/sh"], input=script, text=True,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, wanted_rc)
+                self.assertNotIn("private.example", result.stdout + result.stderr)
+                self.assertNotIn("secret-service-argv", result.stdout + result.stderr)
+                if reply is not None:
+                    self.assertIn("zapret-pkg-postinstall-template-reply=" + reply,
+                                  result.stderr)
+                    self.assertIn("zapret-pkg-postinstall-" + marker,
+                                  result.stderr)
+                    self.assertIn("ERROR: OPNsense Zapret template", result.stderr)
+                else:
+                    self.assertEqual(result.stdout + result.stderr, "")
+
+    def test_template_diagnostic_classifies_real_jinja_error_without_leak(self):
+        message = ("error generating template OPNsense/Zapret : Traceback\n"
+                   "jinja2.exceptions.UndefinedError: 'extraargs' is undefined\n"
+                   "sensitive-strategy-value=secret-example")
+        observed = mod.classify_template_failure("Execute error", message)
+        self.assertEqual(observed, {
+            "configd_template_error_logged": True,
+            "configd_inline_error_logged": False,
+            "template_exception_class": "UndefinedError",
+            "template_missing_schema_field": "extraargs",
+            "template_execute_error_reply": True,
+        })
+        self.assertNotIn("secret-example", str(observed))
+
+    def test_template_diagnostic_dot_module_attribute_error(self):
+        message = ("error generating template OPNsense.Zapret : Traceback\n"
+                   "jinja2.exceptions.UndefinedError: "
+                   "'dict object' has no attribute 'telegramips'\n"
+                   "private-value=do-not-log")
+        observed = mod.classify_template_failure("", message)
+        self.assertEqual(observed["template_exception_class"], "UndefinedError")
+        self.assertEqual(observed["template_missing_schema_field"], "telegramips")
+        self.assertTrue(observed["configd_template_error_logged"])
+        self.assertNotIn("do-not-log", str(observed))
+
+    def test_template_diagnostic_ignores_foreign_trace_and_unknown_fields(self):
+        message = ("error generating template OPNsense/Other\n"
+                   "jinja2.exceptions.UndefinedError: 'passwordSecret' is undefined")
+        observed = mod.classify_template_failure("ERR", message)
+        self.assertEqual(observed["template_exception_class"], "unknown")
+        self.assertEqual(observed["template_missing_schema_field"], "unknown")
+        self.assertFalse(observed["configd_template_error_logged"])
+        self.assertNotIn("passwordSecret", str(observed))
+
+    def test_native_inline_uuid_matches_exact_action_and_redacts(self):
+        own = "12345678-1234-1234-1234-123456789abc"
+        foreign = "87654321-4321-4321-4321-cba987654321"
+        log = (
+            f"[{own}] generate template OPNsense/Zapret\n"
+            f"[{foreign}] generate template OPNsense/Other\n"
+            f"[{foreign}] Inline action failed with private-token "
+            "at Traceback PermissionError: foreign-secret\n"
+            f"[{own}] Inline action failed with private-config "
+            "at Traceback xml.etree.ElementTree.ParseError: secret-config\n")
+        observed = mod.classify_template_failure(
+            "zapret-pkg-postinstall-template-reply=execute-error", log)
+        self.assertTrue(observed["configd_inline_error_logged"])
+        self.assertTrue(observed["template_execute_error_reply"])
+        self.assertFalse(observed["configd_template_error_logged"])
+        self.assertEqual(observed["template_exception_class"], "ParseError")
+        self.assertNotIn("secret", json.dumps(observed))
+        self.assertNotIn(own, json.dumps(observed))
+
+    def test_native_inline_ignores_foreign_unmatched_and_prefix_actions(self):
+        own = "12345678-1234-1234-1234-123456789abc"
+        log = (f"[{own}] generate template OPNsense/ZapretOther\n"
+               f"[{own}] Inline action failed with private-token "
+               "at Traceback PermissionError: secret\n")
+        observed = mod.classify_template_failure("", log)
+        self.assertFalse(observed["configd_inline_error_logged"])
+        self.assertEqual(observed["template_exception_class"], "unknown")
+
+    def test_dated_configd_log_reads_only_new_bytes_and_never_alias(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dated = root / "configd_20261211.log"
+            dated.write_text("stale-error\n")
+            foreign = root / "unrelated.log"
+            foreign.write_text("foreign-secret\n")
+            (root / "latest.log").symlink_to(foreign)
+            cursors = mod.configd_log_cursors(root)
+            with dated.open("a") as out:
+                out.write("current-error\n")
+            self.assertEqual(mod.read_configd_template_log(cursors, root),
+                             "current-error\n")
+            self.assertEqual(mod.read_configd_template_log(root=root),
+                             "stale-error\ncurrent-error\n")
+
+    def test_dated_configd_log_rotation_and_symlink_refusal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dated = root / "configd_20261211.log"
+            dated.write_text("old-error\n")
+            cursors = mod.configd_log_cursors(root)
+            dated.rename(root / "old.log")
+            dated.write_text("rotated-error\n")
+            (root / "configd_20261212.log").symlink_to(root / "old.log")
+            self.assertEqual(mod.read_configd_template_log(cursors, root),
+                             "rotated-error\n")
 
     def test_real_pkg_add_is_not_force_or_no_script(self):
         with patch.object(mod, "run") as run:
@@ -164,6 +330,7 @@ class RealInstallContracts(unittest.TestCase):
         ET.SubElement(general, 'enabled').text = '0'
         strategy = ET.SubElement(root, 'strategy')
         hostlist = ET.SubElement(root, 'hostlist')
+        ET.SubElement(hostlist, 'mode').text = 'list'
         src = (HERE.parent / 'src/opnsense/scripts/OPNsense/Zapret'
                / 'initialize_config.php').read_text(encoding='utf-8')
         for constant, parent, field in (
@@ -181,6 +348,15 @@ class RealInstallContracts(unittest.TestCase):
             before, ET.tostring(installed))
         self.assertTrue(accepted['approved_lc05_first_config_initialized'])
         self.assertTrue(accepted['all_other_config_sections_unchanged'])
+
+        for incorrect in ('all', 'auto', ''):
+            hostlist.find('mode').text = incorrect
+            with self.assertRaisesRegex(mod.Refusal, 'INITIAL_CONFIG'):
+                mod.verify_official_first_install_registration(before, ET.tostring(installed))
+        hostlist.remove(hostlist.find('mode'))
+        with self.assertRaisesRegex(mod.Refusal, 'INITIAL_CONFIG'):
+            mod.verify_official_first_install_registration(before, ET.tostring(installed))
+        ET.SubElement(hostlist, 'mode').text = 'list'
 
         general.find('enabled').text = '1'
         with self.assertRaisesRegex(mod.Refusal, 'INITIAL_CONFIG'):

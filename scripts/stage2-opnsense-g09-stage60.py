@@ -195,6 +195,12 @@ def poll(g08, web, job):
 
 def source_test():
     g08 = module("stage2-opnsense-g08-prestart-lab.py")
+    need(set(g08.S14_LAB_RANGE) == set(range(19100, 19132)) and
+         19000 not in g08.S14_LAB_RANGE and
+         19099 not in g08.S14_LAB_RANGE and
+         19140 not in g08.S14_LAB_RANGE and
+         65534 not in g08.S14_LAB_RANGE,
+         "S14_G09_LAB_SOURCE_RANGE_MISMATCH")
     original = {"stages": [{"number": n, "status": "PASS"}
                            for n in ("00", "10", "20", "30", "40", "50", "60", "70", "85", "90", "99")]}
     need(g08.stage(original, "60")["status"] == "PASS",
@@ -219,10 +225,19 @@ def execute():
     head = os.environ.get("ZAPRET2_NATIVE_PROJECT_SHA", "")
     need(re.fullmatch(r"[a-f0-9]{40}", head) is not None, "G09_REQUIRES_EXACT_HEAD")
     g08 = module("stage2-opnsense-g08-prestart-lab.py")
-    g08.module("stage2-opnsense-g05-wan-save.py").main()
+    # Reuse the qualified G08 pre-first-Start composition. Plain G05.main()
+    # performs S06/S07 followups and may leave an "ipset" generated output;
+    # plain G03.main() expects a pristine template root and then exercises
+    # a five-list ordinary Start/Restart, invalidating G09's STOPPED baseline.
+    g05 = g08.module("stage2-opnsense-g05-wan-save.py")
+    g03 = g08.module("stage2-opnsense-g03-first-install.py")
+    g05.main(prestart_lab=True)
     need(not g08.ENGINE.exists() and not g08.JOURNAL.exists(),
          "G09_NOT_COLD_NO_ENGINE")
-    g08.module("stage2-opnsense-g03-first-install.py").main()
+    g08.actual_g03_upstream_install_without_ordinary_start(g03)
+    need(g08.ENGINE.is_file() and not g08.ENGINE.is_symlink() and
+         not g08.PID.exists() and not g08.JOURNAL.exists(),
+         "G09_UPSTREAM_NOT_STILL_STOPPED")
     saved = g08.CONFIG.read_bytes()
     config = ET.fromstring(saved).find("./OPNsense/Zapret")
     need(config is not None and config.findtext("general/waninterface") == "wan" and
@@ -274,6 +289,25 @@ def execute():
     need(web.api("POST", LAB + "status", {"job_id": "@active"}).get("status")
          == "idle", "G09_ACTIVE_JOB_BEFORE_START")
     job = None
+    witness_enabled = os.environ.get("ZAPRET2_S14_LAB_IPFW_ACTIVE_WITNESS") == "1"
+    if witness_enabled:
+        need(os.environ.get("ZAPRET2_G09_NATIVE_STAGE60") == "1" and
+             os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1" and
+             os.geteuid() == 0 and os.uname().sysname == "FreeBSD" and
+             Path("/usr/local/opnsense").is_dir(),
+             "S14_G09_RANGE_DISPOSABLE_ONLY")
+        initial_numbers = g08.s14_lab_rule_numbers(g08.observed_rules() or [])
+        need(initial_numbers <= {65535},
+             "S14_G09_RANGE_PREVIOUS_OWNER_UNQUALIFIED")
+        observer = {"samples": 0, "seen_lab": set(),
+                    "foreign_rule_seen": False, "inspection_failed": False}
+        import threading
+        watcher_stop = threading.Event()
+        watcher = threading.Thread(
+            target=g08.s14_observe_active_lab_rules,
+            args=(watcher_stop, observer), daemon=True,
+            name="s14-g09-active-native-ipfw")
+        watcher.start()
     try:
         start = web.api("POST", LAB + "start", {
             "target": TARGET, "mode": "standard", "language": "ru",
@@ -289,6 +323,28 @@ def execute():
              == "idle", "G09_ACTIVE_JOB_NOT_RELEASED")
         g08.stopped_truth(web, saved, foreign)
         need(not g08.JOURNAL.exists(), "G09_SHARED_FD9_JOURNAL_LEAK")
+        if witness_enabled:
+            watcher_stop.set()
+            watcher.join(timeout=12)
+            witnessed = bool(observer["seen_lab"])
+            evidence = {
+                "source_sha": head,
+                "observed_active_lab_rule": witnessed,
+                "numbers": sorted(observer["seen_lab"]),
+                "samples": observer["samples"],
+                "foreign_rule_seen": observer["foreign_rule_seen"],
+                "inspection_failed": observer["inspection_failed"],
+                "observer_finished": not watcher.is_alive(),
+                "original_stage60_pass": True,
+                "original_restoration_pass": True,
+            }
+            print("S14_NATIVE_G09_ACTIVE_LAB_IPFW=" +
+                  json.dumps(evidence, sort_keys=True), flush=True)
+            need(witnessed and observer["samples"] > 0 and
+                 not observer["foreign_rule_seen"] and
+                 not observer["inspection_failed"] and not watcher.is_alive(),
+                 "S14_NATIVE_G09_LAB_ACTIVE_RANGE_NOT_PROVEN")
+            print("S14_NATIVE_G09_LAB_ACTIVE_RANGE=PASS", flush=True)
         print("G09_STAGE60_NATIVE=" + json.dumps({
             "status": "PASS_REAL_STAGE50_STAGE60_NO_CANDIDATE_RESTORED",
             "source_sha": head, "negative_control": TARGET,
@@ -311,6 +367,10 @@ def execute():
             except (OSError, RuntimeError, ValueError):
                 pass
         raise
+    finally:
+        if witness_enabled:
+            watcher_stop.set()
+            watcher.join(timeout=12)
 
 def main():
     try:

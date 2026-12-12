@@ -723,6 +723,51 @@
             };
         }
 
+        function strategiesMultipart(intent) {
+            const manifest = strategiesListManifest();
+            let form = strategiesFormData();
+            if (manifest && form.zapret && form.zapret.hostlist) {
+                // The saved native Model has been SHA-verified on read.
+                // Unchanged multi-megabyte manual lists are NOT posted again.
+                manualHostlistFields.forEach(function(spec) {
+                    if (!manifest.sources[spec.key].changed) {
+                        delete form.zapret.hostlist[spec.field];
+                    }
+                });
+            }
+            const multipart = new FormData();
+            const listUploads = [];
+            if (form.zapret && form.zapret.hostlist) {
+                ['youtubedomains', 'userdomains', 'excludedomains', 'telegramips', 'excludeipset'].forEach(function(field) {
+                    const value = form.zapret.hostlist[field];
+                    if (typeof value !== 'string') return;
+                    const blob = new Blob([value], {type: 'text/plain'});
+                    if (blob.size < 4096) return;
+                    const partSize = 1048576;
+                    const parts = Math.ceil(blob.size / partSize);
+                    for (let index = 0; index < parts; ++index) {
+                        const part = 'list_' + field + (parts === 1 ? '' : '_' + index);
+                        multipart.append(part, blob.slice(index * partSize, (index + 1) * partSize), part + '.txt');
+                    }
+                    listUploads.push(parts === 1 ? field : {field: field, parts: parts});
+                    delete form.zapret.hostlist[field];
+                });
+            }
+            if (listUploads.length) multipart.append('list_upload_manifest', JSON.stringify(listUploads));
+            new URLSearchParams($.param(form)).forEach(function(value, key) {
+                multipart.append(key, value);
+            });
+            if (manifest) {
+                multipart.append('strategies_lists_manifest', JSON.stringify(manifest));
+            }
+            if (intent) {
+                multipart.append('found_intent_expected', '1');
+                multipart.append('found_intent', new Blob([JSON.stringify(intent)],
+                    {type: 'application/json'}), 'found-intent.json');
+            }
+            return multipart;
+        }
+
         // Localize ONLY known validation outputs from the Python-backed
         // domain/IPSET bridges and the native model. Never expose arbitrary
         // backend text or submitted user values in a translated field error.
@@ -835,6 +880,12 @@
                     'Движок Zapret2 не установлен. Сначала установите его версию.',
                 'Zapret2 could not generate its configuration. Check the service log.':
                     'Не удалось сформировать конфигурацию Zapret2. Проверьте журнал службы.',
+                'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.':
+                    'Запуск Zapret2 не удался: при проверке готовности не подтверждён PID работающего процесса движка. Конфигурация сохранена; служба остановлена.',
+                'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.':
+                    'Запуск Zapret2 не удался: стабильность движка не подтверждена. Конфигурация сохранена; служба остановлена.',
+                'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.':
+                    'Запуск Zapret2 не удался: IPFW отклонил правило. Конфигурация сохранена; служба остановлена.',
                 'Select a WAN interface': 'Укажите WAN интерфейс',
                 'Saved WAN preflight is unavailable':
                     'Предварительная проверка сохранённого WAN недоступна.',
@@ -882,6 +933,42 @@
                 return isRussian ? labels[match[1]] + ': нормализовано ' + match[2] +
                     ', удалено повторов ' + match[3] : line;
             });
+        }
+
+        function localizeApplyFailure(receipt, page, russian) {
+            if (!receipt || receipt.result !== 'failed' || receipt.applied !== false ||
+                receipt.requires_review !== true) return null;
+            const d = receipt.lifecycle_result;
+            const codes = {
+                ENGINE_START_NO_LIVE_PID: ['D16', 'При запуске не подтверждён PID работающего движка.', 'No live engine PID was verified during startup.'],
+                ENGINE_START_STABILITY_UNVERIFIED: ['D16', 'Стабильность движка не подтверждена.', 'Engine stability was not verified.'],
+                IPFW_ATTACH_FAILED: ['D17', 'IPFW отклонил правило Zapret2.', 'IPFW rejected a Zapret2 rule.']
+            };
+            if (!d || typeof d !== 'object' || Array.isArray(d) || Object.keys(d).length !== 12 ||
+                !Object.prototype.hasOwnProperty.call(codes, d.code)) return null;
+            const row = codes[d.code];
+            const engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+                'out of memory', 'bind (DIVERT4): Address already in use',
+                'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+            const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied', 'No buffer space available',
+                'Cannot allocate memory', 'File exists', 'No such process'].map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+            const restored = page === 'strategies' && d.verification === 'verified';
+            const state = restored ? 'STOPPED' : 'UNKNOWN';
+            if (d.schema !== 1 || d.action !== (page === 'voice' ? 'voice-apply' : 'apply') ||
+                d.stage !== row[0] || d.exit_status !== 70 || d.runtime_before !== state ||
+                d.runtime_after !== state || d.active_generation !== null || d.verification !== (restored ? 'verified' : 'uncertain') ||
+                typeof d.operation_id !== 'string' || d.operation_id.length !== 32 || !/^[a-f0-9]{32}$/.test(d.operation_id) ||
+                typeof d.log_ref !== 'string' || d.log_ref.length !== 127 ||
+                !d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') ||
+                !/^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2] || '') ||
+                (d.stderr_excerpt !== null && !(row[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt))) return null;
+            return row[russian ? 1 : 2] + ' ' + (restored ? (russian ?
+                'Применение не выполнено. Конфигурация сохранена; служба остановлена. Проверьте причину перед повторной попыткой. Диагностика: ' :
+                'Apply failed. Configuration preserved; service stopped. Inspect the cause before retrying. Diagnostic: ') : (russian ? 'Применение не подтверждено. Проверьте состояние службы перед повторной попыткой. Диагностика: ' :
+                'Apply not confirmed. Inspect service state before retrying. Diagnostic: ')) + d.stage + ' / ' + d.code +
+                (russian ? '; код возврата команды: 70; операция: ' : '; command rc: 70; operation: ') + d.operation_id +
+                (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
+                (russian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;
         }
 
         function showRuntimeError(title, message) {
@@ -1570,10 +1657,34 @@
                 timeout: 600000
             }).done(function() {
                 const receipt = arguments[0];
+                // S11-C: the same original FD9 supplies a pre-action status
+                // observation and independently verified terminal status.
+                // This is not an authenticated PID/generation transition:
+                // for unproven before states retain UNKNOWN/terminal-only.
+                const terminal = receipt && receipt.lifecycle_result;
+                const stopped = action === 'stop';
+                const beforeStateValid = terminal && (
+                    (terminal.runtime_before === 'UNKNOWN' &&
+                     terminal.stage === 'terminal-only') ||
+                    ((terminal.runtime_before === 'STOPPED' ||
+                      terminal.runtime_before === 'RUNNING') &&
+                     terminal.stage === 'before-after-state'));
+                const typedTerminal = terminal && typeof terminal === 'object' &&
+                    !Array.isArray(terminal) && Object.keys(terminal).length === 12 &&
+                    terminal.schema === 1 && terminal.action === action &&
+                    terminal.operation_id === null &&
+                    terminal.code === (stopped ? 'TERMINAL_STOPPED_CONFIRMED'
+                        : 'TERMINAL_RUNNING_CONFIRMED') &&
+                    beforeStateValid === true &&
+                    terminal.exit_status === 0 &&
+                    terminal.runtime_after === (stopped ? 'STOPPED' : 'RUNNING') &&
+                    terminal.active_generation === null &&
+                    terminal.verification === 'verified' &&
+                    terminal.stderr_excerpt === null && terminal.log_ref === null;
                 if ((!receipt || receipt.status !== 'ok' ||
                     receipt.action !== action ||
                     receipt.state !== (action === 'stop' ? 'stopped' : 'started') ||
-                    receipt.verified !== true)) {
+                    receipt.verified !== true || typedTerminal !== true)) {
                     // A 200 without a native terminal receipt is uncertainty,
                     // not success. Never echo untrusted response contents.
                     showRuntimeError(runtimeText.serviceError, action === 'stop'
@@ -1605,10 +1716,59 @@
                         'Zapret2 engine is not installed. Install an engine version first.',
                     'Zapret2 Start refused: configuration template generation failed.':
                         'Zapret2 could not generate its configuration. Check the service log.',
+                    'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.': 'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
+                    // Historical fixed receipt; never repeat the unsupported exit claim.
+                    'Zapret2 Start failed: engine process exited before readiness. Configuration preserved; service stopped.': 'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.',
+                    'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.': 'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.',
+                    'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.': 'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.',
                     'Укажите WAN интерфейс': 'Select a WAN interface',
                     'Укажите WAN-интерфейс.': 'Select a WAN interface'
                 };
                 const nativeError = response && response.errorMessage;
+                // The diagnostic suffix is a bounded canonical receipt from the
+                // same failing request, never a later Status error or raw stderr.
+                let diagnosticMessage = '';
+                if (action === 'start' && typeof nativeError === 'string' && nativeError.length <= 1024) {
+                    const parts = nativeError.split('\nZapret2 diagnostic: ');
+                    if (parts.length === 2 && Object.prototype.hasOwnProperty.call(nativeStartErrors, parts[0])) {
+                        const causes = {
+                            'Zapret2 Start failed: no live engine PID was verified during readiness checks. Configuration preserved; service stopped.': ['D16', 'ENGINE_START_NO_LIVE_PID'],
+                            'Zapret2 Start failed: engine stability was not verified. Configuration preserved; service stopped.': ['D16', 'ENGINE_START_STABILITY_UNVERIFIED'],
+                            'Zapret2 Start failed: IPFW rejected the rule. Configuration preserved; service stopped.': ['D17', 'IPFW_ATTACH_FAILED']
+                        };
+                        const expected = causes[parts[0]];
+                        try {
+                            const d = JSON.parse(parts[1]);
+                            const engine = ['hostlists load failed. this is fatal.', 'ipset load failed. this is fatal.',
+                                'out of memory', 'bind (DIVERT4): Address already in use',
+                                'socket (DIVERT4): Permission denied', 'socket (DIVERT4): Operation not permitted'];
+                            const ipfw = ['Invalid argument', 'Operation not permitted', 'Permission denied',
+                                'No buffer space available', 'Cannot allocate memory', 'File exists', 'No such process']
+                                .map(s => 'ipfw: getsockopt(IP_FW_XADD): ' + s);
+                            if (expected && d && typeof d.operation_id === 'string' && d.operation_id.length === 32 && /^[a-f0-9]{32}$/.test(d.operation_id) &&
+                                typeof d.log_ref === 'string' && d.log_ref.startsWith('original-shared-apply-journal:' + d.operation_id + ':') &&
+                                d.log_ref.split(':').length === 3 && d.log_ref.split(':')[2].length === 64 &&
+                                /^[a-f0-9]{64}$/.test(d.log_ref.split(':')[2]) &&
+                                (d.stderr_excerpt === null || (expected[0] === 'D16' ? engine : ipfw).includes(d.stderr_excerpt)) &&
+                                parts[1] === JSON.stringify({schema:1, action:'start', operation_id:d.operation_id,
+                                    code:expected[1], stage:expected[0], exit_status:70, runtime_before:'STOPPED',
+                                    runtime_after:'STOPPED', active_generation:null, verification:'verified',
+                                    stderr_excerpt:d.stderr_excerpt, log_ref:d.log_ref})) {
+                                diagnosticMessage = localizeStrategiesApplyError(parts[0]) + ' ' +
+                                    (isRussian ? 'Диагностика: ' : 'Diagnostic: ') + expected[0] + ' / ' + expected[1] +
+                                    (isRussian ? '; код возврата команды: 70' : '; command rc: 70') +
+                                    (isRussian ? '; операция: ' : '; operation: ') + d.operation_id +
+                                    (d.stderr_excerpt === null ? '' : '; stderr: ' + d.stderr_excerpt) +
+                                    (isRussian ? '; ссылка на запись: ' : '; log reference: ') + d.log_ref;
+                            }
+                        } catch (e) { /* Unqualified diagnostic remains unconfirmed. */ }
+                    }
+                }
+                if (diagnosticMessage) {
+                    showRuntimeError(runtimeText.serviceError, diagnosticMessage);
+                    refreshRuntime();
+                    return;
+                }
                 const knownStartError = action === 'start' &&
                     typeof nativeError === 'string' &&
                     Object.prototype.hasOwnProperty.call(nativeStartErrors, nativeError)
@@ -1624,15 +1784,17 @@
                     nativeError === 'Zapret2 Stop refused: original lifecycle lock is busy.';
                 const fd9BusyStart = action === 'start' &&
                     nativeError === 'Zapret2 Start refused: original lifecycle lock is busy.';
-                // Do not claim a failed Stop was a failed Start. Preserve the
-                // bounded server gettext mapping and the actual requested verb.
+                // An unclassified transport/physical error is uncertainty,
+                // NOT proof of a WAN failure or of a completed Stop. Use the
+                // same action-specific RU/EN unconfirmed text as HTTP 200
+                // with no verified terminal receipt; never echo raw stderr.
                 const fallback = action === 'stop'
                     ? (isRussian
-                        ? 'Не удалось остановить Zapret2. Проверьте состояние службы и журнал.'
-                        : 'Zapret2 could not be stopped. Check the service state and log.')
+                        ? 'Остановка Zapret2 не подтверждена. Проверьте состояние службы и журнал.'
+                        : 'Zapret2 Stop was not confirmed. Check the service status and log.')
                     : (isRussian
-                        ? 'Не удалось запустить Zapret2. Проверьте WAN интерфейс.'
-                        : 'Zapret2 could not be started. Check the WAN interface.');
+                        ? 'Запуск Zapret2 не подтверждён. Проверьте состояние службы и журнал.'
+                        : 'Zapret2 Start was not confirmed. Check the service status and log.');
                 showRuntimeError(runtimeText.serviceError,
                     fd9BusyStop
                         ? (isRussian
@@ -1894,7 +2056,9 @@
             $.ajax({
                 type: 'POST',
                 url: '/api/zapret/settings/preview',
-                data: strategiesFormData(),
+                data: strategiesMultipart(null),
+                processData: false,
+                contentType: false,
                 dataType: 'json',
                 timeout: 170000
             }).done(function(data) {
@@ -1978,30 +2142,7 @@
                     : 'The source lists could not be verified. Copy your edits before reloading.');
                 return;
             }
-            const manifest = strategiesListManifest();
-            let form = strategiesFormData();
-            if (manifest && form.zapret && form.zapret.hostlist) {
-                // The saved native Model has been SHA-verified on read.
-                // Unchanged multi-megabyte manual lists are NOT posted again.
-                manualHostlistFields.forEach(function(spec) {
-                    if (!manifest.sources[spec.key].changed) {
-                        delete form.zapret.hostlist[spec.field];
-                    }
-                });
-            }
-            const multipart = new FormData();
-            new URLSearchParams($.param(form)).forEach(function(value, key) {
-                multipart.append(key, value);
-            });
-            if (manifest) {
-                multipart.append('strategies_lists_manifest', JSON.stringify(manifest));
-            }
-            if (intent) {
-                multipart.append('found_intent_expected', '1');
-                multipart.append('found_intent', new Blob([JSON.stringify(intent)],
-                    {type: 'application/json'}), 'found-intent.json');
-            }
-            form = multipart;
+            const form = strategiesMultipart(intent);
             strategiesApplyPending = true;
             reconcileStrategiesApplyControls();
 
@@ -2038,7 +2179,43 @@
                     fiveHostlistReady = false;
                     reloadSettings().then(loadFiveHostlists).done(function() {
                         if (!fiveHostlistReady) needsReview();
-                        if (data.normalized && Array.isArray(data.normalization)) {
+                        if (fiveHostlistReady && data.apply_decision === 'NO_CHANGE') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Изменений нет' : 'No changes',
+                                message: isRussian
+                                    ? 'Настройки не изменились. Служба не перезапускалась.'
+                                    : 'Settings are unchanged. The service was not restarted.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
+                        } else if (fiveHostlistReady && data.apply_decision === 'SAVE_ONLY') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Настройки сохранены' : 'Settings saved',
+                                message: isRussian
+                                    ? 'Настройки сохранены. Служба не перезапускалась.'
+                                    : 'Settings saved. The service was not restarted.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
+                        } else if (fiveHostlistReady && data.apply_decision === 'RELOAD') {
+                            BootstrapDialog.show({
+                                type: BootstrapDialog.TYPE_INFO,
+                                title: isRussian ? 'Список обновлён' : 'List updated',
+                                message: isRussian
+                                    ? 'Список сохранён без перезапуска службы. Движок перечитает его при обработке трафика.'
+                                    : 'The list was saved without restarting the service. The engine will reread it when processing traffic.',
+                                buttons: [{
+                                    label: '{{ lang._("Close") }}',
+                                    action: function(dialog) { dialog.close(); }
+                                }]
+                            });
+                        } else if (data.normalized && Array.isArray(data.normalization)) {
                             BootstrapDialog.show({
                                 type: BootstrapDialog.TYPE_INFO,
                                 title: isRussian ? 'Настройки нормализованы' : '{{ lang._("Settings normalized") }}',
@@ -2058,10 +2235,10 @@
                 } else {
                     if (!data || data.result !== 'failed' ||
                         data.requires_review === true) {
-                        needsReview(data && data.requires_review === true &&
-                            data.reason === 'ipfw-attach-failed'
-                            ? localizeStrategiesApplyError(data.message, data.reason)
-                            : null);
+                        needsReview(localizeApplyFailure(data, 'strategies', isRussian) ||
+                            (data && data.requires_review === true && !Object.prototype.hasOwnProperty.call(data, 'lifecycle_result') &&
+                                data.reason === 'ipfw-attach-failed'
+                                ? localizeStrategiesApplyError(data.message, data.reason) : null));
                     } else if (data.found_error) {
                         const invalid = foundHostlistFields.find(function(spec) {
                             return spec.source === data.found_error.source;

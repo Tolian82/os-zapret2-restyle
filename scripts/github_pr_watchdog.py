@@ -334,6 +334,46 @@ class Api:
         raise RuntimeError('GITHUB_PAGINATION_LIMIT_REACHED')
 
 
+SOURCE_REF_BUDGET = 2
+SOURCE_REF_PREFIX = 'refs/heads/ci/source/'
+
+
+def source_ref_inventory(refs):
+    """Strict metadata-only counts; neither ancestry nor deletion authority."""
+    if not isinstance(refs, list):
+        raise ValueError('SOURCE_REF_INVENTORY_UNVERIFIED')
+    scopes, seen = {}, set()
+    for item in refs:
+        if not isinstance(item, dict):
+            raise ValueError('SOURCE_REF_INVENTORY_UNVERIFIED')
+        ref, obj = item.get('ref'), item.get('object')
+        if not isinstance(ref, str) or not isinstance(obj, dict):
+            raise ValueError('SOURCE_REF_INVENTORY_UNVERIFIED')
+        match = re.fullmatch(r'refs/heads/ci/source/([A-Za-z0-9_-]+)/([a-f0-9]{40})', ref)
+        if (not match or ref in seen or obj.get('type') != 'commit' or
+                obj.get('sha') != match.group(2)):
+            raise ValueError('SOURCE_REF_INVENTORY_UNVERIFIED')
+        seen.add(ref)
+        scope = match.group(1)
+        scopes[scope] = scopes.get(scope, 0) + 1
+    return scopes
+
+
+def audit_source_refs(api):
+    """Use the existing trusted watchdog cadence, without deleting refs."""
+    try:
+        counts = source_ref_inventory(api.call('git/matching-refs/heads/ci/source/'))
+    except (ValueError, RuntimeError, OSError):
+        print('::warning title=Source ref hygiene::Inventory unverified; reconcile refs before new Source dispatch', flush=True)
+        return None
+    for scope, count in sorted(counts.items()):
+        if count > SOURCE_REF_BUDGET:
+            print(f'::warning title=Source ref hygiene::{scope}: {count} refs exceed budget {SOURCE_REF_BUDGET}; verify preservation and terminal dependencies before cleanup', flush=True)
+    print(json.dumps({'source_refs': counts, 'budget_per_scope': SOURCE_REF_BUDGET,
+                      'mode': 'read-only-inventory'}, sort_keys=True), flush=True)
+    return counts
+
+
 def newest_job_progress(api, run):
     try:
         jobs = api.pages('actions/runs/' + str(run['id']) + '/jobs')
@@ -471,5 +511,6 @@ def run_once(api, root=BASE):
 
 if __name__ == '__main__':
     api = Api(os.environ.get('GH_TOKEN'), os.environ.get('GH_REPOSITORY', ''))
+    audit_source_refs(api)
     smoke_original_pr_delivery(api)
     run_once(api)

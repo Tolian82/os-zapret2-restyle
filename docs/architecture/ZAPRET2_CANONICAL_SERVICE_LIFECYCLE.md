@@ -34,6 +34,8 @@ At the privileged original service boundary, create one **authoritative, context
 
 The owner requires **real source consolidation**, not a superficial wrapper named `common_start` while separate paths still perform their own process stop/start, PID cleanup or kernel writes. A future primitive may have mode-specific implementations behind it (native Common vs legacy) but there must be **exactly one owner and one selection path for each physical Start/Stop intention**.
 
+**Owner-approved boundary (29 November 2026):** the [hybrid Strategy Lab lifecycle contract](STRATEGY_LAB.md#approved-hybrid-lifecycle-architecture) is binding. The ordinary service alone uses this canonical physical Start/Stop/Status selector; experimental job-owned processes and Lab IPFW remain independent. Lab holds original FD9 across the full transaction, records actual initial state durably before Stop without Config mutation, verifies STOPPED before experiments and cleans temporary resources before conditional ordinary Start. No ordinary restart from initially STOPPED, including Lab recovery. A new ordinary epoch may be required, with semantic restoration evidence. This separation does not authorize a second ordinary lifecycle or remove any G05/G08 prerequisite/refusal.
+
 ## 4. Ordered code checkpoints and acceptance
 
 1. **Audit/no mutation (DONE for traced source above):** explicit inventory; unknown screenshot handler identity/Voice full transaction remain OPEN until real code/GUI evidence; no owner traffic experiment.

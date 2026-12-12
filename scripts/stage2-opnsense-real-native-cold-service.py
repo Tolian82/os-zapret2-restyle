@@ -121,24 +121,36 @@ def exercise(invoke=run, observe=snapshot):
     baseline = observe()
     need(not baseline['runtime_present'] and not baseline['markers_present']
          and not baseline['ipfw']['rules'], 'COLD_BASELINE_NOT_EMPTY')
-    # Fresh installed Config has no WAN and Enabled=OFF. An explicit Start
-    # must refuse missing WAN BEFORE the engine/Python checks. Restart and
-    # Reconfigure on the disabled cold fixture may do non-activation work;
-    # they still refuse the absent engine without mutating any system state.
+    # Fresh installed Config has no WAN and Enabled=OFF. Start refuses
+    # missing WAN. Under the original FD9 terminal-owner gate, explicit
+    # Restart requires an already RUNNING owner (TZ_6v5 section 5.2).
+    # In this verified STOPPED fixture it must refuse BEFORE engine access;
+    # Reconfigure retains the separate missing-engine refusal.
     expected = {
         'start': (64, 'WAN_REQUIRED', 'MISSING_WAN'),
-        'restart': (1, 'runtime is not installed', 'MISSING_ENGINE'),
+        'restart': (69, '', 'STOPPED'),
         'reconfigure': (1, 'runtime is not installed', 'MISSING_ENGINE'),
     }
     checked = []
     for action in ACTIONS:
         result = invoke([str(SERVICE), action])
         code, message, reason = expected[action]
+        stderr_matches = (message.lower() in result.stderr.lower()
+                          if message else not result.stderr.strip())
+        unchanged = observe() == baseline
+        # Bounded observation on both success and failure. Never emit raw
+        # CLI output or protected Config; do not infer a cause from rc alone.
+        print('STAGE2_COLD_ACTION=' + json.dumps({
+            'action': action, 'rc': result.returncode,
+            'stdout_empty': not result.stdout.strip(),
+            'stderr_empty': not result.stderr.strip(),
+            'expected_stderr_matches': stderr_matches,
+            'state_unchanged': unchanged}, sort_keys=True))
+        need(unchanged, 'COLD_' + action.upper() +
+             '_MUTATED_CONFIG_OWNER_OR_IPFW')
         need(result.returncode == code and not result.stdout.strip() and
-             message.lower() in result.stderr.lower(),
+             stderr_matches,
              'COLD_' + action.upper() + '_DID_NOT_REFUSE_' + reason)
-        need(observe() == baseline,
-             'COLD_' + action.upper() + '_MUTATED_CONFIG_OWNER_OR_IPFW')
         status = invoke([str(SERVICE), 'status'])
         need(status.returncode == 1 and
              status.stdout.strip() == 'zapret is not running',
@@ -149,6 +161,7 @@ def exercise(invoke=run, observe=snapshot):
     return {'schema': 1, 'status': 'PASS_REAL_INSTALLED_COLD_LIFECYCLE_REFUSAL',
             'actions': checked, 'qualified_python_available': True,
             'runtime_missing': True, 'wan_first_missing_wan': True,
+            'restart_stopped_refused': True,
             'config_unchanged': True,
             'plugin_ipfw_unchanged': True, 'no_owner_started': True,
             'common_running_owner_tested': False, 'boot_tested': False,

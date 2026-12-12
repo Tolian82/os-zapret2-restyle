@@ -79,13 +79,14 @@ jobs:
             import subprocess
             for argv, deadline in (
                 (['pkg', 'update', '-f'], 150),
-                (['pkg', 'install', '-y', 'git', 'ca_root_nss', 'jq', 'gmake',
+                (['pkg', 'install', '-y', 'git', 'ca_root_nss', 'jq',
                   'pkgconf', 'luajit'], 180),
             ):
                 subprocess.run(argv, check=True, timeout=deadline)
             PY
           run: |
             set -eu
+            GITHUB_ACTIONS=true ZAPRET2_S14_BOOTSTRAP_PROBE=1 /usr/local/bin/python3 scripts/stage2-opnsense-s14-bootstrap-template.py --qualify-after-bootstrap
             export GITHUB_ACTIONS=true
             export ZAPRET2_NATIVE_BUILD_CI=1
             export ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK=1

@@ -56,14 +56,58 @@ def original_fixture(filename, module_name):
     return module
 
 
-def seed_qualified_stable_tag_for_disposable_guest(g03):
+def seed_qualified_stable_tag_for_disposable_guest(g03, *, schema3_canary=False,
+                                                     prestart_lab=False, g06_shared=False, early_start=False,
+                                                     g07_ack=False, g07_negative=False,
+                                                     g07_batch=False):
     """Reuse the already native-verified _85 public stable-release cache tactic.
 
     This is test-only setup metadata, never a runtime fallback. The installed
     setup worker still clones, verifies the exact upstream Git tag and compiles.
     """
-    need(os.environ.get("GITHUB_ACTIONS") == "true" and
-         os.environ.get("ZAPRET2_PROTECTED_PKG_NATIVE_TEST") == "1" and
+    modes = (schema3_canary, prestart_lab, g06_shared, early_start,
+             g07_ack, g07_negative, g07_batch)
+    need(all(type(flag) is bool for flag in modes) and sum(modes) <= 1,
+         "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID")
+    if early_start:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_S05B2B2_DISPOSABLE_NATIVE", "ZAPRET2_S05A_DISPOSABLE_NATIVE",
+            "ZAPRET2_S04C_DISPOSABLE_NATIVE", "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+            "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "ZAPRET2_NATIVE_BUILD_CI"))
+    elif g06_shared:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G06_SHARED_NATIVE", "ZAPRET2_G04_DISPOSABLE_NATIVE",
+            "ZAPRET2_G04_RUNTIME_NATIVE", "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL",
+            "ZAPRET2_NATIVE_BUILD_CI"))
+    elif g07_ack:
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G07_NATIVE_LIFECYCLE", "ZAPRET2_S14_ACK_RELOAD_DISPOSABLE",
+            "ZAPRET2_G04_DISPOSABLE_NATIVE", "ZAPRET2_G04_RUNTIME_NATIVE",
+            "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+            "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "ZAPRET2_NATIVE_BUILD_CI"))
+    elif g07_negative or g07_batch:
+        # Distinct untrusted-IPFW and interrupted-CAS disposable guests.
+        # This is upstream release lookup metadata only: no product fallback
+        # and no new cache after an actual guest operation has started.
+        flag = ("ZAPRET2_S14_NEGATIVE_POLICY_DISPOSABLE" if g07_negative
+                else "ZAPRET2_S14_BATCH_RESTORE_DISPOSABLE")
+        scoped = all(os.environ.get(key) == "1" for key in (
+            "ZAPRET2_G07_NATIVE_LIFECYCLE", flag,
+            "ZAPRET2_G04_DISPOSABLE_NATIVE", "ZAPRET2_G04_RUNTIME_NATIVE",
+            "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK",
+            "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL", "ZAPRET2_NATIVE_BUILD_CI"))
+    elif prestart_lab:
+        scoped = (os.environ.get("ZAPRET2_G08_NATIVE_PRESTART") == "1" and
+                  os.environ.get("ZAPRET2_G05_DISPOSABLE_NATIVE") == "1" and
+                  os.environ.get("ZAPRET2_G03_DISPOSABLE_NATIVE") == "1" and
+                  os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1")
+    else:
+        scoped = (os.environ.get("ZAPRET2_PROTECTED_PKG_NATIVE_TEST") == "1"
+                  if not schema3_canary else
+                  os.environ.get("ZAPRET2_STAGE2_SCHEMA3_DISPOSABLE_NATIVE") == "1" and
+                  os.environ.get("ZAPRET2_TZ6V4_SCHEMA3_NATIVE_TRIAL") == "1" and
+                  os.environ.get("ZAPRET2_NATIVE_BUILD_CI") == "1")
+    need(os.environ.get("GITHUB_ACTIONS") == "true" and scoped and
          os.geteuid() == 0 and os.uname().sysname == "FreeBSD" and
          g03.RELEASE == "v1.0.7",
          "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED")
@@ -308,6 +352,17 @@ def native_running_reinstall(archive, target, candidate_sha):
     auto_apply = run(["/usr/local/sbin/configctl", "zapret", "shared_apply",
                       "strategies", old_bridge.request("auto")], timeout=240)
     auto_state = json.loads(JOURNAL.read_text())
+    # Before opening the generation map, preserve the actual user-command
+    # receipt. A missing map is a consequence, not a diagnosis.
+    refusal = re.search(r"(?m)^preflight-rejected=([a-z0-9-]{1,80})$", auto_apply.stdout)
+    print("NATIVE_PROTECTED_AUTO_DISPATCH=" + json.dumps({
+        "rc": auto_apply.returncode,
+        "applied": "applied-id=" in auto_apply.stdout,
+        "refusal": refusal.group(1) if refusal else "none",
+        "phase": auto_state.get("phase") if auto_state.get("phase") in
+            ("committed", "prepared", "activating", "activated", "restored", "requires-review") else "other",
+        "bound": "manifest" in auto_state,
+    }, sort_keys=True), flush=True)
     auto_id = auto_state.get("detail", {}).get("id", "")
     auto_epoch = (EPOCHS / auto_id / "epoch.json").is_file()
     auto_schema, auto_learning = original_auto_generation(auto_id, True)
@@ -822,6 +877,10 @@ def native_partial_payload_interruption(archive, target, digest):
     retire_reason = re.search(
         r"auto-detect-retire-refused=([A-Za-z][A-Za-z0-9_]*)",
         prepared.stderr)
+    # Existing production CLI already emits finite guard categories.
+    # Preserve those categories, not raw stderr, in this test receipt.
+    guard = re.search(r"(?m)^auto-detect-retire-guard=(stopped_learning_[a-z_]{1,75}|unknown)$", prepared.stderr)
+    guard_name = guard.group(1) if guard else "none"
     terminal = EPOCHS / old_id / "learning-retirement"
     archived_names = [Path(row["auto_inbox"]).name for row in old_learning]
     archived_names.append("debug.log")
@@ -834,6 +893,7 @@ def native_partial_payload_interruption(archive, target, digest):
         "old_learning_N_count": len(old_learning),
         "old_terminal_retired": prepared_retired,
         "retire_refusal_type": retire_reason.group(1) if retire_reason else "none",
+        "retire_guard": guard_name,
         "intent_exists": (terminal / "intent.json").is_file(),
         "ready_exists": (terminal / "ready.json").is_file(),
         "archived_source_count": sum(

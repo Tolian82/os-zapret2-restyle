@@ -12,11 +12,13 @@ sh -n "${SETUP}"
 
 # A package may be provisioned only through native Makefile PLUGIN_DEPENDS.
 deps=$(sed -n 's/^PLUGIN_DEPENDS=[[:space:]]*//p' "${MAKEFILE}")
-for name in gmake pkgconf luajit git jq ca_root_nss; do
+for name in pkgconf luajit git jq ca_root_nss; do
     case " ${deps} " in *" ${name} "*) ;; *) fail "Makefile missing ${name}" ;; esac
 done
 grep -Fq 'verify_stock_freebsd_repository || return $?' "${SETUP}" || fail "missing pre-mutation repository check"
 grep -Fq 'verify_native_dependencies || return $?' "${SETUP}" || fail "missing pre-mutation dependency check"
+grep -Fq '[ -x /usr/bin/make ]' "${SETUP}" || fail "missing trusted FreeBSD base make check"
+! grep -Fq 'gmake' "${SETUP}" || fail "unsupported GNU make package dependency reintroduced"
 grep -Fq 'pkg info -q "${_native_dep}"' "${SETUP}" || fail "missing native installed-package verification"
 if grep -Eq 'pkg[[:space:]]+(install|update)|enable_freebsd_repo_temporarily|restore_freebsd_repo|install_dep[[:space:]]*\(' "${SETUP}"; then
     fail "setup still installs system packages or mutates FreeBSD repository"
@@ -37,7 +39,7 @@ sh -n "${TMP}/helpers.sh"
 BIN="${TMP}/bin"
 mkdir -p "${BIN}"
 ln -s "$(command -v grep)" "${BIN}/grep"
-for tool in gmake pkgconf luajit git jq; do
+for tool in pkgconf luajit git jq; do
     printf '#!/bin/sh\nexit 0\n' > "${BIN}/${tool}"
     chmod +x "${BIN}/${tool}"
 done
@@ -65,8 +67,8 @@ verify()
 }
 
 verify 2> "${STDERR}" || fail "normal native dependency preflight refused"
-[ "$(wc -l < "${LOG}" | tr -d ' ')" -eq 6 ] || fail "expected exactly six native package queries"
-! grep -Ev '^info -q (gmake|pkgconf|luajit|git|jq|ca_root_nss)$' "${LOG}" | grep -q . || fail "unexpected pkg command"
+[ "$(wc -l < "${LOG}" | tr -d ' ')" -eq 5 ] || fail "expected exactly five native package queries"
+! grep -Ev '^info -q (pkgconf|luajit|git|jq|ca_root_nss)$' "${LOG}" | grep -q . || fail "unexpected pkg command"
 
 MOCK_PKG_FAIL=jq
 if verify 2> "${STDERR}"; then fail "missing OPNsense dependency accepted"; fi
