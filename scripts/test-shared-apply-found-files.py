@@ -696,6 +696,54 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 self.assertEqual(restored["phase"],"found-restoring")
                 self.assertEqual(restored["running_predecessor"],marker)
                 self.assertEqual(store.read(),restored)
+                # The completed file half and restored physical half must
+                # be proved together, without clearing either obligation.
+                restored_bytes = (store.root / "operation.json").read_bytes()
+                actual_files = destination._attest_found_restored_locked if hasattr(
+                    destination,"_attest_found_restored_locked") else None
+                def local_files(batch, targets, current, *, uid):
+                    self.assertEqual((locks,uid),([True],0))
+                    return actual_files(batch,targets,current,uid=self.uid)
+                replacement = replace(proof,running=replace(running,pid=201,started="replacement"))
+                def observe_restored(current, **kwargs):
+                    self.assertEqual((locks,kwargs["stage"],kwargs["found_prelaunch"]),
+                        ([True],"rollback-restored",True))
+                    self.assertEqual(store.read(),current)
+                    return replacement
+                with ExitStack() as joined_restored:
+                    joined_restored.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    joined_restored.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files,create=True))
+                    physical_restored = joined_restored.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_restored))
+                    def observe_joined():
+                        return destination._attest_running_found_restored_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    self.assertEqual(observe_joined(),(restored,replacement))
+                    physical_restored.side_effect = [replacement,proof]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        observe_joined()
+                    physical_restored.side_effect = observe_restored
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            observe_joined()
+                    # Even a same-transaction temporary inode prevents a
+                    # completed-file receipt until it has been cleaned up.
+                    temp = self.targets["youtube"].with_name(restored["found"]["stages"]["youtube"]["pin"]["temp"])
+                    temp.write_text(self.new["youtube"])
+                    temp.chmod(0o600)
+                    try:
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            observe_joined()
+                    finally:
+                        temp.unlink()
+                    self.assertEqual(observe_joined(),(restored,replacement))
+                    self.assertEqual(locks,[])
+                self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                self.assert_old()
                 with self.assertRaisesRegex(SharedOperationError,"runtime restoration"):
                     store.record_found_rollback(restored,body,complete=True,bound_attest=bound)
                 self.assertEqual(store.read(),restored)

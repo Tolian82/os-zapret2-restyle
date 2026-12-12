@@ -2752,6 +2752,72 @@ def _restore_running_found_quiescent_locked(operation_id: str, *, config_fd: int
         return result
 
 
+def _attest_found_restored_locked(rows: dict, targets: dict, record: dict, *, uid: int) -> tuple:
+    """Observe exact original or attributed restored inodes, without writes."""
+    batch = _qualified_shared_found_batch(rows)
+    if (record["phase"] != "found-restoring" or set(targets) != set(batch) or
+            len(set(targets.values())) != len(batch)):
+        raise DestinationRefused("running_found_restored_file_scope")
+    found = record["found"]
+    observed = []
+    for name in SHARED_FOUND_NAMES:
+        path = targets[name]
+        state, identity, alias = _observe_found_source(path, name, batch[name], found, uid)
+        if state not in ("before", "restored") or alias is not None:
+            raise DestinationRefused("running_found_restored_file_incomplete")
+        forward = found["stages"].get(name, {}).get("pin")
+        backward = found["restoring"].get(name)
+        if any(pin is not None and _found_temp(path, pin, uid) is not None
+               for pin in (forward, backward)):
+            raise DestinationRefused("running_found_restored_temporary_residue")
+        observed.append((name, state, identity))
+    return tuple(observed)
+
+
+def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None):
+    """Observe the joined rollback, not a terminal receipt or lifecycle permit.
+
+    File and physical evidence must agree throughout one original P2 scope.
+    No caller may use the returned observation after lock release to write WAL.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    if (original["phase"] != "found-restoring" or "running_predecessor" not in original or
+            config_digest != original["detail"]["base"] or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_restored_scope")
+    with exclusive_destination_lock(AUTO_LOCK, 0):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if witness is None or not witness(current):
+                raise DestinationRefused("running_found_restored_owner_changed")
+            files = _attest_found_restored_locked(rows, targets, current, uid=0)
+            proof = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-restored", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if (type(proof) is not LockedRunningPredecessor or
+                    proof.generation != operation_id or proof.config_base_sha256 != config_digest or
+                    proof.previous_generation != original["previous"]["id"] or
+                    proof.previous_root_sha256 != original["previous_manifest"]["root_sha256"] or
+                    proof.release_sha256 != original["running_predecessor"]["release_sha256"] or
+                    not witness(current) or
+                    _attest_found_restored_locked(rows, targets, current, uid=0) != files):
+                raise DestinationRefused("running_found_restored_observation_changed")
+            return files, proof
+
+        first = observe(original)
+        store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+        return original, first[1]
+
+
 def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,
                                           config_digest: str, queue_fd: int | None = None) -> dict:
     """Join original D15 physical proof and original P2 writer, no launch.
