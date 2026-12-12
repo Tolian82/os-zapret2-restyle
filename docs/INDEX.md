@@ -14,6 +14,8 @@ This is a navigation map. Current facts belong to [PROJECT_STATE](PROJECT_STATE.
 
 Full current specialist contracts and the relevant complete rule books remain mandatory when required by scope and safety. Unchanged history is Level 3, not part of routine startup.
 
+**Chromium / Playwright:** [mandatory GitHub launch/triage](GITHUB_PUBLICATION.md#chromium-ci-operational-route) → [test preflight and evidence](TESTING_RULES.md#chromium-evidence-preflight) → [P3 historical evidence](verification/P3_NATIVE_FORM_I18N.md).
+
 ## Level 2 — active work and current contracts
 
 **Current priority: S13 GO, S14 ACTIVE** — [exact current handoff](START_HERE.md), [current proof scope](PROJECT_STATE.md), [S14 #1371](https://github.com/Tolian82/os-zapret2-restyle/issues/1371).

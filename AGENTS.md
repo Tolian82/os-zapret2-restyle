@@ -33,6 +33,8 @@ This is the execution checkpoint for the linked existing canonical rules, not an
 3. For a GitHub change apply current GH-004/GH-006/GH-007, compare same-scope PRs, and check the exact base/head. For release/package/merge, the full version/release/admission contract remains mandatory.
 4. Escalate document reading by **actual risk**: product runtime/FD9/IPFW/WAL, architecture, migration, Native VM, credentials or packaging require the complete affected DEV/TEST/GH/domain rules and all necessary specialist documents through EOF; conflicting or unknown boundaries require reading full corresponding canonical books. Source-only documentation or tooling edits can use scoped reading and R0 risk-based tests. On missing authority, stop only dependent mutation, do not guess.
 
+**Chromium / Playwright CI:** before preparing, launching or diagnosing any browser gate, read the [mandatory Chromium operational route](docs/GITHUB_PUBLICATION.md#chromium-ci-operational-route) and its linked test/evidence contracts. Reuse the qualified route and its existing fast preflight before requesting an OPNsense VM.
+
 Existing decisions and immutable release identities remain binding. Do not infer access, an installed package, LIVE or CLEAN from a CI fixture. Refer to DOC-016/GH-006.
 
 ## Six canonical rule books

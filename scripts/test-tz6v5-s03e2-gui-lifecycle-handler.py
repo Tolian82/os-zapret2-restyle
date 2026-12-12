@@ -5,6 +5,7 @@ This is a SOURCE-EXTRACTED Node handler harness, not an OPNsense browser/GUI
 click or physical lifecycle test. It must never dispatch configd or start/stop
 a service. Only Start/Stop lifecycle failure text is under test (V5-12).
 """
+import json
 from pathlib import Path
 import re
 import shutil
@@ -59,7 +60,7 @@ def assert_source() -> tuple[str, str]:
     return click.group(0), locale.group(0)
 
 
-def test_js_handler(click: str, localize: str) -> None:
+def test_js_handler(click: str, localize: str, *, browser_cases=()) -> None:
     node = shutil.which("node")
     if not node:
         raise RuntimeError("S03E2_NODE_REQUIRED: the actual handler must execute")
@@ -336,6 +337,16 @@ console.log('S03E3D_UNCONFIRMED_HTTP_200_FAIL_CLOSED_INERT_PASS');
 console.log('S05L_REAL_HANDLER_RU_EN_UNTRUSTED_MESSAGE_FAIL_CLOSED=PASS');
 console.log('S11C_REACHABLE_LIFECYCLE_ERRORS_RU_EN=PASS');
 """
+    if browser_cases:
+        script += "\nconst browserCases = " + json.dumps(browser_cases, ensure_ascii=False) + ";\n"
+        script += r"""
+check(browserCases.length === 4, 'P3_BROWSER_LIFECYCLE_CASE_COUNT');
+for (const [state, locale, expected] of browserCases) {
+    // Match Playwright's intercepted HTTP 503 {"message":""} response.
+    clickOne(state, locale, '', expected);
+}
+console.log('P3_BROWSER_LIFECYCLE_EXPECTATIONS_SOURCE_PASS');
+"""
     result = subprocess.run([node, "-"], input=script, text=True,
                             capture_output=True, timeout=20, check=False)
     if result.returncode != 0:
@@ -346,6 +357,8 @@ console.log('S11C_REACHABLE_LIFECYCLE_ERRORS_RU_EN=PASS');
         raise RuntimeError("S05L_SAFE_START_DIAGNOSTIC_NOT_VERIFIED")
     if "S11C_REACHABLE_LIFECYCLE_ERRORS_RU_EN=PASS" not in result.stdout:
         raise RuntimeError("S11C_REACHABLE_ERROR_LOCALE_NOT_VERIFIED")
+    if browser_cases and "P3_BROWSER_LIFECYCLE_EXPECTATIONS_SOURCE_PASS" not in result.stdout:
+        raise RuntimeError("P3_BROWSER_LIFECYCLE_EXPECTATIONS_NOT_VERIFIED")
     print(result.stdout.strip())
 
 

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -692,6 +693,17 @@ def check_s05s_lab_restoration_summary(page, mode: str) -> None:
     print('S05S_INSTALLED_LAB_SUMMARY_MOCKED_RESULT_' + mode.upper() + '=PASS')
 
 
+def lifecycle_failure_cases(mode: str):
+    """Independent expected phrases shared by installed and source checks."""
+    need(mode in ("en", "ru"), "P3_LIFECYCLE_LOCALE_INVALID")
+    return (
+        ("started", "stop", ("Остановка Zapret2 не подтверждена." if mode == "ru"
+                               else "Zapret2 Stop was not confirmed.")),
+        ("stopped", "start", ("Запуск Zapret2 не подтверждён." if mode == "ru"
+                                 else "Zapret2 Start was not confirmed.")),
+    )
+
+
 def check_s03e2_lifecycle_failure_browser(context, mode: str) -> None:
     """Real logged-in Chromium + real Strategies listener; mocked HTTP 503.
 
@@ -701,12 +713,7 @@ def check_s03e2_lifecycle_failure_browser(context, mode: str) -> None:
     clean guest without an installed upstream engine. This proves GUI
     consumer/translation only, NOT native producer or physical lifecycle.
     """
-    for state, action, expected in (
-        ("started", "stop", ("Не удалось остановить Zapret2." if mode == "ru"
-                               else "Zapret2 could not be stopped.")),
-        ("stopped", "start", ("Не удалось запустить Zapret2." if mode == "ru"
-                                 else "Zapret2 could not be started.")),
-    ):
+    for state, action, expected in lifecycle_failure_cases(mode):
         probe = context.new_page()
         mutations = []
         def runtime_stub(route):
@@ -915,6 +922,16 @@ def browser_run(mode: str) -> None:
 
 
 def self_test() -> None:
+    # Same actual handler as the existing inert source gate; the expectations
+    # are those used by the installed HTTP-503 browser fixture, not derived
+    # from the handler. This must fail before provisioning OPNsense.
+    harness = runpy.run_path(str(Path(__file__).with_name(
+        "test-tz6v5-s03e2-gui-lifecycle-handler.py")))
+    browser_cases = [(state, mode, expected)
+                     for mode in ("en", "ru")
+                     for state, _action, expected in lifecycle_failure_cases(mode)]
+    harness["test_js_handler"](*harness["assert_source"](),
+                               browser_cases=browser_cases)
     a = {"voice": {"telegram": "x"}, "strategies": {"mode": "all"}}
     b = {"strategies": {"mode": "all"}, "voice": {"telegram": "x"}}
     need(model_digest(a) == model_digest(b), "DIGEST_NOT_DETERMINISTIC")
