@@ -649,9 +649,24 @@ def _attest_running_found_prelaunch_locked(record: dict, *, config_fd: int,
         found_prelaunch=True)
 
 
+def _attest_running_found_prepared_locked(record: dict, *, config_fd: int,
+                                         config_digest: str, queue_fd: int | None = None,
+                                         idle_pin: str | None = None):
+    """Observe the old owner before the joined WAL records activation.
+
+    Caller already owns original P2 and verifies the sealed Found preimages.
+    Reuse the same native process, executable, tree and IPFW observer.
+    This is not a Stop or runtime promotion permission.
+    """
+    return _observe_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=config_digest, stage="prepared", queue_fd=queue_fd,
+        found_prelaunch=True, idle_pin=idle_pin)
+
+
 def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                                           config_digest: str, stage: str,
-                                          queue_fd: int | None, found_prelaunch: bool):
+                                          queue_fd: int | None, found_prelaunch: bool,
+                                          idle_pin: str | None = None):
     """Shared original read-only physical observer; no lifecycle authority."""
     import sys
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
@@ -660,7 +675,8 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
     from neutral_schema3_quiescent_preimage import (
         _zero_processes, _present, _reject_cold_recovery_residue, DAEMON_PID)
     from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
-    from shared_apply_operation import _validate_running_predecessor, _running_predecessor_pin
+    from shared_apply_operation import (
+        _validate_record, _validate_running_predecessor, _running_predecessor_pin)
     from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import (
         verify_prior_state, verify_staged_state, plan_postcommit_cleanup)
@@ -668,13 +684,17 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
         exclusive_destination_lock, _attest_managed_unchanged_found_locked)
     from auto_detect_gui_hostlist import AUTO_LOCK
 
+    found_prepared = found_prelaunch is True and stage == "prepared"
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-            type(record) is not dict or "running_predecessor" not in record or
+            type(record) is not dict or
+            ("running_predecessor" in record) != (not found_prepared) or
             type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
-            (found_prelaunch and stage != "prelaunch") or
-            stage not in ("before", "prelaunch", "staged", "restored", "saved", "final") or
+            (found_prelaunch and stage not in ("prepared", "prelaunch")) or
+            (not found_prepared and (stage == "prepared" or idle_pin is not None)) or
+            stage not in ("prepared", "before", "prelaunch", "staged", "restored", "saved", "final") or
             record.get("phase") not in {
+                "prepared": ("prepared",),
                 "before": ("activating",),
                 "prelaunch": (("activating", "found-files-writing", "found-files-written")
                               if found_prelaunch else ("activating",)),
@@ -685,7 +705,21 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_SCOPE_REQUIRED")
     require_lifecycle_lock()
     assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-    _validate_running_predecessor(record)
+    if found_prepared:
+        _validate_record(record)
+        if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
+                            "previous_manifest", "found"} or
+                record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+                record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+                record["found"].get("runtime_mode") != "1" or
+                ((record["detail"]["base"] == record["detail"]["candidate"]) !=
+                 (record["detail"]["changed_fields"] == []))):
+            raise PreviousPhysicalRefused("RUNNING_FOUND_PREPARED_SCOPE")
+        producer_scope = {**record, "running_predecessor": (
+            {} if idle_pin is None else {"idle_producer_sha256": idle_pin})}
+    else:
+        _validate_running_predecessor(record)
+        producer_scope = record
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     detail, prior = record["detail"], record["previous"]
     pin, old_pin = record["manifest"], record["previous_manifest"]
@@ -721,6 +755,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                      verify_seal(old_work, owner=0)["sha256"]["release"])):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_UNCHANGED_RESTART_SCOPE")
         if (type(enabled) is not bool or old_root["service"]["enabled"] is not True or
+                (found_prelaunch and enabled is not True) or
                 old_root["service"]["target_mode"] not in ("all", "list") or
                 root["service"]["target_mode"] not in ("all", "list") or
                 (detail["page"] == "voice" and (enabled is not True or
@@ -729,7 +764,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                 inspect_inert_release(release, owner_uid=0) != "inactive"):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_INERT_REQUIRED")
         # Original P2a is inherited, never acquired under Config.
-        idle = _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+        idle = _attest_running_cutover_producer_locked(producer_scope, config_fd=config_fd,
                                                        queue_fd=queue_fd)
         if not found_prelaunch:
             with exclusive_destination_lock(AUTO_LOCK, 0):
@@ -788,11 +823,15 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                                       monitor_pidfile=MONITOR_PID)
             executable = _running_executable_identity(running.pid, engine["engine_sha256"],
                 executable=Path(CHILD_EXEC), runner=subprocess.run)
-            verify_prior_state(reader, old_manifest, old_manifest)
+            verify_prior_state(reader, old_manifest, new_manifest if found_prepared else old_manifest)
             result = LockedRunningPredecessor(detail["id"], prior["id"],
                 old_pin["root_sha256"], config_digest, tree, running, None,
                 executable_identity=executable)
-            if (tree != record["running_predecessor"]["release_sha256"] or
+            if found_prepared:
+                # Independently validate the full typed proof before the
+                # original writer can pin it. No marker is persisted here.
+                _running_predecessor_pin(record, result, idle_producer=idle)
+            elif (tree != record["running_predecessor"]["release_sha256"] or
                     (stage == "before" and
                      _running_predecessor_pin(record, result, idle_producer=idle) !=
                      record["running_predecessor"])):
@@ -800,10 +839,10 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if (store.read() != record or _s10_native_bound_engine_readback() != engine or
-                _attest_running_cutover_producer_locked(record, config_fd=config_fd,
+                _attest_running_cutover_producer_locked(producer_scope, config_fd=config_fd,
                     queue_fd=queue_fd) != idle):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_WITNESS_CHANGED")
-        return result
+        return (result, idle) if found_prepared else result
 
     first = observe()
     if observe() != first:

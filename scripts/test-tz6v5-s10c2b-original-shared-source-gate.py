@@ -3983,6 +3983,25 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 self.assertIsNone(combined.running)
                 locks.assert_not_called()
                 found.assert_not_called()
+                # The same observer supplies the full old-owner proof
+                # before the joined WAL is allowed to enter activating.
+                activating = dict(record)
+                record["phase"] = "prepared"
+                record.pop("running_predecessor")
+                trees.side_effect = lambda work,path,uid: (
+                    release if (work.name,path,uid) == (old_id,physical.COMMON_ACTIVE,0)
+                    else (_ for _ in ()).throw(AssertionError("wrong prior tree")))
+                self.assertEqual(physical._attest_running_found_prepared_locked(
+                    record,config_fd=4,config_digest=base),(proof,None))
+                locks.assert_not_called()
+                found.assert_not_called()
+                executable_proof.side_effect = physical.PreviousPhysicalRefused("foreign executable")
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"foreign executable"):
+                    physical._attest_running_found_prepared_locked(record,config_fd=4,config_digest=base)
+                executable_proof.side_effect = None
+                record.clear()
+                record.update(activating)
+                trees.side_effect = installed_tree
                 record["phase"] = "found-files-writing"
                 record["found"]["stages"] = {}
                 self.assertEqual(physical._attest_running_found_prelaunch_locked(record,

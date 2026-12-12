@@ -382,8 +382,46 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     store._begin_running_found_files(prepared,body,config_fd=4,
                         config_digest=d["base"],observe=lambda: next(calls))
                 self.assertEqual((store.root / "operation.json").read_bytes(),original)
-                active = store._begin_running_found_files(prepared,body,config_fd=4,
-                    config_digest=d["base"],observe=lambda:(proof,None))
+                # Exercise the actual joined preparation continuation
+                # with native observations substituted, real files/WAL.
+                import neutral_shared_apply_source_gate as gate
+                from neutral_effective_diff import EffectiveSnapshot, EffectiveDecision
+                from contextlib import ExitStack as LocalStack
+                source = gate.SourceGateReceipt("list","1"*64,(),
+                    effective=EffectiveSnapshot("2"*64,"3"*64,(),(),0),
+                    requested_enabled=True)
+                witness = gate.FoundPreparedSourceReceipt(source,prepared["found"]["plan_sha256"],
+                    d["base"],d["candidate"])
+                semantic = gate.FoundSemanticReceipt(d["id"],prior["id"],"2"*64,"3"*64,
+                    witness.plan_sha256,"ready",True,EffectiveDecision("RESTART_REQUIRED",(),()),False)
+                def continue_semantic(w, fd, *, config_digest, continue_locked):
+                    self.assertEqual((w,fd,config_digest),(witness,4,d["base"]))
+                    return continue_locked(semantic,store,prepared,body,rows,self.targets,lambda:True)
+                def check_preimages(verified, targets, **kwargs):
+                    for name, row in verified.items():
+                        now, st = destination._target(targets[name],self.uid)
+                        self.assertEqual((now,(st.st_dev,st.st_ino,st.st_ctime_ns,
+                            st.st_mtime_ns,st.st_size)),(row[0],row[2]))
+                with LocalStack() as joined:
+                    joined.enter_context(patch.object(gate,"_with_native_found_prepared_semantic",
+                        side_effect=continue_semantic))
+                    joined.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",
+                        side_effect=check_preimages))
+                    native = joined.enter_context(patch(
+                        "neutral_schema3_previous_physical._attest_running_found_prepared_locked",
+                        return_value=(proof,None)))
+                    joined.enter_context(patch.object(destination,"exclusive_destination_lock",
+                        side_effect=AssertionError("recursive P2")))
+                    native.side_effect = RuntimeError("foreign executable")
+                    with self.assertRaisesRegex(RuntimeError,"foreign executable"):
+                        gate._begin_native_running_found_prepared_fd9(witness,4,config_digest=d["base"])
+                    self.assertEqual(store.read(),prepared)
+                    self.assert_old()
+                    native.side_effect = None
+                    active, actual = gate._begin_native_running_found_prepared_fd9(
+                        witness,4,config_digest=d["base"])
+                    self.assertEqual(actual,proof)
+                    self.assertGreaterEqual(native.call_count,4)
                 self.assertEqual(active["phase"],"activating")
                 self.assertEqual(active["found"],prepared["found"])
                 self.assertEqual(store.read(),active)
