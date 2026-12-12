@@ -973,11 +973,13 @@ def native_positive():
             source_bytes = source_gate.read_bytes()
             retired_ids = set()
             for cut, boundary in (
-                ("UNBOUND", b"    route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)\n"),
+                ("UNBOUND", b"    route, result, actual, semantic = native_coordinate_original_prepared_fd9(operation, raw_pipe)\n"
+                            b"    require_lifecycle_lock()\n"
+                            b'    if (route != "first-enabled-committed" or actual != source or\n'),
                 ("BOUND", b"    semantic = native_plan_original_prepared_fd9(source)\n"
                           b"    if (type(source) is not SourceGateReceipt or type(semantic) is not OriginalSemanticReceipt or\n"),
             ):
-                need(source_bytes.count(boundary) == 1, "S10_RETRY_PREPARED_CUT_BOUNDARY_CHANGED")
+                need(source_bytes.count(boundary) == 1, "S10_AUTO_RETRY_PREPARED_CUT_BOUNDARY_CHANGED")
                 injected = (b'    if "first_retry_archive" in store.read():\n'
                     b'        raise OriginalSourceGateRefused("S10_FIRST_RETRY_PREPARE_REFUSED")\n' + boundary)
                 source_gate.write_bytes(source_bytes.replace(boundary, injected))

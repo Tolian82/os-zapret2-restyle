@@ -236,6 +236,18 @@ def setup():
     config = web.api("GET", "/api/zapret/settings/get").get("zapret")
     switched = web.api("POST", "/api/zapret/settings/apply",
                        old.test_mode_form(config))
+    if switched.get("result") != "saved":
+        stage = switched.get("runtime_preflight_stage")
+        print("S03E3J_AUTO_APPLY_REFUSAL=" + json.dumps({
+            "result": "failed" if switched.get("result") == "failed" else "unknown",
+            "runtime_preflight": switched.get("reason") == "native-preflight-runtime-preflight",
+            "runtime_preflight_stage": stage if stage in (
+                "input", "candidate-shape", "candidate-modes", "candidate-observer",
+                "candidate-engine", "owner-pair", "owner-census", "owner-legacy",
+                "owner-ipfw", "stopped-ipfw", "first-inert-owner", "previous-observer") else "unknown",
+            "requires_review": switched.get("requires_review") is True,
+            "saved_mode_list": g04.model().findtext("hostlist/mode") == "list",
+        }, sort_keys=True), flush=True)
     need(switched.get("status") == "ok" and
          switched.get("result") == "saved" and
          switched.get("requires_review") is not True and

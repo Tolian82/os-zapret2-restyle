@@ -284,4 +284,18 @@ foreach (['shared_apply', 'shared_apply_wan'] as $name) {
          preg_match('/^errors:no$/m', $section[1]) === 1,
          'Native Apply configd refuses to carry qualified nonzero stdout');
 }
+foreach (['input', 'candidate-shape', 'candidate-modes', 'candidate-observer', 'candidate-engine', 'owner-pair', 'owner-census', 'owner-legacy', 'owner-ipfw', 'stopped-ipfw', 'first-inert-owner', 'previous-observer'] as $stage) {
+    must(Envelope::runtimePreflightStage('preflight-rejected=runtime-preflight:' . $stage) === $stage,
+        'Original runtime preflight stage lost');
+}
+foreach (['preflight-rejected=runtime-preflight', 'preflight-rejected=runtime-preflight:private.example',
+    "preflight-rejected=runtime-preflight:owner-ipfw\n",
+    "preflight-rejected=runtime-preflight:owner-ipfw\nsecret",
+    'preflight-rejected=runtime-preflight:owner-ipfw:extra', 'applied-id=' . str_repeat('a',32)] as $bad) {
+    must(Envelope::runtimePreflightStage($bad) === null, 'Unqualified runtime preflight accepted');
+}
+must(str_contains($settings, 'SharedApplyEnvelope::runtimePreflightStage($response)') &&
+    str_contains($settings, "'runtime_preflight_stage' => \$runtimePreflightStage"),
+    'Original Strategies API does not expose bounded stage');
+echo "S14_RUNTIME_PREFLIGHT_STAGE_PHP_SOURCE=PASS\n";
 echo "PASS: both unchanged GUI Apply endpoints use same bounded native FD9 envelope\n";

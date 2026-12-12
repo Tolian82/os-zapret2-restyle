@@ -454,12 +454,36 @@ if apply_runtime_activate "$ACTIVE_DIR/nested" 1; then fail "nested release acce
 FW_PREPARE=0
 MONITOR=0
 if apply_runtime_probe "$ROOT/one" 1; then fail "partial supervisor passed non-mutating gate"; fi
+[ "$_apply_probe_stage" = owner-pair ] || fail "partial owner diagnostic lost"
 [ "$FW_PREPARE" = 0 ] || fail "read-only probe touched firewall"
 MONITOR=1
 FW=empty
 if apply_runtime_probe "$ROOT/one" 1; then fail "foreign IPFW passed non-mutating gate"; fi
+[ "$_apply_probe_stage" = owner-ipfw ] || fail "foreign IPFW diagnostic lost"
 [ "$FW_PREPARE" = 0 ] || fail "foreign rules triggered firewall preparation"
 FW=active
+apply_runtime_probe "$ROOT/one" 1 || fail "valid runtime probe refused"
+[ -z "$_apply_probe_stage" ] || fail "stale diagnostic survived success"
+(
+    awk '/^shared_apply_runtime_preflight_refusal_service\(\)$/ { copy=1 } copy { print } copy && /^}$/ { exit }' \
+        "$SERVICE_SOURCE" > "$ROOT/runtime-preflight-receipt.sh"
+    [ -s "$ROOT/runtime-preflight-receipt.sh" ] || fail "missing original preflight receipt"
+    . "$ROOT/runtime-preflight-receipt.sh"
+    _shared_run_page=strategies; _shared_apply_page=strategies; _shared_run_encoded=synthetic
+    for stage in input candidate-shape candidate-modes candidate-observer candidate-engine owner-pair owner-census owner-legacy owner-ipfw stopped-ipfw first-inert-owner previous-observer; do
+        [ "$(shared_apply_runtime_preflight_refusal_service "$stage")" = "preflight-rejected=runtime-preflight:$stage" ] ||
+            fail "fixed runtime preflight receipt lost"
+    done
+    [ "$(shared_apply_runtime_preflight_refusal_service 'private.example')" = preflight-rejected=runtime-preflight ] ||
+        fail "untrusted diagnostic accepted"
+    _shared_run_page=voice; _shared_apply_page=voice
+    [ "$(shared_apply_runtime_preflight_refusal_service owner-ipfw)" = preflight-rejected=runtime-preflight ] ||
+        fail "Voice receipt changed"
+    _shared_run_page=strategies; _shared_apply_page=strategies; _shared_run_encoded=
+    [ "$(shared_apply_runtime_preflight_refusal_service owner-ipfw)" = preflight-rejected=runtime-preflight ] ||
+        fail "standalone receipt changed"
+)
+echo 'S14_RUNTIME_PREFLIGHT_RECEIPT_SOURCE=PASS'
 # The old Telegram PoC migration/rollback harness is intentionally absent.
 # Voice/Strategies share the tested native runtime and normal error handling.
 SERVICE_SOURCE="$BASE/../zapret_service.sh"

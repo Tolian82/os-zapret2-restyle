@@ -254,6 +254,11 @@ def five_hostlist_native_apply(config_path: Path):
         print("FIVE_HOSTLIST_HTTPS=" + json.dumps({
             "result": reply.get("result") if reply.get("result") in ("saved", "failed") else "unknown",
             "reason": reason if re.fullmatch(r"[a-z0-9-]{1,100}", reason) else "unspecified",
+            "runtime_preflight_stage": (reply.get("runtime_preflight_stage")
+                if reply.get("runtime_preflight_stage") in ("input", "candidate-shape", "candidate-modes", "candidate-observer",
+                    "candidate-engine", "owner-pair", "owner-census", "owner-legacy",
+                    "owner-ipfw", "stopped-ipfw", "first-inert-owner", "previous-observer")
+                else "unknown"),
             "phase": phase, "requires_review": reply.get("requires_review") is True,
             "field_error": reply.get("found_error") == {"source": "auto", "line": 1},
             "message_code": next((prefix for prefix in fixed_messages if message.startswith(prefix)),

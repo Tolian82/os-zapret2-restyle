@@ -2480,6 +2480,21 @@ shared_apply_existing_stopped_legacy_auto_service()
     return 0
 }
 
+# Fixed, bounded same-request diagnostic. Standalone/Voice retain the old
+# receipt. This reports a refused read-only guard, never a new authorization.
+shared_apply_runtime_preflight_refusal_service()
+{
+    case "${1:-}" in
+        input|candidate-shape|candidate-modes|candidate-observer|candidate-engine|owner-pair|owner-census|owner-legacy|owner-ipfw|stopped-ipfw|first-inert-owner|previous-observer)
+            if [ "${_shared_run_page:-}:${_shared_apply_page:-}" = strategies:strategies ] &&
+               [ -n "${_shared_run_encoded:-}" ]; then
+                printf 'preflight-rejected=runtime-preflight:%s\n' "$1"
+                return 0
+            fi ;;
+    esac
+    printf '%s\n' preflight-rejected=runtime-preflight
+}
+
 shared_apply_execute_service()
 {
     [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && { [ "$3" = after-retirement ] || [ "$3" = first-retry ]; }; } || return 64
@@ -2675,11 +2690,11 @@ shared_apply_execute_service()
     # A failed transition must not permanently poison the common journal
     # when no kernel or Config change has even been attempted.
     if ! apply_runtime_probe "$_shared_apply_root/release" "$_shared_apply_mode"; then
-        printf '%s\n' preflight-rejected=runtime-preflight
+        shared_apply_runtime_preflight_refusal_service "${_apply_probe_stage:-}"
         return 0
     fi
     if [ "$_shared_first_inert" = 1 ] && [ "$_apply_engine" != 0 ]; then
-        printf '%s\n' preflight-rejected=runtime-preflight
+        shared_apply_runtime_preflight_refusal_service first-inert-owner
         return 0
     fi
     # §5.2: classify STOPPED + Enabled OFF before any durable/mutating
@@ -2741,7 +2756,7 @@ shared_apply_execute_service()
             common_error "shared Apply: old generation retired but new candidate unavailable"
             return 70
         fi
-        printf '%s\n' preflight-rejected=runtime-preflight
+        shared_apply_runtime_preflight_refusal_service previous-observer
         return 0
     fi
     # Initial P3 known HOSTLIST ownership is only an EMPTY, root-private

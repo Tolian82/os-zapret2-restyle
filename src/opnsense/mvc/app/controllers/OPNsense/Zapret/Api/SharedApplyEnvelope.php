@@ -197,6 +197,16 @@ final class SharedApplyEnvelope
     }
 
     /** Accept only an exact typed native receipt; legacy receipts stay legacy. */
+    /** Only the original same-request, pre-mutation fixed stage receipt. */
+    public static function runtimePreflightStage(string $receipt): ?string
+    {
+        if (preg_match('/^preflight-rejected=runtime-preflight:(input|candidate-shape|candidate-modes|candidate-observer|candidate-engine|owner-pair|owner-census|owner-legacy|owner-ipfw|stopped-ipfw|first-inert-owner|previous-observer)$/D',
+            $receipt, $match) !== 1) {
+            return null;
+        }
+        return $match[1];
+    }
+
     public static function decisionFromReceipt(string $receipt): ?string
     {
         if (preg_match('/^apply-decision=(NO_CHANGE|SAVE_ONLY|RELOAD|RESTART|START|STOP)\napplied-id=[a-f0-9]{32}$/D', $receipt, $match) === 1) {

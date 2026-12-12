@@ -211,21 +211,27 @@ apply_runtime_attest_engine_inventory()
 
 apply_runtime_probe()
 {
+    _apply_probe_stage=input
     [ "$#" -eq 2 ] || return 64
     [ "${APPLY_PHASE:-idle}" = idle ] || return 69
     case "$1" in /*) ;; *) return 64 ;; esac
     case "$2" in 0|1) ;; *) return 64 ;; esac
     case "$1" in "$ACTIVE_DIR"/*) common_error "candidate inside active runtime"; return 69 ;; esac
+    _apply_probe_stage=candidate-shape
     [ -d "$1" ] && [ ! -L "$1" ] &&
     [ -f "$1/voice-plan.json" ] &&
     [ "$1" != "$ACTIVE_DIR" ] && [ ! -L "$ACTIVE_DIR" ] || return 69
+    _apply_probe_stage=candidate-modes
     validator_validate_runtime_modes "$1" || return 1
+    _apply_probe_stage=candidate-observer
     apply_runtime_observer_preflight "$1" || return 69
+    _apply_probe_stage=candidate-engine
     if [ "$2" = 1 ]; then
         [ -x "$DVTWS_BIN" ] || return 1
         validator_validate_engine_mapped "$DVTWS_BIN" "$1/dvtws.args" \
             "$ACTIVE_DIR" "$1" "${PYTHON_BIN:-${PYTHON_RUNTIME:-/usr/local/opnsense/scripts/OPNsense/Zapret/python_runtime.sh}}" || return 1
     fi
+    _apply_probe_stage=owner-pair
     _apply_engine=0
     _apply_supervisor=0
     launcher_is_running "$CHILD_PIDFILE" && _apply_engine=1
@@ -234,9 +240,11 @@ apply_runtime_probe()
         common_error "shared Apply: incomplete previous engine/supervisor"
         return 69
     }
+    _apply_probe_stage=owner-census
     apply_runtime_attest_engine_inventory || return 69
     if [ "$_apply_engine" = 1 ]; then
         if [ -f "$ACTIVE_DIR/voice-plan.json" ]; then
+            _apply_probe_stage=owner-ipfw
             firewall_shared_runtime verify - "$ACTIVE_DIR" || return 69
         else
             # First common Strategies/Voice Apply from a live ordinary
@@ -245,7 +253,9 @@ apply_runtime_probe()
             # reconstructs that bounded old manifest from installed files
             # and rejects foreign rules/tables before the durable journal.
             # The same FD9 owns the later atomic handoff and IPFW rollback.
+            _apply_probe_stage=owner-legacy
             apply_runtime_observe_live_legacy || return 69
+            _apply_probe_stage=owner-ipfw
             firewall_shared_runtime verify-legacy "$ACTIVE_DIR" "$1" || return 69
         fi
     else
@@ -258,6 +268,7 @@ apply_runtime_probe()
         # prepares IPFW under original FD9 and repeats ownership checks.
         # Loaded, partial or ambiguous kernels always use exact IPFW
         # manifest verification; never guess "empty" from a query error.
+        _apply_probe_stage=stopped-ipfw
         if command -v shared_apply_ipfw_kernel_absent_service >/dev/null 2>&1 &&
            shared_apply_ipfw_kernel_absent_service; then
             :
@@ -265,6 +276,8 @@ apply_runtime_probe()
             firewall_shared_runtime verify "$1" - || return 69
         fi
     fi
+    _apply_probe_stage=
+    return 0
 }
 
 
