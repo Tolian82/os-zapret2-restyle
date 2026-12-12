@@ -2,6 +2,28 @@
 
 This is the mandatory repository bootstrap. It is a map to current authority, not an additional rule book.
 
+## Execution priorities — owner approved 12 December 2026
+
+1. Deliver the observable functional result, not a count of internal operations (`DEV-007`, `DEV-062`, `CHAT-003`).
+2. One functional block, one current integration branch, one PR into `main`; advance the same PR at coherent Source-qualified checkpoints (`GH-010`, `GH-064`).
+3. Finish the current dependent work before adding new prerequisites; keep related edits local until a coherent candidate is ready (`DEV-007`, `GH-066`).
+4. Dispatch independent necessary checks in parallel on qualified resources; minimize scope, not concurrency (`DEV-061`, `GH-069`–`GH-072`).
+5. Resolve blockers actively, maintain exact proof levels, and prefer the simplest safe implementation. Never weaken FD9, Config, WAL, IPFW, recovery or required Native gates (`DEV-048`).
+6. Keep repository hygiene and current handoff accurate; a temporary Source ref is not a development line (`GH-028`–`GH-030`, `DOC-024`).
+7. Deliver the qualified result into `main` and verify it; Source PASS alone never authorizes merge (`GH-024`–`GH-026`).
+
+### End-of-cycle execution gate
+
+Before returning, reconcile the existing Issue/PR workset (no separate registry):
+
+- exact `main`, active PR/head, latest candidate and unique history preserved; if the PR is behind, state the concrete blocker and next action;
+- temporary Source refs within the normal two-ref budget, or an exact preservation/active-job/permission exception and attempted cleanup;
+- all independent necessary READY checks dispatched with real run IDs, or concrete admission blockers and unblocking attempts;
+- changed durable facts and one next action reconciled in the current handoff/state; transient check progress stays in the Issue;
+- the next action closes the approved functional block; do not report a private helper or test count as installed acceptance.
+
+This is the execution checkpoint for the linked existing canonical rules, not an additional rule book. A real blocker keeps the corresponding operation OPEN, not silently PASS. No mandatory safety gate is waived.
+
 ## Mandatory scoped cold start
 
 **Owner-approved process optimisation 11 December 2026.** A new chat still starts from authoritative repository state, not memory. Mandatory minimal read **before a routine edit**:
