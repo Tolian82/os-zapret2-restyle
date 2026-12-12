@@ -3232,7 +3232,8 @@ def native_checkpoint_running_bound_config_fd9(operation: str, witness_sha256: s
     record = store.read()
     if (type(record) is not dict or record.get("phase") not in (
             ("activated", "config-saved") if saved else ("activated",)) or
-            "running_predecessor" not in record or record["detail"]["id"] != operation):
+            "running_predecessor" not in record or "found" in record or
+            record["detail"]["id"] != operation):
         raise OriginalSourceGateRefused("S13_RUNNING_CONFIG_OWNER_REQUIRED")
     detail = record["detail"]
     base, candidate = detail["base"], detail["candidate"]
@@ -3311,7 +3312,7 @@ def _running_bound_recovery_scope(operation: str, witness: str, *, config_fd: in
     record = store.read()
     if (type(record) is not dict or record.get("phase") not in
             ("activating", "activated", "config-saved") or
-            "running_predecessor" not in record or
+            "running_predecessor" not in record or "found" in record or
             record["detail"]["id"] != operation or not _running_bound_page_scope(record)):
         raise OriginalSourceGateRefused("S13_RUNNING_RECOVERY_OWNER")
     detail = record["detail"]

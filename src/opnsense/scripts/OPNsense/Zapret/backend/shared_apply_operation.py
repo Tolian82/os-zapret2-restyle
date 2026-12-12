@@ -193,7 +193,8 @@ def _validate_manifest_binding(binding: object, detail: dict) -> dict:
     return binding
 
 
-def _validate_found_intent(found: object, detail: dict, phase: str) -> dict:
+def _validate_found_intent(found: object, detail: dict, phase: str, *,
+                           running_prefix: bool = False) -> dict:
     """Minimal original-journal binding, not a destination writer/validator.
 
     All full physical preimages, future after-bytes and Config candidate
@@ -203,7 +204,8 @@ def _validate_found_intent(found: object, detail: dict, phase: str) -> dict:
     """
     basics = {"schema", "kind", "plan_sha256", "sources"}
     rollback = phase == FOUND_RESTORING
-    pinned = phase in FOUND_POST_PHASES | FOUND_RUNTIME_PHASES or (
+    pinned = (phase in FOUND_POST_PHASES | FOUND_RUNTIME_PHASES and
+              not (running_prefix and phase == "activating")) or (
         rollback and isinstance(found, dict) and "post" in found)
     writing = rollback or pinned or phase == "found-files-writing"
     required = basics | ({"stages"} if writing else set()) | ({"post"} if pinned else set())
@@ -650,8 +652,27 @@ def _running_bound_page_scope(record: dict) -> bool:
             candidate != base and prior.get("candidate") == base)
 
 
+def _running_found_prefix_scope(record: dict) -> bool:
+    """Only the reversible pre-launch portion of the joined transaction.
+
+    This is still an internal checkpoint contract. No public admission or
+    ordinary recovery may interpret it as a complete RUNNING operation.
+    """
+    return (set(record) == {"schema", "phase", "detail", "previous",
+                "manifest", "previous_manifest", "found", "running_predecessor"} and
+            record["phase"] in {"activating", FOUND_RESTORING} | FOUND_FILE_PHASES and
+            record["detail"]["page"] == record["previous"]["page"] == "strategies" and
+            record["manifest"]["schema"] == record["previous_manifest"]["schema"] == 1 and
+            record["found"].get("runtime_mode") == "1" and
+            ((record["detail"]["base"] == record["detail"]["candidate"]) ==
+             (record["detail"]["changed_fields"] == [])))
+
+
 def _validate_running_predecessor(record: dict) -> None:
     """Durable RUNNING preimage in the original WAL, never a launch permit."""
+    combined = "found" in record
+    if combined and not _running_found_prefix_scope(record):
+        raise SharedOperationError("untrusted original RUNNING Found prefix")
     value = record["running_predecessor"]
     prior = record.get("previous")
     old_pin = record.get("previous_manifest")
@@ -665,11 +686,12 @@ def _validate_running_predecessor(record: dict) -> None:
              (type(value["idle_producer_sha256"]) is not str or
               not DIGEST.fullmatch(value["idle_producer_sha256"]))) or
             type(value["schema"]) is not int or value["schema"] != 1 or
-            value["state"] != "running" or record["phase"] not in ("activating", "activated", "config-saved") or
+            value["state"] != "running" or
+            (not combined and record["phase"] not in ("activating", "activated", "config-saved")) or
             ("activated_sha256" in value and
              (type(value["activated_sha256"]) is not str or
               not DIGEST.fullmatch(value["activated_sha256"]))) or
-            {"found", "managed", "failure", "first_running_sha256",
+            {"managed", "failure", "first_running_sha256",
              "first_pretraffic_sha256", "first_retry_archive", "stop_force",
              "stop_cleanup"} & record.keys() or
             record.get("manifest", {}).get("schema") != 1 or
@@ -1675,7 +1697,8 @@ def _validate_record(record: object) -> dict:
     if record["phase"] in FOUND_FILE_PHASES | FOUND_CONFIG_PHASES | {FOUND_RESTORING} and "found" not in record:
         raise SharedOperationError("found checkpoint missing original intent")
     if "found" in record:
-        _validate_found_intent(record["found"], record["detail"], record["phase"])
+        _validate_found_intent(record["found"], record["detail"], record["phase"],
+                               running_prefix="running_predecessor" in record)
     if "previous" in record:
         _validate_detail(record["previous"])
         if record["previous"]["id"] == record["detail"]["id"]:
@@ -1708,7 +1731,8 @@ def _validate_record(record: object) -> dict:
     if "auto_remove_cold_successor" in record:
         _validate_auto_remove_cold_prepared(record)
     if "found" in record and "manifest" in record:
-        if record["phase"] in FOUND_RUNTIME_PHASES:
+        if (record["phase"] in FOUND_RUNTIME_PHASES and
+                not (record["phase"] == "activating" and "running_predecessor" in record)):
             raise SharedOperationError("bound Found runtime witness not integrated")
         prior = record.get("previous")
         if ((prior is None and record["phase"] != "prepared") or
@@ -1984,6 +2008,59 @@ class SharedApplyOperation:
             raise SharedOperationError("original found durable readback refused")
         return result
 
+    def _begin_running_found_files(self, record: dict, sealed_plan: bytes, *,
+                                   config_fd: int, config_digest: str, observe) -> dict:
+        """Pin the original live predecessor BEFORE D15; no launch authority.
+
+        Private join prerequisite only. The caller retains FD9, native
+        Config, original producer and P2 ownership through its independent
+        typed physical/source observation. No installed CLI selects this
+        prefix until combined activation and recovery are implemented.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from auto_detect_destination_commit import _qualified_shared_found_batch
+        from neutral_root_stage import _verify_original_pinned_root
+        from shared_apply_seal import WORK
+
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (type(record) is not dict or record.get("phase") != "prepared" or
+                self.read() != record or "found" not in record or
+                "running_predecessor" in record or
+                type(sealed_plan) is not bytes or not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                config_digest != record["detail"]["base"] or not callable(observe)):
+            raise SharedOperationError("original RUNNING Found prepared scope refused")
+        try:
+            rows = _qualified_shared_found_batch(json.loads(sealed_plan)["found_batch"])
+            if not any(row[0] != row[1] for row in rows.values()):
+                raise SharedOperationError("original RUNNING Found change required")
+            first = observe()
+            if type(first) is not tuple or len(first) != 2:
+                raise SharedOperationError("original RUNNING Found observation required")
+            proof, idle = first
+            marker = _running_predecessor_pin(record, proof, idle_producer=idle)
+            advanced = {**record, "phase": "activating", "running_predecessor": marker}
+            _validate_record(advanced)
+
+            def witness(current):
+                assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+                for key, binding in (("detail", "manifest"), ("previous", "previous_manifest")):
+                    root = json.loads(_verify_original_pinned_root(
+                        detail=current[key], binding=current[binding], parent=WORK,
+                        owner_uid=self.owner))
+                    if (root["service"]["enabled"] is not True or
+                            root["service"]["target_mode"] not in ("all", "list")):
+                        return False
+                return observe() == first
+
+            return self._persist_found_checkpoint(record, advanced, witness)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            if isinstance(exc, SharedOperationError):
+                raise
+            raise SharedOperationError("original RUNNING Found preimage refused") from None
+
     def advance_found_files(self, phase: str, detail: dict,
                             sealed_plan: bytes, attest, *,
                             post_images: dict | None = None,
@@ -2003,7 +2080,9 @@ class SharedApplyOperation:
         record = self.read()
         if (record is None or record["detail"] != detail or
                 "found" not in record or
-                FOUND_NEXT.get(record["phase"]) != phase or
+                (FOUND_NEXT.get(record["phase"]) != phase and not (
+                    record["phase"] == "activating" and
+                    "running_predecessor" in record and phase == "found-files-writing")) or
                 record["found"]["plan_sha256"] !=
                 hashlib.sha256(sealed_plan).hexdigest()):
             raise SharedOperationError("found-files original state/plan mismatch")
@@ -2130,7 +2209,7 @@ class SharedApplyOperation:
             raise SharedOperationError("invalid original found Config checkpoint")
         before = self.read()
         if (before is None or before["detail"] != detail or
-                "found" not in before or
+                "found" not in before or "running_predecessor" in before or
                 FOUND_NEXT.get(before["phase"]) != phase or
                 before["found"]["plan_sha256"] !=
                 hashlib.sha256(sealed_plan).hexdigest()):
@@ -2160,6 +2239,8 @@ class SharedApplyOperation:
         if phase != FOUND_RESTORING:
             raise SharedOperationError("original found rollback phase mismatch")
         if complete and source is None:
+            if "running_predecessor" in record:
+                raise SharedOperationError("RUNNING Found requires original runtime restoration")
             restored = dict(record)
             restored.pop("found")
             restored["phase"] = "restored"
@@ -2630,8 +2711,8 @@ class SharedApplyOperation:
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         if (type(record) is not dict or record.get("phase") != "activating" or
-                "running_predecessor" not in record or self.read() != record or
-                type(receipt) is not RunningBoundCutoverReceipt or
+                "running_predecessor" not in record or "found" in record or
+                self.read() != record or type(receipt) is not RunningBoundCutoverReceipt or
                 config_digest != record["detail"]["base"] or
                 attest_running_bound_cutover_locked(record, config_fd=config_fd,
                     config_digest=config_digest, stage="staged",
@@ -9764,6 +9845,9 @@ def native_lifecycle_gate(action: str | None = None, *,
                 "reason": ("original-stop-force-incomplete" if "stop_force" in record
                            else "original-stop-cleanup-incomplete"),
                 "phase": record["phase"], "safe_to_mutate": False}
+    if record is not None and {"found", "running_predecessor"} <= record.keys():
+        return {"state": "blocked", "reason": "bound-running-found-recovery-required",
+                "phase": record["phase"], "safe_to_mutate": False}
     if action == "strategy-lab-launch":
         # Admission of an inert schema-1 owner is NOT a Stop/Start permit.
         # Every other scope retains the exact original native Lab gate.
@@ -10165,6 +10249,8 @@ def main(argv: list[str]) -> int:
             print("original-ipfw-attach=refused")
         elif found_pending:
             record = SharedApplyOperation().read()
+            if record is not None and {"found", "running_predecessor"} <= record.keys():
+                raise SharedOperationError("RUNNING Found requires dedicated recovery")
             if record is not None and "found" in record:
                 print(record["detail"]["id"])
         elif archive_first:
@@ -10427,6 +10513,8 @@ def main(argv: list[str]) -> int:
             print("reviewed-legacy-restored")
         elif inspection:
             record = SharedApplyOperation(owner=0).read()
+            if record is not None and {"found", "running_predecessor"} <= record.keys():
+                raise SharedOperationError("RUNNING Found requires dedicated recovery")
             if record is None:
                 print("none")
             elif record["phase"] == "committed":

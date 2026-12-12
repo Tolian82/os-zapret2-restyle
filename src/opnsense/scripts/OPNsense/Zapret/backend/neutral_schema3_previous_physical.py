@@ -654,7 +654,7 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-            type(record) is not dict or "running_predecessor" not in record or
+            type(record) is not dict or "running_predecessor" not in record or "found" in record or
             stage not in ("before", "prelaunch", "staged", "restored", "saved", "final") or
             record.get("phase") not in {
                 "before": ("activating",), "prelaunch": ("activating",),

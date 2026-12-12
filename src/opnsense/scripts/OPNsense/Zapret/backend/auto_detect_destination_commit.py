@@ -1606,7 +1606,9 @@ def _locked_shared_found_apply_journal(rows: dict, targets: dict, *,
         raise DestinationRefused("shared_found_plan_or_file_rows_mismatch")
     _qualified_shared_found_batch(rows)
     before = store.read()
-    if (before is None or before["phase"] != "prepared" or
+    if (before is None or (before["phase"] != "prepared" and not (
+            before["phase"] == "activating" and "running_predecessor" in before and
+            callable(bound_attest))) or
             before["detail"] != detail or "found" not in before or
             before["found"]["plan_sha256"] != _sha(plan_bytes)):
         raise DestinationRefused("shared_found_missing_original_prepared_intent")
@@ -2326,6 +2328,8 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
                                    plan_bytes: bytes, uid: int, attest,
                                    bound_attest=None) -> dict:
     """Existing file-only recovery: restore and finish the same original WAL."""
+    if "running_predecessor" in record:
+        raise DestinationRefused("running_found_runtime_recovery_required")
     restored = _restore_found_preimages_locked(
         rows, targets, store=store, record=record, plan_bytes=plan_bytes,
         uid=uid, attest=attest, bound_attest=bound_attest)
@@ -2356,7 +2360,7 @@ def _native_found_wal_context(operation_id: str, config_fd: int):
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if (record is None or
-            "found" not in record or
+            "found" not in record or "running_predecessor" in record or
             record["detail"]["id"] != operation_id or
             record["detail"]["page"] != "strategies"):
         raise DestinationRefused("original_apply_not_activating")
@@ -2619,6 +2623,8 @@ def shared_apply_found_files_original_fd9(operation_id: str, config_fd: int,
 def _write_shared_found_files_locked(store, record, raw, rows, targets, attest, *,
                                     before_save, bound_attest=None) -> dict:
     """One existing CAS/WAL path, already under original Config then P2."""
+    if "running_predecessor" in record and before_save is not None:
+        raise DestinationRefused("running_found_config_checkpoint_required")
     from auto_detect_effective_known import _verify_planned_preimages_locked
     from auto_detect_owned_sources import OWNED_ROOT, read_owned
     verified = _qualified_shared_found_batch(rows)

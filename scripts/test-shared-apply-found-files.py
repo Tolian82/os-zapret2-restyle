@@ -335,6 +335,102 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
         self.assertEqual({name: destination._target_identity(path.stat())
                           for name, path in self.targets.items()}, image)
 
+    def test_running_found_original_wal_retains_both_obligations(self):
+        from contextlib import ExitStack
+        from copy import deepcopy
+        from shared_apply_operation import _validate_record, native_lifecycle_gate
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken)
+
+        for changed in (True, False):
+            with self.subTest(changed_config=changed), ExitStack() as stack:
+                # Real file writes and original atomic WAL, disposable only.
+                # Native lock, root and physical observations are mocked;
+                # this is not admission of a native RUNNING transaction.
+                for name, path in self.targets.items():
+                    path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32, page="strategies", base="e"*64,
+                             candidate="a"*64, changed_fields=[])
+                d = dict(id="b"*32, page="strategies", base=prior["candidate"],
+                         candidate="c"*64 if changed else prior["candidate"],
+                         changed_fields=["hostlist.youtubedomains"] if changed else [])
+                body = json.dumps(dict(page="strategies", result="prepared",
+                    dependencies=d["base"], changed_fields=d["changed_fields"],
+                    found_intent=dict(config_revision=d["base"], commit_authorized=False),
+                    found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1, generation=owner["id"], root_sha256=root,
+                        seal_sha256="1"*64, candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("mixed-" + str(changed)), owner=self.uid)
+                prepared = store.prepare_found(d, body, lambda _: True, runtime_mode="1")
+                prepared = store._persist_record({**prepared, "previous": prior,
+                    "manifest": pin(d,"2"*64), "previous_manifest": pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                proof = LockedRunningPredecessor(d["id"],prior["id"],"3"*64,
+                    d["base"],"5"*64,running,None,
+                    executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                original = (store.root / "operation.json").read_bytes()
+                from dataclasses import replace
+                with self.assertRaises(SharedOperationError):
+                    calls = iter(((proof,None),(replace(proof,release_sha256="7"*64),None)))
+                    store._begin_running_found_files(prepared,body,config_fd=4,
+                        config_digest=d["base"],observe=lambda: next(calls))
+                self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                active = store._begin_running_found_files(prepared,body,config_fd=4,
+                    config_digest=d["base"],observe=lambda:(proof,None))
+                self.assertEqual(active["phase"],"activating")
+                self.assertEqual(active["found"],prepared["found"])
+                self.assertEqual(store.read(),active)
+                marker = active["running_predecessor"]
+                for key, value in (("runtime_mode","0"),("plan_sha256","x"*64)):
+                    malformed = deepcopy(active)
+                    malformed["found"][key] = value
+                    with self.assertRaises(SharedOperationError):
+                        _validate_record(malformed)
+                for phase in ("activated","config-saved","committed","restored"):
+                    with self.assertRaises(SharedOperationError):
+                        _validate_record({**active,"phase":phase})
+                for action in (None,"common-apply","common-recover-activating",
+                               "strategy-lab-launch"):
+                    self.assertFalse(native_lifecycle_gate(action,root=store.root)["safe_to_mutate"])
+                def bound(record):
+                    return store.read() == record and record["running_predecessor"] == marker
+                with self.assertRaises(DestinationRefused):
+                    _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                        detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True)
+                self.assertEqual(store.read(),active)
+                receipt = _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                    detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True,bound_attest=bound)
+                self.assertEqual(receipt["journal_phase"],"found-files-written")
+                written = store.read()
+                self.assertEqual(written["running_predecessor"],marker)
+                self.assertEqual(set(written["found"]["post"]),set(SHARED_FOUND_NAMES))
+                with self.assertRaises(SharedOperationError):
+                    store.advance_found_config("found-config-saving",d,body,
+                        lambda *_: True,bound_attest=bound)
+                with self.assertRaisesRegex(DestinationRefused,"runtime_recovery_required"):
+                    destination._recover_found_preimages_locked(rows,self.targets,store=store,
+                        record=written,plan_bytes=body,uid=self.uid,attest=lambda: True,bound_attest=bound)
+                self.assertEqual(store.read(),written)
+                self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                restored = destination._restore_found_preimages_locked(rows,self.targets,store=store,
+                    record=written,plan_bytes=body,uid=self.uid,attest=lambda: True,bound_attest=bound)
+                self.assert_old()
+                self.assertEqual(restored["phase"],"found-restoring")
+                self.assertEqual(restored["running_predecessor"],marker)
+                self.assertEqual(store.read(),restored)
+                with self.assertRaisesRegex(SharedOperationError,"runtime restoration"):
+                    store.record_found_rollback(restored,body,complete=True,bound_attest=bound)
+                self.assertEqual(store.read(),restored)
+                self.assertFalse(store.advisory()["safe_to_mutate"])
+                self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+
     def test_journal_rollback_resumes_after_partial_write_and_rollback_crash(self):
         journal, _, body, apply = self.journaled()
         rename = os.replace
