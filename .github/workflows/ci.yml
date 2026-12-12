@@ -1037,7 +1037,8 @@ jobs:
           echo "ZAPRET_PYTHON_POLICY=$GITHUB_WORKSPACE/compatibility.json" >> "$GITHUB_ENV"
       - name: Parse production-rendered Zapret shell before costly validation
         run: |
-          python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6'
+          # Same interpreter and IDNA2008 dependency as the fast Found gate.
+          python3.13 -m pip install --disable-pip-version-check 'Jinja2==3.1.6' idna
           python3.13 -m py_compile scripts/test-native-template-heredoc.py
           python3.13 scripts/test-native-template-heredoc.py
 
