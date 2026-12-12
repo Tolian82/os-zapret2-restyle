@@ -2338,12 +2338,18 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
 
 
 def _native_found_wal_context(operation_id: str, config_fd: int):
-    """Bind a private found phase to the existing locked Config and seal."""
+    """Bind a private ordinary Found phase; never select the joined prefix."""
+    return _read_native_found_wal_context(operation_id, config_fd, running=False)
+
+
+def _read_native_found_wal_context(operation_id: str, config_fd: int, *, running: bool):
+    """Same native Config/seal reader for the two disjoint internal scopes."""
     import sys
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             not isinstance(operation_id, str) or
             not re.fullmatch(r"[a-f0-9]{32}", operation_id) or
-            type(config_fd) is not int or config_fd < 3):
+            type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
+            type(running) is not bool):
         raise DestinationRefused("original_native_fd9_required")
     from shared_apply_seal import WORK, verify_seal
     from shared_apply_operation import SharedApplyOperation
@@ -2360,7 +2366,7 @@ def _native_found_wal_context(operation_id: str, config_fd: int):
     store = SharedApplyOperation(owner=0)
     record = store.read()
     if (record is None or
-            "found" not in record or "running_predecessor" in record or
+            "found" not in record or ("running_predecessor" in record) != running or
             record["detail"]["id"] != operation_id or
             record["detail"]["page"] != "strategies"):
         raise DestinationRefused("original_apply_not_activating")
@@ -2409,14 +2415,14 @@ def _bound_found_native_witness(store, original: dict, attest):
     if "manifest" not in original or "found" not in original:
         raise DestinationRefused("original_found_candidate_pin_required")
     identity = tuple(original.get(key) for key in
-                     ("detail", "previous", "manifest", "previous_manifest"))
+                     ("detail", "previous", "manifest", "previous_manifest", "running_predecessor"))
     intent = tuple(original["found"].get(key) for key in
                    ("schema", "kind", "plan_sha256", "sources", "runtime_mode"))
 
     def witness(record):
         return (type(record) is dict and "found" in record and
                 tuple(record.get(key) for key in
-                      ("detail", "previous", "manifest", "previous_manifest")) == identity and
+                      ("detail", "previous", "manifest", "previous_manifest", "running_predecessor")) == identity and
                 tuple(record["found"].get(key) for key in
                       ("schema", "kind", "plan_sha256", "sources", "runtime_mode")) == intent and
                 store.read() == record and attest() is True and store.read() == record)
@@ -2618,6 +2624,72 @@ def shared_apply_found_files_original_fd9(operation_id: str, config_fd: int,
     with exclusive_destination_lock(AUTO_LOCK, 0):
         return _write_shared_found_files_locked(
             store, record, raw, rows, targets, attest, before_save=before_save)
+
+
+def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None) -> dict:
+    """Join original D15 physical proof and original P2 writer, no launch.
+
+    The caller owns FD9 and inherited native Config/P2a. This private
+    checkpoint acquires the original destination lock exactly once. No
+    old native Found save/recovery entry accepts the combined record.
+    No CLI currently selects this function.
+    """
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _attest_running_found_prelaunch_locked)
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT, read_owned
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    if (original["phase"] != "activating" or config_digest != original["detail"]["base"] or
+            "running_predecessor" not in original):
+        raise DestinationRefused("running_found_prelaunch_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    with exclusive_destination_lock(AUTO_LOCK, 0):
+        original_witness = _bound_found_native_witness(store, original, attest)
+        if original_witness is None or not original_witness(original):
+            raise DestinationRefused("running_found_prelaunch_owner_changed")
+
+        def physical(current):
+            value = _attest_running_found_prelaunch_locked(current, config_fd=config_fd,
+                config_digest=config_digest, queue_fd=queue_fd)
+            if (type(value) is not RunningBoundCutoverReceipt or
+                    value.generation != operation_id or
+                    value.root_sha256 != original["manifest"]["root_sha256"] or
+                    value.config_base_sha256 != config_digest or
+                    value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                    value.enabled is not True or value.running is not None or
+                    value.executable_identity is not None or
+                    value.kernel_state != "native-managed-kernel-prior-quiescent"):
+                raise DestinationRefused("running_found_prelaunch_physical_refused")
+            return value
+
+        _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+        first = physical(original)
+
+        def bound(current):
+            return original_witness(current) and physical(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_prelaunch_physical_changed")
+        result = _write_shared_found_files_locked(store, original, raw, rows, targets,
+            attest, before_save=None, bound_attest=bound)
+        written = store.read()
+        if (type(written) is not dict or written["phase"] != "found-files-written" or
+                not bound(written) or not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("running_found_prelaunch_postimage_refused")
+        owned = read_owned(OWNED_ROOT, owner_uid=0)
+        if (owned is None or any(owned[name].encode() != verified[name][1]
+                                  for name in ("youtube", "user")) or
+                not bound(written) or not _attest_found_after_locked(rows, targets, written, uid=0)):
+            raise DestinationRefused("running_found_prelaunch_postimage_changed")
+        return result
 
 
 def _write_shared_found_files_locked(store, record, raw, rows, targets, attest, *,

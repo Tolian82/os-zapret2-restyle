@@ -3960,6 +3960,42 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 with self.assertRaises(physical.PreviousPhysicalRefused):
                     physical.attest_running_bound_cutover_locked(record,
                         config_fd=4,config_digest="8"*64,stage="prelaunch")
+                # Combined physical half borrows the destination writer's
+                # P2 scope. It must not call the ordinary unchanged predicate
+                # or permit another stage; file proof is in the caller.
+                ordinary = dict(record)
+                record["found"] = {"schema":1,"kind":journal.FOUND_KIND,
+                    "plan_sha256":"9"*64,"sources":list(journal.FOUND_NAMES),"runtime_mode":"1"}
+                found.reset_mock()
+                locks = stack.enter_context(patch("auto_detect_destination_commit.exclusive_destination_lock",
+                    side_effect=AssertionError("nested P2 lock")))
+                if not changed:
+                    # Equal Config can have a different Found-derived release.
+                    check.side_effect = lambda work,owner: {"sha256":{"release":
+                        "6"*64 if work.name == op else release}}
+                    new_tree = "6"*64
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="prelaunch")
+                combined = physical._attest_running_found_prelaunch_locked(record,
+                    config_fd=4,config_digest=base)
+                self.assertEqual(combined.release_sha256,new_tree)
+                self.assertIsNone(combined.running)
+                locks.assert_not_called()
+                found.assert_not_called()
+                record["phase"] = "found-files-writing"
+                record["found"]["stages"] = {}
+                self.assertEqual(physical._attest_running_found_prelaunch_locked(record,
+                    config_fd=4,config_digest=base),combined)
+                record["phase"] = "found-restoring"
+                record["found"]["restoring"] = {}
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical._attest_running_found_prelaunch_locked(record,
+                        config_fd=4,config_digest=base)
+                record.clear()
+                record.update(ordinary)
+                check.side_effect = None
+                locks.side_effect = lambda *a: nullcontext()
                 # A changed P1 preimage remains a hard refusal, not a fallback.
                 trees.side_effect = None
                 found.side_effect = physical.PreviousPhysicalRefused("changed source")

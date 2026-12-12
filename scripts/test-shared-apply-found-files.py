@@ -405,8 +405,69 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     _locked_shared_found_apply_journal(rows,self.targets,store=store,
                         detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True)
                 self.assertEqual(store.read(),active)
-                receipt = _locked_shared_found_apply_journal(rows,self.targets,store=store,
-                    detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True,bound_attest=bound)
+                # Join the actual private prelaunch coordinator to the
+                # real disposable WAL/CAS. Only native root paths and
+                # physical observations are substituted, never the WAL.
+                from contextlib import contextmanager
+                from neutral_schema3_previous_physical import RunningBoundCutoverReceipt
+                locks = []
+                @contextmanager
+                def lock(*args):
+                    self.assertFalse(locks)
+                    locks.append(True)
+                    try:
+                        yield
+                    finally:
+                        locks.pop()
+                physical_receipt = RunningBoundCutoverReceipt(d["id"],"2"*64,
+                    d["base"],"8"*64,"5"*64,True,None,None,
+                    "native-managed-kernel-prior-quiescent")
+                def physical(current, **kwargs):
+                    self.assertEqual(locks,[True])
+                    self.assertEqual(current,store.read())
+                    return physical_receipt
+                def preimages(verified, targets, **kwargs):
+                    self.assertEqual(locks,[True])
+                    for name, row in verified.items():
+                        now, st = destination._target(targets[name],self.uid)
+                        if (now != row[0] or destination._target_identity(st) != row[2]):
+                            raise DestinationRefused("test_preimage_drift")
+                def write(s, record, raw, batch, targets, attest, *, before_save, bound_attest):
+                    self.assertIsNone(before_save)
+                    self.assertEqual(locks,[True])
+                    return _locked_shared_found_apply_journal(batch,targets,store=s,
+                        detail=record["detail"],plan_bytes=raw,uid=self.uid,
+                        attest=lambda *_: attest(),bound_attest=bound_attest)
+                after = destination._attest_found_after_locked
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                    return_value=(store,active,body,rows,self.targets,lambda:True)))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=lock))
+                observed = stack.enter_context(patch(
+                    "neutral_schema3_previous_physical._attest_running_found_prelaunch_locked",
+                    side_effect=physical))
+                stack.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",
+                    side_effect=preimages))
+                writer = stack.enter_context(patch.object(destination,"_write_shared_found_files_locked",
+                    side_effect=write))
+                stack.enter_context(patch.object(destination,"_attest_found_after_locked",
+                    side_effect=lambda batch,targets,record,uid: after(batch,targets,record,uid=self.uid)))
+                stack.enter_context(patch("auto_detect_owned_sources.read_owned",
+                    side_effect=lambda *a,**k: {name:self.targets[name].read_text()
+                                               for name in ("youtube","user")}))
+                observed.side_effect = RuntimeError("foreign kernel")
+                with self.assertRaisesRegex(RuntimeError,"foreign kernel"):
+                    destination._write_running_found_prelaunch_locked(d["id"],
+                        config_fd=4,config_digest=d["base"])
+                self.assertEqual(store.read(),active)
+                self.assert_old()
+                writer.assert_not_called()
+                self.assertEqual(locks,[])
+                observed.side_effect = physical
+                receipt = destination._write_running_found_prelaunch_locked(d["id"],
+                    config_fd=4,config_digest=d["base"])
+                self.assertEqual(locks,[])
+                self.assertEqual(writer.call_count,1)
+                self.assertGreater(observed.call_count,3)
                 self.assertEqual(receipt["journal_phase"],"found-files-written")
                 written = store.read()
                 self.assertEqual(written["running_predecessor"],marker)

@@ -630,13 +630,29 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
 def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                                         config_digest: str, stage: str,
                                         queue_fd: int | None = None):
-    """Original old/staged/restored physical image, never a new writer.
+    """Ordinary original physical image; never admits a changed Found plan."""
+    return _observe_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=config_digest, stage=stage, queue_fd=queue_fd,
+        found_prelaunch=False)
 
-    Private prelaunch observes D15's installed tree/backup after the
-    original Stop and before D16 launch or D17 IPFW staging. This is
-    an observation only: the existing ordinary path still fences changed
-    Found sources, and no caller may infer activation authority from it.
+
+def _attest_running_found_prelaunch_locked(record: dict, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None):
+    """Physical half of joined D15→D16 proof, not a launch or CAS permit.
+
+    Only the original destination writer calls this under its held P2
+    scope. The writer separately attests the exact preimages, each
+    attributed stage and all postimages. Do not reacquire P2 here.
     """
+    return _observe_running_bound_cutover_locked(record, config_fd=config_fd,
+        config_digest=config_digest, stage="prelaunch", queue_fd=queue_fd,
+        found_prelaunch=True)
+
+
+def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
+                                          config_digest: str, stage: str,
+                                          queue_fd: int | None, found_prelaunch: bool):
+    """Shared original read-only physical observer; no lifecycle authority."""
     import sys
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_minute import inspect_inert_release
@@ -654,10 +670,14 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
 
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
-            type(record) is not dict or "running_predecessor" not in record or "found" in record or
+            type(record) is not dict or "running_predecessor" not in record or
+            type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
+            (found_prelaunch and stage != "prelaunch") or
             stage not in ("before", "prelaunch", "staged", "restored", "saved", "final") or
             record.get("phase") not in {
-                "before": ("activating",), "prelaunch": ("activating",),
+                "before": ("activating",),
+                "prelaunch": (("activating", "found-files-writing", "found-files-written")
+                              if found_prelaunch else ("activating",)),
                 "restored": ("activating", "activated"),
                 "staged": ("activating", "activated"),
                 "saved": ("config-saved",), "final": ("config-saved",),
@@ -696,8 +716,9 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
         # Config: an import inside this branch would shadow it in observe().
         if detail["base"] == detail["candidate"]:
             if (detail["changed_fields"] != [] or enabled is not True or
-                    verify_seal(work, owner=0)["sha256"]["release"] !=
-                    verify_seal(old_work, owner=0)["sha256"]["release"]):
+                    (not found_prelaunch and
+                     verify_seal(work, owner=0)["sha256"]["release"] !=
+                     verify_seal(old_work, owner=0)["sha256"]["release"])):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_UNCHANGED_RESTART_SCOPE")
         if (type(enabled) is not bool or old_root["service"]["enabled"] is not True or
                 old_root["service"]["target_mode"] not in ("all", "list") or
@@ -710,8 +731,9 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
         # Original P2a is inherited, never acquired under Config.
         idle = _attest_running_cutover_producer_locked(record, config_fd=config_fd,
                                                        queue_fd=queue_fd)
-        with exclusive_destination_lock(AUTO_LOCK, 0):
-            _attest_managed_unchanged_found_locked(work, verify_seal(work, owner=0), 0)
+        if not found_prelaunch:
+            with exclusive_destination_lock(AUTO_LOCK, 0):
+                _attest_managed_unchanged_found_locked(work, verify_seal(work, owner=0), 0)
         _reject_cold_recovery_residue(COMMON_ACTIVE)
         if _present(parked) or _present(pending):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_ATOMIC_RESIDUE")
