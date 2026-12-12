@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""TZ6v5 S03d: actual old PID/FD9/CLI behaviour, expected RED, native disposable.
+"""TZ6v5 S03d: historical low-level PID witness and current public CLI/FD9.
 
-Never run on owner's device. This test does NOT implement operator --force.
-Only test-owned /bin/sleep may receive a signal. It proves the existing
-common.sh/launcher.sh executable path lacks a sealed owner/birth/epoch guard,
-and public service CLI is not yet V5-15/V5-16. The legacy engine is ABSENT.
+Never run on owner's device. Only test-owned /bin/sleep may receive a signal.
+The direct legacy launcher witness is not public --force authorization.
+The public help and held-FD9 refusal now enforce V5-16 and the BUSY boundary
+of V5-15. The engine is ABSENT; successful force retirement is not claimed.
 """
 from __future__ import annotations
 
@@ -108,23 +108,23 @@ def inspect_cli(lock: Path, original_config, original_ipfw) -> dict:
            "LIFECYCLE_LOCK_FILE": str(lock),
            "LOCKF_BIN": str(LOCKF),
            "PYTHONDONTWRITEBYTECODE": "1"}
-    # These are still read-only invalid option paths. The S05f1 strict
-    # reload option now emits its own fixed INVALID_ARGUMENT instead of
-    # the historical generic usage text; FD9/Config/IPFW remain untouched.
+    # S11-C implemented the formerly RED help contract. Require actual
+    # command-specific stdout and no lock/config/kernel side effects.
     help_result = run(["/bin/sh", str(SERVICE), "--help"], env=env)
     reload_result = run(["/bin/sh", str(SERVICE), "reload", "--help"],
                         env=env)
-    need(help_result.returncode == 64 and
-         reload_result.returncode == 64 and
-         "usage: zapret_service.sh" in help_result.stderr and
-         reload_result.stderr.strip() == "ERROR: INVALID_ARGUMENT",
-         "S03D_OLD_ACTUAL_HELP_RED_CHANGED_REQUIRE_NEW_GREEN")
-    need(not lock.exists(), "S03D_UNSUPPORTED_HELP_TOUCHED_FD9")
+    need(help_result.returncode == reload_result.returncode == 0 and
+         not help_result.stderr and not reload_result.stderr and
+         "start|stop|restart|reload|status" in help_result.stdout and
+         "Usage: zapret_service.sh reload" in reload_result.stdout and
+         "--check [--json]" in reload_result.stdout,
+         "S03D_CURRENT_HELP_CONTRACT_REFUSED")
+    need(not lock.exists(), "S03D_HELP_TOUCHED_FD9")
     need(snapshot(CONFIG) == original_config and
          ipfw_state() == original_ipfw,
          "S03D_HELP_MUTATED_FOREIGN_STATE")
-    return {"global_help_expected_red_rc64": True,
-            "reload_help_expected_red_rc64": True,
+    return {"global_help_rc0": True,
+            "reload_help_rc0": True,
             "help_fd9_unmodified": True}
 
 
@@ -206,7 +206,7 @@ def lock_evidence(lock: Path, before_config, before_ipfw) -> dict:
     # Kernel lock is held by a single test-owned /bin/sleep under REAL
     # FreeBSD /usr/bin/lockf; no mock lock or synthetic FD9 is used.
     # The production service must never enter a start under FD9 BUSY,
-    # even when the unimplemented --force token is present.
+    # even when the explicitly supported --force token is present.
     env = {**os.environ, "SCRIPT_DIR": str(SRC),
            "BACKEND_DIR": str(SRC / "backend"),
            "LIFECYCLE_LOCK_FILE": str(lock),
@@ -261,7 +261,7 @@ def lock_evidence(lock: Path, before_config, before_ipfw) -> dict:
              not ENGINE.exists() and not PIDFILE.exists(),
              "S03D_BUSY_FORCE_MUTATED_CONFIG_IPFW_OR_ENGINE")
         return {"actual_fd9_busy_start_force_rc75_no_mutation": True,
-                "force_parsed_or_authenticated": False}
+                "force_owner_attestation_reached": False}
     finally:
         if holder.poll() is None:
             holder.terminate()
@@ -288,9 +288,9 @@ def main() -> None:
     need(snapshot(CONFIG) == old_config and ipfw_state() == old_ipfw and
          not ENGINE.exists() and not PIDFILE.exists(),
          "S03D_POST_NATIVE_FOREIGN_STATE_CHANGED")
-    print("S03D_NATIVE_LEGACY_FORCE_RED=" +
+    print("S03D_NATIVE_LEGACY_PID_AND_CURRENT_CLI=" +
           json.dumps({**cli, **pid, **busy}, sort_keys=True))
-    print("S03D_ACTUAL_SOURCE_PID_FD9_EXPECTED_RED=PASS")
+    print("S03D_ACTUAL_HELP_AND_FD9_BUSY_CONTRACT=PASS")
     print("S03D_V5_15_FORCE_IMPLEMENTATION_NOT_CLAIMED=1")
     print("S03D_ACTUAL_FOREIGN_ROUTER_PID_NEVER_USED=1")
 

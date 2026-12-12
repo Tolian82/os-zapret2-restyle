@@ -985,6 +985,8 @@ jobs:
         run: sh scripts/test-shared-apply-stop.sh
       - name: "Common committed native reboot: Config/runtime/IPFW startup"
         run: sh scripts/test-shared-apply-boot.sh
+      - name: Original retired-N cleanup continuation before ordinary Start
+        run: sh scripts/test-retired-n-recovery-source.sh
       - name: Shared runtime candidate bundle content seal and crash refusal
         run: python3.13 scripts/test-shared-apply-seal.py
       - name: Single native Voice and Strategies Apply through existing configd action

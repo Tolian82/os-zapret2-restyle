@@ -1497,6 +1497,7 @@ shared_apply_stop_service()
     _shared_stop_force=0
     _shared_stop_force_result=
     _shared_stop_pending_auto=
+    _shared_stop_cleanup_only=0
     if [ "$#" -eq 2 ] && [ "${2#pending-auto:}" != "$2" ]; then
         # Private joined Apply only, both IDs revalidated against actual WAL.
         _shared_stop_pending_auto="${2#pending-auto:}"
@@ -1510,6 +1511,11 @@ shared_apply_stop_service()
     elif [ "$#" -eq 2 ] && [ "$2" = operator-force ]; then
         _shared_stop_operator=1
         _shared_stop_force=1
+        set -- "$1"
+    elif [ "$#" -eq 2 ] && [ "$2" = resume-cleanup ]; then
+        # Private Start/Boot continuation of an already authorized Stop.
+        # Never a new Stop request, operator force or process signal.
+        _shared_stop_cleanup_only=1
         set -- "$1"
     elif [ "$#" -eq 2 ] && [ "$2" = operator-stop ]; then
         # Only explicit public Stop passes this internal selector. No
@@ -1565,6 +1571,25 @@ shared_apply_stop_service()
     else
         _shared_stop_current=$(shared_apply_inspect_service) || return 69
         [ "$_shared_stop_current" = "$1" ] || return 69
+    fi
+    if [ "$_shared_stop_cleanup_only" = 1 ]; then
+        [ "$_shared_stop_page" = strategies ] || return 69
+        # Revalidate the exact committed exited Auto owner and durable
+        # checkpoint in the existing original Stop authority. A force
+        # intent, foreign owner or unknown IPFW suffix cannot qualify.
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-inspect "$_shared_stop_id") || return 69
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=inspect ] || return 70
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-resume "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=resume ] || return 70
+        shared_apply_retire_stopped_original_service || return 70
+        _shared_stop_cleanup_receipt=$(preflight_shared_apply_journal \
+            common-bound-auto-stop-cleanup-finish "$_shared_stop_id") || return 70
+        [ "$_shared_stop_cleanup_receipt" = native-common-stop-cleanup=finish ] || return 70
+        [ "$(shared_apply_inspect_service)" = "$1" ] || return 70
+        printf 'native-common-stopped=%s\n' "$_shared_stop_id"
+        return 0
     fi
     # Explicit idempotent operator Stop AFTER genuine original P1 + physical
     # terminal ACK. The old sealed release differs only in proved managed
@@ -2054,6 +2079,21 @@ shared_apply_boot_receipt_verified_service()
     [ "$_shared_boot_receipt_valid" = verified ]
 }
 
+# Existing Boot calls public Start. The read-only cleanup witness must
+# positively identify an interrupted Stop before that Start may delegate
+# to the canonical Stop continuation. Unknown evidence leaves the normal
+# (still fail-closed) Start admission unchanged.
+shared_apply_boot_pending_cleanup_service()
+{
+    [ "$#" -eq 2 ] || return 64
+    [ "$1" = "committed $2 strategies" ] || return 69
+    _shared_boot_cleanup_probe=$(preflight_shared_apply_journal \
+        common-bound-auto-stop-cleanup-inspect "$2" 2>/dev/null) || return 69
+    [ "$_shared_boot_cleanup_probe" = native-common-stop-cleanup=inspect ] || return 70
+    _shared_boot_cleanup_result=$(shared_apply_stop_service "$1" resume-cleanup) || return 70
+    [ "$_shared_boot_cleanup_result" = "native-common-stopped=$2" ] || return 70
+}
+
 shared_apply_boot_service()
 {
     case "$#:${2:-}" in 1:|2:start|2:reconfigure) ;; *) return 64 ;; esac
@@ -2087,6 +2127,15 @@ shared_apply_boot_service()
     fi
     if [ "${2:-}" = start ]; then
         if ! preflight_shared_apply_journal common-apply 2>/dev/null; then
+            if [ "$_shared_boot_page" = strategies ]; then
+                _shared_boot_cleanup_rc=0
+                shared_apply_boot_pending_cleanup_service "$1" "$_shared_boot_id" ||
+                    _shared_boot_cleanup_rc=$?
+                # No positive checkpoint: ordinary Start retains all
+                # its original fences. Once admitted, a failed recovery
+                # can NEVER fall through to any Start.
+                case "$_shared_boot_cleanup_rc" in 0|69) ;; *) return 70 ;; esac
+            fi
             _shared_boot_preflight=$(preflight_shared_apply_journal common-bound-start \
                 "$_shared_boot_id" "$_shared_boot_page") || return 69
             case "$_shared_boot_preflight" in

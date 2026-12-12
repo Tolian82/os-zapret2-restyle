@@ -40,6 +40,7 @@ chmod 0700 "${PYTHON_RUNTIME}"
 SOURCE=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh
 RUNTIME=$(dirname "$SOURCE")/backend/apply_runtime.sh
 sed -n '/^shared_apply_boot_service()$/,/^}$/p' "$SOURCE" > "$ROOT/boot.sh"
+sed -n '/^shared_apply_boot_pending_cleanup_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
 sed -n '/^shared_apply_boot_receipt_verified_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
 sed -n '/^shared_apply_recover_managed_cold_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
 sed -n '/^shared_apply_finish_stopped_choice_service()$/,/^}$/p' "$SOURCE" >> "$ROOT/boot.sh"
