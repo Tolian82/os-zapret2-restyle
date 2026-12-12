@@ -430,7 +430,11 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     self.assertEqual(locks,[True])
                     for name, row in verified.items():
                         now, st = destination._target(targets[name],self.uid)
-                        if (now != row[0] or destination._target_identity(st) != row[2]):
+                        # Same five-field before-image as the canonical
+                        # original P2 batch, not the extended security pin.
+                        identity = (st.st_dev, st.st_ino, st.st_ctime_ns,
+                                    st.st_mtime_ns, st.st_size)
+                        if (now != row[0] or identity != row[2]):
                             raise DestinationRefused("test_preimage_drift")
                 def write(s, record, raw, batch, targets, attest, *, before_save, bound_attest):
                     self.assertIsNone(before_save)
