@@ -96,6 +96,7 @@ jobs:
                 OriginalFd9SourceGate.test_s13_public_list_dispatch_uses_only_original_managed_writer \
                 OriginalFd9SourceGate.test_s10_locked_running_recheck_uses_same_original_source_and_decision
               run_check python3 scripts/test-tz6v5-s05f1-reload-check.py
+              run_check python3 scripts/tz6v5-s05a-status-json-native.py --self-test
               run_check python3 scripts/test-nce-list-lifecycle-source.py
               run_check python3 scripts/stage2-opnsense-schema3-native-lifecycle.py --self-test
               run_check python3 scripts/test-tz6v5-s11-lifecycle-result.py
