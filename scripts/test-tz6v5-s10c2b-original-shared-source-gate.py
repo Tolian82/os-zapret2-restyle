@@ -3906,15 +3906,62 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",return_value=manifest))
                 stack.enter_context(patch("voice_ipfw_adapter.FreeBSDIPFWAdapter"))
                 kernel = stack.enter_context(patch("voice_firewall_transaction.verify_prior_state"))
-                stack.enter_context(patch.object(physical,"_full_prior_tree",return_value=release))
-                stack.enter_context(patch.object(physical,"_running_native",return_value=running))
-                stack.enter_context(patch.object(physical,"_running_executable_identity",return_value=executable))
+                trees = stack.enter_context(patch.object(physical,"_full_prior_tree",return_value=release))
+                engine_process = stack.enter_context(patch.object(physical,"_running_native",return_value=running))
+                executable_proof = stack.enter_context(patch.object(physical,"_running_executable_identity",return_value=executable))
+                zero = stack.enter_context(patch("neutral_schema3_quiescent_preimage._zero_processes"))
                 self.assertEqual(physical.attest_running_bound_cutover_locked(record,
                     config_fd=4,config_digest=base,stage="before"),proof)
                 self.assertEqual(found.call_count,2)
                 self.assertEqual(kernel.call_count,2)
                 self.assertEqual(check.call_count,2 if changed else 6)
+                # Actual D15 -> D16 read-only observer. The old release is
+                # no longer at ACTIVE, and neither engine nor monitor may
+                # exist. Only old IPFW may be present before D17.
+                backup = physical.COMMON_ACTIVE.with_name("runtime-v2-backups") / (
+                    physical.COMMON_ACTIVE.name + "-" + op)
+                new_tree = "6"*64 if changed else release
+                def installed_tree(work, path, uid):
+                    if (work.name,path,uid) == (op,physical.COMMON_ACTIVE,0):
+                        return new_tree
+                    if (work.name,path,uid) == (old_id,backup,0):
+                        return release
+                    raise AssertionError("incorrect prelaunch physical path")
+                trees.side_effect = installed_tree
+                engine_process.reset_mock()
+                executable_proof.reset_mock()
+                kernel.reset_mock()
+                found.reset_mock()
+                receipt = physical.attest_running_bound_cutover_locked(record,
+                    config_fd=4,config_digest=base,stage="prelaunch")
+                self.assertEqual(receipt,physical.RunningBoundCutoverReceipt(
+                    op,root,base,new_tree,release,True,None,None,
+                    "native-managed-kernel-prior-quiescent"))
+                self.assertEqual(zero.call_count,2)
+                self.assertEqual(kernel.call_count,2)
+                self.assertEqual(found.call_count,2)
+                engine_process.assert_not_called()
+                executable_proof.assert_not_called()
+                zero.side_effect = RuntimeError("orphan process")
+                with self.assertRaisesRegex(RuntimeError,"orphan process"):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="prelaunch")
+                zero.side_effect = None
+                trees.side_effect = lambda work,path,uid: "7"*64 if path == backup else new_tree
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"BACKUP_CHANGED"):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="prelaunch")
+                trees.side_effect = installed_tree
+                kernel.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaisesRegex(RuntimeError,"foreign IPFW"):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="prelaunch")
+                kernel.side_effect = None
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest="8"*64,stage="prelaunch")
                 # A changed P1 preimage remains a hard refusal, not a fallback.
+                trees.side_effect = None
                 found.side_effect = physical.PreviousPhysicalRefused("changed source")
                 with self.assertRaises(physical.PreviousPhysicalRefused):
                     physical.attest_running_bound_cutover_locked(record,

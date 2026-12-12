@@ -630,7 +630,13 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
 def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                                         config_digest: str, stage: str,
                                         queue_fd: int | None = None):
-    """Original old/staged/restored physical image, never a new writer."""
+    """Original old/staged/restored physical image, never a new writer.
+
+    Private prelaunch observes D15's installed tree/backup after the
+    original Stop and before D16 launch or D17 IPFW staging. This is
+    an observation only: the existing ordinary path still fences changed
+    Found sources, and no caller may infer activation authority from it.
+    """
     import sys
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_minute import inspect_inert_release
@@ -649,9 +655,10 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(record) is not dict or "running_predecessor" not in record or
-            stage not in ("before", "staged", "restored", "saved", "final") or
+            stage not in ("before", "prelaunch", "staged", "restored", "saved", "final") or
             record.get("phase") not in {
-                "before": ("activating",), "restored": ("activating", "activated"),
+                "before": ("activating",), "prelaunch": ("activating",),
+                "restored": ("activating", "activated"),
                 "staged": ("activating", "activated"),
                 "saved": ("config-saved",), "final": ("config-saved",),
             }[stage]):
@@ -716,28 +723,39 @@ def attest_running_bound_cutover_locked(record: dict, *, config_fd: int,
                for m in (old_manifest, new_manifest)):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
         reader = FreeBSDIPFWAdapter(19000, 19099)
-        if stage in ("staged", "saved", "final"):
+        if stage in ("prelaunch", "staged", "saved", "final"):
             tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             old_tree = _full_prior_tree(old_work, backup, 0)
             if old_tree != record["running_predecessor"]["release_sha256"]:
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_CHANGED")
-            if stage == "staged":
+            if stage == "prelaunch":
+                if (enabled is not True or detail["page"] != "strategies" or
+                        prior["page"] != "strategies"):
+                    raise PreviousPhysicalRefused("RUNNING_CUTOVER_PRELAUNCH_SCOPE")
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                # D17 has not staged anything yet. Include the candidate's
+                # table names in the prior-state verification so a foreign
+                # future table cannot become authorized by this receipt.
+                verify_prior_state(reader, old_manifest, new_manifest)
+            elif stage == "staged":
                 verify_staged_state(reader, old_manifest, new_manifest)
             elif stage == "saved":
                 plan_postcommit_cleanup(reader, old_manifest, new_manifest)
             else:
                 verify_prior_state(reader, new_manifest, new_manifest)
             running = executable = None
-            if enabled:
-                running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
-                                          monitor_pidfile=MONITOR_PID)
-                executable = _running_executable_identity(running.pid, engine["engine_sha256"],
-                    executable=Path(CHILD_EXEC), runner=subprocess.run)
-            else:
-                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            if stage != "prelaunch":
+                if enabled:
+                    running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
+                                              monitor_pidfile=MONITOR_PID)
+                    executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                        executable=Path(CHILD_EXEC), runner=subprocess.run)
+                else:
+                    _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
             result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"],
                 detail["base"], tree, old_tree, enabled, running, executable,
-                {"staged": "native-managed-kernel-staged",
+                {"prelaunch": "native-managed-kernel-prior-quiescent",
+                 "staged": "native-managed-kernel-staged",
                  "saved": "native-managed-kernel-saved",
                  "final": "native-managed-kernel-final"}[stage])
         else:
