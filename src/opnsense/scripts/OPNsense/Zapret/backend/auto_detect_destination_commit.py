@@ -2690,6 +2690,68 @@ def _restore_running_found_intact_locked(operation_id: str, *, config_fd: int,
         return result
 
 
+def _restore_running_found_quiescent_locked(operation_id: str, *, config_fd: int,
+                                             config_digest: str, queue_fd: int | None = None) -> dict:
+    """Restore attributed files while the D15 backup and stopped census hold.
+
+    This is only the nonterminal file half of joined rollback. The original
+    runtime tree and process must still be restored by the lifecycle owner.
+    No candidate launch or Config write is authorized by this checkpoint.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+
+    def scope(current):
+        return (current["phase"] in ("activating", "found-files-writing",
+                                      "found-files-written", "found-restoring") and
+                "running_predecessor" in current)
+
+    if not scope(original) or config_digest != original["detail"]["base"]:
+        raise DestinationRefused("running_found_quiescent_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    with exclusive_destination_lock(AUTO_LOCK, 0):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if witness is None or not scope(current) or not witness(current):
+                raise DestinationRefused("running_found_quiescent_owner_changed")
+            value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-quiescent", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if (type(value) is not RunningBoundCutoverReceipt or
+                    value.generation != operation_id or
+                    value.root_sha256 != original["manifest"]["root_sha256"] or
+                    value.config_base_sha256 != config_digest or
+                    value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                    value.enabled is not True or value.running is not None or
+                    value.executable_identity is not None or
+                    value.kernel_state != "native-managed-kernel-prior-quiescent" or
+                    not witness(current)):
+                raise DestinationRefused("running_found_quiescent_physical_refused")
+            return value
+
+        first = observe(original)
+
+        def bound(current):
+            return observe(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_quiescent_physical_changed")
+        result = _restore_found_preimages_locked(rows, targets, store=store, record=original,
+            plan_bytes=raw, uid=0, attest=attest, bound_attest=bound)
+        if result["phase"] != "found-restoring" or not bound(result):
+            raise DestinationRefused("running_found_quiescent_readback_refused")
+        return result
+
+
 def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,
                                           config_digest: str, queue_fd: int | None = None) -> dict:
     """Join original D15 physical proof and original P2 writer, no launch.

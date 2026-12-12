@@ -686,19 +686,23 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
 
     found_prepared = found_prelaunch is True and stage == "prepared"
     found_intact = found_prelaunch is True and stage == "rollback-intact"
+    found_quiescent = found_prelaunch is True and stage == "rollback-quiescent"
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(record) is not dict or
             ("running_predecessor" in record) != (not found_prepared) or
             type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
-            (found_prelaunch and stage not in ("prepared", "prelaunch", "rollback-intact")) or
-            (not found_prelaunch and stage == "rollback-intact") or
+            (found_prelaunch and stage not in ("prepared", "prelaunch", "rollback-intact",
+                                               "rollback-quiescent")) or
+            (not found_prelaunch and stage in ("rollback-intact", "rollback-quiescent")) or
             (not found_prepared and (stage == "prepared" or idle_pin is not None)) or
             stage not in ("prepared", "before", "prelaunch", "staged", "restored", "saved", "final",
-                          "rollback-intact") or
+                          "rollback-intact", "rollback-quiescent") or
             record.get("phase") not in {
                 "prepared": ("prepared",),
                 "rollback-intact": ("activating", "found-restoring"),
+                "rollback-quiescent": ("activating", "found-files-writing", "found-files-written",
+                                       "found-restoring"),
                 "before": ("activating",),
                 "prelaunch": (("activating", "found-files-writing", "found-files-written")
                               if found_prelaunch else ("activating",)),
@@ -723,6 +727,8 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             {} if idle_pin is None else {"idle_producer_sha256": idle_pin})}
     else:
         _validate_running_predecessor(record)
+        if found_quiescent:
+            _validate_record(record)
         if found_intact:
             # This route proves the original owner is still intact, not
             # an owner that was relaunched after Stop. The caller must
@@ -792,12 +798,12 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                for m in (old_manifest, new_manifest)):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
         reader = FreeBSDIPFWAdapter(19000, 19099)
-        if stage in ("prelaunch", "staged", "saved", "final"):
+        if stage in ("prelaunch", "staged", "saved", "final", "rollback-quiescent"):
             tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             old_tree = _full_prior_tree(old_work, backup, 0)
             if old_tree != record["running_predecessor"]["release_sha256"]:
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_CHANGED")
-            if stage == "prelaunch":
+            if stage in ("prelaunch", "rollback-quiescent"):
                 if (enabled is not True or detail["page"] != "strategies" or
                         prior["page"] != "strategies"):
                     raise PreviousPhysicalRefused("RUNNING_CUTOVER_PRELAUNCH_SCOPE")
@@ -813,7 +819,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             else:
                 verify_prior_state(reader, new_manifest, new_manifest)
             running = executable = None
-            if stage != "prelaunch":
+            if stage not in ("prelaunch", "rollback-quiescent"):
                 if enabled:
                     running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
                                               monitor_pidfile=MONITOR_PID)
@@ -824,6 +830,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             result = RunningBoundCutoverReceipt(detail["id"], pin["root_sha256"],
                 detail["base"], tree, old_tree, enabled, running, executable,
                 {"prelaunch": "native-managed-kernel-prior-quiescent",
+                 "rollback-quiescent": "native-managed-kernel-prior-quiescent",
                  "staged": "native-managed-kernel-staged",
                  "saved": "native-managed-kernel-saved",
                  "final": "native-managed-kernel-final"}[stage])

@@ -652,8 +652,46 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                         record=written,plan_bytes=body,uid=self.uid,attest=lambda: True,bound_attest=bound)
                 self.assertEqual(store.read(),written)
                 self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
-                restored = destination._restore_found_preimages_locked(rows,self.targets,store=store,
-                    record=written,plan_bytes=body,uid=self.uid,attest=lambda: True,bound_attest=bound)
+                # Actual quiescent coordinator: the file writer has staged
+                # all three sources; no old/new engine may be live. Only
+                # physical edges and native owner UID are fixture substitutes.
+                def quiescent_context(*args, **kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return store,store.read(),body,rows,self.targets,lambda:True
+                actual_restore = destination._restore_found_preimages_locked
+                def local_restore_quiescent(*args, **kwargs):
+                    self.assertEqual((locks,kwargs["uid"]),([True],0))
+                    return actual_restore(*args,**{**kwargs,"uid":self.uid})
+                def quiescent_physical(current, **kwargs):
+                    self.assertEqual((locks,kwargs["stage"],kwargs["found_prelaunch"]),
+                        ([True],"rollback-quiescent",True))
+                    return physical(current,**kwargs)
+                with ExitStack() as quiescent:
+                    quiescent.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    quiescent.enter_context(patch.object(destination,"_restore_found_preimages_locked",
+                        side_effect=local_restore_quiescent))
+                    physical_observation = quiescent.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=quiescent_physical))
+                    before_wal = (store.root / "operation.json").read_bytes()
+                    def restore_quiescent():
+                        return destination._restore_running_found_quiescent_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    physical_observation.side_effect = RuntimeError("orphan process")
+                    with self.assertRaisesRegex(RuntimeError,"orphan process"):
+                        restore_quiescent()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),before_wal)
+                    physical_observation.side_effect = [physical_receipt,
+                        replace(physical_receipt,release_sha256="9"*64)]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        restore_quiescent()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),before_wal)
+                    self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                    physical_observation.side_effect = quiescent_physical
+                    restored = restore_quiescent()
+                    self.assertEqual(restore_quiescent(),restored)
+                    self.assertEqual(locks,[])
                 self.assert_old()
                 self.assertEqual(restored["phase"],"found-restoring")
                 self.assertEqual(restored["running_predecessor"],marker)

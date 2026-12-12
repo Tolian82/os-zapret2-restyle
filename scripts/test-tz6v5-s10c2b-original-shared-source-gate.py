@@ -4055,6 +4055,38 @@ class OriginalFd9SourceGate(unittest.TestCase):
                 with self.assertRaises(physical.PreviousPhysicalRefused):
                     physical._attest_running_found_prelaunch_locked(record,
                         config_fd=4,config_digest=base)
+                # A rollback-only observation may still use the exact
+                # D15 backup and candidate tree after the original Stop.
+                def quiescent():
+                    return physical._observe_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="rollback-quiescent",
+                        queue_fd=None,found_prelaunch=True)
+                self.assertEqual(quiescent(),combined)
+                locks.assert_not_called()
+                found.assert_not_called()
+                with self.assertRaises(physical.PreviousPhysicalRefused):
+                    physical.attest_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="rollback-quiescent")
+                zero.side_effect = RuntimeError("orphan process")
+                with self.assertRaisesRegex(RuntimeError,"orphan process"):
+                    quiescent()
+                zero.side_effect = None
+                kernel.side_effect = RuntimeError("foreign IPFW")
+                with self.assertRaisesRegex(RuntimeError,"foreign IPFW"):
+                    quiescent()
+                kernel.side_effect = None
+                trees.side_effect = lambda work,path,uid: "7"*64 if path == backup else new_tree
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"BACKUP_CHANGED"):
+                    quiescent()
+                trees.side_effect = installed_tree
+                for phase in ("activating", "found-files-writing"):
+                    record["phase"] = phase
+                    record["found"].pop("restoring",None)
+                    if phase == "activating":
+                        record["found"].pop("stages",None)
+                    else:
+                        record["found"]["stages"] = {}
+                    self.assertEqual(quiescent(),combined)
                 record.clear()
                 record.update(ordinary)
                 check.side_effect = None
