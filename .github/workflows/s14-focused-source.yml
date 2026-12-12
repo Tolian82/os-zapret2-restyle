@@ -125,6 +125,7 @@ jobs:
               run_check sh scripts/test-tz6v5-s05b2b2-original-producer.sh
               run_check sh scripts/test-s13-stopped-apply-receipt.sh
               run_check sh scripts/test-voice-common-apply-runtime.sh
+              run_check sh scripts/test-shared-apply-execute.sh
               run_check python3 scripts/test-tz6v5-s03e-public-cli-locale-red-native.py --early-cli
               run_check python3 scripts/test-tz6v5-s03d-pid-fd9-force-red-native.py --pid-source
               run_check sh scripts/test-shared-apply-boot.sh
@@ -141,6 +142,7 @@ jobs:
             gui-node)
               run_check python3 scripts/test-strategies-i18n.py
               run_check python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
+              run_check python3 scripts/p3-browser-i18n.py --self-test
               run_check python3 scripts/test-voice-gui-contract.py
               ;;
             *) exit 69 ;;
