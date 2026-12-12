@@ -4417,6 +4417,26 @@ orchestrator_build_release "$1" "$2" "$3" "$4" "$5" "$6" shared-candidate "$7"
                                 third_after_active)
                             self.assertIn(
                                 b"beta.org\n", targets["user"].read_bytes())
+                            third_journal = third_slot / "destination"
+                            installed_receipt = (
+                                third_journal / "barrier-user-installed.json")
+                            self.assertTrue(installed_receipt.is_file())
+                            original_receipt = installed_receipt.read_bytes()
+                            try:
+                                installed_receipt.write_bytes(b"{}\n")
+                                with self.assertRaises(V2OriginalConfigRefused):
+                                    seal_third_slot()
+                            finally:
+                                installed_receipt.write_bytes(original_receipt)
+                            foreign_receipt = third_journal / "foreign.json"
+                            try:
+                                foreign_receipt.write_bytes(b"{}\n")
+                                with self.assertRaises(V2OriginalConfigRefused):
+                                    seal_third_slot()
+                            finally:
+                                foreign_receipt.unlink()
+                            self.assertEqual(next_active.read_bytes(),
+                                             third_after_active)
                             self.assertEqual(
                                 third_commit_fixture(), third_checkpoint)
                             self.assertEqual(

@@ -21,7 +21,10 @@ from auto_detect_original_lock_handoff import (
 )
 from auto_detect_queue import QueueSafetyError
 from auto_detect_owner import LearningGenerationProof
-from auto_detect_destination_commit import DestinationCommit, DestinationRefused
+from auto_detect_destination_commit import (
+    DestinationCommit, DestinationRefused, qualified_destination_plan,
+)
+from original_p1_inode_barrier import RECEIPTS
 from auto_detect_debug_window import DebugWindowRefused
 from auto_detect_original_v2_model import (
     V2OriginalConfigRefused, preview_original_learning_late_tails_locked,
@@ -311,14 +314,16 @@ def prepare_third_source_locked(
                     "original_third_archive_without_prepared_ack")
             from auto_detect_original_native_archive import _read_archive_plan
             _read_archive_plan(writer, proof)
+        destination_names = set()
         if "destination" in names_slot:
             if "intent.json" not in names_slot:
                 raise V2OriginalConfigRefused(
                     "original_third_source_destination_before_intent")
             journal = slot / "destination"
             _directory(journal, uid)
-            if set(os.listdir(journal)) - {
-                    "plan.json", "checkpoint.json"}:
+            destination_names = set(os.listdir(journal))
+            if (destination_names - ({"plan.json", "checkpoint.json"} | RECEIPTS) or
+                    (destination_names and "plan.json" not in destination_names)):
                 raise V2OriginalConfigRefused(
                     "original_third_source_foreign_destination_files")
         native = slot / "native"
@@ -381,6 +386,12 @@ def prepare_third_source_locked(
                         for name, raw in repacked)):
                 raise V2OriginalConfigRefused(
                     "original_third_source_sealed_replay_changed")
+            if destination_names:
+                # The original destination reader checks plan/source binding
+                # and the exact P1 barrier receipt chain. A filename alone
+                # is never a replay authorization.
+                qualified_destination_plan(
+                    slot, record, uid, targets=writer.targets)
             held()
             return {
                 "generation": proof.generation, "sequence": 2,
