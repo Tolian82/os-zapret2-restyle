@@ -2774,13 +2774,10 @@ def _attest_found_restored_locked(rows: dict, targets: dict, record: dict, *, ui
     return tuple(observed)
 
 
-def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
-                                          config_digest: str, queue_fd: int | None = None):
-    """Observe the joined rollback, not a terminal receipt or lifecycle permit.
-
-    File and physical evidence must agree throughout one original P2 scope.
-    No caller may use the returned observation after lock release to write WAL.
-    """
+def _with_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                         config_digest: str, queue_fd: int | None,
+                                         continue_locked):
+    """Keep the original P2 scope through the selected private continuation."""
     from auto_detect_gui_hostlist import AUTO_LOCK
     from neutral_schema3_previous_physical import (
         LockedRunningPredecessor, _observe_running_bound_cutover_locked)
@@ -2814,8 +2811,33 @@ def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
             return files, proof
 
         first = observe(original)
+        return continue_locked(store, original, raw, first, observe)
+
+
+def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None):
+    """Observe the joined rollback, not a terminal receipt or lifecycle permit."""
+    def attest(store, original, raw, first, observe):
         store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
         return original, first[1]
+
+    return _with_running_found_restored_locked(operation_id, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, continue_locked=attest)
+
+
+def _finish_running_found_restored_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None) -> dict:
+    """Private terminal checkpoint for the already restored warm owner.
+
+    No physical actuator, new lock, Config save or installed entry. Never
+    use a proof returned after P2 release to clear a recovery obligation.
+    """
+    def finish(store, original, raw, first, observe):
+        return store._finish_running_found_rollback(original, raw, config_fd=config_fd,
+            config_digest=config_digest, first=first, observe=observe)
+
+    return _with_running_found_restored_locked(operation_id, config_fd=config_fd,
+        config_digest=config_digest, queue_fd=queue_fd, continue_locked=finish)
 
 
 def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,

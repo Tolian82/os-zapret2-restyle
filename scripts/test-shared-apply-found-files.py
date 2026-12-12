@@ -749,6 +749,60 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 self.assertEqual(store.read(),restored)
                 self.assertFalse(store.advisory()["safe_to_mutate"])
                 self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+                # Finalization is a separate private continuation, not a
+                # permission exported by the read-only joined observer.
+                config_path = self.root / ("config-" + str(changed))
+                config_path.write_bytes(b"original config fixture")
+                with config_path.open("r+b") as config, ExitStack() as finish:
+                    fd = config.fileno()
+                    finish.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    finish.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files))
+                    observed = finish.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_restored))
+                    def terminal(image=d["base"]):
+                        return destination._finish_running_found_restored_locked(d["id"],
+                            config_fd=fd,config_digest=image)
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        terminal("8"*64)
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    observed.side_effect = [replacement,proof]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    observed.side_effect = observe_restored
+                    real_sync = os.fsync
+                    def broken_sync(descriptor):
+                        if descriptor == fd:
+                            self.assertEqual(locks,[True])
+                            raise OSError("config sync failed")
+                        return real_sync(descriptor)
+                    with patch("shared_apply_operation.os.fsync",side_effect=broken_sync):
+                        with self.assertRaisesRegex(OSError,"config sync failed"):
+                            terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            terminal()
+                    self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
+                    def guarded_sync(descriptor):
+                        self.assertEqual(locks,[True])
+                        return real_sync(descriptor)
+                    with patch("shared_apply_operation.os.fsync",side_effect=guarded_sync) as sync:
+                        result = terminal()
+                        self.assertIn(unittest.mock.call(fd),sync.call_args_list)
+                    self.assertEqual(locks,[])
+                    self.assertEqual(result,{**{k:v for k,v in restored.items()
+                        if k not in ("found","running_predecessor")},"phase":"restored"})
+                    self.assertEqual(store.read(),result)
+                    from shared_apply_operation import committed_owner, committed_manifest
+                    self.assertEqual(committed_owner(result),prior)
+                    self.assertEqual(committed_manifest(result),prepared["previous_manifest"])
+                    self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                    self.assert_old()
 
     def test_journal_rollback_resumes_after_partial_write_and_rollback_crash(self):
         journal, _, body, apply = self.journaled()

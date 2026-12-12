@@ -2260,6 +2260,45 @@ class SharedApplyOperation:
             **record, "found": {**record["found"], "restoring": restoring},
         }, bound_attest)
 
+    def _finish_running_found_rollback(self, record: dict, sealed_plan: bytes, *,
+                                       config_fd: int, config_digest: str, first, observe) -> dict:
+        """Clear both obligations only after original joined restore proof.
+
+        The private destination caller retains FD9, Config and P2 through
+        this original WAL writer. The generic file-only rollback stays fenced.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        _validate_record(record)
+        if (record["phase"] != FOUND_RESTORING or "running_predecessor" not in record or
+                "found" not in record or self.read() != record or
+                type(sealed_plan) is not bytes or not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                config_digest != record["detail"]["base"] or not callable(observe) or
+                type(first) is not tuple or len(first) != 2):
+            raise SharedOperationError("original RUNNING Found restoration scope refused")
+        files, proof = first
+        if (type(files) is not tuple or len(files) != len(FOUND_NAMES) or
+                any(type(row) is not tuple or len(row) != 3 or row[0] != name or
+                    row[1] not in ("before", "restored")
+                    for row, name in zip(files, FOUND_NAMES)) or
+                _running_predecessor_pin(record, proof)["release_sha256"] !=
+                record["running_predecessor"]["release_sha256"]):
+            raise SharedOperationError("original RUNNING Found restored proof refused")
+        result = {k: v for k, v in record.items() if k not in ("found", "running_predecessor")}
+        result["phase"] = "restored"
+        _validate_record(result)
+        os.fsync(config_fd)
+
+        def witness(current):
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            return observe(current) == first
+
+        return self._persist_found_checkpoint(record, result, witness)
+
     def advance_found_runtime(self, phase: str, record: dict, sealed_plan: bytes, attest) -> dict:
         """Keep the file intent through the ordinary runtime/IPFW lifecycle."""
         if ("found" not in record or
