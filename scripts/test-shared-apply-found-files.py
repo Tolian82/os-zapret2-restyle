@@ -417,6 +417,33 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                         gate._begin_native_running_found_prepared_fd9(witness,4,config_digest=d["base"])
                     self.assertEqual(store.read(),prepared)
                     self.assert_old()
+                    # Compare the outer proof with every observation by the
+                    # original writer, before any durable transition. A/B/B
+                    # used to pin B and refuse only at the final readback.
+                    drift = (
+                        ("release", (replace(proof, release_sha256="7"*64), None)),
+                        ("birth", (replace(proof, running=replace(running, started="changed")), None)),
+                        ("idle", (proof, "8"*64)),
+                    )
+                    for label, different in drift:
+                        for when in (1, 2):
+                            with self.subTest(drift=label, observation=when):
+                                # Isolate each negative case so a RED write
+                                # cannot contaminate the subsequent cases.
+                                original_store = store
+                                try:
+                                    store = SharedApplyOperation(self.root / (
+                                        f"drift-{changed}-{label}-{when}"), owner=self.uid)
+                                    store._persist_record(prepared)
+                                    self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                                    native.side_effect = [(proof,None)]*when + [different]*4
+                                    with self.assertRaises((SharedOperationError, gate.OriginalSourceGateRefused)):
+                                        gate._begin_native_running_found_prepared_fd9(witness,4,config_digest=d["base"])
+                                    self.assertEqual((store.root / "operation.json").read_bytes(),original)
+                                    self.assertEqual(store.read(),prepared)
+                                    self.assert_old()
+                                finally:
+                                    store = original_store
                     native.side_effect = None
                     active, actual = gate._begin_native_running_found_prepared_fd9(
                         witness,4,config_digest=d["base"])

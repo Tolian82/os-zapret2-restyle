@@ -1903,8 +1903,15 @@ def _begin_native_running_found_prepared_fd9(witness: FoundPreparedSourceReceipt
             return proof, idle
 
         first = observe()
+
+        def reobserve():
+            current = observe()
+            if current != first:
+                raise OriginalSourceGateRefused("RUNNING_FOUND_PREPARED_PROOF_CHANGED")
+            return current
+
         record = store._begin_running_found_files(before, raw, config_fd=config_fd,
-            config_digest=config_digest, observe=observe)
+            config_digest=config_digest, observe=reobserve)
         if (store.read() != record or record != {**before, "phase": "activating",
                 "running_predecessor": _running_predecessor_pin(
                     before, first[0], idle_producer=first[1])}):
