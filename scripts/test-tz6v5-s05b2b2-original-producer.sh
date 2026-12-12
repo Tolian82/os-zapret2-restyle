@@ -8,6 +8,7 @@ SOURCE=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 RUNTIME="$SOURCE/src/opnsense/scripts/OPNsense/Zapret/backend/apply_runtime.sh"
 SERVICE="$SOURCE/src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh"
 sed -n '/^apply_runtime_abort_after_launcher_failure()$/,/^}$/p' "$RUNTIME" > "$ROOT/abort.sh"
+sed -n '/^apply_runtime_finish_abort()$/,/^}$/p' "$RUNTIME" >> "$ROOT/abort.sh"
 sed -n '/^shared_apply_unbound_root_preflight_service()$/,/^}$/p' "$SERVICE" > "$ROOT/owner.sh"
 sed -n '/^shared_apply_activate_and_commit_service()$/,/^}$/p' "$SERVICE" >> "$ROOT/owner.sh"
 [ -s "$ROOT/abort.sh" ] && [ -s "$ROOT/owner.sh" ] || fail "production functions absent"

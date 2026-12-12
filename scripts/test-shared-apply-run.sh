@@ -611,7 +611,10 @@ PY
 echo 'PASS: original-FD9 one-request shared Voice/Strategies transaction, source gate and configd action'
 # Execute the actual sealed RUNNING Found transport, not only its selector.
 (
-    sed -n '/^shared_apply_execute_bound_found_service()$/,/^}$/p' "$SOURCE" > "$TMP/bound-found.sh"
+    # Portable source fixture: retain the exact production jq predicates;
+    # only resolve the executable through the runner PATH instead of FreeBSD.
+    sed -n '/^shared_apply_execute_bound_found_service()$/,/^}$/p' "$SOURCE" |
+        sed 's|/usr/local/bin/jq|jq|g' > "$TMP/bound-found.sh"
     . "$TMP/bound-found.sh"
     _shared_run_page=strategies
     _shared_prepare_receipt="prepared-id=$ID"
@@ -629,7 +632,7 @@ echo 'PASS: original-FD9 one-request shared Voice/Strategies transaction, source
     }
     shared_apply_bundle_service() { [ "$1:$2" = "verify:$ID" ]; }
     shared_apply_original_source_gate() { [ "$1:$2" = "$ID:--sealed" ]; }
-    shared_apply_json_field() { /usr/local/bin/jq -er "$1"; }
+    shared_apply_json_field() { jq -er "$1"; }
     shared_apply_native_config() {
         [ "$2:$3" = "$ID:strategies" ] || return 69
         printf 'config:%s\n' "$1" >> "$TMP/found-route"
