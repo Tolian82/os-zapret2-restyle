@@ -653,14 +653,14 @@ def _running_bound_page_scope(record: dict) -> bool:
 
 
 def _running_found_prefix_scope(record: dict) -> bool:
-    """Only the reversible pre-launch portion of the joined transaction.
+    """Private joined transaction, including protected Config checkpoints.
 
     This is still an internal checkpoint contract. No public admission or
     ordinary recovery may interpret it as a complete RUNNING operation.
     """
     return (set(record) == {"schema", "phase", "detail", "previous",
                 "manifest", "previous_manifest", "found", "running_predecessor"} and
-            record["phase"] in {"activating", FOUND_RESTORING} | FOUND_FILE_PHASES and
+            record["phase"] in {"activating", FOUND_RESTORING} | FOUND_FILE_PHASES | FOUND_CONFIG_PHASES and
             record["detail"]["page"] == record["previous"]["page"] == "strategies" and
             record["manifest"]["schema"] == record["previous_manifest"]["schema"] == 1 and
             record["found"].get("runtime_mode") == "1" and
@@ -678,8 +678,25 @@ def _validate_running_predecessor(record: dict) -> None:
     old_pin = record.get("previous_manifest")
     fields = {"schema", "state", "previous_id", "root_sha256", "release_sha256",
               "config_sha256", "proof_sha256"}
-    if record["phase"] in ("activated", "config-saved"):
+    if (record["phase"] in ("activated", "config-saved") or
+            (combined and record["phase"] in FOUND_CONFIG_PHASES)):
         fields.add("activated_sha256")
+    if (combined and record["phase"] == FOUND_RESTORING and type(value) is dict and
+            "activated_sha256" in value):
+        if (value.get("found_launch_claimed") is not True or
+                record["detail"]["base"] == record["detail"]["candidate"]):
+            raise SharedOperationError("invalid RUNNING Found Config rollback pin")
+        fields.add("activated_sha256")
+    # A one-shot D16 claim is durable in the original RUNNING pin. It
+    # survives file rollback; no other operation or pre-write phase accepts it.
+    if type(value) is dict and "found_launch_claimed" in value:
+        if (not combined or record["phase"] not in ({"found-files-written", FOUND_RESTORING} | FOUND_CONFIG_PHASES) or
+                "post" not in record["found"] or value["found_launch_claimed"] is not True):
+            raise SharedOperationError("invalid RUNNING Found launch claim")
+        fields.add("found_launch_claimed")
+    if (combined and record["phase"] in FOUND_CONFIG_PHASES and
+            (type(value) is not dict or value.get("found_launch_claimed") is not True)):
+        raise SharedOperationError("RUNNING Found Config requires launch claim")
     if (not _running_bound_page_scope(record) or
             type(value) is not dict or set(value) - {"idle_producer_sha256"} != fields or
             ("idle_producer_sha256" in value and
@@ -2061,6 +2078,51 @@ class SharedApplyOperation:
                 raise
             raise SharedOperationError("original RUNNING Found preimage refused") from None
 
+    def _claim_running_found_launch(self, record: dict, sealed_plan: bytes, *,
+                                    config_fd: int, config_digest: str, first, observe) -> dict:
+        """Consume exactly one D16 attempt before physical launch, in this WAL.
+
+        The original FD9/Config/P2 owner must keep its locks through the
+        synchronous actuator. A lost write/readback is never a retry permit.
+        This internal checkpoint is not a public launch or recovery route.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from neutral_schema3_previous_physical import RunningBoundCutoverReceipt
+        from auto_detect_destination_commit import _qualified_shared_found_batch
+        from voice_ipfw_adapter import require_lifecycle_lock
+
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        _validate_record(record)
+        if (type(config_fd) is not int or config_fd != 4 or
+                record["phase"] != "found-files-written" or
+                "running_predecessor" not in record or "found" not in record or
+                "found_launch_claimed" in record["running_predecessor"] or
+                self.read() != record or config_digest != record["detail"]["base"] or
+                type(sealed_plan) is not bytes or not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                type(first) is not RunningBoundCutoverReceipt or not callable(observe) or
+                first.generation != record["detail"]["id"] or
+                first.root_sha256 != record["manifest"]["root_sha256"] or
+                first.config_base_sha256 != config_digest or
+                first.backup_sha256 != record["running_predecessor"]["release_sha256"] or
+                first.enabled is not True or first.running is not None or
+                first.executable_identity is not None or
+                first.kernel_state != "native-managed-kernel-prior-quiescent"):
+            raise SharedOperationError("RUNNING Found launch claim refused")
+        rows = _qualified_shared_found_batch(json.loads(sealed_plan)["found_batch"])
+        if not any(row[0] != row[1] for row in rows.values()):
+            raise SharedOperationError("RUNNING Found launch claim requires change")
+        claimed = {**record, "running_predecessor": {
+            **record["running_predecessor"], "found_launch_claimed": True}}
+        _validate_record(claimed)
+
+        def witness(current):
+            assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+            return observe(current) == first
+
+        return self._persist_found_checkpoint(record, claimed, witness)
+
     def advance_found_files(self, phase: str, detail: dict,
                             sealed_plan: bytes, attest, *,
                             post_images: dict | None = None,
@@ -2231,6 +2293,8 @@ class SharedApplyOperation:
                 self.read() != record):
             raise SharedOperationError("original found rollback record changed")
         phase = record["phase"]
+        if "running_predecessor" in record and phase in FOUND_CONFIG_PHASES:
+            raise SharedOperationError("RUNNING Found Config image reconciliation required")
         # A joined RUNNING prefix can be interrupted before its first
         # file-write intent. Only this bound phase has no staged inodes.
         prefix = phase == "activating" and "running_predecessor" in record
@@ -10297,7 +10361,12 @@ def main(argv: list[str]) -> int:
         elif found_pending:
             record = SharedApplyOperation().read()
             if record is not None and {"found", "running_predecessor"} <= record.keys():
-                raise SharedOperationError("RUNNING Found requires dedicated recovery")
+                # The original Found recovery dispatcher now owns this
+                # joined scope. Generic inspect/lifecycle remain fenced.
+                _validate_record(record)
+                if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+                        "idle_producer_sha256" in record["running_predecessor"]):
+                    raise SharedOperationError("RUNNING Found recovery scope refused")
             if record is not None and "found" in record:
                 print(record["detail"]["id"])
         elif archive_first:

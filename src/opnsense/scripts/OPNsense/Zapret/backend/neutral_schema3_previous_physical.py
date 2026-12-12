@@ -62,6 +62,14 @@ class PriorRunningToken:
 
 
 @dataclass(frozen=True)
+class CandidateEngineOnlyToken:
+    """Private rollback-only observation; not a complete RUNNING owner."""
+    pid: int
+    started: str
+    argv_sha256: str
+
+
+@dataclass(frozen=True)
 class CompletePriorPreimage:
     generation: str
     root_sha256: str
@@ -166,7 +174,7 @@ def _recovery_prior_tree(record: dict, previous_work: Path, active: Path,
     return observed
 
 
-def _native_common_process_census(runner) -> tuple:
+def _native_common_process_census(runner, *, supervisor_absent: bool = False) -> tuple:
     """One bounded native census for live and post-ready exited owners."""
     census = _run(runner, ["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "command="])
     if len(census) > MAX_NATIVE_CENSUS:
@@ -183,6 +191,11 @@ def _native_common_process_census(runner) -> tuple:
         if len(tokens) < 2:
             continue
         executable = tokens[1]
+        if (supervisor_absent and executable in ("daemon:", "daemon", "/usr/sbin/daemon") and
+                any(token in (MONITOR_EXEC, "supervisor_loop.sh") or
+                    token.startswith((MONITOR_EXEC + "[", "supervisor_loop.sh["))
+                    for token in tokens[2:])):
+            raise PreviousPhysicalRefused("CANDIDATE_SUPERVISOR_DAEMON_PRESENT")
         if executable == CHILD_EXEC:
             engines.append(pid)
         if executable == MONITOR_EXEC or (
@@ -227,6 +240,57 @@ def _exited_native_callback(child: int, monitor: int, *, child_pidfile: Path,
     return first
 
 
+def _expected_native_child_argv(release: Path, owner_uid: int) -> list[str]:
+    original_argv = _secure_bytes(release / "dvtws.args", MAX_ARGS, owner_uid)
+    try:
+        return [CHILD_EXEC] + original_argv.decode("utf-8").split() + [
+            "--sockarg=0x200", "--user=nobody"]
+    except (ValueError, UnicodeError):
+        raise PreviousPhysicalRefused("PREVIOUS_SEALED_ARGV_INVALID") from None
+
+
+def _running_native_engine_only(release: Path, *, owner_uid: int,
+                                child_pidfile: Path, monitor_pidfile: Path,
+                                daemon_pidfile: Path, runner=subprocess.run,
+                                argv_reader=None) -> CandidateEngineOnlyToken:
+    """Exact candidate child before supervisor creation; read-only rollback scope.
+
+    Never accept a missing/foreign child pidfile, incomplete supervisor
+    residue or a second engine. The caller separately attests the text
+    vnode, original sealed tree, WAL, Config, Found and IPFW.
+    """
+    from neutral_schema3_quiescent_preimage import _present
+    if argv_reader is None:
+        argv_reader = _freebsd_argv
+
+    def observe():
+        if _present(monitor_pidfile) or _present(daemon_pidfile):
+            raise PreviousPhysicalRefused("CANDIDATE_SUPERVISOR_PIDFILE_PRESENT")
+        pid = _pid(child_pidfile, owner_uid)
+        birth, shown = _snapshot(runner, pid)
+        if (not 1 < pid < (1 << 31) or not _START.fullmatch(birth) or
+                not shown or shown[0] != CHILD_EXEC):
+            raise PreviousPhysicalRefused("CANDIDATE_ENGINE_IDENTITY_INVALID")
+        argv = argv_reader(pid)
+        if type(argv) is not list or argv != _expected_native_child_argv(release, owner_uid):
+            raise PreviousPhysicalRefused("CANDIDATE_ENGINE_ARGV_MISMATCH")
+        engines, monitors, _ = _native_common_process_census(runner, supervisor_absent=True)
+        if engines != [pid] or monitors:
+            raise PreviousPhysicalRefused("CANDIDATE_ENGINE_ONLY_CENSUS")
+        if (not _owner_snapshot(OwnerToken(pid, birth, CHILD_EXEC), runner) or
+                _pid(child_pidfile, owner_uid) != pid or
+                _present(monitor_pidfile) or _present(daemon_pidfile)):
+            raise PreviousPhysicalRefused("CANDIDATE_ENGINE_ONLY_RACED")
+        digest = sha256(json.dumps(argv, ensure_ascii=False,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        return CandidateEngineOnlyToken(pid, birth, digest)
+
+    first = observe()
+    if observe() != first:
+        raise PreviousPhysicalRefused("CANDIDATE_ENGINE_ONLY_RACED")
+    return first
+
+
 def _running_native(previous_release: Path, *,
                     owner_uid: int, child_pidfile: Path,
                     monitor_pidfile: Path,
@@ -248,13 +312,7 @@ def _running_native(previous_release: Path, *,
             not shown or shown[0] != CHILD_EXEC or
             not _exact_common_supervisor_argv(monitor_shown, child_pidfile, pid)):
         raise PreviousPhysicalRefused("PREVIOUS_PROCESS_IDENTITY_INVALID")
-    original_argv = _secure_bytes(
-        previous_release / "dvtws.args", MAX_ARGS, owner_uid)
-    try:
-        expected = [CHILD_EXEC] + original_argv.decode("utf-8").split() + [
-            "--sockarg=0x200", "--user=nobody"]
-    except (ValueError, UnicodeError):
-        raise PreviousPhysicalRefused("PREVIOUS_SEALED_ARGV_INVALID") from None
+    expected = _expected_native_child_argv(previous_release, owner_uid)
     first = argv_reader(pid)
     if type(first) is not list or first != expected:
         raise PreviousPhysicalRefused("PREVIOUS_KERNEL_ARGV_MISMATCH")
@@ -586,7 +644,7 @@ class RunningBoundCutoverReceipt:
     release_sha256: str
     backup_sha256: str
     enabled: bool
-    running: PriorRunningToken | None
+    running: PriorRunningToken | CandidateEngineOnlyToken | None
     executable_identity: tuple | None
     kernel_state: str
 
@@ -679,7 +737,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
         _validate_record, _validate_running_predecessor, _running_predecessor_pin)
     from voice_ipfw_adapter import FreeBSDIPFWAdapter, shared_release_manifest
     from voice_firewall_transaction import (
-        verify_prior_state, verify_staged_state, plan_postcommit_cleanup)
+        verify_prior_state, verify_staged_state, plan_postcommit_cleanup, VoiceFirewallError)
     from auto_detect_destination_commit import (
         exclusive_destination_lock, _attest_managed_unchanged_found_locked)
     from auto_detect_gui_hostlist import AUTO_LOCK
@@ -689,31 +747,35 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
     found_quiescent = found_prelaunch is True and stage == "rollback-quiescent"
     found_restored = found_prelaunch is True and stage == "rollback-restored"
     found_staged = found_prelaunch is True and stage == "staged"
+    found_candidate_rollback = found_prelaunch is True and stage == "rollback-candidate"
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(record) is not dict or
             ("running_predecessor" in record) != (not found_prepared) or
             type(found_prelaunch) is not bool or ("found" in record) != found_prelaunch or
             (found_prelaunch and stage not in ("prepared", "prelaunch", "rollback-intact",
-                                               "rollback-quiescent", "rollback-restored", "staged")) or
+                                               "rollback-quiescent", "rollback-restored", "staged", "rollback-candidate",
+                                               "saved", "final")) or
             (not found_prelaunch and stage in ("rollback-intact", "rollback-quiescent",
-                                                "rollback-restored")) or
+                                                "rollback-restored", "rollback-candidate")) or
             (not found_prepared and (stage == "prepared" or idle_pin is not None)) or
             stage not in ("prepared", "before", "prelaunch", "staged", "restored", "saved", "final",
-                          "rollback-intact", "rollback-quiescent", "rollback-restored") or
+                          "rollback-intact", "rollback-quiescent", "rollback-restored", "rollback-candidate") or
             record.get("phase") not in {
                 "prepared": ("prepared",),
                 "rollback-intact": ("activating", "found-restoring"),
                 "rollback-restored": ("found-restoring",),
+                "rollback-candidate": ("found-files-written", "found-config-saving"),
                 "rollback-quiescent": ("activating", "found-files-writing", "found-files-written",
-                                       "found-restoring"),
+                                       "found-config-saving", "found-restoring"),
                 "before": ("activating",),
                 "prelaunch": (("activating", "found-files-writing", "found-files-written")
                               if found_prelaunch else ("activating",)),
                 "restored": ("activating", "activated"),
-                "staged": (("found-files-written",) if found_prelaunch
+                "staged": (("found-files-written", "found-config-saving") if found_prelaunch
                            else ("activating", "activated")),
-                "saved": ("config-saved",), "final": ("config-saved",),
+                "saved": (("found-config-saved",) if found_prelaunch else ("config-saved",)),
+                "final": (("found-config-saved",) if found_prelaunch else ("config-saved",)),
             }[stage]):
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_SCOPE_REQUIRED")
     require_lifecycle_lock()
@@ -732,7 +794,13 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             {} if idle_pin is None else {"idle_producer_sha256": idle_pin})}
     else:
         _validate_running_predecessor(record)
-        if found_quiescent or found_restored or found_staged:
+        if found_prelaunch and stage in ("prelaunch", "staged", "saved", "final"):
+            claimed = record["running_predecessor"].get("found_launch_claimed") is True
+            if claimed != (stage != "prelaunch"):
+                raise PreviousPhysicalRefused("RUNNING_FOUND_LAUNCH_CLAIM_SCOPE")
+        if found_candidate_rollback and record["running_predecessor"].get("found_launch_claimed") is not True:
+            raise PreviousPhysicalRefused("RUNNING_FOUND_LAUNCH_CLAIM_SCOPE")
+        if found_quiescent or found_restored or found_staged or found_candidate_rollback or (found_prelaunch and stage in ("saved", "final")):
             # These observations prove only the physical half.
             # The caller must attest the corresponding file identities under P2.
             _validate_record(record)
@@ -748,9 +816,15 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
     store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
     detail, prior = record["detail"], record["previous"]
     pin, old_pin = record["manifest"], record["previous_manifest"]
+    if (found_prelaunch and record["phase"] == "found-config-saving" and
+            stage in ("rollback-candidate", "rollback-quiescent") and
+            detail["base"] == detail["candidate"]):
+        raise PreviousPhysicalRefused("RUNNING_FOUND_CONFIG_IMAGE_AMBIGUOUS")
     allowed = (detail["candidate"],) if stage in ("saved", "final") else (
         (detail["base"], detail["candidate"]) if stage == "staged" and
-        record["phase"] == "activated" else (detail["base"],))
+        record["phase"] == "activated" else
+        (detail["candidate"],) if found_prelaunch and stage == "staged" and
+        record["phase"] == "found-config-saving" else (detail["base"],))
     if store.read() != record or config_digest not in allowed:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_OWNER_REQUIRED")
     old_work, work = WORK / prior["id"], WORK / detail["id"]
@@ -805,7 +879,7 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                for m in (old_manifest, new_manifest)):
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_KERNEL_SCOPE")
         reader = FreeBSDIPFWAdapter(19000, 19099)
-        if stage in ("prelaunch", "staged", "saved", "final", "rollback-quiescent"):
+        if stage in ("prelaunch", "staged", "saved", "final", "rollback-quiescent", "rollback-candidate"):
             tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
             old_tree = _full_prior_tree(old_work, backup, 0)
             if old_tree != record["running_predecessor"]["release_sha256"]:
@@ -819,6 +893,15 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                 # table names in the prior-state verification so a foreign
                 # future table cannot become authorized by this receipt.
                 verify_prior_state(reader, old_manifest, new_manifest)
+            elif found_candidate_rollback:
+                # Only one of the original complete kernel images is
+                # sufficient. A damaged/partial image is not cleanup authority.
+                try:
+                    verify_prior_state(reader, old_manifest, new_manifest)
+                    rollback_kernel = "native-managed-kernel-prior"
+                except VoiceFirewallError:
+                    verify_staged_state(reader, old_manifest, new_manifest)
+                    rollback_kernel = "native-managed-kernel-staged"
             elif stage == "staged":
                 verify_staged_state(reader, old_manifest, new_manifest)
             elif stage == "saved":
@@ -826,7 +909,16 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
             else:
                 verify_prior_state(reader, new_manifest, new_manifest)
             running = executable = None
-            if stage not in ("prelaunch", "rollback-quiescent"):
+            if found_candidate_rollback and not any(_present(path) for path in
+                    (CHILD_PID, MONITOR_PID, DAEMON_PID)):
+                _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            elif (found_candidate_rollback and _present(CHILD_PID) and
+                    not _present(MONITOR_PID) and not _present(DAEMON_PID)):
+                running = _running_native_engine_only(release, owner_uid=0,
+                    child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID, daemon_pidfile=DAEMON_PID)
+                executable = _running_executable_identity(running.pid, engine["engine_sha256"],
+                    executable=Path(CHILD_EXEC), runner=subprocess.run)
+            elif stage not in ("prelaunch", "rollback-quiescent"):
                 if enabled:
                     running = _running_native(release, owner_uid=0, child_pidfile=CHILD_PID,
                                               monitor_pidfile=MONITOR_PID)
@@ -840,7 +932,8 @@ def _observe_running_bound_cutover_locked(record: dict, *, config_fd: int,
                  "rollback-quiescent": "native-managed-kernel-prior-quiescent",
                  "staged": "native-managed-kernel-staged",
                  "saved": "native-managed-kernel-saved",
-                 "final": "native-managed-kernel-final"}[stage])
+                 "final": "native-managed-kernel-final",
+                 "rollback-candidate": rollback_kernel if found_candidate_rollback else None}[stage])
         else:
             if _present(backup):
                 raise PreviousPhysicalRefused("RUNNING_CUTOVER_BACKUP_RESIDUE")

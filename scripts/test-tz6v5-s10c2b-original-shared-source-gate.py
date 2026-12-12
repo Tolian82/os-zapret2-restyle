@@ -3853,6 +3853,56 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     physical._attest_running_cutover_producer_locked(marked,config_fd=4,queue_fd=None)
                 queue.exclusive.assert_not_called()
 
+    def test_s14_candidate_engine_only_original_readers(self):
+        import subprocess
+        import tempfile
+        import neutral_schema3_previous_physical as physical
+        birth = "Sat Dec 12 20:00:00 2026"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = root / "dvtws.args"
+            args.write_text("--filter-tcp=443\n")
+            args.chmod(0o600)
+            child, monitor, daemon = (root / name for name in ("child", "monitor", "daemon"))
+            child.write_text("101\n"); child.chmod(0o600)
+            expected = [physical.CHILD_EXEC,"--filter-tcp=443","--sockarg=0x200","--user=nobody"]
+            census = f"1 /sbin/init\n101 {physical.CHILD_EXEC} --filter-tcp=443\n"
+            shown = birth + " " + " ".join(expected) + "\n"
+            def runner(command, **kwargs):
+                self.assertEqual(command[0],"/bin/ps")
+                if "-A" in command: out = census
+                else:
+                    self.assertEqual(command[command.index("-p")+1],"101")
+                    out = shown
+                return subprocess.CompletedProcess(command,0,out,"")
+            def observe(argv_reader=lambda _: expected):
+                return physical._running_native_engine_only(root,owner_uid=os.geteuid(),
+                    child_pidfile=child,monitor_pidfile=monitor,daemon_pidfile=daemon,
+                    runner=runner,argv_reader=argv_reader)
+            token = observe()
+            self.assertEqual((type(token),token.pid,token.started),
+                             (physical.CandidateEngineOnlyToken,101,birth))
+            with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"ARGV_MISMATCH"):
+                observe(lambda _: expected[:-1])
+            for path in (monitor,daemon):
+                path.write_text("102\n")
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"SUPERVISOR_PIDFILE_PRESENT"):
+                    observe()
+                path.unlink()
+            original = census
+            for extra in (f"102 {physical.CHILD_EXEC}\n",f"102 /bin/sh {physical.MONITOR_EXEC}\n",
+                          f"102 daemon: {physical.MONITOR_EXEC}[103]\n", "102 daemon: supervisor_loop.sh[103]\n"):
+                census = original + extra
+                with self.assertRaises(physical.PreviousPhysicalRefused): observe()
+            census = original
+            from unittest.mock import Mock
+            reads = Mock(side_effect=[expected,expected[:-1]])
+            with self.assertRaises(physical.PreviousPhysicalRefused): observe(reads)
+            with patch.object(physical,"_owner_snapshot",return_value=False):
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"ENGINE_ONLY_RACED"): observe()
+            child.unlink()
+            with self.assertRaises((OSError,ValueError,RuntimeError)): observe()
+
     def test_s13_running_cutover_real_observer_changed_and_unchanged_config(self):
         # Exercise the actual observer, not a mock of the function under test.
         # Old code raises UnboundLocalError on changed Config before P1 proof.
@@ -4087,6 +4137,99 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     else:
                         record["found"]["stages"] = {}
                     self.assertEqual(quiescent(),combined)
+                # Candidate rollback accepts only exact complete prior or
+                # staged kernel images, with exact candidate owner or zero
+                # processes. No generic fallback to the ordinary observer.
+                from voice_firewall_transaction import VoiceFirewallError
+                record["phase"] = "found-files-written"
+                record["found"]["post"] = {name: dict(status="present", device=1,
+                    inode=n+2, ctime_ns=3, mtime_ns=4, size=5, sha256="a"*64)
+                    for n,name in enumerate(journal.FOUND_NAMES)}
+                def candidate_rollback():
+                    return physical._observe_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=base,stage="rollback-candidate",
+                        queue_fd=None,found_prelaunch=True)
+                with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"LAUNCH_CLAIM_SCOPE"):
+                    candidate_rollback()
+                record["running_predecessor"] = {**record["running_predecessor"],"found_launch_claimed":True}
+                from neutral_schema3_previous_physical import CandidateEngineOnlyToken
+                partial = CandidateEngineOnlyToken(running.pid,running.started,running.argv_sha256)
+                with patch("voice_firewall_transaction.verify_staged_state") as staged_kernel, \
+                     patch.object(physical,"_running_native_engine_only",return_value=partial) as engine_only:
+                    for kernel_state in ("prior","staged"):
+                        kernel.side_effect = None if kernel_state=="prior" else VoiceFirewallError("not prior")
+                        for live in (False,True):
+                            with patch("neutral_schema3_quiescent_preimage._present",
+                                       side_effect=lambda path: live and path in (physical.CHILD_PID,physical.MONITOR_PID)):
+                                observed = candidate_rollback()
+                            self.assertEqual(observed.kernel_state,"native-managed-kernel-"+kernel_state)
+                            self.assertEqual(observed.running,running if live else None)
+                            self.assertEqual(observed.executable_identity,executable if live else None)
+                            self.assertEqual(observed.backup_sha256,release)
+                        with patch("neutral_schema3_quiescent_preimage._present",
+                                   side_effect=lambda path: path == physical.CHILD_PID):
+                            observed = candidate_rollback()
+                            self.assertEqual((observed.running,observed.executable_identity),(partial,executable))
+                            self.assertEqual(observed.kernel_state,"native-managed-kernel-"+kernel_state)
+                        engine_only.assert_called()
+                    staged_kernel.side_effect = VoiceFirewallError("partial or foreign kernel")
+                    with self.assertRaisesRegex(VoiceFirewallError,"partial or foreign"):
+                        candidate_rollback()
+                    staged_kernel.side_effect = None
+                    zero.side_effect = RuntimeError("orphan process")
+                    with self.assertRaisesRegex(RuntimeError,"orphan process"):
+                        candidate_rollback()
+                    zero.side_effect = None
+                    with patch("neutral_schema3_quiescent_preimage._present",
+                               side_effect=lambda path: path == physical.CHILD_PID):
+                        engine_only.side_effect = RuntimeError("unqualified partial owner")
+                        with self.assertRaisesRegex(RuntimeError,"unqualified partial owner"):
+                            candidate_rollback()
+                        engine_only.side_effect = None
+                    kernel.side_effect = None
+                # Actual joined Config-saving/saved observer: only the
+                # independently supplied candidate image can confirm the
+                # saved phase, with no ordinary nested P2 acquisition.
+                record["running_predecessor"]["activated_sha256"] = "a"*64
+                record["phase"] = "found-config-saving"
+                def config_observe(stage, digest):
+                    return physical._observe_running_bound_cutover_locked(record,
+                        config_fd=4,config_digest=digest,stage=stage,
+                        queue_fd=None,found_prelaunch=True)
+                with patch("voice_firewall_transaction.verify_staged_state") as staged_kernel, \
+                     patch("voice_firewall_transaction.plan_postcommit_cleanup") as cleanup:
+                    staged_receipt = config_observe("staged",detail["candidate"])
+                    self.assertEqual(staged_receipt.kernel_state,"native-managed-kernel-staged")
+                    self.assertEqual(staged_receipt.running,running)
+                    staged_kernel.assert_called()
+                    with self.assertRaises(physical.PreviousPhysicalRefused):
+                        config_observe("saved",detail["candidate"])
+                    if changed:
+                        with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"OWNER_REQUIRED"):
+                            config_observe("staged",base)
+                    if changed:
+                        self.assertEqual(config_observe("rollback-candidate",base).kernel_state,
+                            "native-managed-kernel-prior")
+                        with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"OWNER_REQUIRED"):
+                            config_observe("rollback-candidate",detail["candidate"])
+                    else:
+                        with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"IMAGE_AMBIGUOUS"):
+                            config_observe("rollback-candidate",base)
+                    record["phase"] = "found-config-saved"
+                    self.assertEqual(config_observe("saved",detail["candidate"]).kernel_state,
+                        "native-managed-kernel-saved")
+                    cleanup.assert_called()
+                    self.assertEqual(config_observe("final",detail["candidate"]).kernel_state,
+                        "native-managed-kernel-final")
+                    with self.assertRaises(physical.PreviousPhysicalRefused):
+                        config_observe("rollback-candidate",base)
+                    if changed:
+                        with self.assertRaisesRegex(physical.PreviousPhysicalRefused,"OWNER_REQUIRED"):
+                            config_observe("final",base)
+                locks.assert_not_called(); found.assert_not_called()
+                record["running_predecessor"] = {k:v for k,v in record["running_predecessor"].items()
+                    if k not in ("found_launch_claimed","activated_sha256")}
+                record["found"].pop("post")
                 # A physically restored predecessor may have a new PID.
                 # Require the old sealed tree, base Config and old IPFW,
                 # including absence of candidate-only tables. Found file

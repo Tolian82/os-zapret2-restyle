@@ -216,8 +216,11 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 def physical(current,**kwargs):
                     self.assertEqual((len(locks),current,kwargs["found_prelaunch"]),(1,store.read(),True))
                     if restored_runtime:
-                        self.assertEqual(kwargs["stage"],"rollback-restored")
+                        if kwargs["stage"] != "rollback-restored":
+                            raise DestinationRefused("old runtime already restored")
                         return replacement
+                    if kwargs["stage"] == "rollback-restored":
+                        raise DestinationRefused("old runtime not restored")
                     self.assertEqual(kwargs["stage"],"rollback-quiescent")
                     return quiescent
                 def sync(fd):
@@ -256,6 +259,9 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     self.assertEqual((rc,output.getvalue()),(0,"running-bound-restore-shell=quiescent\n"))
                     children.append(command)
                     if len(children)==1:
+                        # Changed Config case loses the reply AFTER physical
+                        # restoration; unchanged case failed before restore.
+                        restored_runtime = changed
                         return subprocess.CompletedProcess(command,70,b"",b"failure")
                     restored_runtime = True
                     return subprocess.CompletedProcess(command,0,b"running-bound-physical=restored\n",b"")
@@ -280,12 +286,26 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 self.assertEqual(pending["running_predecessor"],active["running_predecessor"])
                 self.assert_old()
                 self.assertEqual(locks,[])
-                # A subsequent explicit recovery may retry only after the
-                # same zero-process/old-IPFW proof has been re-established.
+                # A lost receipt with a fully restored physical owner must
+                # finish from readback, not relaunch. Only the actually
+                # quiescent case may retry the original actuator.
+                if changed:
+                    good_replacement = replacement
+                    replacement = replace(replacement,release_sha256="7"*64)
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        run()
+                    self.assertEqual((store.read(),joined.call_count),(pending,1))
+                    replacement = good_replacement
+                    # A terminal write refusal is not an actuator retry.
+                    with patch.object(store,"_finish_running_found_rollback",
+                                      side_effect=SharedOperationError("terminal write refused")):
+                        with self.assertRaisesRegex(SharedOperationError,"terminal write refused"):
+                            run()
+                    self.assertEqual((store.read(),joined.call_count),(pending,1))
                 before_acquisitions=len(acquisitions)
                 result=run()
                 self.assertEqual(len(acquisitions),before_acquisitions+1)
-                self.assertEqual((joined.call_count,locks),(2,[]))
+                self.assertEqual((joined.call_count,locks),(1 if changed else 2,[]))
                 self.assertEqual(result,{**{k:v for k,v in pending.items()
                     if k not in ("found","running_predecessor")},"phase":"restored"})
                 self.assertEqual(store.read(),result)
@@ -294,6 +314,455 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 self.assert_old()
                 with real_lock(p2,self.uid):
                     pass
+
+    def test_joined_running_found_forward_coordinator(self):
+        # Actual original WAL/CAS and P2; only platform observation and
+        # shell process execution substituted. Invoke actual private CLI.
+        from contextlib import ExitStack, contextmanager, redirect_stdout
+        from io import StringIO
+        from dataclasses import replace
+        import subprocess
+        import auto_detect_effective_known as effective
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt,
+            CandidateEngineOnlyToken)
+        from shared_apply_operation import _config_observation_witness, native_lifecycle_gate
+        real_lock = destination.exclusive_destination_lock
+        real_borrow = destination._assert_inherited_destination_fd
+        real_after = destination._attest_found_after_locked
+        for fault in ("none", "save-handshake", "save-reply-lost", "policy", "prepare-reply", "launch-reply", "staged-drift",
+                      "rollback-staged-running", "rollback-staged-quiet", "rollback-prior-running",
+                      "rollback-prior-quiet", "rollback-prior-engine-only", "rollback-staged-engine-only",
+                      "rollback-foreign", "rollback-lost", "rollback-lied"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                for name, path in self.targets.items():
+                    path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32,page="strategies",base="e"*64,candidate="a"*64,changed_fields=[])
+                detail = dict(id="b"*32,page="strategies",base=prior["candidate"],
+                    candidate="c"*64,changed_fields=["hostlist.youtubedomains"])
+                raw = json.dumps(dict(page="strategies",result="prepared",dependencies=detail["base"],
+                    changed_fields=detail["changed_fields"],found_intent=dict(
+                        config_revision=detail["base"],commit_authorized=False),found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1,generation=owner["id"],root_sha256=root,
+                        seal_sha256="1"*64,candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("forward-" + fault),owner=self.uid)
+                prepared = store.prepare_found(detail,raw,lambda _: True,runtime_mode="1")
+                prepared = store._persist_record({**prepared,"previous":prior,
+                    "manifest":pin(detail,"2"*64),"previous_manifest":pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                proof = LockedRunningPredecessor(detail["id"],prior["id"],"3"*64,detail["base"],
+                    "5"*64,running,None,executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+                quiescent = RunningBoundCutoverReceipt(detail["id"],"2"*64,detail["base"],
+                    "8"*64,"5"*64,True,None,None,"native-managed-kernel-prior-quiescent")
+                staged = replace(quiescent,running=replace(running,pid=201,started="replacement"),
+                    executable_identity=proof.executable_identity,kernel_state="native-managed-kernel-staged")
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                active = store._begin_running_found_files(prepared,raw,config_fd=4,
+                    config_digest=detail["base"],observe=lambda: (proof,None))
+                witness = _config_observation_witness(detail,active["found"]["plan_sha256"],detail["base"])
+                p2 = self.root / ("forward-p2-" + fault)
+                locks, acquisitions, events = [], [], []
+                physical_state = "old"
+                replacement = replace(proof,running=replace(running,pid=301,started="restored"))
+                real_restore = destination._restore_found_preimages_locked
+                real_restored = destination._attest_found_restored_locked
+                config_path = self.root / ("config-" + fault)
+                config_path.write_bytes(b"original config fixture")
+                config_file = stack.enter_context(config_path.open("r+b"))
+                real_sync = os.fsync
+                def sync(fd):
+                    if fd == 4:
+                        self.assertEqual(len(locks),1)
+                        return real_sync(config_file.fileno())
+                    return real_sync(fd)
+                stack.enter_context(patch("shared_apply_operation.os.fsync",side_effect=sync))
+                def restore_files(*args,**kwargs):
+                    self.assertEqual((len(locks),physical_state),(1,"quiet"))
+                    events.append("restore-files")
+                    return real_restore(*args,**{**kwargs,"uid":self.uid})
+                stack.enter_context(patch.object(destination,"_restore_found_preimages_locked",side_effect=restore_files))
+                stack.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                    side_effect=lambda batch,targets,record,uid: real_restored(batch,targets,record,uid=self.uid)))
+                @contextmanager
+                def lock(path,uid,**kwargs):
+                    self.assertFalse(locks,"recursive P2")
+                    with real_lock(path,self.uid,**kwargs) as fd:
+                        acquisitions.append(fd); locks.append(fd)
+                        try: yield fd
+                        finally: locks.pop()
+                def borrow(fd,path,uid):
+                    self.assertEqual((path,uid,len(locks)),(p2,0,1))
+                    return real_borrow(fd,path,self.uid)
+                def context(*args,**kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return store,store.read(),raw,rows,self.targets,lambda:True
+                def preimages(verified,targets,**kwargs):
+                    self.assertEqual(len(locks),1)
+                    for name,row in verified.items():
+                        now,st = destination._target(targets[name],self.uid)
+                        self.assertEqual((now,(st.st_dev,st.st_ino,st.st_ctime_ns,st.st_mtime_ns,st.st_size)),(row[0],row[2]))
+                def observe(current,**kwargs):
+                    self.assertEqual((len(locks),current,kwargs["found_prelaunch"]),(1,store.read(),True))
+                    phase = kwargs["stage"]
+                    if phase == "rollback-intact":
+                        if physical_state != "old": raise DestinationRefused("old owner lost")
+                        return proof
+                    if phase == "prelaunch":
+                        self.assertEqual(physical_state,"quiet")
+                        return quiescent
+                    if phase == "rollback-candidate":
+                        if fault == "rollback-foreign": raise DestinationRefused("foreign kernel")
+                        if physical_state == "quiet": return replace(quiescent,kernel_state="native-managed-kernel-prior")
+                        prior_kernel = "-prior-" in fault
+                        quiet = fault.endswith("-quiet")
+                        return replace(staged,
+                            kernel_state="native-managed-kernel-prior" if prior_kernel else staged.kernel_state,
+                            running=(None if quiet else CandidateEngineOnlyToken(staged.running.pid,
+                                "Sat Dec 12 20:00:00 2026",staged.running.argv_sha256)
+                                if fault.endswith("-engine-only") else staged.running),
+                            executable_identity=None if quiet else staged.executable_identity)
+                    if phase == "rollback-quiescent":
+                        if physical_state != "quiet": raise DestinationRefused("candidate still live")
+                        return quiescent
+                    if phase == "rollback-restored":
+                        self.assertEqual(physical_state,"restored")
+                        return replacement
+                    self.assertEqual((phase,physical_state),("staged","staged"))
+                    if fault == "staged-drift": raise DestinationRefused("staged drift")
+                    return staged
+                def write(s, record, body, batch, targets, attest, *, before_save, bound_attest):
+                    self.assertIsNone(before_save)
+                    self.assertEqual((len(locks),physical_state),(1,"quiet")); events.append("files")
+                    return _locked_shared_found_apply_journal(batch,targets,store=s,
+                        detail=record["detail"],plan_bytes=body,uid=self.uid,
+                        attest=lambda *_: attest(),bound_attest=bound_attest)
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=lock))
+                stack.enter_context(patch.object(destination,"_assert_inherited_destination_fd",side_effect=borrow))
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",side_effect=context))
+                stack.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",side_effect=preimages))
+                stack.enter_context(patch.object(destination,"_write_shared_found_files_locked",side_effect=write))
+                stack.enter_context(patch.object(destination,"_attest_found_after_locked",
+                    side_effect=lambda batch,targets,record,uid: real_after(batch,targets,record,uid=self.uid)))
+                stack.enter_context(patch("auto_detect_owned_sources.read_owned",
+                    side_effect=lambda *a,**k: {name:self.targets[name].read_text() for name in ("youtube","user")}))
+                stack.enter_context(patch("neutral_schema3_previous_physical._observe_running_bound_cutover_locked",side_effect=observe))
+                stack.enter_context(patch("neutral_shared_apply_source_gate._read",return_value=b'{"capture":{"wan":"wan"}}'))
+                stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",return_value="wan"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._sealed_candidate_wan",return_value="wan"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._require_candidate_wan_address"))
+                stack.enter_context(patch("auto_detect_owner._run",return_value="0\n" if fault=="policy" else "1\n"))
+                def child(command,*,pass_fds,budget,capture_output):
+                    nonlocal physical_state
+                    self.assertEqual((len(locks),command[3:5]),(1,(detail["id"],witness)))
+                    fd = int(command[5][-1]); self.assertIn(fd,range(5,9))
+                    self.assertEqual(pass_fds,(9,4,fd)); real_borrow(fd,p2,self.uid)
+                    with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                        with real_lock(p2,self.uid): self.fail("second P2")
+                    if command[2] == "shared-apply-running-bound-restore-physical":
+                        output = StringIO()
+                        if command[5].startswith("--found-quiesce-fd="):
+                            self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                            with redirect_stdout(output):
+                                rc = effective.main(["guard-running-found-quiesce-shell",detail["id"],witness,f"--found-fd={fd}"])
+                            if fault == "rollback-foreign":
+                                self.assertEqual((rc,output.getvalue()),(69,""))
+                                return subprocess.CompletedProcess(command,69,b"",b"")
+                            self.assertEqual(rc,0)
+                            kernel = "prior" if "-prior-" in fault else "staged"
+                            process = ("quiet" if fault.endswith("-quiet") else
+                                f"engine-only:{staged.running.pid}:Sat Dec 12 20:00:00 2026"
+                                if fault.endswith("-engine-only") else "running")
+                            self.assertEqual(output.getvalue(),f"running-bound-found-quiesce={kernel}:{process}\n")
+                            events.append("quiesce")
+                            if fault != "rollback-lied": physical_state = "quiet"
+                            if fault == "rollback-lost": return subprocess.CompletedProcess(command,70,b"",b"")
+                            return subprocess.CompletedProcess(command,0,b"running-bound-found-physical=quiescent\n",b"")
+                        self.assertEqual(command[5],f"--found-fd={fd}")
+                        self.assert_old()
+                        with redirect_stdout(output):
+                            rc = effective.main(["guard-running-bound-restore-shell",detail["id"],witness,f"--found-fd={fd}"])
+                        self.assertEqual((rc,output.getvalue()),(0,"running-bound-restore-shell=quiescent\n"))
+                        events.append("restore-runtime"); physical_state="restored"
+                        return subprocess.CompletedProcess(command,0,b"running-bound-physical=restored\n",b"")
+                    self.assertEqual(command[2],"shared-apply-running-bound-physical")
+                    prepare = command[5].startswith("--found-prepare-fd=")
+                    verb = "guard-running-found-prepare-shell" if prepare else "claim-running-found-launch-shell"
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        rc = effective.main([verb,detail["id"],witness,f"--found-fd={fd}"])
+                    if fault=="policy":
+                        self.assertEqual((rc,output.getvalue()),(69,""))
+                        return subprocess.CompletedProcess(command,69,b"",b"")
+                    self.assertEqual((rc,output.getvalue()),(0,"running-bound-found-shell="+
+                        ("prepared:" if prepare else "claimed:")+detail["candidate"]+"\n"))
+                    if prepare:
+                        events.append("prepare"); physical_state="quiet"
+                        if fault=="prepare-reply": return subprocess.CompletedProcess(command,70,b"",b"")
+                        return subprocess.CompletedProcess(command,0,b"running-bound-found-physical=prepared\n",b"")
+                    events.append("launch"); physical_state="staged"
+                    if fault=="launch-reply": return subprocess.CompletedProcess(command,70,b"",b"")
+                    return subprocess.CompletedProcess(command,0,b"running-bound-found-physical=staged\n",b"")
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",side_effect=child))
+                def callback():
+                    self.assertEqual(len(locks),1)
+                    self.assertEqual(store.read()["phase"],"found-config-saving")
+                    self.assertEqual(events,["prepare","files","launch"])
+                    with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                        with real_lock(p2,self.uid): self.fail("P2 lost before native save")
+                    events.append("save-callback")
+                    if fault == "save-reply-lost": raise RuntimeError("save reply lost")
+                def run():
+                    return destination._run_running_found_activation_locked(detail["id"],witness,config_fd=4,
+                        before_save=callback if fault.startswith("save-") else None)
+                if fault in ("none","save-handshake") or fault.startswith("rollback-"):
+                    record, receipt = run(); self.assertEqual((record,receipt),(store.read(),staged))
+                elif fault == "save-reply-lost":
+                    with self.assertRaisesRegex(RuntimeError,"save reply lost"): run()
+                else:
+                    with self.assertRaises(DestinationRefused): run()
+                self.assertEqual(len(acquisitions),1); self.assertEqual(locks,[])
+                if fault.startswith("save-"):
+                    self.assertEqual(events,["prepare","files","launch","save-callback"])
+                    self.assertEqual(store.read()["phase"],"found-config-saving")
+                    self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                    with self.assertRaisesRegex(DestinationRefused,"activation_scope"): run()
+                    self.assertEqual(events,["prepare","files","launch","save-callback"])
+                    if fault == "save-reply-lost":
+                        # Parent failed BEFORE changing Config. Only a fresh
+                        # distinct base observation authorizes rollback.
+                        from shared_apply_operation import _config_observation_witness
+                        saved_witness = _config_observation_witness(detail,store.read()["found"]["plan_sha256"],detail["candidate"])
+                        with self.assertRaisesRegex(DestinationRefused,"restore_base_scope"):
+                            destination._run_running_found_quiescent_restore_locked(detail["id"],saved_witness,config_fd=4)
+                        self.assertEqual(effective.recover_native_running_found_locked(
+                            detail["id"],detail["base"],config_fd=4),{"result":"restored"})
+                        self.assert_old()
+                        self.assertEqual(events,["prepare","files","launch","save-callback","quiesce","restore-files","restore-runtime"])
+                        self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                elif fault in ("policy","prepare-reply"):
+                    self.assertEqual(store.read(),active); self.assert_old()
+                    self.assertEqual(events,[] if fault=="policy" else ["prepare"])
+                else:
+                    self.assertEqual(events,["prepare","files","launch"])
+                    self.assertEqual(store.read()["phase"],"found-files-written")
+                    self.assertIs(store.read()["running_predecessor"]["found_launch_claimed"],True)
+                    self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                    with self.assertRaisesRegex(DestinationRefused,"activation_scope"): run()
+                    self.assertEqual(events,["prepare","files","launch"])
+                if fault != "save-reply-lost":
+                    self.assertFalse(native_lifecycle_gate(None,root=store.root)["safe_to_mutate"])
+                if fault.startswith("rollback-"):
+                    before = store.read()
+                    wal_bytes = (store.root / "operation.json").read_bytes()
+                    # WAN readiness of the rejected candidate is irrelevant to rollback.
+                    with patch("neutral_schema3_quiescent_preimage._require_candidate_wan_address",
+                               side_effect=AssertionError("rollback requires candidate WAN")):
+                        def rollback():
+                            return effective.recover_native_running_found_locked(detail["id"],detail["base"],config_fd=4)
+                        if fault in ("rollback-foreign","rollback-lost","rollback-lied"):
+                            with self.assertRaises(DestinationRefused): rollback()
+                            self.assertEqual(store.read(),before)
+                            self.assertEqual((store.root / "operation.json").read_bytes(),wal_bytes)
+                            self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                            self.assertNotIn("restore-files",events)
+                            self.assertNotIn("restore-runtime",events)
+                        else:
+                            self.assertEqual(rollback(),{"result":"restored"})
+                            self.assert_old()
+                            self.assertEqual(events,["prepare","files","launch","quiesce","restore-files","restore-runtime"])
+                            self.assertNotIn("running_predecessor",store.read())
+                            self.assertNotIn("found",store.read())
+                    self.assertEqual(len(acquisitions),2)
+                    self.assertEqual(locks,[])
+                    self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                with real_lock(p2,self.uid): pass
+
+    def test_running_found_config_checkpoints_retain_both_obligations(self):
+        """Real file CAS, WAL and P2; Config/FreeBSD are fixture adapters."""
+        from contextlib import ExitStack
+        from dataclasses import replace
+        from copy import deepcopy
+        import runpy
+        from shared_apply_operation import _config_observation_witness, _validate_record, native_lifecycle_gate
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        import voice_firewall_transaction as fw
+        fixture = runpy.run_path(str(Path(__file__).with_name("test-voice-firewall-transaction.py")))
+        real_lock = destination.exclusive_destination_lock
+        real_borrow = destination._assert_inherited_destination_fd
+        for changed in (True, False):
+            with self.subTest(changed=changed), ExitStack() as stack:
+                for name, path in self.targets.items(): path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32,page="strategies",base="e"*64,candidate="a"*64,changed_fields=[])
+                detail = dict(id="b"*32,page="strategies",base=prior["candidate"],
+                    candidate="c"*64 if changed else prior["candidate"],
+                    changed_fields=["hostlist.youtubedomains"] if changed else [])
+                raw = json.dumps(dict(page="strategies",result="prepared",dependencies=detail["base"],
+                    changed_fields=detail["changed_fields"],found_intent=dict(
+                        config_revision=detail["base"],commit_authorized=False),found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1,generation=owner["id"],root_sha256=root,
+                        seal_sha256="1"*64,candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("config-joined-"+str(changed)),owner=self.uid)
+                prepared = store.prepare_found(detail,raw,lambda _: True,runtime_mode="1")
+                prepared = store._persist_record({**prepared,"previous":prior,
+                    "manifest":pin(detail,"2"*64),"previous_manifest":pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                exe = (1,2,33261,0,0,1,100,4,5,"6"*64)
+                proof = LockedRunningPredecessor(detail["id"],prior["id"],"3"*64,detail["base"],
+                    "5"*64,running,None,executable_identity=exe)
+                quiet = RunningBoundCutoverReceipt(detail["id"],"2"*64,detail["base"],"8"*64,
+                    "5"*64,True,None,None,"native-managed-kernel-prior-quiescent")
+                staged = replace(quiet,running=replace(running,pid=201,started="replacement"),
+                    executable_identity=exe,kernel_state="native-managed-kernel-staged")
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                active = store._begin_running_found_files(prepared,raw,config_fd=4,
+                    config_digest=detail["base"],observe=lambda:(proof,None))
+                base_witness = _config_observation_witness(detail,active["found"]["plan_sha256"],detail["base"])
+                saved_witness = _config_observation_witness(detail,active["found"]["plan_sha256"],detail["candidate"])
+                p2 = self.root / ("config-p2-"+str(changed))
+                cfg = self.root / ("config-image-"+str(changed))
+                cfg.write_bytes(detail["base"].encode())
+                old = fixture["fixture"](("telegram","91.108.0.0/16"),maximum=19099)
+                new = fixture["fixture"](("telegram","91.108.4.0/22"),maximum=19099)
+                foreign = {19140:["allow","ip","from","any","to","any"]}
+                live = fixture["FakeIPFW"]({**old["rules"],**foreign},old["tables"])
+                fw.apply_transaction(live,old,new)
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2))
+                stack.enter_context(patch.object(destination,"_assert_inherited_destination_fd",
+                    side_effect=lambda fd,path,uid: real_borrow(fd,path,self.uid)))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",
+                    side_effect=AssertionError("recursive P2")))
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                    side_effect=lambda *a,**k:(store,store.read(),raw,rows,self.targets,lambda:True)))
+                real_after = destination._attest_found_after_locked
+                stack.enter_context(patch.object(destination,"_attest_found_after_locked",
+                    side_effect=lambda batch,targets,record,uid: real_after(batch,targets,record,uid=self.uid)))
+                stack.enter_context(patch("neutral_shared_apply_source_gate._read",return_value=b'{"capture":{"wan":"wan"}}'))
+                stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",return_value="wan"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._sealed_candidate_wan",return_value="wan"))
+                stack.enter_context(patch("neutral_schema3_quiescent_preimage._require_candidate_wan_address"))
+                stack.enter_context(patch("voice_ipfw_adapter.shared_release_manifest",
+                    side_effect=lambda path:old if path.parent.name==prior["id"] else new))
+                stack.enter_context(patch("voice_ipfw_adapter.FreeBSDIPFWAdapter",return_value=live))
+                current_process = [staged]
+                def physical(record,*,config_fd,config_digest,stage,queue_fd,found_prelaunch):
+                    self.assertTrue(found_prelaunch)
+                    self.assertEqual(record,store.read())
+                    self.assertEqual(cfg.read_bytes(),config_digest.encode())
+                    if stage=="staged": fw.verify_staged_state(live,old,new)
+                    elif stage=="saved": fw.plan_postcommit_cleanup(live,old,new)
+                    elif stage=="final": fw.verify_prior_state(live,new,new)
+                    else: self.fail(stage)
+                    return replace(current_process[0],kernel_state="native-managed-kernel-"+stage)
+                stack.enter_context(patch("neutral_schema3_previous_physical._observe_running_bound_cutover_locked",side_effect=physical))
+                sync_real = os.fsync
+                with cfg.open("r+b") as cf:
+                    stack.enter_context(patch("shared_apply_operation.os.fsync",side_effect=lambda fd:
+                        sync_real(cf.fileno() if fd==4 else fd)))
+                    with real_lock(p2,self.uid) as fd:
+                        # Keep the actual P2 OFD; reserve a descriptor distinct from FD4/9.
+                        import fcntl
+                        borrowed = fcntl.fcntl(fd,fcntl.F_DUPFD_CLOEXEC,10)
+                        try:
+                            _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                                detail=detail,plan_bytes=raw,uid=self.uid,attest=lambda *_:True,
+                                bound_attest=lambda _:True)
+                            written=store.read()
+                            with self.assertRaises(DestinationRefused):
+                                destination._begin_running_found_config_locked(detail["id"],base_witness,
+                                    config_fd=4,destination_fd=borrowed)
+                            claimed=store._claim_running_found_launch(written,raw,config_fd=4,
+                                config_digest=detail["base"],first=quiet,observe=lambda _:quiet)
+                            begin=lambda: destination._begin_running_found_config_locked(detail["id"],base_witness,
+                                config_fd=4,destination_fd=borrowed)
+                            saving=begin()
+                            self.assertEqual(saving["phase"],"found-config-saving")
+                            self.assertEqual(saving["found"],claimed["found"])
+                            self.assertFalse(native_lifecycle_gate(None,root=store.root)["safe_to_mutate"])
+                            with self.assertRaises(DestinationRefused): begin()
+                            with self.assertRaises(SharedOperationError):
+                                store.advance_found_config("found-config-saved",detail,raw,lambda *_:True,bound_attest=lambda _:True)
+                            with self.assertRaises(SharedOperationError):
+                                store.record_found_rollback(saving,raw,bound_attest=lambda _:True)
+                            bad=deepcopy(saving); bad["running_predecessor"].pop("activated_sha256")
+                            with self.assertRaises(SharedOperationError): _validate_record(bad)
+                            bad=deepcopy(saving); bad["running_predecessor"].pop("found_launch_claimed")
+                            with self.assertRaises(SharedOperationError): _validate_record(bad)
+                            self.assertEqual(store.read(),saving)
+                            # Simulated sole Config writer, not a production save.
+                            before=cfg.stat()
+                            if changed: cfg.write_bytes(detail["candidate"].encode())
+                            else: self.assertEqual(cfg.stat().st_mtime_ns,before.st_mtime_ns)
+                        finally: os.close(borrowed)
+                    # New P2 after Config relock. No recursive acquisition.
+                    with real_lock(p2,self.uid) as fd:
+                        borrowed=fcntl.fcntl(fd,fcntl.F_DUPFD_CLOEXEC,10)
+                        try:
+                            finish=lambda witness=saved_witness, in_flight=True, confirm_only=False: destination._finish_running_found_config_locked(
+                                detail["id"],witness,config_fd=4,destination_fd=borrowed,
+                                confirm_in_flight=in_flight,confirm_only=confirm_only)
+                            with self.assertRaisesRegex(DestinationRefused,"config_finish_scope"):
+                                finish(in_flight=False)
+                            self.assertEqual(store.read(),saving)
+                            if changed:
+                                with self.assertRaises(DestinationRefused): finish(base_witness)
+                            current_process[0]=replace(staged,running=replace(staged.running,started="other"))
+                            with self.assertRaisesRegex(DestinationRefused,"staged_pin_changed"): finish()
+                            current_process[0]=staged
+                            self.assertEqual(store.read(),saving)
+                            with patch.object(destination,"_attest_found_after_locked",return_value=False):
+                                with self.assertRaisesRegex(DestinationRefused,"staged_postimage_changed"):
+                                    finish()
+                            self.assertEqual(store.read(),saving)
+                            # Native Config worker confirms in-flight first;
+                            # the original terminal finisher runs separately.
+                            with self.assertRaises(DestinationRefused): finish(in_flight=False,confirm_only=True)
+                            saved=finish(confirm_only=True)
+                            self.assertEqual(store.read(),saved)
+                            fw.verify_staged_state(live,old,new)
+                            with self.assertRaises(DestinationRefused): finish(confirm_only=True)
+                            live.failure="destroy_table"
+                            with self.assertRaisesRegex(OSError,"simulated failure"): finish(in_flight=False)
+                            self.assertEqual(store.read(),saved)
+                            self.assertEqual(saved["phase"],"found-config-saved")
+                            self.assertEqual(saved["found"],saving["found"])
+                            self.assertEqual(saved["running_predecessor"],saving["running_predecessor"])
+                            self.assertFalse(native_lifecycle_gate(None,root=store.root)["safe_to_mutate"])
+                            live.failure=None
+                            persist = store._persist_record
+                            def fail_terminal(record):
+                                if record["phase"]=="committed": raise RuntimeError("terminal WAL refused")
+                                return persist(record)
+                            with patch.object(store,"_persist_record",side_effect=fail_terminal):
+                                with self.assertRaisesRegex(RuntimeError,"terminal WAL refused"):
+                                    finish(in_flight=False)
+                            self.assertEqual(store.read(),saved)
+                            self.assertEqual(live.tables,new["tables"])
+                            # Cleanup completed before the terminal WAL write
+                            # failed. Resume from saved without a second launch.
+                            committed=finish(in_flight=False)
+                            self.assertEqual(committed["phase"],"committed")
+                            self.assertNotIn("found",committed); self.assertNotIn("running_predecessor",committed)
+                            self.assertEqual(store.read(),committed)
+                            self.assertEqual(live.rules,{**new["rules"],**foreign})
+                            self.assertEqual(live.tables,new["tables"])
+                            self.assertEqual({name:path.read_text() for name,path in self.targets.items()},self.new)
+                            self.assertEqual(cfg.read_bytes(),detail["candidate"].encode())
+                            with self.assertRaises(DestinationRefused): finish()
+                        finally: os.close(borrowed)
 
     def test_lossless_php_uint64_native_identity_preserves_preimage_pin(self):
         # Python native st_dev/st_ino can exceed PHP_INT_MAX on FreeBSD.
@@ -883,6 +1352,10 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                         return_value=b'{"capture":{"wan":"wan"}}'))
                     wan = launch.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
                         return_value="wan"))
+                    launch_wan = launch.enter_context(patch(
+                        "neutral_schema3_quiescent_preimage._sealed_candidate_wan",return_value="wan"))
+                    launch_ip = launch.enter_context(patch(
+                        "neutral_schema3_quiescent_preimage._require_candidate_wan_address"))
                     config_witness = _config_observation_witness(d,active["found"]["plan_sha256"],d["base"])
                     def launch_context(*args, **kwargs):
                         self.assertTrue(kwargs["running"])
@@ -932,6 +1405,54 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                             guard()
                         observed.side_effect = physical
                         self.assertEqual(guard(),(written,physical_receipt))
+                        def claim():
+                            return destination._claim_running_found_launch_locked(d["id"],config_witness,
+                                config_fd=4,destination_fd=borrowed)
+                        # A staged receipt without a durable D16 claim cannot
+                        # become a later Config-save authorization.
+                        with self.assertRaisesRegex(DestinationRefused,"staged_base_scope"):
+                            destination._attest_running_found_staged_locked(d["id"],config_witness,
+                                config_fd=4,destination_fd=borrowed)
+                        launch_wan.return_value = "other"
+                        with self.assertRaisesRegex(DestinationRefused,"launch_physical_refused"):
+                            claim()
+                        launch_wan.return_value = "wan"
+                        launch_ip.side_effect = RuntimeError("candidate WAN lost IP")
+                        with self.assertRaisesRegex(RuntimeError,"lost IP"):
+                            claim()
+                        launch_ip.side_effect = None
+                        self.assertEqual((store.root / "operation.json").read_bytes(),wal_bytes)
+                        expected = {**written,"running_predecessor":{
+                            **marker,"found_launch_claimed":True}}
+                        for bad in (False,1,"true"):
+                            invalid = deepcopy(expected)
+                            invalid["running_predecessor"]["found_launch_claimed"] = bad
+                            with self.assertRaises(SharedOperationError):
+                                _validate_record(invalid)
+                        invalid = deepcopy(active)
+                        invalid["running_predecessor"]["found_launch_claimed"] = True
+                        with self.assertRaises(SharedOperationError):
+                            _validate_record(invalid)
+                        if changed:
+                            self.assertEqual(claim(),(expected,physical_receipt))
+                        else:
+                            # Simulate lost receipt after the actual durable
+                            # claim. An ordinary retry is still refused.
+                            persist = store._persist_found_checkpoint
+                            def lost_reply(*args):
+                                persist(*args)
+                                raise OSError("lost launch claim receipt")
+                            with patch.object(store,"_persist_found_checkpoint",side_effect=lost_reply):
+                                with self.assertRaisesRegex(OSError,"lost launch claim receipt"):
+                                    claim()
+                        self.assertEqual(store.read(),expected)
+                        written = expected
+                        marker = expected["running_predecessor"]
+                        wal_bytes = (store.root / "operation.json").read_bytes()
+                        for retry in (claim,guard):
+                            with self.assertRaisesRegex(DestinationRefused,"launch_base_scope"):
+                                retry()
+                        self.assertFalse(native_lifecycle_gate(None,root=store.root)["safe_to_mutate"])
                         # D20 readback must join the exact staged native
                         # owner to the same Found postimages and original P2.
                         staged = replace(physical_receipt, running=proof.running,
@@ -1918,7 +2439,8 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                "manifest": {"schema": 1}, "previous_manifest": {"schema": 2},
                "found": {"runtime_mode": "0"}, "phase": "found-config-saving"}
         store = SimpleNamespace(read=lambda: rec)
-        with patch("auto_detect_destination_commit._native_found_wal_context",
+        with patch("shared_apply_operation.SharedApplyOperation",return_value=store), \
+             patch("auto_detect_destination_commit._native_found_wal_context",
                    return_value=(store, rec, None, None, None, lambda: True)), \
              patch("auto_detect_effective_known.finish_native_bound_stopped_found_locked",
                    return_value={"result": "committed", "mode": "0"}) as finish, \

@@ -508,7 +508,7 @@ def verify_native_planned(operation: str) -> dict:
 def prepare_native_found_intent(
         operation: str, config_fd: int, candidate_digest: str, *,
         runtime_mode: str | None = None, base_digest: str | None = None,
-        stopped_only: bool = False) -> dict:
+        stopped_only: bool = False, running_only: bool = False) -> dict:
     """Original Config -> P2 -> existing journal, before any file mutation.
 
     Production PHP passes the freshly locked base digest, not a copied
@@ -525,14 +525,16 @@ def prepare_native_found_intent(
             (base_digest is not None and
              (type(base_digest) is not str or
               not re.fullmatch(r"[a-f0-9]{64}", base_digest))) or
-            type(stopped_only) is not bool or
+            type(stopped_only) is not bool or type(running_only) is not bool or
+            (stopped_only and running_only) or
+            (running_only and (config_fd != 4 or base_digest is None or runtime_mode != "1")) or
             (stopped_only and (base_digest is None or runtime_mode not in ("0", "1")))):
         raise EffectiveKnownRefused("native_original_config_fd9_required")
     import hashlib
     from auto_detect_original_lock_handoff import (
         CONFIG_PATH, assert_inherited_config_fd)
     from shared_apply_seal import WORK, _stat, verify_seal
-    from shared_apply_operation import SharedApplyOperation, committed_owner
+    from shared_apply_operation import SharedApplyOperation, committed_owner, committed_manifest
     from voice_ipfw_adapter import require_lifecycle_lock
 
     require_lifecycle_lock()
@@ -583,7 +585,12 @@ def prepare_native_found_intent(
             if previous is None or previous["candidate"] != detail["base"]:
                 raise EffectiveKnownRefused("native_found_predecessor_unverified")
             prior = examine_shared(current)
-            states = ("stopped",) if stopped_only else ("ready", "stopped")
+            if running_only and (previous.get("page") != "strategies" or
+                    (committed_manifest(current) or {}).get("schema") != 1 or
+                    not any(row[0] != row[1] for row in verified.values())):
+                raise EffectiveKnownRefused("native_running_found_predecessor_unverified")
+            states = (("ready",) if running_only else
+                      ("stopped",) if stopped_only else ("ready", "stopped"))
             if prior is None or prior.get("state") not in states:
                 raise EffectiveKnownRefused("native_found_predecessor_unverified")
 
@@ -611,7 +618,7 @@ def prepare_native_found_intent(
 def begin_native_bound_found_save_locked(
         operation: str, config_fd: int, candidate_digest: str, *,
         base_digest: str, runtime_mode: str, source_fd: int,
-        before_save, queue_fd: int | None = None) -> dict:
+        before_save, queue_fd: int | None = None, running: bool = False) -> dict:
     """Private original PHP begin boundary, not a CLI or activation permit.
 
     The original Config owner must still hold FD4 and supply the fresh
@@ -619,12 +626,13 @@ def begin_native_bound_found_save_locked(
     parent BEFORE Config and remains held across save and readback.
     Read the retained original generator frame on a separate pipe, not
     the before-save handshake stdin. Only the existing original WAL/CAS
-    writes below. Keep this import-only until bound runtime/recovery closes.
+    writes below. RUNNING uses the same original private Config handshake;
+    the public recovery and Apply selectors are still separate admission gates.
     """
     from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
     from auto_detect_destination_commit import (
         _bound_found_queue_scope, shared_apply_bound_found_files_original_fd9)
-    from neutral_shared_apply_source_gate import read_inherited_original_source
+    from neutral_shared_apply_source_gate import read_inherited_original_source, decode_pipe
     from shared_apply_operation import SharedApplyOperation, committed_owner, committed_manifest
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -633,6 +641,8 @@ def begin_native_bound_found_save_locked(
             any(type(value) is not str or not re.fullmatch(r"[a-f0-9]{64}", value)
                 for value in (base_digest, candidate_digest)) or
             runtime_mode not in ("0", "1") or not callable(before_save) or
+            type(running) is not bool or
+            (running and (runtime_mode != "1" or config_fd != 4 or queue_fd is not None)) or
             type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
             type(source_fd) is not int or source_fd < 3 or source_fd in (config_fd, 9) or
             (queue_fd is not None and
@@ -647,6 +657,7 @@ def begin_native_bound_found_save_locked(
     pin = committed_manifest(current)
     if (previous is None or previous["candidate"] != base_digest or
             previous["id"] == operation or
+            (running and ((pin or {}).get("schema") != 1 or previous.get("page") != "strategies")) or
             ((pin is not None and pin["schema"] == 2) != (queue_fd is not None))):
         raise EffectiveKnownRefused("bound_found_original_save_predecessor_refused")
     # Authenticate the inherited open description BEFORE any PREPARED
@@ -657,9 +668,31 @@ def begin_native_bound_found_save_locked(
             raise EffectiveKnownRefused("bound_found_original_save_owner_changed")
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if running:
+            # This first joined scope supports the existing inert empty
+            # producer only; never obtain P2a under the Config lock.
+            from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, _safe_empty_directory
+            if decode_pipe(raw)["mode"] not in (b"all", b"list"):
+                raise EffectiveKnownRefused("running_found_original_mode_refused")
+            _safe_empty_directory(PRODUCER_ROOT, 0)
         prepare_native_found_intent(
             operation, config_fd, candidate_digest, runtime_mode=runtime_mode,
-            base_digest=base_digest, stopped_only=True)
+            base_digest=base_digest, **({"running_only": True} if running else {"stopped_only": True}))
+    if running:
+        from neutral_shared_apply_source_gate import (
+            native_bind_found_prepared_fd9, _begin_native_running_found_prepared_fd9)
+        from auto_detect_destination_commit import _run_running_found_activation_locked
+        from shared_apply_operation import _config_observation_witness
+        witness, _ = native_bind_found_prepared_fd9(
+            operation, raw, config_fd, config_digest=base_digest)
+        record, _ = _begin_native_running_found_prepared_fd9(
+            witness, config_fd, config_digest=base_digest)
+        if store.read() != record:
+            raise EffectiveKnownRefused("running_found_original_owner_changed")
+        proof = _config_observation_witness(record["detail"], record["found"]["plan_sha256"], base_digest)
+        saving, _ = _run_running_found_activation_locked(operation, proof,
+            config_fd=config_fd, before_save=before_save)
+        return saving
     # The existing writer re-adopts (does not reacquire) that SAME P2a,
     # binds the exact raw source to PREPARED, and holds P2 through ready.
     return shared_apply_bound_found_files_original_fd9(
@@ -1390,6 +1423,109 @@ def advance_native_found_locked(action: str, operation: str, digest: str,
         return {"result": record["phase"]}
 
 
+def confirm_native_running_found_locked(operation: str, digest: str, *, config_fd: int) -> dict:
+    """Fresh original Config relock after the in-flight PHP save scope.
+
+    This is not cold candidate-equality recovery. Only the original PHP
+    worker's second callback invokes this action. Cleanup stays separate.
+    """
+    from auto_detect_destination_commit import (
+        _read_native_found_wal_context, _finish_running_found_config_locked)
+    from shared_apply_operation import _config_observation_witness
+    if type(config_fd) is not int or config_fd != 4:
+        raise EffectiveKnownRefused("running_found_confirm_fd_scope")
+    store, record, _, _, _, attest = _read_native_found_wal_context(
+        operation, config_fd, running=True)
+    if (record["phase"] != "found-config-saving" or
+            digest != record["detail"]["candidate"] or not attest() or store.read() != record):
+        raise EffectiveKnownRefused("running_found_confirm_image_refused")
+    proof = _config_observation_witness(record["detail"], record["found"]["plan_sha256"], digest)
+    with exclusive_destination_lock(AUTO_LOCK, 0) as fd:
+        result = _finish_running_found_config_locked(operation, proof, config_fd=config_fd,
+            destination_fd=fd, confirm_in_flight=True, confirm_only=True)
+        if result["phase"] != "found-config-saved" or store.read() != result:
+            raise EffectiveKnownRefused("running_found_confirm_readback_refused")
+    return {"result": "found-config-saved", "mode": "1"}
+
+
+def finish_native_running_found_locked(operation: str, digest: str, *, config_fd: int) -> dict:
+    """Resume only the durable saved checkpoint, never confirm cold saving."""
+    from auto_detect_destination_commit import (
+        _read_native_found_wal_context, _finish_running_found_config_locked)
+    from shared_apply_operation import _config_observation_witness
+    if type(config_fd) is not int or config_fd != 4:
+        raise EffectiveKnownRefused("running_found_finish_fd_scope")
+    store, record, _, _, _, attest = _read_native_found_wal_context(
+        operation, config_fd, running=True)
+    if (record["phase"] != "found-config-saved" or
+            digest != record["detail"]["candidate"] or not attest() or store.read() != record):
+        raise EffectiveKnownRefused("running_found_finish_image_refused")
+    proof = _config_observation_witness(record["detail"], record["found"]["plan_sha256"], digest)
+    with exclusive_destination_lock(AUTO_LOCK, 0) as fd:
+        result = _finish_running_found_config_locked(operation, proof, config_fd=config_fd,
+            destination_fd=fd)
+        if result["phase"] != "committed" or store.read() != result:
+            raise EffectiveKnownRefused("running_found_finish_readback_refused")
+    return {"result": "committed", "mode": "1"}
+
+
+def recover_native_running_found_locked(operation: str, digest: str, *, config_fd: int) -> dict:
+    """Select qualified joined recovery under the original fresh Config lock.
+
+    A read-only intact proof may select the old, never stopped owner. No
+    exception after the first mutation is a permit to select another route.
+    Unknown/partial physical images remain protected by the original WAL.
+    """
+    from auto_detect_destination_commit import (
+        _read_native_found_wal_context, _restore_running_found_intact_locked,
+        _finish_running_found_restored_locked, _run_running_found_quiescent_restore_locked)
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _config_observation_witness, _validate_record
+    if type(config_fd) is not int or config_fd != 4:
+        raise EffectiveKnownRefused("running_found_recovery_fd_scope")
+    store, record, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation, config_fd, running=True)
+    _validate_record(record)
+    detail, phase = record["detail"], record["phase"]
+    if ("idle_producer_sha256" in record["running_predecessor"] or
+            store.read() != record or not attest()):
+        raise EffectiveKnownRefused("running_found_recovery_owner_refused")
+    if phase == "found-config-saved":
+        return finish_native_running_found_locked(operation, digest, config_fd=config_fd)
+    if (phase not in ("activating", "found-files-writing", "found-files-written",
+                      "found-config-saving", "found-restoring") or digest != detail["base"] or
+            (phase == "found-config-saving" and digest == detail["candidate"])):
+        raise EffectiveKnownRefused("running_found_recovery_image_refused")
+    proof = _config_observation_witness(detail, record["found"]["plan_sha256"], digest)
+    intact = False
+    if (phase in ("activating", "found-restoring") and not record["found"].get("stages") and
+            not record["found"].get("restoring") and "post" not in record["found"]):
+        # Observe only: never catch an error from a rollback writer and
+        # use it as permission for a second physical action.
+        with exclusive_destination_lock(AUTO_LOCK, 0):
+            try:
+                _verify_planned_preimages_locked(_qualified_shared_found_batch(rows), targets,
+                    owned_root=OWNED_ROOT, owner_uid=0)
+                prior = _observe_running_bound_cutover_locked(record, config_fd=config_fd,
+                    config_digest=digest, stage="rollback-intact", queue_fd=None,
+                    found_prelaunch=True)
+                intact = type(prior) is LockedRunningPredecessor
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+                intact = False
+            if store.read() != record or not attest():
+                raise EffectiveKnownRefused("running_found_recovery_owner_changed")
+    if intact:
+        _restore_running_found_intact_locked(operation, config_fd=config_fd, config_digest=digest)
+        result = _finish_running_found_restored_locked(operation, config_fd=config_fd,
+            config_digest=digest)
+    else:
+        result = _run_running_found_quiescent_restore_locked(operation, proof, config_fd=config_fd)
+    if result["phase"] != "restored" or store.read() != result:
+        raise EffectiveKnownRefused("running_found_recovery_readback_refused")
+    return {"result": "restored"}
+
+
 def recover_native_bound_found_locked(operation: str, digest: str, *,
                                        config_fd: int, queue_fd: int | None = None) -> dict:
     """One original locked Config image chooses forward or rollback.
@@ -1398,7 +1534,12 @@ def recover_native_bound_found_locked(operation: str, digest: str, *,
     actuator. There is no fallback on a failed physical proof.
     """
     from auto_detect_destination_commit import _native_found_wal_context
-    from shared_apply_operation import FOUND_ROLLBACK_FROM, FOUND_RESTORING
+    from shared_apply_operation import FOUND_ROLLBACK_FROM, FOUND_RESTORING, SharedApplyOperation
+    selected = SharedApplyOperation(owner=0).read()
+    if type(selected) is dict and "running_predecessor" in selected:
+        if queue_fd is not None or "found" not in selected:
+            raise EffectiveKnownRefused("running_found_recovery_scope_refused")
+        return recover_native_running_found_locked(operation, digest, config_fd=config_fd)
     store, record, _, _, _, attest = _native_found_wal_context(operation, config_fd)
     detail, phase = record["detail"], record["phase"]
     retired = record.get("previous_manifest", {}).get("schema") == 2
@@ -4696,6 +4837,57 @@ def main(argv: list[str] | None = None) -> int:
             _managed_refusal_trace(error)
             print("ERROR: original first running base guard refused", file=sys.stderr)
             return 69
+    if argv and argv[0] in ("guard-running-found-prepare-shell", "claim-running-found-launch-shell"):
+        if (len(argv) not in (4, 5) or
+                argv[3] not in ("--found-fd=5", "--found-fd=6", "--found-fd=7", "--found-fd=8") or
+                (len(argv) == 5 and argv[4] != "--inherited-queue")):
+            return 64
+        try:
+            from auto_detect_destination_commit import (
+                _guard_running_found_prepare_locked, _claim_running_found_launch_locked)
+            from auto_detect_owner import _run
+            from voice_ipfw_adapter import require_lifecycle_lock
+            import subprocess
+            require_lifecycle_lock()
+            if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
+                return 69
+            prepare = argv[0] == "guard-running-found-prepare-shell"
+            action = _guard_running_found_prepare_locked if prepare else _claim_running_found_launch_locked
+            record, _ = action(argv[1], argv[2], config_fd=4,
+                destination_fd=int(argv[3][-1]), queue_fd=3 if len(argv) == 5 else None)
+            print("running-bound-found-shell=" + ("prepared:" if prepare else "claimed:") +
+                  record["detail"]["candidate"])
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original joined Found activation refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] == "guard-running-found-quiesce-shell":
+        if (len(argv) not in (4, 5) or
+                argv[3] not in ("--found-fd=5", "--found-fd=6", "--found-fd=7", "--found-fd=8") or
+                (len(argv) == 5 and argv[4] != "--inherited-queue")):
+            return 64
+        try:
+            from auto_detect_destination_commit import _attest_running_found_staged_locked
+            from auto_detect_owner import _run
+            from voice_ipfw_adapter import require_lifecycle_lock
+            import subprocess
+            require_lifecycle_lock()
+            if _run(subprocess.run, ["/sbin/sysctl", "-n", "net.inet.ip.fw.default_to_accept"]) != "1\n":
+                return 69
+            _, proof = _attest_running_found_staged_locked(argv[1], argv[2], config_fd=4,
+                destination_fd=int(argv[3][-1]), queue_fd=3 if len(argv) == 5 else None, rollback=True)
+            kernel = {"native-managed-kernel-prior": "prior",
+                      "native-managed-kernel-staged": "staged"}[proof.kernel_state]
+            from neutral_schema3_previous_physical import CandidateEngineOnlyToken
+            if type(proof.running) is CandidateEngineOnlyToken:
+                mode = f":engine-only:{proof.running.pid}:{proof.running.started}"
+            else:
+                mode = ":quiet" if proof.running is None else ":running"
+            print("running-bound-found-quiesce=" + kernel + mode)
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original joined Found candidate quiesce refused", file=sys.stderr)
+            return 69
     if (argv and argv[0] == "guard-running-bound-restore-shell" and len(argv) >= 4 and
             argv[3] in ("--found-fd=5", "--found-fd=6", "--found-fd=7", "--found-fd=8")):
         if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
@@ -4947,7 +5139,7 @@ def main(argv: list[str] | None = None) -> int:
                            argv[5] == "--inherited-queue")
         if (len(argv) != (6 if inherited_queue else 5) or
                 argv[3] not in ("0", "1") or
-                (bound and argv[3] != "0") or
+                (bound and argv[3] == "1" and inherited_queue) or
                 not re.fullmatch(r"[a-f0-9]{64}", argv[4])):
             return 64
         if len(argv) == 6 and not inherited_queue:
@@ -4976,12 +5168,14 @@ def main(argv: list[str] | None = None) -> int:
                 pin = committed_manifest(SharedApplyOperation(owner=0).read())
                 if (type(pin) is not dict or
                         pin.get("schema") not in (1, 2) or
-                        (pin["schema"] == 2) != inherited_queue):
+                        (pin["schema"] == 2) != inherited_queue or
+                        (argv[3] == "1" and pin["schema"] != 1)):
                     raise EffectiveKnownRefused("bound_found_queue_schema_required")
                 begin_native_bound_found_save_locked(
                     argv[1], 4, argv[2], runtime_mode=argv[3], base_digest=argv[4],
                     source_fd=5, before_save=wait_for_save,
-                    queue_fd=3 if inherited_queue else None)
+                    queue_fd=3 if inherited_queue else None,
+                    **({"running": True} if argv[3] == "1" else {}))
             else:
                 prepare_native_found_intent(
                     argv[1], 4, argv[2], runtime_mode=argv[3], base_digest=argv[4])
@@ -4989,6 +5183,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         except (ValueError, RuntimeError, OSError, UnicodeError):
             print("ERROR: original found-data save scope refused", file=sys.stderr)
+            return 69
+    if argv and argv[0] == "confirm-running-found-save-locked":
+        if len(argv) != 3:
+            return 64
+        try:
+            reply = confirm_native_running_found_locked(argv[1], argv[2], config_fd=4)
+            print(json.dumps(reply, separators=(",", ":")))
+            return 0
+        except (ValueError, RuntimeError, OSError, UnicodeError, KeyError, TypeError):
+            print("ERROR: original running Found save readback refused", file=sys.stderr)
             return 69
     finish_queue = (len(argv) == 4 and argv[3] == "--inherited-queue")
     if argv and argv[0] == "recover-bound-found-locked" and (
@@ -5005,9 +5209,15 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "finish-bound-found-locked" and (
             len(argv) == 3 or finish_queue):
         try:
-            reply = finish_native_bound_stopped_found_locked(
-                argv[1], argv[2], config_fd=4,
-                queue_fd=3 if finish_queue else None)
+            from shared_apply_operation import SharedApplyOperation
+            selected = SharedApplyOperation(owner=0).read()
+            if type(selected) is dict and "running_predecessor" in selected:
+                if finish_queue or "found" not in selected:
+                    raise EffectiveKnownRefused("running_found_finish_scope_refused")
+                reply = finish_native_running_found_locked(argv[1], argv[2], config_fd=4)
+            else:
+                reply = finish_native_bound_stopped_found_locked(
+                    argv[1], argv[2], config_fd=4, queue_fd=3 if finish_queue else None)
             print(json.dumps(reply, separators=(",", ":")))
             return 0
         except (ValueError, RuntimeError, OSError, UnicodeError):

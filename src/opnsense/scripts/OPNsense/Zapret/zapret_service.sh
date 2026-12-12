@@ -2366,28 +2366,44 @@ shared_apply_unbound_root_preflight_service()
 }
 # S10 narrow positive path. The inherited original FD9 shell has just
 # built this exact GUI request and retained its original producer scalars.
-# Only a disabled List/All Found candidate with an attested STOPPED schema1
-# predecessor may reach the existing PHP FD4/P2 P1-and-Config writer.
+# Both qualified inert Found routes delegate to the same original PHP
+# FD4/P2 writer and terminal attestation. No legacy fallback on refusal.
 shared_apply_execute_bound_stopped_found_service()
 {
-    [ "$#" -eq 1 ] &&
+    [ "$#" -eq 1 ] || return 69
+    shared_apply_execute_bound_found_service "$1" 0
+}
+shared_apply_execute_bound_found_service()
+{
+    [ "$#" -eq 2 ] &&
     [ "${_shared_run_page:-}" = strategies ] &&
     [ "${_shared_prepare_receipt:-}" = "prepared-id=$1" ] &&
     [ -n "${_shared_run_encoded:-}" ] || return 69
     _bound_id="$1"
+    _bound_expected_mode="$2"
     _bound_work=$(shared_apply_workspace "$_bound_id") || return 69
-    _bound_route=$(preflight_shared_apply_journal common-bound-stopped-execute "$_bound_id") || return 69
-    case "$_bound_route" in
-        bound-stopped-schema=1|bound-stopped-schema=2) ;;
+    case "$_bound_expected_mode" in
+        0)
+            _bound_route=$(preflight_shared_apply_journal common-bound-stopped-execute "$_bound_id") || return 69
+            case "$_bound_route" in
+                bound-stopped-schema=1|bound-stopped-schema=2) ;;
+                *) return 69 ;;
+            esac ;;
+        1)
+            case "${HOSTLIST_MODE:-}" in all|list) ;; *) return 69 ;; esac
+            # The detached build gate requires only plan.json/candidate.xml.
+            # At this point the bundle is already sealed; recheck the owner.
+            preflight_shared_apply_journal common-bound-list-running-stage >/dev/null || return 69
+            _bound_route=bound-running-schema=1 ;;
         *) return 69 ;;
     esac
     shared_apply_bundle_service verify "$_bound_id" || return 69
     _bound_native=$(shared_apply_native_config preflight "$_bound_id" strategies) || return 69
     _bound_mode=$(printf '%s\n' "$_bound_native" |
-        shared_apply_json_field '.enabled | select(.=="0")') || return 69
+        shared_apply_json_field '.enabled | select(.=="0" or .=="1")') || return 69
     _bound_candidate=$(printf '%s\n' "$_bound_native" |
         shared_apply_json_field '.candidate | select(test("^[a-f0-9]{64}$"))') || return 69
-    [ "$_bound_mode" = 0 ] || return 69
+    [ "$_bound_mode" = "$_bound_expected_mode" ] || return 69
     if [ -f "$_bound_work/release/auto-detect-source-map.json" ]; then
         shared_apply_original_source_gate "$_bound_id" "$_bound_candidate" --sealed ||
             return 69
@@ -2406,8 +2422,8 @@ shared_apply_execute_bound_stopped_found_service()
                 "${EXCLUDE_IPSET:-}" "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
         } | {
             case "$_bound_route" in
-                bound-stopped-schema=1)
-                    shared_apply_native_config found-bound-save "$_bound_id" strategies 0 ;;
+                bound-stopped-schema=1|bound-running-schema=1)
+                    shared_apply_native_config found-bound-save "$_bound_id" strategies "$_bound_mode" ;;
                 bound-stopped-schema=2)
                     "$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
                         bound-retired-save-original "$_bound_id" ;;
@@ -2422,9 +2438,9 @@ shared_apply_execute_bound_stopped_found_service()
             .commit_authorized==false and .requires_review==false)' \
         >/dev/null || return 70
     # Original Config locked readback, both root pins, exact three P1
-    # post-images, old/new active tree, no PID/IPFW, then original WAL commit.
+    # post-images, physical runtime/IPFW, then original WAL commit.
     case "$_bound_route" in
-        bound-stopped-schema=1)
+        bound-stopped-schema=1|bound-running-schema=1)
             _bound_terminal=$(shared_apply_native_config found-bound-finish "$_bound_id" strategies) ||
                 return 70 ;;
         bound-stopped-schema=2)
@@ -2432,13 +2448,17 @@ shared_apply_execute_bound_stopped_found_service()
                 bound-retired-finish-original "$_bound_id") || return 70 ;;
         *) return 70 ;;
     esac
-    printf '%s\n' "$_bound_terminal" | /usr/local/bin/jq -e \
-        'select(.result=="committed" and .mode=="0")' >/dev/null || return 70
+    printf '%s\n' "$_bound_terminal" | /usr/local/bin/jq -e --arg mode "$_bound_mode" \
+        'select(.result=="committed" and .mode==$mode)' >/dev/null || return 70
     _bound_saved=$(shared_apply_native_config saved "$_bound_id" strategies) || return 70
     printf '%s\n' "$_bound_saved" | /usr/local/bin/jq -e \
-        --arg expected "$_bound_candidate" \
-        'select(.result=="committed" and .enabled=="0" and .snapshot==$expected)' \
+        --arg expected "$_bound_candidate" --arg mode "$_bound_mode" \
+        'select(.result=="committed" and .enabled==$mode and .snapshot==$expected)' \
         >/dev/null || return 70
+    if [ "$_bound_mode" = 1 ]; then
+        [ "$(preflight_shared_apply_journal common-bound-start "$_bound_id" strategies)" = bound-start=running ] || return 70
+        printf 'apply-decision=RESTART\n'
+    fi
     printf 'applied-id=%s\n' "$_bound_id"
 }
 
@@ -3113,9 +3133,12 @@ shared_apply_recover_found_service()
         committed)
             # The original bound locked finisher has already checked the
             # exact Config/P1/root/physical evidence. Never invoke legacy.
-            printf '%s\n' "$_found_recovery" | /usr/local/bin/jq -e \
-                'select(.mode=="0")' >/dev/null || return 70
+            _found_committed_mode=$(printf '%s\n' "$_found_recovery" |
+                shared_apply_json_field '.mode | select(.=="0" or .=="1")') || return 70
             [ "$(shared_apply_inspect_service)" = "committed $1 strategies" ] || return 70
+            if [ "$_found_committed_mode" = 1 ]; then
+                [ "$(preflight_shared_apply_journal common-bound-start "$1" strategies)" = bound-start=running ] || return 70
+            fi
             printf 'applied-id=%s\n' "$1"
             return 0
             ;;
@@ -3603,6 +3626,22 @@ shared_apply_run_service()
     fi
     if [ "$_shared_run_bound_list" = bound-list ]; then
         [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
+        # A real Found delta needs the joined original Config/P2 writer,
+        # not the unchanged-Found managed selector. Never fall through
+        # after selecting it; Auto remains a separate qualified transition.
+        _shared_running_work=$(shared_apply_workspace "$_shared_run_id") || return 69
+        _shared_running_found=$(shared_apply_json_field '
+            if has("found_intent") and has("found_batch") then
+                if any(.found_batch[]; .before != .after) then "write" else "unchanged" end
+            elif has("found_intent") or has("found_batch") then "invalid"
+            else "unchanged" end' < "$_shared_running_work/plan.json") || return 69
+        case "$_shared_running_found" in
+            write)
+                shared_apply_execute_bound_found_service "$_shared_run_id" 1
+                return $? ;;
+            unchanged) ;;
+            *) return 69 ;;
+        esac
         # The same sealed original input frame selects and invokes S10.
         # No physical executor fallback on any refused or uncertain outcome.
         shared_apply_original_source_gate "$_shared_run_id" --bound-list-apply || return $?
@@ -6433,6 +6472,43 @@ service_dispatch()
             # Original inherited FD9 and FD4, exact base Config witness and
             # durable staged receipt. No new Stop/Start executor.
             case "${4:-}" in
+                --found-quiesce-fd=5|--found-quiesce-fd=6|--found-quiesce-fd=7|--found-quiesce-fd=8)
+                    [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#2}" -eq 32 ] && [ "${#3}" -eq 64 ] && [ -x "$PYTHON_RUNTIME" ] || return 64
+                    _found_quiet_fd="${4##*=}"
+                    _found_quiet_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        guard-running-found-quiesce-shell "$2" "$3" "--found-fd=$_found_quiet_fd" ${5:+"$5"}) || return 69
+                    case "$_found_quiet_guard" in
+                        running-bound-found-quiesce=prior:quiet|running-bound-found-quiesce=prior:running|\
+                        running-bound-found-quiesce=staged:quiet|running-bound-found-quiesce=staged:running) ;;
+                        running-bound-found-quiesce=prior:engine-only:*|running-bound-found-quiesce=staged:engine-only:*)
+                            _found_engine_pin="${_found_quiet_guard#*:engine-only:}"
+                            _found_engine_pid="${_found_engine_pin%%:*}"
+                            _found_engine_birth="${_found_engine_pin#*:}"
+                            case "$_found_engine_pid" in ""|*[!0-9]*) return 69 ;; esac
+                            [ "${#_found_engine_pid}" -le 10 ] && [ "$_found_engine_pid" -gt 1 ] &&
+                                [ "$_found_engine_birth" != "$_found_engine_pin" ] && [ -n "$_found_engine_birth" ] || return 69 ;;
+                        *) return 69 ;;
+                    esac
+                    case "$_found_quiet_fd" in
+                        5) exec 5<&- ;; 6) exec 6<&- ;; 7) exec 7<&- ;; 8) exec 8<&- ;;
+                    esac
+                    apply_runtime_clear
+                    APPLY_PHASE=installed; APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+                    APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                    APPLY_OLD="$APPLY_BACKUP"; APPLY_NEW="$ACTIVE_DIR"
+                    APPLY_OLD_RUNNING=1; APPLY_NEW_RUNNING=1
+                    case "$_found_quiet_guard" in *staged:*) APPLY_IPFW_INSTALLED=1 ;; esac
+                    case "$_found_quiet_guard" in
+                        *:quiet) apply_runtime_restore_quiesce candidate-quiescent >/dev/null 3<&- 4<&- || return 70 ;;
+                        *:running) apply_runtime_restore_quiesce >/dev/null 3<&- 4<&- || return 70 ;;
+                        *:engine-only:*) apply_runtime_restore_quiesce candidate-engine-only "$_found_engine_pid" "$_found_engine_birth" >/dev/null 3<&- 4<&- || return 70 ;;
+                    esac
+                    printf '%s\n' running-bound-found-physical=quiescent
+                    return 0
+                    ;;
                 --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
                     # Original parent retains the one P2 OFD through this
                     # joined D15 rollback. The guard checks it, not a token.
@@ -6492,6 +6568,54 @@ service_dispatch()
             printf '%s\n' running-bound-physical=restored
             ;;
         shared-apply-running-bound-physical)
+            case "${4:-}" in
+                --found-prepare-fd=5|--found-prepare-fd=6|--found-prepare-fd=7|--found-prepare-fd=8|\
+                --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
+                    [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#2}" -eq 32 ] && [ "${#3}" -eq 64 ] && [ -x "$PYTHON_RUNTIME" ] || return 64
+                    _joined_found_fd="${4##*=}"
+                    case "$4" in
+                        --found-prepare-fd=*) _joined_found_verb=guard-running-found-prepare-shell; _joined_found_expected=prepared ;;
+                        *) _joined_found_verb=claim-running-found-launch-shell; _joined_found_expected=claimed ;;
+                    esac
+                    _joined_found_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        "$_joined_found_verb" "$2" "$3" "--found-fd=$_joined_found_fd" ${5:+"$5"}) || return 69
+                    case "$_joined_found_guard" in
+                        "running-bound-found-shell=$_joined_found_expected:"*) ;;
+                        *) return 69 ;;
+                    esac
+                    _joined_found_digest="${_joined_found_guard#*:}"
+                    case "$_joined_found_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+                    [ "${#_joined_found_digest}" -eq 64 ] || return 69
+                    # Parent still owns P2; never pass the borrowed copy or
+                    # Config/P2a to a newly launched runtime/supervisor.
+                    case "$_joined_found_fd" in
+                        5) exec 5<&- ;; 6) exec 6<&- ;; 7) exec 7<&- ;; 8) exec 8<&- ;;
+                    esac
+                    apply_runtime_clear
+                    _joined_found_release="/var/db/zapret2/shared-work/$2/release"
+                    _joined_found_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                    if [ "$_joined_found_expected" = prepared ]; then
+                        apply_runtime_activate_prepare "$_joined_found_release" 1 "$2" "$_joined_found_digest" \
+                            >/dev/null 3<&- 4<&- || return 70
+                        [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:$APPLY_NEW" = installed:1:1:0:- ] &&
+                            [ "$APPLY_BACKUP" = "$_joined_found_backup" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 70
+                        printf '%s\n' running-bound-found-physical=prepared
+                    else
+                        APPLY_PHASE=installed; APPLY_CANDIDATE="$_joined_found_release"
+                        APPLY_BACKUP="$_joined_found_backup"; APPLY_OLD="$APPLY_BACKUP"
+                        APPLY_OLD_RUNNING=1; APPLY_NEW_RUNNING=1; APPLY_NEW=-
+                        apply_runtime_activate_finish joined-found "$_joined_found_release" 1 "$2" "$_joined_found_digest" \
+                            >/dev/null 3<&- 4<&- || return 70
+                        [ "$APPLY_PHASE:$APPLY_ACTIVATION_STEP:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = activated:D20:1:1:1 ] &&
+                            [ "$APPLY_BACKUP" = "$_joined_found_backup" ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
+                        printf '%s\n' running-bound-found-physical=staged
+                    fi
+                    return 0
+                    ;;
+            esac
             # Original inherited FD9, Config FD4 and optional P2a FD3.
             [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac

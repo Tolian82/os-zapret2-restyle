@@ -593,6 +593,7 @@ final class SharedApplyConfigWorker
         if ($firstTrace) { @fwrite(STDERR, "S10_FIRST_TRACE=D01\n"); }
         $boundBegin = $mode === 'begin-bound-found-save-locked';
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
+        $runningFoundBegin = $boundBegin && $runtimeMode === '1';
         $runningBoundWrite = in_array($mode, ['write-running-bound-handoff-locked',
             'write-stopped-bound-handoff-locked'], true);
         $managedWrite = in_array($mode, ['write-managed-handoff-locked',
@@ -602,7 +603,7 @@ final class SharedApplyConfigWorker
             'confirm-changed-auto-config-locked', 'recover-changed-auto-config-locked'], true);
         $savedStartExecute = $mode === 'execute-saved-start-locked';
         $savedStartReconcile = $mode === 'reconcile-saved-auto-running-locked';
-        $joined = $changedAuto || in_array($mode, ['recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
+        $joined = $changedAuto || in_array($mode, ['confirm-running-found-save-locked', 'recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
             'write-managed-handoff-locked', 'write-first-disabled-handoff-locked',
             'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
@@ -634,7 +635,8 @@ final class SharedApplyConfigWorker
         }
         if ($boundBegin) {
             $source = @fstat(STDIN);
-            if ($runtimeMode !== '0' || !is_array($source) ||
+            if (!in_array($runtimeMode, ['0', '1'], true) ||
+                ($runningFoundBegin && $queueStream !== null) || !is_array($source) ||
                 ($source['mode'] & 0170000) !== 0010000) {
                 throw new \RuntimeException('Original bound Found FIFO required');
             }
@@ -699,7 +701,8 @@ final class SharedApplyConfigWorker
             try {
                 if ($joined) {
                     [$output, $failed, $code] = self::joinOrdinaryRestoreChild($proc, $pipes,
-                        ($changedAuto || $savedStartExecute || $savedStartReconcile || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'transfer-auto-remove-cold-retry-locked', 'rollback-auto-remove-pristine-locked', 'execute-auto-remove-trial-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0);
+                        ($mode === 'recover-bound-found-locked') ? 300.0 :
+                        (($changedAuto || $savedStartExecute || $savedStartReconcile || $runningBoundWrite || in_array($mode, ['recover-running-bound-config-locked', 'recover-stopped-bound-config-locked', 'recover-inert-remove-locked', 'install-auto-remove-restore-locked', 'verify-auto-remove-restored-locked', 'resume-auto-remove-joined-locked', 'transfer-auto-remove-cold-retry-locked', 'rollback-auto-remove-pristine-locked', 'execute-auto-remove-trial-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true)) ? 150.0 : 40.0));
                     $proc = null;
                     if ($firstTrace) {
                         if (is_resource($trace)) {
@@ -722,7 +725,8 @@ final class SharedApplyConfigWorker
                 } else {
                     stream_set_blocking($pipes[1], false);
                     $output = '';
-                    $deadline = microtime(true) + 40;
+                    // RUNNING Found joins two bounded original physical segments.
+                    $deadline = microtime(true) + ($runningFoundBegin ? 300.0 : 40.0);
                     while (!feof($pipes[1])) {
                         if (microtime(true) >= $deadline || strlen($output) > 16384) {
                             throw new \RuntimeException('Original cold native child timeout');
@@ -786,7 +790,7 @@ final class SharedApplyConfigWorker
                     if (is_resource($pipe)) { fclose($pipe); }
                 }
                 if (is_resource($proc)) {
-                    if (!$joined) {
+                    if (!$joined && !$runningFoundBegin) {
                         @proc_terminate($proc);
                     }
                     // Never release Config while a synchronous ordinary
@@ -840,7 +844,8 @@ final class SharedApplyConfigWorker
                         throw new \RuntimeException('Original Found saved Config changed');
                     }
                     $receipt = self::originalLockedFileEvidence(
-                        $config, $id, 'confirm-found-save-locked', $observedDigest,
+                        $config, $id, ($bound && $mode === '1')
+                            ? 'confirm-running-found-save-locked' : 'confirm-found-save-locked', $observedDigest,
                         null, null, $queueStream
                     );
                     if ($receipt !== ['result' => 'found-config-saved', 'mode' => $mode]) {
@@ -1555,10 +1560,11 @@ final class SharedApplyConfigWorker
                     // terminal promotion. An optional inherited P2a comes
                     // ONLY from original outer FD9 BEFORE native Config.
                     $source = @fstat(STDIN);
-                    if ($argv[4] !== '0' ||
-                        ($plan['candidate']['general']['enabled'] ?? null) !== '0' ||
+                    if (!in_array($argv[4], ['0', '1'], true) ||
+                        ($plan['candidate']['general']['enabled'] ?? null) !== $argv[4] ||
+                        ($argv[4] === '1' && $queueStream !== null) ||
                         !is_array($source) || ($source['mode'] & 0170000) !== 0010000) {
-                        throw new \RuntimeException('Original stopped bound Found scope refused');
+                        throw new \RuntimeException('Original bound Found scope refused');
                     }
                 }
                 if (!in_array($argv[4], ['0', '1'], true) ||

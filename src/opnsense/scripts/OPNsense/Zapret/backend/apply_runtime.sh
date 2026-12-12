@@ -420,15 +420,16 @@ apply_runtime_preflight()
     APPLY_IPFW_INSTALLED=0
 }
 
-apply_runtime_restore()
+apply_runtime_restore_quiesce()
 {
-    # Private D15 continuation only: the native caller must independently
+    # Private joined quiescent continuation: the native caller must independently
     # attest the joined WAL, restored Found, base Config, old IPFW and the
     # exact installed candidate/backup with zero native processes under
     # original FD9/Config/P2. This argument is NOT a CLI admission token.
     case "$#" in
         0) ;;
-        1) [ "$1" = quiescent ] || return 64 ;;
+        1) case "$1" in quiescent|candidate-quiescent) ;; *) return 64 ;; esac ;;
+        3) [ "$1" = candidate-engine-only ] || return 64 ;;
         *) return 64 ;;
     esac
     [ "${APPLY_PHASE:-idle}" != idle ] || return 69
@@ -440,12 +441,40 @@ apply_runtime_restore()
         _apply_restore_monitor_pid=$(supervisor_pidfile_read "$SUPERVISOR_MONITOR_PIDFILE") || return 70
     fi
     if [ "$#" -eq 1 ]; then
-        # D15 has completed its Stop but D16/D17 have not executed. Never
-        # Stop an owner that appeared after that proof or claim an IPFW stage.
-        [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
-            [ "$APPLY_NEW" = - ] && [ -n "$APPLY_BACKUP" ] &&
-            [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69
+        # The caller proved zero processes: D15 alone, or the claimed
+        # candidate with a fully identified kernel image. Never Stop
+        # an owner that appeared after that proof.
+        [ -n "$APPLY_BACKUP" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69
+        case "$1" in
+            quiescent)
+                [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
+                    [ "$APPLY_NEW" = - ] || return 69 ;;
+            candidate-quiescent)
+                case "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" in
+                    installed:1:1:0:0|installed:1:1:1:0) ;;
+                    *) return 69 ;;
+                esac
+                [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 69 ;;
+        esac
         for _apply_restore_pidfile in "$CHILD_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
+            [ ! -e "$_apply_restore_pidfile" ] && [ ! -L "$_apply_restore_pidfile" ] || return 70
+        done
+    elif [ "$#" -eq 3 ]; then
+        # Original native guard proved exactly the claimed candidate engine,
+        # with no supervisor. Do not select or signal a later monitor.
+        case "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" in
+            installed:1:1:0:0|installed:1:1:1:0) ;;
+            *) return 69 ;;
+        esac
+        [ -n "$APPLY_BACKUP" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] &&
+            [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 69
+        for _apply_restore_pidfile in "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
+            [ ! -e "$_apply_restore_pidfile" ] && [ ! -L "$_apply_restore_pidfile" ] || return 70
+        done
+        # The existing graceful launcher Stop checks the pinned PID and
+        # native birth before TERM. No force or fallback to an unpinned stop.
+        launcher_stop "$CHILD_PIDFILE" 5 classify-timeout "$2" "$3" || return 70
+        for _apply_restore_pidfile in "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
             [ ! -e "$_apply_restore_pidfile" ] && [ ! -L "$_apply_restore_pidfile" ] || return 70
         done
     elif [ "${APPLY_SAVE_ONLY:-0}" = 1 ]; then
@@ -479,6 +508,16 @@ apply_runtime_restore()
         common_error "RESTORE_FAILED: previous IPFW state"
         return 70
     }
+    return 0
+}
+
+# Joined rollback uses the original stop/kernel half WITHOUT restoring the
+# old tree/engine until the original Found writer has restored its files.
+apply_runtime_restore()
+{
+    # Only the joined private quiesce path may use candidate-quiescent.
+    [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = quiescent ]; } || return 64
+    apply_runtime_restore_quiesce "$@" || return $?
     if [ "$APPLY_PHASE" != prepared ]; then
         atomic_restore_tree "$ACTIVE_DIR" "$APPLY_BACKUP" || {
             common_error "RESTORE_FAILED: runtime tree"

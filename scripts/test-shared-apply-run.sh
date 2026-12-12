@@ -142,6 +142,10 @@ check 69 voice c2FmZQ
 ! grep -q '^build:' "$LOG" || fail "bound Strategies admission leaked to Voice"
 BOUND_NC=0; SEALED_OK=1
 BOUND_LIST=1
+mkdir -p "$TMP/running"
+printf '{}\n' > "$TMP/running/plan.json"
+shared_apply_workspace() { printf '%s\n' "$TMP/running"; }
+shared_apply_json_field() { jq -er "$1"; }
 check 0 strategies c2FmZQ
 [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage guard:common-bound-stopped-stage guard:common-bound-no-change-stage guard:common-bound-list-running-stage build:c2FmZQ:bound-list source:$ID:--bound-list-apply " ] ||
     fail "bound List reload must dispatch only original managed source"
@@ -152,6 +156,26 @@ check 70 strategies c2FmZQ
 ! grep -q '^execute:' "$LOG" || fail "bound List refusal fell through to restart"
 check 69 voice c2FmZQ
 ! grep -q '^build:' "$LOG" || fail "bound List Strategies admission leaked to Voice"
+LIST_REFUSED=0
+(
+    shared_apply_execute_bound_found_service() {
+        echo "joined-found:$1:$2" >> "$LOG"
+        [ "$2" = 1 ] && [ "$HOSTLIST_MODE" = list ] || return 69
+        [ "${FOUND_OK:-1}" = 1 ] || return 70
+        printf 'apply-decision=RESTART\napplied-id=%s\n' "$1"
+    }
+    printf '%s\n' '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"b"}}}' > "$TMP/running/plan.json"
+    check 0 strategies c2FmZQ
+    grep -Fqx "joined-found:$ID:1" "$LOG" || fail "RUNNING changed Found not selected"
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "RUNNING Found fell through"
+    FOUND_OK=0
+    check 70 strategies c2FmZQ
+    ! grep -Eq '^(execute|source):' "$LOG" || fail "RUNNING Found refusal fell through"
+    printf '%s\n' '{"found_intent":{}}' > "$TMP/running/plan.json"
+    check 69 strategies c2FmZQ
+    ! grep -Eq '^(execute|source|joined-found):' "$LOG" || fail "malformed RUNNING Found dispatched"
+)
+printf '{}\n' > "$TMP/running/plan.json"
 BOUND_LIST=0; LIST_REFUSED=0
 for BOUND_VOICE in voice strategies; do
     check 0 "$BOUND_VOICE" c2FmZQ
@@ -585,3 +609,66 @@ assert fields[10] == b'203.0.113.0/24'
 assert fields[11:] == [b'list', b'989', b'opt0']
 PY
 echo 'PASS: original-FD9 one-request shared Voice/Strategies transaction, source gate and configd action'
+# Execute the actual sealed RUNNING Found transport, not only its selector.
+(
+    sed -n '/^shared_apply_execute_bound_found_service()$/,/^}$/p' "$SOURCE" > "$TMP/bound-found.sh"
+    . "$TMP/bound-found.sh"
+    _shared_run_page=strategies
+    _shared_prepare_receipt="prepared-id=$ID"
+    _shared_run_encoded=fixture
+    CANDIDATE=$(printf '%064d' 1)
+    mkdir -p "$TMP/sealed/release"
+    shared_apply_workspace() { printf '%s\n' "$TMP/sealed"; }
+    preflight_shared_apply_journal() {
+        printf 'guard:%s\n' "$1" >> "$TMP/found-route"
+        case "$1" in
+            common-bound-list-running-stage) [ "$#" -eq 1 ] ;;
+            common-bound-start) [ "$2" = "$ID" ] && [ "$3" = strategies ] && [ "$FAULT" != running ] && echo bound-start=running ;;
+            *) return 69 ;;
+        esac
+    }
+    shared_apply_bundle_service() { [ "$1:$2" = "verify:$ID" ]; }
+    shared_apply_original_source_gate() { [ "$1:$2" = "$ID:--sealed" ]; }
+    shared_apply_json_field() { /usr/local/bin/jq -er "$1"; }
+    shared_apply_native_config() {
+        [ "$2:$3" = "$ID:strategies" ] || return 69
+        printf 'config:%s\n' "$1" >> "$TMP/found-route"
+        case "$1" in
+            preflight) printf '{"enabled":"1","candidate":"%s"}\n' "$CANDIDATE" ;;
+            found-bound-save)
+                [ "$4" = 1 ] || return 69
+                cat > "$TMP/found-frame"
+                [ "$FAULT" != save ] || return 70
+                printf '{"result":"found-config-saved-nonterminal","snapshot":"%s","applied":false,"commit_authorized":false,"requires_review":false}\n' "$CANDIDATE" ;;
+            found-bound-finish)
+                if [ "$FAULT" = mode ]; then printf '{"result":"committed","mode":"0"}\n';
+                else printf '{"result":"committed","mode":"1"}\n'; fi ;;
+            saved) printf '{"result":"committed","enabled":"1","snapshot":"%s"}\n' "$CANDIDATE" ;;
+            *) return 69 ;;
+        esac
+    }
+    for FAULT in none save mode running; do
+        : > "$TMP/found-route"
+        rc=0
+        result=$(shared_apply_execute_bound_found_service "$ID" 1) || rc=$?
+        if [ "$FAULT" = none ]; then
+            [ "$rc" -eq 0 ] && [ "$result" = "apply-decision=RESTART
+applied-id=$ID" ] || fail 'RUNNING Found transport receipt'
+            cmp "$TMP/found-frame" "$TMP/source-gate.stdin" || fail 'RUNNING Found original NUL frame changed'
+            [ "$(cat "$TMP/found-route")" = 'guard:common-bound-list-running-stage
+config:preflight
+config:found-bound-save
+config:found-bound-finish
+config:saved
+guard:common-bound-start' ] || fail 'RUNNING Found transport order'
+        else
+            [ "$rc" -eq 70 ] && [ -z "$result" ] || fail "RUNNING Found accepted $FAULT"
+            if [ "$FAULT" = save ]; then
+                ! grep -q 'config:found-bound-finish' "$TMP/found-route" || fail 'save refusal reached finish'
+            elif [ "$FAULT" = mode ]; then
+                ! grep -q 'config:saved' "$TMP/found-route" || fail 'wrong mode reached saved readback'
+            fi
+        fi
+    done
+)
+echo 'S14_JOINED_RUNNING_FOUND_TRANSPORT_SOURCE=PASS'

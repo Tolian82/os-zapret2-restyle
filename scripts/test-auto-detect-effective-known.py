@@ -612,6 +612,73 @@ class EffectiveKnownTests(unittest.TestCase):
         # Old/incomplete native begin protocol cannot infer the base.
         self.assertEqual(main(["begin-found-save-locked", operation, candidate, "1"]), 64)
 
+    def test_running_bound_found_native_transport_uses_original_fifo_and_claim(self):
+        from contextlib import nullcontext, ExitStack
+        from types import SimpleNamespace
+        from auto_detect_effective_known import begin_native_bound_found_save_locked
+        from neutral_shared_apply_source_gate import MARKER
+        from shared_apply_operation import _config_observation_witness
+        operation, base, candidate = "a"*32, "b"*64, "c"*64
+        old = {"id":"d"*32,"candidate":base,"page":"strategies"}
+        detail = dict(id=operation,page="strategies",base=base,candidate=candidate,
+                      changed_fields=["hostlist.youtubedomains"])
+        initial = {"phase":"committed","detail":old}
+        active = {"phase":"activating","detail":detail,"found":{"plan_sha256":"e"*64}}
+        saved = {**active,"phase":"found-config-saving"}
+        current = [initial]
+        raw = b"\0".join([MARKER,b"--filter-tcp=443",*([b""]*9),b"list",b"989",b"igb0"])+b"\0"
+        witness = object()
+        callbacks=[]
+        def ready(): callbacks.append("ready")
+        def begin(*a,**kw): current[0]=active; return active,object()
+        def activate(op, proof, *,config_fd,before_save):
+            self.assertEqual((op,proof,config_fd),(operation,
+                _config_observation_witness(detail,"e"*64,base),4))
+            self.assertEqual(current[0],active)
+            current[0]=saved; before_save(); return saved,object()
+        def invoke(frame,**kw):
+            r,w=os.pipe()
+            fd=fcntl.fcntl(r,fcntl.F_DUPFD,10); os.close(r)
+            try:
+                os.write(w,frame); os.close(w); w=None
+                return begin_native_bound_found_save_locked(operation,4,candidate,
+                    base_digest=base,runtime_mode="1",source_fd=fd,before_save=ready,running=True,**kw)
+            finally:
+                os.close(fd)
+                if w is not None: os.close(w)
+        with ExitStack() as stack:
+            def mock(name,**kw): return stack.enter_context(patch(name,**kw))
+            mock("sys.platform",new="freebsd15"); mock("os.geteuid",return_value=0)
+            mock("voice_ipfw_adapter.require_lifecycle_lock")
+            mock("auto_detect_original_lock_handoff.assert_inherited_config_fd")
+            mock("shared_apply_operation.SharedApplyOperation",return_value=SimpleNamespace(read=lambda:current[0]))
+            mock("shared_apply_operation.committed_owner",return_value=old)
+            pin=mock("shared_apply_operation.committed_manifest",return_value={"schema":1})
+            mock("auto_detect_destination_commit._bound_found_queue_scope",side_effect=lambda fd:nullcontext())
+            empty=mock("neutral_schema3_quiescent_preimage._safe_empty_directory")
+            prepare=mock("auto_detect_effective_known.prepare_native_found_intent")
+            bind=mock("neutral_shared_apply_source_gate.native_bind_found_prepared_fd9",return_value=(witness,None))
+            prefix=mock("neutral_shared_apply_source_gate._begin_native_running_found_prepared_fd9",side_effect=begin)
+            run=mock("auto_detect_destination_commit._run_running_found_activation_locked",side_effect=activate)
+            legacy=mock("auto_detect_destination_commit.shared_apply_bound_found_files_original_fd9")
+            for frame,kw in ((raw.replace(b"\0list\0",b"\0auto\0"),{}),(raw,{"queue_fd":3})):
+                with self.assertRaises(RuntimeError): invoke(frame,**kw)
+            pin.return_value={"schema":2}
+            with self.assertRaises(RuntimeError): invoke(raw)
+            pin.return_value={"schema":1}
+            empty.side_effect=RuntimeError("idle producer not empty")
+            with self.assertRaises(RuntimeError): invoke(raw)
+            empty.side_effect=None
+            prepare.assert_not_called(); bind.assert_not_called(); run.assert_not_called()
+            self.assertEqual(invoke(raw),saved)
+            prepare.assert_called_once_with(operation,4,candidate,runtime_mode="1",base_digest=base,running_only=True)
+            bind.assert_called_once_with(operation,raw,4,config_digest=base)
+            prefix.assert_called_once_with(witness,4,config_digest=base)
+            self.assertEqual(callbacks,["ready"]); legacy.assert_not_called()
+            current[0]=initial; bind.side_effect=RuntimeError("sealed source refused")
+            with self.assertRaises(RuntimeError): invoke(raw)
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+
     def test_found_pristine_recovery_has_no_portable_or_cli_entry(self):
         # The first true cold terminal writer must remain import-only until
         # the original PHP Config model/FD9/P2 handoff has native acceptance.
