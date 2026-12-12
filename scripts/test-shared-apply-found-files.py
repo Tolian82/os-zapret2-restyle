@@ -470,6 +470,44 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     _locked_shared_found_apply_journal(rows,self.targets,store=store,
                         detail=d,plan_bytes=body,uid=self.uid,attest=lambda *_: True)
                 self.assertEqual(store.read(),active)
+                # Interrupted after the durable RUNNING pin, but before
+                # the first file intent. No staged inode may be invented.
+                prefix = SharedApplyOperation(self.root / ("prefix-" + str(changed)), owner=self.uid)
+                prefix._persist_record(active)
+                prefix_bytes = (prefix.root / "operation.json").read_bytes()
+                before_files = {name: destination._file_identity(path.stat())
+                                for name, path in self.targets.items()}
+                def prefix_bound(current):
+                    return prefix.read() == current and current["running_predecessor"] == marker
+                def rollback_prefix(current, targets=None, witness=prefix_bound):
+                    return destination._restore_found_preimages_locked(rows,
+                        self.targets if targets is None else targets, store=prefix,
+                        record=current, plan_bytes=body, uid=self.uid,
+                        attest=lambda: True, bound_attest=witness)
+                for invalid_witness in (None, lambda _: False):
+                    with self.assertRaises((DestinationRefused, SharedOperationError)):
+                        rollback_prefix(active, witness=invalid_witness)
+                    self.assertEqual((prefix.root / "operation.json").read_bytes(),prefix_bytes)
+                foreign = self.root / ("foreign-" + str(changed))
+                foreign.write_text(self.old["youtube"])
+                foreign.chmod(0o600)
+                with self.subTest(prefix_foreign=True):
+                    with self.assertRaisesRegex(DestinationRefused,"foreign_found_source_image"):
+                        rollback_prefix(active, targets={**self.targets,"youtube":foreign})
+                self.assertEqual((prefix.root / "operation.json").read_bytes(),prefix_bytes)
+                checkpoint = rollback_prefix(active)
+                self.assertEqual(checkpoint["phase"],"found-restoring")
+                self.assertEqual(checkpoint["found"]["stages"],{})
+                self.assertEqual(checkpoint["found"]["restoring"],{})
+                self.assertEqual(checkpoint["running_predecessor"],marker)
+                self.assertEqual(rollback_prefix(checkpoint),checkpoint)
+                self.assertEqual({name: destination._file_identity(path.stat())
+                                  for name, path in self.targets.items()},before_files)
+                self.assert_old()
+                with self.assertRaisesRegex(SharedOperationError,"runtime restoration"):
+                    prefix.record_found_rollback(checkpoint,body,complete=True,bound_attest=prefix_bound)
+                self.assertEqual(prefix.read(),checkpoint)
+                self.assertFalse(prefix.advisory()["safe_to_mutate"])
                 # Join the actual private prelaunch coordinator to the
                 # real disposable WAL/CAS. Only native root paths and
                 # physical observations are substituted, never the WAL.

@@ -2231,6 +2231,14 @@ class SharedApplyOperation:
                 self.read() != record):
             raise SharedOperationError("original found rollback record changed")
         phase = record["phase"]
+        # A joined RUNNING prefix can be interrupted before its first
+        # file-write intent. Only this bound phase has no staged inodes.
+        prefix = phase == "activating" and "running_predecessor" in record
+        if prefix and source is None and pin is None and not complete:
+            return self._persist_found_checkpoint(record, {
+                **record, "phase": FOUND_RESTORING,
+                "found": {**record["found"], "stages": {}, "restoring": {}},
+            }, bound_attest)
         if phase in FOUND_ROLLBACK_FROM and source is None and not complete:
             return self._persist_found_checkpoint(record, {
                 **record, "phase": FOUND_RESTORING,

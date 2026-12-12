@@ -2241,7 +2241,8 @@ def _restore_found_preimages_locked(rows: dict, targets: dict, *, store, record:
     """
     from shared_apply_operation import FOUND_RESTORING, FOUND_ROLLBACK_FROM
 
-    if record["phase"] not in FOUND_ROLLBACK_FROM | {FOUND_RESTORING}:
+    prefix = record["phase"] == "activating" and "running_predecessor" in record
+    if not prefix and record["phase"] not in FOUND_ROLLBACK_FROM | {FOUND_RESTORING}:
         raise DestinationRefused("found_rollback_phase_refused")
     verified = _qualified_shared_found_batch(rows)
     if set(targets) != set(verified) or len(set(targets.values())) != len(verified):
@@ -2251,6 +2252,10 @@ def _restore_found_preimages_locked(rows: dict, targets: dict, *, store, record:
 
     def observe_all():
         found = record["found"]
+        if prefix and record["phase"] == "activating":
+            # Read-only projection for the pre-write phase. No file stage
+            # exists until the original writer records its own intent.
+            found = {**found, "stages": {}}
         out = {}
         for name in SHARED_FOUND_NAMES:
             path = targets[name]
