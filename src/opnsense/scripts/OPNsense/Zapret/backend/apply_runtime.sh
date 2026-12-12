@@ -506,10 +506,11 @@ apply_runtime_restore()
 # This is only in-memory causality. Original FD9 persists its own receipt.
 apply_runtime_abort_after_launcher_failure()
 {
+    [ "$#" -eq 1 ] || [ "$#" -eq 2 ] || return 64
     _apply_failed_stage="${LAUNCHER_FAILURE_STAGE:-}"
     _apply_failed_stderr="${LAUNCHER_STDERR_CODE:-}"
     APPLY_EARLY_ENGINE_STDERR_CODE=
-    if apply_runtime_abort "$1"; then
+    if apply_runtime_finish_abort "${2:-ordinary}" "$1"; then
         # A successfully returned abort cannot erase a failed engine Start.
         _apply_failed_rc=70
     else
@@ -534,7 +535,23 @@ apply_runtime_abort()
     return 70
 }
 
-apply_runtime_activate()
+# Joined Found has two durable obligations. Never relaunch the old runtime
+# from the ordinary shell abort while the original P2 writer's postimages
+# still belong to the candidate. Keep the exact partial physical image for
+# the original joined rollback; an uncertain result is not restored.
+apply_runtime_finish_abort()
+{
+    [ "$#" -eq 2 ] || return 64
+    case "$1" in
+        ordinary) apply_runtime_abort "$2" ;;
+        joined-found)
+            common_error "$2; joined Found recovery required"
+            return 70 ;;
+        *) return 64 ;;
+    esac
+}
+
+apply_runtime_activate_prepare()
 {
     APPLY_ACTIVATION_STEP=D14
     APPLY_EARLY_ENGINE_FAILURE=
@@ -639,6 +656,50 @@ apply_runtime_activate()
             return 70
         }
     fi
+    return 0
+}
+
+# Private continuation: no CLI selects joined-found. Its future original
+# FD9/Config/P2 caller must independently prove the exact D15 postimage
+# and close borrowed descriptors in the child before entering this seam.
+apply_runtime_activate_finish()
+{
+    [ "$#" -ge 1 ] || return 64
+    _apply_finish_mode="$1"
+    shift
+    case "$_apply_finish_mode" in
+        ordinary) ;;
+        joined-found)
+            [ "$#" -eq 4 ] && [ "$2" = 1 ] || return 64
+            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+            case "$4" in ""|*[!a-f0-9]*) return 64 ;; esac
+            [ "${#3}" -eq 32 ] && [ "${#4}" -eq 64 ] || return 64
+            [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
+                [ "$APPLY_NEW" = - ] && [ "$APPLY_CANDIDATE" = "$1" ] &&
+                [ "$APPLY_BACKUP" = "$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$3" ] &&
+                [ "$APPLY_OLD" = "$APPLY_BACKUP" ] &&
+                [ -d "$APPLY_BACKUP" ] && [ ! -L "$APPLY_BACKUP" ] || return 69
+            for _apply_finish_pidfile in "$CHILD_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
+                [ ! -e "$_apply_finish_pidfile" ] && [ ! -L "$_apply_finish_pidfile" ] || return 70
+            done
+            ! supervisor_is_running "$SUPERVISOR_MONITOR_PIDFILE" &&
+                ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" &&
+                ! launcher_is_running "$CHILD_PIDFILE" || return 70
+            _apply_engine=0
+            apply_runtime_attest_engine_inventory || return 70
+            atomic_verify_tree "$APPLY_CANDIDATE" "$ACTIVE_DIR" || return 70
+            [ -f "$ACTIVE_DIR/dvtws.args" ] && [ ! -L "$ACTIVE_DIR/dvtws.args" ] &&
+                [ -r "$ACTIVE_DIR/dvtws.args" ] || return 69
+            if /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto([=-]|[[:space:]]|$)' "$ACTIVE_DIR/dvtws.args"; then
+                return 69
+            else
+                [ "$?" -eq 1 ] || return 70
+            fi
+            apply_runtime_observer_preflight "$ACTIVE_DIR" || return 69
+            firewall_shared_runtime verify "$APPLY_CANDIDATE" "$APPLY_OLD" || return 70
+            ;;
+        *) return 64 ;;
+    esac
     APPLY_ACTIVATION_STEP=D16
     if [ "$APPLY_NEW_RUNNING" = 1 ]; then
         APPLY_NEW="$ACTIVE_DIR"
@@ -646,19 +707,19 @@ apply_runtime_activate()
             "$ACTIVE_DIR/dvtws.args"; then
             # Never synthesize a candidate digest from argv or an old owner.
             [ "$#" -eq 4 ] || [ "$#" -eq 5 ] || {
-                apply_runtime_abort "original observer candidate unavailable"
+                apply_runtime_finish_abort "$_apply_finish_mode" "original observer candidate unavailable"
                 return $?
             }
             if [ "$#" -eq 5 ]; then
                 apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
                     "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" "$5" || {
-                    apply_runtime_abort_after_launcher_failure "replacement observer failed"
+                    apply_runtime_abort_after_launcher_failure "replacement observer failed" "$_apply_finish_mode"
                     return $?
                 }
             else
                 apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
                     "$CHILD_PIDFILE" "$DVTWS_LOG" 5 "$3" "$4" || {
-                    apply_runtime_abort_after_launcher_failure "replacement observer failed"
+                    apply_runtime_abort_after_launcher_failure "replacement observer failed" "$_apply_finish_mode"
                     return $?
                 }
             fi
@@ -668,13 +729,13 @@ apply_runtime_activate()
                 # inert engine and supervisor must not inherit its P2a OFD.
                 apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
                     "$CHILD_PIDFILE" "$DVTWS_LOG" 5 3<&- || {
-                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed" "$_apply_finish_mode"
                     return $?
                 }
             else
                 apply_runtime_original_launcher_once "$DVTWS_BIN" "$ACTIVE_DIR/dvtws.args" \
                     "$CHILD_PIDFILE" "$DVTWS_LOG" 5 || {
-                    apply_runtime_abort_after_launcher_failure "replacement engine failed"
+                    apply_runtime_abort_after_launcher_failure "replacement engine failed" "$_apply_finish_mode"
                     return $?
                 }
             fi
@@ -697,7 +758,7 @@ apply_runtime_activate()
                 common_error "RESTORE_FAILED: shared IPFW install"
                 return 70
             }
-            if apply_runtime_abort "IPFW activation failed"; then
+            if apply_runtime_finish_abort "$_apply_finish_mode" "IPFW activation failed"; then
                 _apply_ipfw_abort_rc=0
             else
                 _apply_ipfw_abort_rc=$?
@@ -715,12 +776,12 @@ apply_runtime_activate()
     # intentional. Ordinary verify is only valid after commit or rollback.
     if [ "$APPLY_IPFW_INSTALLED" = 1 ]; then
         firewall_shared_runtime verify-staged "$APPLY_OLD" "$APPLY_NEW" || {
-            apply_runtime_abort "uncommitted IPFW verification failed"
+            apply_runtime_finish_abort "$_apply_finish_mode" "uncommitted IPFW verification failed"
             return $?
         }
     else
         firewall_shared_runtime verify "$APPLY_CANDIDATE" "$APPLY_NEW" || {
-            apply_runtime_abort "IPFW verification failed"
+            apply_runtime_finish_abort "$_apply_finish_mode" "IPFW verification failed"
             return $?
         }
     fi
@@ -730,14 +791,14 @@ apply_runtime_activate()
             supervisor_start "$SUPERVISOR_LOOP" "$SUPERVISOR_DAEMON_PIDFILE" \
                 "$SUPERVISOR_MONITOR_PIDFILE" "$CHILD_PIDFILE" \
                 "$SERVICE_SCRIPT" "$DVTWS_BIN" "$SUPERVISOR_LOG" 3<&- || {
-                apply_runtime_abort "replacement supervisor failed"
+                apply_runtime_finish_abort "$_apply_finish_mode" "replacement supervisor failed"
                 return $?
             }
         else
             supervisor_start "$SUPERVISOR_LOOP" "$SUPERVISOR_DAEMON_PIDFILE" \
                 "$SUPERVISOR_MONITOR_PIDFILE" "$CHILD_PIDFILE" \
                 "$SERVICE_SCRIPT" "$DVTWS_BIN" "$SUPERVISOR_LOG" || {
-                apply_runtime_abort "replacement supervisor failed"
+                apply_runtime_finish_abort "$_apply_finish_mode" "replacement supervisor failed"
                 return $?
             }
         fi
@@ -745,6 +806,12 @@ apply_runtime_activate()
     APPLY_PHASE=activated
     APPLY_ACTIVATION_STEP=D20
     # Not yet committed: previous tree and stage tables remain available.
+}
+
+apply_runtime_activate()
+{
+    apply_runtime_activate_prepare "$@" || return $?
+    apply_runtime_activate_finish ordinary "$@"
 }
 
 

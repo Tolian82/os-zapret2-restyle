@@ -231,6 +231,74 @@ apply_runtime_commit || fail "first commit"
         [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "D15 restored owner"
 )
 echo 'S14_D15_QUIESCENT_ORIGINAL_RESTORE_SOURCE=PASS'
+# Exercise the common D14/D15 and D16-D20 bodies without opening a new
+# CLI route. A private native caller must attest the Found postimages first.
+# On any joined failure, ordinary rollback must NOT relaunch the old
+# engine against candidate Found files. Use the same injected adapters.
+for failure in none wrong-phase wrong-backup live orphan changed-tree auto prior-kernel launcher ipfw staged supervisor; do
+    (
+        ACTIVE_DIR="$ROOT/joined-active-$failure"; BACKUP_ROOT="$ROOT/joined-backup-$failure"
+        CHILD_PIDFILE="$ROOT/joined-child-$failure"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/joined-sd-$failure"
+        SUPERVISOR_MONITOR_PIDFILE="$ROOT/joined-sm-$failure"
+        cp -R "$ROOT/one" "$ACTIVE_DIR"
+        PROCESS=1; MONITOR=1; FW=active; FW_STAGE=0
+        operation=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        apply_runtime_clear
+        before_launches=$LAUNCH_CALLS
+        apply_runtime_activate_prepare "$ROOT/two" 1 "$operation" "$digest" ||
+            fail "$failure joined D15 prepare"
+        [ "$APPLY_ACTIVATION_STEP:$APPLY_PHASE:$PROCESS:$MONITOR:$FW_STAGE:$APPLY_NEW" = D15:installed:0:0:0:- ] &&
+            [ "$LAUNCH_CALLS" = "$before_launches" ] &&
+            [ "$(cat "$APPLY_BACKUP/voice-plan.json")" = one ] ||
+            fail "$failure D15 advanced into D16"
+        backup="$APPLY_BACKUP"
+        # This is deliberately not a replacement rollback implementation.
+        apply_runtime_restore() { fail "$failure invoked ordinary restore"; }
+        atomic_restore_tree() { fail "$failure erased candidate tree"; }
+        case "$failure" in
+            wrong-phase) APPLY_PHASE=prepared ;;
+            wrong-backup) APPLY_BACKUP="$ROOT/foreign" ;;
+            live) PROCESS=1 ;;
+            orphan) ORPHAN_AFTER_STOP=1 ;;
+            changed-tree) echo foreign > "$ACTIVE_DIR/voice-plan.json" ;;
+            auto)
+                cp -R "$ROOT/two" "$ROOT/joined-auto"
+                echo '--hostlist-auto=/not-used' > "$ROOT/joined-auto/dvtws.args"
+                cp "$ROOT/joined-auto/dvtws.args" "$ACTIVE_DIR/dvtws.args"
+                APPLY_CANDIDATE="$ROOT/joined-auto" ;;
+            prior-kernel) FW=empty ;;
+            launcher) FAIL_LAUNCH=1 ;;
+            ipfw) FAIL_FW=1 ;;
+            staged) FAIL_STAGE_CHECK=1 ;;
+            supervisor) supervisor_start() { return 1; } ;;
+        esac
+        rc=0
+        apply_runtime_activate_finish joined-found "$APPLY_CANDIDATE" 1 "$operation" "$digest" || rc=$?
+        case "$failure" in
+            none)
+                [ "$rc:$APPLY_PHASE:$APPLY_ACTIVATION_STEP:$PROCESS:$MONITOR:$FW_STAGE" = 0:activated:D20:1:1:1 ] &&
+                    [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] ||
+                    fail "joined D16-D20 not staged" ;;
+            wrong-phase|wrong-backup|live|orphan|changed-tree|auto|prior-kernel)
+                [ "$rc" = 69 ] || [ "$rc" = 70 ] || fail "$failure guard rc $rc"
+                [ "$LAUNCH_CALLS" = "$before_launches" ] || fail "$failure guard launched" ;;
+            launcher|ipfw|staged|supervisor)
+                [ "$rc" = 70 ] && [ "$APPLY_PHASE" = installed ] &&
+                    [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] ||
+                    fail "$failure joined failure lost evidence or relaunched"
+                # A failed D16+ is not an implicit retry permission.
+                before_retry=$LAUNCH_CALLS
+                rc=0
+                apply_runtime_activate_finish joined-found "$APPLY_CANDIDATE" 1 "$operation" "$digest" || rc=$?
+                [ "$rc" = 69 ] && [ "$LAUNCH_CALLS" = "$before_retry" ] ||
+                    fail "$failure second launch accepted" ;;
+        esac
+        [ -d "$backup" ] && [ "$(cat "$backup/voice-plan.json")" = one ] ||
+            fail "$failure lost original backup"
+    ) || fail "joined D16 continuation $failure"
+done
+echo 'S14_D16_JOINED_ACTIVATION_SOURCE=PASS'
 # Test the actual private service dispatch, not a second restore executor.
 # The Python guard is substituted here; its real lock and WAL proof is
 # exercised by test-shared-apply-found-files.py.
