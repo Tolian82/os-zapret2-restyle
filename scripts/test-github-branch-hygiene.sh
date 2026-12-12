@@ -32,6 +32,19 @@ require_fixed()
   grep -Fq -- "$1" "$2" || fail "$3"
 }
 
+# These are existing native lifecycle ABI requirements, not additional
+# runtime checks. Validate actual Git modes, not archive-extraction chmod.
+for executable in \
+  src/opnsense/scripts/OPNsense/Zapret/zapret_service.sh \
+  src/opnsense/scripts/OPNsense/Zapret/strategy_lab_recovery_worker.sh \
+  scripts/build-curl-impersonate.sh \
+  scripts/check-curl-impersonate.sh \
+  scripts/run-curl-impersonate.sh
+do
+  mode=$(git -C "${ROOT_DIR}" ls-files --stage -- "${executable}" | cut -d' ' -f1)
+  [ "${mode}" = 100755 ] || fail "native executable Git mode must be 100755: ${executable}"
+done
+
 for file in \
   "${AGENTS}" "${DOC_RULES}" "${DEV_RULES}" "${CHAT_RULES}" "${GH_RULES}" "${PLAN_RULES}" "${TEST_RULES}" \
   "${START_HERE}" "${INDEX}" "${CI}" "${TITLE_WORKFLOW}" "${CLEANUP_WORKFLOW}" \
