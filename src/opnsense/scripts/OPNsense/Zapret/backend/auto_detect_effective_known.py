@@ -4696,6 +4696,19 @@ def main(argv: list[str] | None = None) -> int:
             _managed_refusal_trace(error)
             print("ERROR: original first running base guard refused", file=sys.stderr)
             return 69
+    if (argv and argv[0] == "guard-running-bound-restore-shell" and len(argv) >= 4 and
+            argv[3] in ("--found-fd=5", "--found-fd=6", "--found-fd=7", "--found-fd=8")):
+        if len(argv) not in (4, 5) or (len(argv) == 5 and argv[4] != "--inherited-queue"):
+            return 64
+        try:
+            from auto_detect_destination_commit import _guard_running_found_quiescent_restore_locked
+            _guard_running_found_quiescent_restore_locked(argv[1], argv[2], config_fd=4,
+                destination_fd=int(argv[3][-1]), queue_fd=3 if len(argv) == 5 else None)
+            print("running-bound-restore-shell=quiescent")
+            return 0
+        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+            print("ERROR: original joined Found RUNNING restore refused", file=sys.stderr)
+            return 69
     if argv and argv[0] in ("recover-running-bound-config-locked", "guard-running-bound-restore-shell"):
         if len(argv) not in (3, 4) or (len(argv) == 4 and argv[3] != "--inherited-queue"):
             return 64

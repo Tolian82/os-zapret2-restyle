@@ -6417,6 +6417,41 @@ service_dispatch()
         shared-apply-running-bound-restore-physical)
             # Original inherited FD9 and FD4, exact base Config witness and
             # durable staged receipt. No new Stop/Start executor.
+            case "${4:-}" in
+                --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
+                    # Original parent retains the one P2 OFD through this
+                    # joined D15 rollback. The guard checks it, not a token.
+                    [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#2}" -eq 32 ] || return 64
+                    case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#3}" -eq 64 ] || return 64
+                    [ -x "$PYTHON_RUNTIME" ] || return 69
+                    _running_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        guard-running-bound-restore-shell "$2" "$3" "$4" ${5:+"$5"}) || return 69
+                    [ "$_running_restore_guard" = running-bound-restore-shell=quiescent ] || return 69
+                    # Never inherit the GUI lock into the engine/supervisor.
+                    # Closing this copy leaves the original parent locked.
+                    case "$4" in
+                        --found-fd=5) exec 5<&- ;;
+                        --found-fd=6) exec 6<&- ;;
+                        --found-fd=7) exec 7<&- ;;
+                        --found-fd=8) exec 8<&- ;;
+                    esac
+                    apply_runtime_clear
+                    APPLY_PHASE=installed
+                    APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+                    APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                    APPLY_OLD="$APPLY_BACKUP"
+                    APPLY_OLD_RUNNING=1
+                    APPLY_NEW_RUNNING=1
+                    APPLY_NEW=-
+                    apply_runtime_restore quiescent >/dev/null 3<&- 4<&- || return 70
+                    [ "$APPLY_PHASE" = idle ] || return 70
+                    printf '%s\n' running-bound-physical=restored
+                    return 0
+                    ;;
+            esac
             [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64

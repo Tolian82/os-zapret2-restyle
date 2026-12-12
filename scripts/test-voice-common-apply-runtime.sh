@@ -231,6 +231,81 @@ apply_runtime_commit || fail "first commit"
         [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "D15 restored owner"
 )
 echo 'S14_D15_QUIESCENT_ORIGINAL_RESTORE_SOURCE=PASS'
+# Test the actual private service dispatch, not a second restore executor.
+# The Python guard is substituted here; its real lock and WAL proof is
+# exercised by test-shared-apply-found-files.py.
+awk '/^service_dispatch\(\)$/ { copy=1 } copy { print } copy && /^}$/ { exit }' \
+    "$SERVICE_SOURCE" > "$ROOT/d15-dispatch.sh"
+[ -s "$ROOT/d15-dispatch.sh" ] || fail "original service dispatcher missing"
+cat > "$ROOT/d15-guard" <<'SH'
+#!/bin/sh
+[ "$2" = guard-running-bound-restore-shell ] && [ "$#" -ge 5 ] || exit 64
+case "$5" in
+    --found-fd=5) : <&5 ;;
+    --found-fd=6) : <&6 ;;
+    --found-fd=7) : <&7 ;;
+    --found-fd=8) : <&8 ;;
+    *) exit 64 ;;
+esac
+[ "${D15_GUARD_MODE:-ok}" = ok ] || { printf '%s\n' running-bound-restore-shell=1; exit 0; }
+printf '%s\n' running-bound-restore-shell=quiescent
+SH
+chmod 0700 "$ROOT/d15-guard"
+for borrowed in 5 6 7 8; do
+    (
+        . "$ROOT/d15-dispatch.sh"
+        PYTHON_RUNTIME="$ROOT/d15-guard"; BACKEND_DIR="$BASE"
+        ACTIVE_DIR="$ROOT/dispatch-active-$borrowed"; BACKUP_ROOT="$ROOT/dispatch-backup-$borrowed"
+        CHILD_PIDFILE="$ROOT/dispatch-child-$borrowed"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/dispatch-sd-$borrowed"
+        SUPERVISOR_MONITOR_PIDFILE="$ROOT/dispatch-sm-$borrowed"
+        cp -R "$ROOT/one" "$ACTIVE_DIR"
+        operation=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        witness=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        backup=$(atomic_install_tree "$ROOT/two" "$ACTIVE_DIR" "$BACKUP_ROOT" "$operation")
+        PROCESS=0; MONITOR=0; FW=active; FW_STAGE=0
+        before_launches=$LAUNCH_CALLS
+        orchestrator_stop_processes() { fail "joined D15 called Stop"; }
+        firewall_shared_runtime() {
+            [ "$1" = verify ] && [ "$3" = "$backup" ] && [ "$FW:$FW_STAGE" = active:0 ] ||
+                fail "joined D15 changed prior IPFW"
+        }
+        launcher_start_once() {
+            case "$borrowed" in
+                5) if ( : <&5 ) 2>/dev/null; then fail "borrowed P2 leaked into launcher"; fi ;;
+                6) if ( : <&6 ) 2>/dev/null; then fail "borrowed P2 leaked into launcher"; fi ;;
+                7) if ( : <&7 ) 2>/dev/null; then fail "borrowed P2 leaked into launcher"; fi ;;
+                8) if ( : <&8 ) 2>/dev/null; then fail "borrowed P2 leaked into launcher"; fi ;;
+            esac
+            LAUNCH_CALLS=$((LAUNCH_CALLS + 1)); PROCESS=1
+        }
+        case "$borrowed" in
+            5) exec 5<"$ROOT/d15-guard" ;;
+            6) exec 6<"$ROOT/d15-guard" ;;
+            7) exec 7<"$ROOT/d15-guard" ;;
+            8) exec 8<"$ROOT/d15-guard" ;;
+        esac
+        rc=0; service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
+            --found-fd=9 || rc=$?
+        [ "$rc" = 64 ] || fail "invalid borrowed P2 descriptor"
+        rc=0; service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
+            "--found-fd=$borrowed" extra || rc=$?
+        [ "$rc" = 64 ] || fail "invalid joined guard arguments"
+        D15_GUARD_MODE=wrong; export D15_GUARD_MODE
+        rc=0; service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
+            "--found-fd=$borrowed" || rc=$?
+        [ "$rc" = 69 ] && [ "$LAUNCH_CALLS" = "$before_launches" ] &&
+            [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = two ] || fail "wrong guard allowed mutation"
+        D15_GUARD_MODE=ok
+        service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
+            "--found-fd=$borrowed" --inherited-queue > "$ROOT/d15-reply-$borrowed" ||
+            fail "joined D15 restore dispatch"
+        [ "$(cat "$ROOT/d15-reply-$borrowed")" = running-bound-physical=restored ] &&
+            [ "$APPLY_PHASE" = idle ] && [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = one ] &&
+            [ "$PROCESS:$MONITOR:$FW_STAGE" = 1:1:0 ] &&
+            [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "joined D15 dispatch receipt"
+    ) || fail "joined D15 borrowed FD$borrowed"
+done
+echo 'S14_D15_JOINED_RESTORE_SHELL_HANDOFF=PASS'
 # ON -> ON is a full replacement, but must NEVER start the new engine
 # if the old monitor survives its PID file removal, old engine survives,
 # or the independent binary inventory sees an orphan after stop.

@@ -214,7 +214,7 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int, *, existing_only:
                         info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
             if existing_only and identity(st) != identity(path.lstat()):
                 raise DestinationRefused("unsafe_gui_lock")
-            yield
+            yield fd
             if existing_only and (identity(st) != identity(path.lstat()) or
                                   identity(st) != identity(os.fstat(fd))):
                 raise DestinationRefused("unsafe_gui_lock")
@@ -222,6 +222,58 @@ def exclusive_destination_lock(gui_lock: Path, owner_uid: int, *, existing_only:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def _assert_inherited_destination_fd(fd: int, path: Path, owner_uid: int) -> None:
+    """Borrow the same original P2 open description; never unlock it.
+
+    This is an ownership observation, not an admission or another writer.
+    The synchronous parent must retain exclusive_destination_lock throughout.
+    """
+    if type(fd) is not int or fd < 3 or not Path(path).is_absolute():
+        raise DestinationRefused("invalid_inherited_gui_fd")
+    try:
+        path = Path(path)
+        parent = path.parent.lstat()
+        named, held = path.lstat(), os.fstat(fd)
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner_uid or
+                parent.st_mode & 0o022 or not stat.S_ISREG(named.st_mode) or
+                named.st_uid != owner_uid or stat.S_IMODE(named.st_mode) != 0o600 or
+                named.st_nlink != 1 or _target_identity(named) != _target_identity(held)):
+            raise DestinationRefused("inherited_gui_inode_mismatch")
+        separate = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if _target_identity(os.fstat(separate)) != _target_identity(named):
+                raise DestinationRefused("inherited_gui_inode_mismatch")
+            try:
+                fcntl.flock(separate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                fcntl.flock(separate, fcntl.LOCK_UN)
+                raise DestinationRefused("inherited_gui_was_not_locked")
+        finally:
+            os.close(separate)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise DestinationRefused("foreign_gui_open_description") from None
+        if (_target_identity(path.lstat()) != _target_identity(named) or
+                _target_identity(os.fstat(fd)) != _target_identity(named)):
+            raise DestinationRefused("inherited_gui_inode_changed")
+    except OSError as exc:
+        raise DestinationRefused("inherited_gui_fd_unavailable") from exc
+
+
+@contextmanager
+def _original_destination_scope(path: Path, owner_uid: int, borrowed: int | None):
+    if borrowed is None:
+        with exclusive_destination_lock(path, owner_uid) as fd:
+            yield fd
+    else:
+        _assert_inherited_destination_fd(borrowed, path, owner_uid)
+        yield borrowed
+        _assert_inherited_destination_fd(borrowed, path, owner_uid)
 
 
 def _original_third_source_plan_fields(
@@ -2691,7 +2743,8 @@ def _restore_running_found_intact_locked(operation_id: str, *, config_fd: int,
 
 
 def _restore_running_found_quiescent_locked(operation_id: str, *, config_fd: int,
-                                             config_digest: str, queue_fd: int | None = None) -> dict:
+                                             config_digest: str, queue_fd: int | None = None,
+                                             destination_fd: int | None = None) -> dict:
     """Restore attributed files while the D15 backup and stopped census hold.
 
     This is only the nonterminal file half of joined rollback. The original
@@ -2717,10 +2770,12 @@ def _restore_running_found_quiescent_locked(operation_id: str, *, config_fd: int
     verified = _qualified_shared_found_batch(rows)
     if not any(row[0] != row[1] for row in verified.values()):
         raise DestinationRefused("running_found_change_required")
-    with exclusive_destination_lock(AUTO_LOCK, 0):
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd):
         witness = _bound_found_native_witness(store, original, attest)
 
         def observe(current):
+            if destination_fd is not None:
+                _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
             if witness is None or not scope(current) or not witness(current):
                 raise DestinationRefused("running_found_quiescent_owner_changed")
             value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
@@ -2774,9 +2829,70 @@ def _attest_found_restored_locked(rows: dict, targets: dict, record: dict, *, ui
     return tuple(observed)
 
 
+def _guard_running_found_quiescent_restore_locked(operation_id: str, config_witness: str, *,
+                                                  config_fd: int, destination_fd: int,
+                                                  queue_fd: int | None = None):
+    """Read-only guard for original D15 restore under borrowed parent P2.
+
+    Both the original Config witness and native owner/file/physical evidence
+    are checked; a descriptor number or a quiescent receipt alone is not a
+    permit. No nested P2 acquisition and no lifecycle action here.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, _observe_running_bound_cutover_locked)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_restore_gui_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "found-restoring" or "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base) or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_restore_base_scope")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if witness is None or not witness(current):
+            raise DestinationRefused("running_found_restore_owner_changed")
+        files = _attest_found_restored_locked(rows, targets, current, uid=0)
+        value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=base, stage="rollback-quiescent", queue_fd=queue_fd,
+            found_prelaunch=True)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        if (type(value) is not RunningBoundCutoverReceipt or
+                value.generation != operation_id or
+                value.root_sha256 != original["manifest"]["root_sha256"] or
+                value.config_base_sha256 != base or
+                value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                value.enabled is not True or value.running is not None or
+                value.executable_identity is not None or
+                value.kernel_state != "native-managed-kernel-prior-quiescent" or
+                _native_wan_locked(config_fd) != old_wan or not witness(current) or
+                _attest_found_restored_locked(rows, targets, current, uid=0) != files):
+            raise DestinationRefused("running_found_restore_quiescent_refused")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return files, value
+
+    first = observe(original)
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    return original, first[1]
+
+
 def _with_running_found_restored_locked(operation_id: str, *, config_fd: int,
                                          config_digest: str, queue_fd: int | None,
-                                         continue_locked):
+                                         continue_locked, destination_fd: int | None = None):
     """Keep the original P2 scope through the selected private continuation."""
     from auto_detect_gui_hostlist import AUTO_LOCK
     from neutral_schema3_previous_physical import (
@@ -2790,10 +2906,12 @@ def _with_running_found_restored_locked(operation_id: str, *, config_fd: int,
             config_digest != original["detail"]["base"] or
             not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
         raise DestinationRefused("running_found_restored_scope")
-    with exclusive_destination_lock(AUTO_LOCK, 0):
+    with _original_destination_scope(AUTO_LOCK, 0, destination_fd):
         witness = _bound_found_native_witness(store, original, attest)
 
         def observe(current):
+            if destination_fd is not None:
+                _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
             if witness is None or not witness(current):
                 raise DestinationRefused("running_found_restored_owner_changed")
             files = _attest_found_restored_locked(rows, targets, current, uid=0)
@@ -2826,7 +2944,8 @@ def _attest_running_found_restored_locked(operation_id: str, *, config_fd: int,
 
 
 def _finish_running_found_restored_locked(operation_id: str, *, config_fd: int,
-                                          config_digest: str, queue_fd: int | None = None) -> dict:
+                                          config_digest: str, queue_fd: int | None = None,
+                                          destination_fd: int | None = None) -> dict:
     """Private terminal checkpoint for the already restored warm owner.
 
     No physical actuator, new lock, Config save or installed entry. Never
@@ -2837,7 +2956,76 @@ def _finish_running_found_restored_locked(operation_id: str, *, config_fd: int,
             config_digest=config_digest, first=first, observe=observe)
 
     return _with_running_found_restored_locked(operation_id, config_fd=config_fd,
-        config_digest=config_digest, queue_fd=queue_fd, continue_locked=finish)
+        config_digest=config_digest, queue_fd=queue_fd, continue_locked=finish,
+        destination_fd=destination_fd)
+
+
+def _run_running_found_quiescent_restore_locked(operation_id: str, config_witness: str, *,
+                                                config_fd: int, queue_fd: int | None = None) -> dict:
+    """Original D15 warm rollback, one P2 owner through shell and WAL.
+
+    This is still a private continuation of the original Config-held owner;
+    it is not a public recovery selector. A child failure never authorizes
+    another physical attempt. The restored WAL is written only on readback.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_quiescent_preimage import SCRIPT, _run_bound_restore_joined
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3))):
+        raise DestinationRefused("running_found_restore_native_fd_scope")
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] not in ("activating", "found-files-writing", "found-files-written", "found-restoring") or
+            "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base)):
+        raise DestinationRefused("running_found_restore_base_scope")
+    with exclusive_destination_lock(AUTO_LOCK, 0) as fd:
+        _assert_inherited_destination_fd(fd, AUTO_LOCK, 0)
+        # POSIX shell redirections use reserved single-digit FDs. Duplicate
+        # ONLY this OFD if needed; never relock or overwrite another FD.
+        borrowed = fd if 5 <= fd <= 8 else fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 5)
+        try:
+            if not 5 <= borrowed <= 8:
+                raise DestinationRefused("running_found_restore_gui_fd_capacity")
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            if store.read() != original or attest() is not True:
+                raise DestinationRefused("running_found_restore_owner_changed")
+            old_wan = json.loads(_read(WORK / original["previous"]["id"] / "release" /
+                                      "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+            if _native_wan_locked(config_fd) != old_wan:
+                raise DestinationRefused("running_found_restore_wan_changed")
+            current = _restore_running_found_quiescent_locked(operation_id, config_fd=config_fd,
+                config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+            guard, _ = _guard_running_found_quiescent_restore_locked(operation_id, config_witness,
+                config_fd=config_fd, queue_fd=queue_fd, destination_fd=borrowed)
+            if guard != current or store.read() != current:
+                raise DestinationRefused("running_found_restore_owner_changed")
+            command = ("/bin/sh", str(SCRIPT / "zapret_service.sh"),
+                       "shared-apply-running-bound-restore-physical", operation_id, config_witness,
+                       f"--found-fd={borrowed}")
+            inherited = (9, config_fd, borrowed)
+            if queue_fd is not None:
+                command += ("--inherited-queue",)
+                inherited += (queue_fd,)
+            reply = _run_bound_restore_joined(command, pass_fds=inherited,
+                                              budget=120, capture_output=True)
+            if (reply.returncode != 0 or reply.stdout != b"running-bound-physical=restored\n" or
+                    store.read() != current or _native_wan_locked(config_fd) != old_wan):
+                raise DestinationRefused("running_found_restore_outcome_uncertain")
+            _assert_inherited_destination_fd(borrowed, AUTO_LOCK, 0)
+            return _finish_running_found_restored_locked(operation_id, config_fd=config_fd,
+                config_digest=base, queue_fd=queue_fd, destination_fd=borrowed)
+        finally:
+            if borrowed != fd:
+                os.close(borrowed)
 
 
 def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,

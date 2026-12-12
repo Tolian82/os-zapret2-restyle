@@ -71,6 +71,230 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
             }
         return rows
 
+    def test_original_p2_descriptor_is_borrowed_by_joined_child(self):
+        # Actual kernel flock and joined shell->Python child. No native
+        # runtime, privileged files or mocked descriptor operations.
+        from neutral_schema3_quiescent_preimage import _run_bound_restore_joined
+        path = self.root / "original-p2.lock"
+        path.touch(mode=0o600)
+        child = ("import os,sys; from pathlib import Path; "
+                 "sys.path.insert(0,sys.argv[1]); "
+                 "from auto_detect_destination_commit import "
+                 "_assert_inherited_destination_fd; "
+                 "_assert_inherited_destination_fd(int(sys.argv[3]),"
+                 "Path(sys.argv[2]),os.geteuid())")
+        def joined(fd):
+            return _run_bound_restore_joined(("/bin/sh","-c",'exec "$@"',"p2-child",
+                sys.executable,"-c",child,str(BACKEND),str(path),str(fd)),
+                pass_fds=(fd,),budget=10,capture_output=True)
+        lock = destination.exclusive_destination_lock
+        with lock(path,self.uid) as inherited:
+            self.assertIs(type(inherited),int)
+            self.assertEqual(joined(inherited).returncode,0)
+            foreign = os.open(path,os.O_RDONLY)
+            try:
+                self.assertNotEqual(joined(foreign).returncode,0)
+                with self.assertRaisesRegex(DestinationRefused,"foreign_gui_open_description"):
+                    destination._assert_inherited_destination_fd(foreign,path,self.uid)
+            finally:
+                os.close(foreign)
+            other = self.root / "foreign-p2.lock"
+            other.touch(mode=0o600)
+            foreign = os.open(other,os.O_RDONLY)
+            try:
+                self.assertNotEqual(joined(foreign).returncode,0)
+            finally:
+                os.close(foreign)
+            # Child success and refusal did not unlock the original parent.
+            with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                with lock(path,self.uid):
+                    self.fail("second P2 acquired")
+            self.assertEqual(joined(inherited).returncode,0)
+        unlocked = os.open(path,os.O_RDONLY)
+        try:
+            self.assertNotEqual(joined(unlocked).returncode,0)
+            with self.assertRaisesRegex(DestinationRefused,"inherited_gui_was_not_locked"):
+                destination._assert_inherited_destination_fd(unlocked,path,self.uid)
+        finally:
+            os.close(unlocked)
+        with lock(path,self.uid) as inherited:
+            self.assertEqual(joined(inherited).returncode,0)
+            path.rename(self.root / "parked-lock")
+            path.touch(mode=0o600)
+            self.assertNotEqual(joined(inherited).returncode,0)
+
+    def test_original_d15_joined_actuator_keeps_p2_until_terminal(self):
+        from contextlib import ExitStack, contextmanager, redirect_stdout
+        from dataclasses import replace
+        from io import StringIO
+        import subprocess
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken, RunningBoundCutoverReceipt)
+        from shared_apply_operation import _config_observation_witness, committed_owner
+        import auto_detect_effective_known as effective
+        real_lock = destination.exclusive_destination_lock
+        real_borrow = destination._assert_inherited_destination_fd
+        real_files = destination._attest_found_restored_locked
+        real_restore = destination._restore_found_preimages_locked
+        real_sync = os.fsync
+
+        for changed in (True, False):
+            with self.subTest(changed_config=changed), ExitStack() as stack:
+                for name, path in self.targets.items():
+                    path.write_text(self.old[name])
+                rows = self.plan()
+                prior = dict(id="d"*32,page="strategies",base="e"*64,candidate="a"*64,changed_fields=[])
+                detail = dict(id="b"*32,page="strategies",base=prior["candidate"],
+                    candidate="c"*64 if changed else prior["candidate"],
+                    changed_fields=["hostlist.youtubedomains"] if changed else [])
+                raw = json.dumps(dict(page="strategies",result="prepared",dependencies=detail["base"],
+                    changed_fields=detail["changed_fields"],found_intent=dict(
+                        config_revision=detail["base"],commit_authorized=False),found_batch=rows)).encode()
+                def pin(owner, root):
+                    return dict(schema=1,generation=owner["id"],root_sha256=root,
+                        seal_sha256="1"*64,candidate_sha256=owner["candidate"])
+                store = SharedApplyOperation(self.root / ("actuator-" + str(changed)),owner=self.uid)
+                prepared = store.prepare_found(detail,raw,lambda _: True,runtime_mode="1")
+                prepared = store._persist_record({**prepared,"previous":prior,
+                    "manifest":pin(detail,"2"*64),"previous_manifest":pin(prior,"3"*64)})
+                running = PriorRunningToken(101,"child",102,"monitor","4"*64)
+                proof = LockedRunningPredecessor(detail["id"],prior["id"],"3"*64,detail["base"],
+                    "5"*64,running,None,executable_identity=(1,2,33261,0,0,1,100,4,5,"6"*64))
+                quiescent = RunningBoundCutoverReceipt(detail["id"],"2"*64,detail["base"],
+                    "8"*64,"5"*64,True,None,None,"native-managed-kernel-prior-quiescent")
+                replacement = replace(proof,running=replace(running,pid=201,started="replacement"))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                stack.enter_context(patch("neutral_root_stage._verify_original_pinned_root",
+                    return_value=b'{"service":{"enabled":true,"target_mode":"list"}}'))
+                active = store._begin_running_found_files(prepared,raw,config_fd=4,
+                    config_digest=detail["base"],observe=lambda: (proof,None))
+                if changed:
+                    _locked_shared_found_apply_journal(rows,self.targets,store=store,
+                        detail=detail,plan_bytes=raw,uid=self.uid,attest=lambda *_: True,
+                        bound_attest=lambda current: store.read()==current)
+                    self.assertEqual(store.read()["phase"],"found-files-written")
+                witness = _config_observation_witness(detail,active["found"]["plan_sha256"],detail["base"])
+                p2 = self.root / ("actuator-p2-" + str(changed))
+                config_path = self.root / ("actuator-config-" + str(changed))
+                config_path.write_bytes(b"original config fixture")
+                config = stack.enter_context(config_path.open("r+b"))
+                # FD4 is the native shell ABI. Reserve it in the fixture
+                # so the WAL's own fsync can never be confused with Config.
+                try:
+                    os.fstat(4)
+                except OSError:
+                    stack.enter_context(config_path.open("r+b"))
+                os.fstat(4)
+                locks, acquisitions, children = [], [], []
+                restored_runtime = False
+                @contextmanager
+                def lock(path,uid,**kwargs):
+                    self.assertFalse(locks,"recursive P2")
+                    self.assertEqual((path,uid),(p2,0))
+                    with real_lock(path,self.uid,**kwargs) as fd:
+                        acquisitions.append(fd)
+                        locks.append(fd)
+                        try:
+                            yield fd
+                        finally:
+                            locks.pop()
+                def borrow(fd,path,uid):
+                    self.assertEqual((path,uid),(p2,0))
+                    self.assertEqual(len(locks),1)
+                    return real_borrow(fd,path,self.uid)
+                def context(*args,**kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return store,store.read(),raw,rows,self.targets,lambda:True
+                def local_files(batch,targets,current,*,uid):
+                    self.assertEqual((len(locks),uid),(1,0))
+                    return real_files(batch,targets,current,uid=self.uid)
+                def local_restore(*args,**kwargs):
+                    self.assertEqual((len(locks),kwargs["uid"]),(1,0))
+                    return real_restore(*args,**{**kwargs,"uid":self.uid})
+                def physical(current,**kwargs):
+                    self.assertEqual((len(locks),current,kwargs["found_prelaunch"]),(1,store.read(),True))
+                    if restored_runtime:
+                        self.assertEqual(kwargs["stage"],"rollback-restored")
+                        return replacement
+                    self.assertEqual(kwargs["stage"],"rollback-quiescent")
+                    return quiescent
+                def sync(fd):
+                    if fd == 4:
+                        self.assertEqual(len(locks),1)
+                        return real_sync(config.fileno())
+                    return real_sync(fd)
+                stack.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2))
+                stack.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=lock))
+                stack.enter_context(patch.object(destination,"_assert_inherited_destination_fd",side_effect=borrow))
+                stack.enter_context(patch.object(destination,"_read_native_found_wal_context",side_effect=context))
+                stack.enter_context(patch.object(destination,"_attest_found_restored_locked",side_effect=local_files))
+                stack.enter_context(patch.object(destination,"_restore_found_preimages_locked",side_effect=local_restore))
+                stack.enter_context(patch("neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                    side_effect=physical))
+                stack.enter_context(patch("neutral_shared_apply_source_gate._read",
+                    return_value=b'{"capture":{"wan":"wan"}}'))
+                wan = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                    return_value="wan"))
+                stack.enter_context(patch("shared_apply_operation.os.fsync",side_effect=sync))
+                def child(command,*,pass_fds,budget,capture_output):
+                    nonlocal restored_runtime
+                    self.assertEqual(len(locks),1)
+                    self.assertEqual(command[2:5],("shared-apply-running-bound-restore-physical",detail["id"],witness))
+                    borrowed = int(command[5][-1])
+                    self.assertIn(borrowed,range(5,9))
+                    self.assertEqual(pass_fds,(9,4,borrowed))
+                    self.assertEqual((budget,capture_output),(120,True))
+                    real_borrow(borrowed,p2,self.uid)
+                    with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                        with real_lock(p2,self.uid):
+                            self.fail("child can acquire second P2")
+                    output = StringIO()
+                    with redirect_stdout(output):
+                        rc = effective.main(["guard-running-bound-restore-shell",*command[3:]])
+                    self.assertEqual((rc,output.getvalue()),(0,"running-bound-restore-shell=quiescent\n"))
+                    children.append(command)
+                    if len(children)==1:
+                        return subprocess.CompletedProcess(command,70,b"",b"failure")
+                    restored_runtime = True
+                    return subprocess.CompletedProcess(command,0,b"running-bound-physical=restored\n",b"")
+                joined = stack.enter_context(patch("neutral_schema3_quiescent_preimage._run_bound_restore_joined",
+                    side_effect=child))
+                def run(image=witness):
+                    return destination._run_running_found_quiescent_restore_locked(detail["id"],image,config_fd=4)
+                before = store.read()
+                with self.assertRaisesRegex(DestinationRefused,"restore_base_scope"):
+                    run("9"*64)
+                wan.return_value="opt1"
+                with self.assertRaisesRegex(DestinationRefused,"restore_wan_changed"):
+                    run()
+                wan.return_value="wan"
+                self.assertEqual(store.read(),before)
+                joined.assert_not_called()
+                with self.assertRaisesRegex(DestinationRefused,"restore_outcome_uncertain"):
+                    run()
+                self.assertEqual(joined.call_count,1)
+                pending=store.read()
+                self.assertEqual(pending["phase"],"found-restoring")
+                self.assertEqual(pending["running_predecessor"],active["running_predecessor"])
+                self.assert_old()
+                self.assertEqual(locks,[])
+                # A subsequent explicit recovery may retry only after the
+                # same zero-process/old-IPFW proof has been re-established.
+                before_acquisitions=len(acquisitions)
+                result=run()
+                self.assertEqual(len(acquisitions),before_acquisitions+1)
+                self.assertEqual((joined.call_count,locks),(2,[]))
+                self.assertEqual(result,{**{k:v for k,v in pending.items()
+                    if k not in ("found","running_predecessor")},"phase":"restored"})
+                self.assertEqual(store.read(),result)
+                self.assertEqual(committed_owner(result),prior)
+                self.assertEqual(config_path.read_bytes(),b"original config fixture")
+                self.assert_old()
+                with real_lock(p2,self.uid):
+                    pass
+
     def test_lossless_php_uint64_native_identity_preserves_preimage_pin(self):
         # Python native st_dev/st_ino can exceed PHP_INT_MAX on FreeBSD.
         # The root PHP response must preserve exact decimal digits, not
@@ -342,6 +566,7 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
         from neutral_schema3_previous_physical import (
             LockedRunningPredecessor, PriorRunningToken)
 
+        actual_destination_lock = destination.exclusive_destination_lock
         for changed in (True, False):
             with self.subTest(changed_config=changed), ExitStack() as stack:
                 # Real file writes and original atomic WAL, disposable only.
@@ -704,6 +929,67 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 def local_files(batch, targets, current, *, uid):
                     self.assertEqual((locks,uid),([True],0))
                     return actual_files(batch,targets,current,uid=self.uid)
+                # Guard the original D15 actuator using the actual parent
+                # P2 OFD; only native paths, Config and process/kernel edges
+                # are substituted. The guard must NOT recursively flock.
+                from shared_apply_operation import _config_observation_witness
+                config_witness = _config_observation_witness(d,restored["found"]["plan_sha256"],d["base"])
+                p2_path = self.root / ("d15-p2-" + str(changed))
+                real_assert = getattr(destination,"_assert_inherited_destination_fd",None)
+                with actual_destination_lock(p2_path,self.uid) as p2_fd, ExitStack() as guard:
+                    self.assertIs(type(p2_fd),int)
+                    cfg_fd = 100  # native Config observation is substituted here
+                    guard.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",p2_path))
+                    guard.enter_context(patch.object(destination,"_assert_inherited_destination_fd",
+                        side_effect=lambda fd,path,uid: real_assert(fd,path,self.uid)))
+                    guard.enter_context(patch.object(destination,"_read_native_found_wal_context",
+                        side_effect=quiescent_context))
+                    guard.enter_context(patch.object(destination,"_attest_found_restored_locked",
+                        side_effect=local_files))
+                    guard.enter_context(patch.object(destination,"exclusive_destination_lock",
+                        side_effect=AssertionError("recursive P2")))
+                    observed = guard.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=quiescent_physical))
+                    guard.enter_context(patch("neutral_shared_apply_source_gate._read",
+                        return_value=b'{"capture":{"wan":"wan"}}'))
+                    wan = guard.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                        return_value="wan"))
+                    locks.append(True)
+                    try:
+                        def qualify(witness=config_witness,fd=p2_fd):
+                            return destination._guard_running_found_quiescent_restore_locked(d["id"],witness,
+                                config_fd=cfg_fd,destination_fd=fd)
+                        self.assertEqual(qualify(),(restored,physical_receipt))
+                        with self.assertRaisesRegex(DestinationRefused,"restore_base_scope"):
+                            qualify("9"*64)
+                        with self.assertRaisesRegex(DestinationRefused,"gui_fd_scope"):
+                            qualify(fd=cfg_fd)
+                        separate = os.open(p2_path,os.O_RDONLY)
+                        try:
+                            with self.assertRaisesRegex(DestinationRefused,"foreign_gui_open_description"):
+                                qualify(fd=separate)
+                        finally:
+                            os.close(separate)
+                        wan.return_value = "opt1"
+                        with self.assertRaisesRegex(DestinationRefused,"quiescent_refused"):
+                            qualify()
+                        wan.return_value = "wan"
+                        observed.side_effect = [physical_receipt,replace(physical_receipt,release_sha256="9"*64)]
+                        with self.assertRaises((DestinationRefused,SharedOperationError)):
+                            qualify()
+                        observed.side_effect = quiescent_physical
+                        with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                                store,restored,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                            with self.assertRaises((DestinationRefused,SharedOperationError)):
+                                qualify()
+                        self.assertEqual(qualify(),(restored,physical_receipt))
+                        with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                            with actual_destination_lock(p2_path,self.uid):
+                                self.fail("guard released parent's P2")
+                    finally:
+                        locks.pop()
+                self.assertEqual((store.root / "operation.json").read_bytes(),restored_bytes)
                 replacement = replace(proof,running=replace(running,pid=201,started="replacement"))
                 def observe_restored(current, **kwargs):
                     self.assertEqual((locks,kwargs["stage"],kwargs["found_prelaunch"]),
