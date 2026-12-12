@@ -508,6 +508,71 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                     prefix.record_found_rollback(checkpoint,body,complete=True,bound_attest=prefix_bound)
                 self.assertEqual(prefix.read(),checkpoint)
                 self.assertFalse(prefix.advisory()["safe_to_mutate"])
+                # The actual private coordinator must retain one P2 lock
+                # through both runtime and unchanged-file observations.
+                from contextlib import contextmanager
+                intact_store = SharedApplyOperation(self.root / ("intact-" + str(changed)), owner=self.uid)
+                intact_store._persist_record(active)
+                intact_bytes = (intact_store.root / "operation.json").read_bytes()
+                held = []
+                @contextmanager
+                def intact_lock(*args):
+                    self.assertFalse(held)
+                    held.append(True)
+                    try:
+                        yield
+                    finally:
+                        held.pop()
+                def observe_intact(current, **kwargs):
+                    self.assertEqual(held,[True])
+                    self.assertEqual(current,intact_store.read())
+                    return proof
+                def context(*args, **kwargs):
+                    self.assertTrue(kwargs["running"])
+                    return intact_store,intact_store.read(),body,rows,self.targets,lambda:True
+                from auto_detect_effective_known import _verify_planned_preimages_locked as actual_preimages
+                actual_restore = destination._restore_found_preimages_locked
+                def local_preimages(verified, targets, *, owned_root, owner_uid):
+                    self.assertEqual((held,owner_uid),([True],0))
+                    return actual_preimages(verified,targets,owned_root=self.root,owner_uid=self.uid)
+                def local_restore(*args, **kwargs):
+                    self.assertEqual((held,kwargs["uid"]),([True],0))
+                    return actual_restore(*args,**{**kwargs,"uid":self.uid})
+                with ExitStack() as joined:
+                    joined.enter_context(patch("auto_detect_effective_known._verify_planned_preimages_locked",side_effect=local_preimages))
+                    joined.enter_context(patch.object(destination,"_restore_found_preimages_locked",side_effect=local_restore))
+                    joined.enter_context(patch.object(destination,"_read_native_found_wal_context",side_effect=context))
+                    joined.enter_context(patch.object(destination,"exclusive_destination_lock",side_effect=intact_lock))
+                    joined.enter_context(patch("auto_detect_effective_known.read_owned",
+                        side_effect=lambda *a,**k: {name:self.targets[name].read_text() for name in ("youtube","user")}))
+                    observed_intact = joined.enter_context(patch(
+                        "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                        side_effect=observe_intact))
+                    def restore_intact():
+                        return destination._restore_running_found_intact_locked(d["id"],
+                            config_fd=4,config_digest=d["base"])
+                    observed_intact.side_effect = [proof,replace(proof,release_sha256="7"*64)]
+                    with self.assertRaises((DestinationRefused,SharedOperationError)):
+                        restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    observed_intact.side_effect = RuntimeError("foreign process")
+                    with self.assertRaisesRegex(RuntimeError,"foreign process"):
+                        restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    observed_intact.side_effect = observe_intact
+                    with patch.object(destination,"_read_native_found_wal_context",return_value=(
+                            intact_store,active,body,rows,{**self.targets,"youtube":foreign},lambda:True)):
+                        with self.assertRaises((DestinationRefused,RuntimeError,ValueError)):
+                            restore_intact()
+                    self.assertEqual((intact_store.root / "operation.json").read_bytes(),intact_bytes)
+                    result = restore_intact()
+                    self.assertEqual(result["phase"],"found-restoring")
+                    self.assertEqual(result["running_predecessor"],marker)
+                    self.assertEqual(restore_intact(),result)
+                    self.assertFalse(intact_store.advisory()["safe_to_mutate"])
+                    self.assertEqual(held,[])
+                    self.assertEqual({name: destination._file_identity(path.stat())
+                                      for name, path in self.targets.items()},before_files)
                 # Join the actual private prelaunch coordinator to the
                 # real disposable WAL/CAS. Only native root paths and
                 # physical observations are substituted, never the WAL.

@@ -2631,6 +2631,65 @@ def shared_apply_found_files_original_fd9(operation_id: str, config_fd: int,
             store, record, raw, rows, targets, attest, before_save=before_save)
 
 
+def _restore_running_found_intact_locked(operation_id: str, *, config_fd: int,
+                                          config_digest: str, queue_fd: int | None = None) -> dict:
+    """Private rollback checkpoint for an original owner never stopped.
+
+    Under the same P2 lock, prove the untouched files and original physical
+    owner before every existing WAL checkpoint. This is not a terminal
+    runtime receipt, a launch permission or an installed recovery entry.
+    """
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from auto_detect_owned_sources import OWNED_ROOT
+    from neutral_schema3_previous_physical import (
+        LockedRunningPredecessor, _observe_running_bound_cutover_locked)
+    from shared_apply_operation import _validate_record
+
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+
+    def scope(current):
+        return (current["phase"] in ("activating", "found-restoring") and
+                "running_predecessor" in current and
+                not current["found"].get("stages") and
+                not current["found"].get("restoring") and "post" not in current["found"])
+
+    if not scope(original) or config_digest != original["detail"]["base"]:
+        raise DestinationRefused("running_found_intact_scope")
+    verified = _qualified_shared_found_batch(rows)
+    if not any(row[0] != row[1] for row in verified.values()):
+        raise DestinationRefused("running_found_change_required")
+    with exclusive_destination_lock(AUTO_LOCK, 0):
+        witness = _bound_found_native_witness(store, original, attest)
+
+        def observe(current):
+            if witness is None or not scope(current) or not witness(current):
+                raise DestinationRefused("running_found_intact_owner_changed")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            proof = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+                config_digest=config_digest, stage="rollback-intact", queue_fd=queue_fd,
+                found_prelaunch=True)
+            if type(proof) is not LockedRunningPredecessor or not witness(current):
+                raise DestinationRefused("running_found_intact_physical_refused")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            return proof
+
+        first = observe(original)
+
+        def bound(current):
+            return observe(current) == first
+
+        if not bound(original):
+            raise DestinationRefused("running_found_intact_physical_changed")
+        result = _restore_found_preimages_locked(rows, targets, store=store, record=original,
+            plan_bytes=raw, uid=0, attest=attest, bound_attest=bound)
+        if result["phase"] != "found-restoring" or not bound(result):
+            raise DestinationRefused("running_found_intact_readback_refused")
+        return result
+
+
 def _write_running_found_prelaunch_locked(operation_id: str, *, config_fd: int,
                                           config_digest: str, queue_fd: int | None = None) -> dict:
     """Join original D15 physical proof and original P2 writer, no launch.
