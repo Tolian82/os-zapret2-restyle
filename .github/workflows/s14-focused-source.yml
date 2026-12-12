@@ -72,6 +72,7 @@ jobs:
               run_check python3 scripts/test-tz6v5-s10b1-original-journal-binding.py
               run_check python3 scripts/test-tz6v5-s10b2b2b3b1-original-saved-wan-preimage.py
               run_check python3 scripts/test-shared-apply-operation.py
+              run_check python3 scripts/test-shared-apply-found-files.py
               run_check python3 scripts/test-tz6v5-s11-saved-start-coordinator.py
               run_check python3 scripts/test-tz6v5-s10c2b-original-shared-source-gate.py \
                 OriginalFd9SourceGate.test_s13_stopped_refusal_diagnostics_only_bounded_codes \

@@ -292,6 +292,49 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
             json.loads(body)["found_batch"], self.targets, store=journal,
             record=journal.read(), plan_bytes=body, uid=self.uid, attest=attest)
 
+    def restore_files_only(self, journal, body, attest=lambda: True):
+        return destination._restore_found_preimages_locked(
+            json.loads(body)["found_batch"], self.targets, store=journal,
+            record=journal.read(), plan_bytes=body, uid=self.uid, attest=attest)
+
+    def test_file_rollback_checkpoint_stays_nonterminal_until_existing_finish(self):
+        journal, _, body, apply = self.journaled(runtime_mode="1")
+        apply()
+        pending = self.restore_files_only(journal, body)
+        self.assert_old()
+        self.assertEqual(pending, journal.read())
+        self.assertEqual(pending["phase"], "found-restoring")
+        self.assertEqual(set(pending["found"]["restoring"]), set(SHARED_FOUND_NAMES))
+        self.assertFalse(journal.advisory()["safe_to_mutate"])
+        # A second recovery observation must not replace any restored file.
+        image = {name: destination._target_identity(path.stat())
+                 for name, path in self.targets.items()}
+        self.assertEqual(self.restore_files_only(journal, body), pending)
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+        self.assertEqual(self.recover(journal, body)["phase"], "restored")
+        self.assertNotIn("found", journal.read())
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+
+    def test_file_rollback_checkpoint_refuses_foreign_replacement_before_finish(self):
+        journal, _, body, apply = self.journaled()
+        apply()
+        pending = self.restore_files_only(journal, body)
+        # A same-byte but foreign inode after rollback is not a completion.
+        foreign = self.root / "foreign-restored"
+        foreign.write_text(self.old["user"])
+        foreign.chmod(0o600)
+        foreign.replace(self.targets["user"])
+        image = {name: destination._target_identity(path.stat())
+                 for name, path in self.targets.items()}
+        with self.assertRaisesRegex(DestinationRefused, "foreign_found_source_image"):
+            self.recover(journal, body)
+        self.assertEqual(journal.read(), pending)
+        self.assertFalse(journal.advisory()["safe_to_mutate"])
+        self.assertEqual({name: destination._target_identity(path.stat())
+                          for name, path in self.targets.items()}, image)
+
     def test_journal_rollback_resumes_after_partial_write_and_rollback_crash(self):
         journal, _, body, apply = self.journaled()
         rename = os.replace

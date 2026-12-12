@@ -2228,10 +2228,15 @@ def _observe_found_source(path: Path, name: str, row: tuple,
     raise DestinationRefused("foreign_found_source_image")
 
 
-def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
+def _restore_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
                                    plan_bytes: bytes, uid: int, attest,
                                    bound_attest=None) -> dict:
-    """Restore only journal-attributed writes with the original Config and P2 held."""
+    """Restore attributed files but retain the original nonterminal rollback WAL.
+
+    A caller composing runtime rollback must prove its other resources before
+    terminalizing. Returning this file checkpoint is NOT a runtime receipt.
+    No extra lock, writer, or journal is introduced.
+    """
     from shared_apply_operation import FOUND_RESTORING, FOUND_ROLLBACK_FROM
 
     if record["phase"] not in FOUND_ROLLBACK_FROM | {FOUND_RESTORING}:
@@ -2312,8 +2317,20 @@ def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record:
     if (any(state == "after" for state, _, _ in observe_all().values()) or
             attest() is not True):
         raise DestinationRefused("original_found_restore_not_attested")
+    if store.read() != record:
+        raise DestinationRefused("original_found_rollback_witness_refused")
+    return record
+
+
+def _recover_found_preimages_locked(rows: dict, targets: dict, *, store, record: dict,
+                                   plan_bytes: bytes, uid: int, attest,
+                                   bound_attest=None) -> dict:
+    """Existing file-only recovery: restore and finish the same original WAL."""
+    restored = _restore_found_preimages_locked(
+        rows, targets, store=store, record=record, plan_bytes=plan_bytes,
+        uid=uid, attest=attest, bound_attest=bound_attest)
     return store.record_found_rollback(
-        record, plan_bytes, complete=True, bound_attest=bound_attest)
+        restored, plan_bytes, complete=True, bound_attest=bound_attest)
 
 
 def _native_found_wal_context(operation_id: str, config_fd: int):
