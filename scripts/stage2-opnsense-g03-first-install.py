@@ -67,6 +67,77 @@ def dispatch_and_poll():
     raise Refusal("G03_INSTALL_DID_NOT_REACH_VERIFIED_READY_STOPPED")
 
 
+def await_original_fd9_idle(read_guard, snapshot, baseline, *, label, sleep, attempts=30):
+    for _ in range(attempts):
+        if snapshot() != baseline:
+            raise ValueError(label + '_STATE_CHANGED')
+        response = read_guard()
+        if response.returncode != 0:
+            raise ValueError(label + '_GUARD_DISPATCH_FAILED')
+        try:
+            row = json.loads(response.stdout.strip())
+        except (ValueError, TypeError):
+            raise ValueError(label + '_GUARD_INVALID') from None
+        if type(row) is not dict or type(row.get('busy')) is not bool:
+            raise ValueError(label + '_GUARD_INVALID')
+        if snapshot() != baseline:
+            raise ValueError(label + '_STATE_CHANGED')
+        if (row['busy'] is False and row.get('owner') == 'none' and
+                row.get('state') == 'idle' and row.get('reason') == 'available'):
+            return
+        if not (row['busy'] is True and row.get('owner') == 'lifecycle' and
+                row.get('state') == 'locked' and row.get('reason') == 'lifecycle_lock_busy'):
+            raise ValueError(label + '_GUARD_OTHER_OWNER')
+        sleep(0.5)
+    raise ValueError(label + '_FD9_NOT_RELEASED')
+
+
+def five_list_guard_self_test():
+    from types import SimpleNamespace
+    import unittest
+
+    idle = dict(busy=False, owner='none', state='idle', reason='available')
+    locked = dict(busy=True, owner='lifecycle', state='locked', reason='lifecycle_lock_busy')
+
+    class GuardBoundary(unittest.TestCase):
+        def run_case(self, rows, snapshots=None, label='RUNNING', attempts=3):
+            state = (b'config', b'wal', 'pid+birth+monitor')
+            calls, pauses = [], []
+            sequence = iter(rows)
+            images = iter(snapshots) if snapshots is not None else None
+            def read():
+                calls.append(1)
+                row = next(sequence)
+                return row if isinstance(row, SimpleNamespace) else SimpleNamespace(returncode=0, stdout=json.dumps(row))
+            def snapshot():
+                return state if images is None else next(images)
+            await_original_fd9_idle(read, snapshot, state, label=label, sleep=pauses.append, attempts=attempts)
+            return len(calls), pauses
+        def test_idle_running(self): self.assertEqual(self.run_case([idle]), (1, []))
+        def test_idle_stopped(self): self.assertEqual(self.run_case([idle], label='STOPPED'), (1, []))
+        def test_lifecycle_release(self): self.assertEqual(self.run_case([locked, locked, idle]), (3, [.5,.5]))
+        def test_automated_busy(self):
+            with self.assertRaisesRegex(ValueError, 'OTHER_OWNER'): self.run_case([{**locked,'owner':'automated','state':'running','reason':'strategy_lab_active'}])
+        def test_circular_busy(self):
+            with self.assertRaisesRegex(ValueError, 'OTHER_OWNER'): self.run_case([{**locked,'owner':'circular','state':'restore_failed','reason':'circular_active'}])
+        def test_guard_invalid(self):
+            with self.assertRaisesRegex(ValueError, 'INVALID'): self.run_case([{**idle,'busy':'false'}])
+        def test_guard_failure(self):
+            with self.assertRaisesRegex(ValueError, 'DISPATCH_FAILED'): self.run_case([SimpleNamespace(returncode=1,stdout='')])
+        def test_state_change(self):
+            with self.assertRaisesRegex(ValueError, 'STATE_CHANGED'): self.run_case([idle],[(b'config',b'wal','pid+birth+monitor'),(b'foreign',b'wal','pid+birth+monitor')])
+        def test_not_released(self):
+            with self.assertRaisesRegex(ValueError, 'FD9_NOT_RELEASED'): self.run_case([locked]*3)
+        def test_unknown_busy(self):
+            with self.assertRaisesRegex(ValueError, 'OTHER_OWNER'): self.run_case([{**locked,'reason':'unknown'}])
+
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(GuardBoundary))
+    need(result.wasSuccessful() and result.testsRun == 10,
+         "FIVE_HOSTLIST_GUARD_SOURCE_FAILED")
+    print("PASS_FIVE_HOSTLIST_FD9_GUARD_10_CASES")
+
+
 def five_hostlist_native_apply(config_path: Path):
     """Exercise the installed configd/FD9 path on the existing G03 guest."""
     service = LAUNCHER.with_name("zapret_service.sh")
@@ -223,6 +294,51 @@ def five_hostlist_native_apply(config_path: Path):
          re.fullmatch(r"[0-9a-f]{32}", detail.get("id", "")) and
          ET.fromstring(config_path.read_bytes()).findtext("./OPNsense/Zapret/hostlist/mode") == "list" and
          status()["service"] == "started", "FIVE_HOSTLIST_LIST_BASELINE_NOT_RUNNING")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+
+    def runtime_image(*, running):
+        raw = journal.read_bytes()
+        need(json.loads(raw).get("phase") == "committed",
+             "FIVE_HOSTLIST_GUARD_OWNER_NOT_COMMITTED")
+        process = []
+        for path in (pidfile, monitor):
+            if running:
+                need(path.is_file() and not path.is_symlink(),
+                     "FIVE_HOSTLIST_GUARD_PID_MISSING")
+                pin = path.stat()
+                content = path.read_bytes()
+                ident = content.decode("ascii").strip()
+                need(re.fullmatch(r"[1-9][0-9]*", ident) is not None,
+                     "FIVE_HOSTLIST_GUARD_PID_INVALID")
+                observed = run(["/bin/ps", "-p", ident, "-o", "lstart=",
+                                "-o", "command="], timeout=15)
+                need(observed.returncode == 0 and bool(observed.stdout.strip()),
+                     "FIVE_HOSTLIST_GUARD_PROCESS_MISSING")
+                process.append((content, pin.st_dev, pin.st_ino,
+                                pin.st_mtime_ns, pin.st_ctime_ns, observed.stdout))
+            else:
+                need(not path.exists() and not path.is_symlink(),
+                     "FIVE_HOSTLIST_GUARD_STOPPED_PROCESS_PRESENT")
+        return (config_path.read_bytes(), raw, tuple(process))
+
+    def guard():
+        return run([configctl, "zapret", "strategy_lab_guard"], timeout=15)
+
+    def await_stable_owner(label, *, running, baseline=None):
+        def snapshot():
+            return runtime_image(running=running)
+        if baseline is None:
+            baseline = snapshot()
+        await_original_fd9_idle(guard, snapshot, baseline,
+                                label=label, sleep=time.sleep)
+        print(label + "_FD9_IDLE=PASS", flush=True)
+
+    # Await the original lock, never repeat a rejected HTTP submission.
+    # Preserve the same committed owner through the invalid draft and its
+    # subsequent independent valid five-editor request.
+    prior_running = runtime_image(running=True)
+    await_stable_owner("FIVE_HOSTLIST_BEFORE_INVALID", running=True,
+                       baseline=prior_running)
     initial_pid = pidfile.read_text().split()[0]
     base = read()
     old_config = hashlib.sha256(config_path.read_bytes()).hexdigest()
@@ -234,6 +350,9 @@ def five_hostlist_native_apply(config_path: Path):
          "FIVE_HOSTLIST_INVALID_DRAFT_CHANGED_SAVED_STATE_OR_PROCESS")
     invalid_confirmed = (invalid.get("result") == "failed" and
                          invalid.get("found_error") == {"source": "auto", "line": 1})
+    need(invalid_confirmed, "FIVE_HOSTLIST_INVALID_DRAFT_LACKS_FIELD_ERROR")
+    await_stable_owner("FIVE_HOSTLIST_BEFORE_RUNNING", running=True,
+                       baseline=prior_running)
 
     manual = {"youtubedomains": "!blocked.example.com\nmanual-youtube.example.org",
               "userdomains": "^exact.example.org\nmanual-user.example.com"}
@@ -272,42 +391,10 @@ def five_hostlist_native_apply(config_path: Path):
     need(first_tab.get("result") == "saved" and first_tab.get("applied") is True and
          read()["editors"]["shared_found"]["content"] == expected_first,
          "FIVE_HOSTLIST_FIRST_TAB_ADDITION_NOT_SAVED_OR_CANONICAL_SORTED")
-    # Back-to-back HTTPS Apply requests are independent original FD9
-    # operations. A successful response does not authorize racing the next
-    # click while configd still holds the old lifecycle lock. Observe the
-    # stock read-only guard and STOPPED state; do NOT restart, unlock, retry
-    # a failed Apply or suppress unknown/busy Strategy Lab ownership.
-    def await_original_fd9_idle():
-        for _ in range(30):
-            guard_response = run([configctl, "zapret", "strategy_lab_guard"],
-                                 timeout=15)
-            need(guard_response.returncode == 0,
-                 "FIVE_HOSTLIST_STALE_TAB_GUARD_DISPATCH_FAILED")
-            try:
-                guard_state = json.loads(guard_response.stdout.strip())
-            except (ValueError, TypeError):
-                raise Refusal("FIVE_HOSTLIST_STALE_TAB_GUARD_INVALID") from None
-            need(type(guard_state) is dict and
-                 type(guard_state.get("busy")) is bool,
-                 "FIVE_HOSTLIST_STALE_TAB_GUARD_INVALID")
-            if (guard_state["busy"] is False and
-                    guard_state.get("owner") == "none" and
-                    guard_state.get("state") == "idle" and
-                    guard_state.get("reason") == "available"):
-                need(json.loads(journal.read_bytes()).get("phase") == "committed"
-                     and status()["service"] == "stopped" and
-                     not pidfile.exists(),
-                     "FIVE_HOSTLIST_STALE_TAB_CHANGED_WHILE_WAITING")
-                return
-            need(guard_state["busy"] is True and
-                 guard_state.get("owner") == "lifecycle" and
-                 guard_state.get("state") == "locked" and
-                 guard_state.get("reason") == "lifecycle_lock_busy",
-                 "FIVE_HOSTLIST_STALE_TAB_GUARD_OTHER_OWNER")
-            time.sleep(0.5)
-        raise Refusal("FIVE_HOSTLIST_STALE_TAB_ORIGINAL_FD9_NOT_RELEASED")
-
-    await_original_fd9_idle()
+    # Reuse the same bounded original guard for the stopped stale-tab case.
+    await_stable_owner("FIVE_HOSTLIST_STALE_TAB", running=False)
+    need(status()["service"] == "stopped",
+         "FIVE_HOSTLIST_STALE_TAB_CHANGED_WHILE_WAITING")
     stale_remove = apply({}, stale_tab, {"auto": ""})
     rebased = read()["editors"]
     need(stale_remove.get("result") == "saved" and
@@ -324,6 +411,7 @@ def five_hostlist_native_apply(config_path: Path):
     print("FIVE_HOSTLIST_NATIVE_STALE_TAB=PASS_DELETE_WINS_NEW_ADD_SURVIVES",
           flush=True)
 
+    await_stable_owner("FIVE_HOSTLIST_BEFORE_STOPPED", running=False)
     before_stopped_apply = journal.read_bytes()
     stopped_reply = apply({}, read(), {"auto": ""})
     need(stopped_reply.get("result") == "saved" and stopped_reply.get("applied") is True and
@@ -821,6 +909,9 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--rollback-build-fault"]:
             sys.exit(_build_fault_native())
+        if sys.argv[1:] == ["--five-list-guard-self-test"]:
+            five_list_guard_self_test()
+            sys.exit(0)
         if sys.argv[1:] == ["--rollback-fault-self-test"]:
             _rollback_fault_self_test()
             sys.exit(0)

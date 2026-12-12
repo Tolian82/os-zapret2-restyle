@@ -127,6 +127,7 @@ jobs:
               run_check sh scripts/test-shared-apply-boot.sh
               run_check sh scripts/test-retired-n-recovery-source.sh
               run_check python3 scripts/stage2-opnsense-g03-first-install.py --rollback-fault-self-test
+              run_check python3 scripts/stage2-opnsense-g03-first-install.py --five-list-guard-self-test
               run_check sh -n pkg/+POST_INSTALL
               run_check python3 scripts/test-native-opnsense-package.py
               run_check python3 scripts/test-common-cold-ipfw-kernel.py
