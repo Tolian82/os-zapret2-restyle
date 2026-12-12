@@ -860,8 +860,84 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                 writer.assert_not_called()
                 self.assertEqual(locks,[])
                 observed.side_effect = physical
-                receipt = destination._write_running_found_prelaunch_locked(d["id"],
-                    config_fd=4,config_digest=d["base"])
+                # One real P2 OFD across the three-file write and the D16
+                # read-only handoff. Only native physical/root paths are
+                # substituted. A second acquisition must never be attempted.
+                import fcntl
+                from shared_apply_operation import _config_observation_witness
+                launch_lock = self.root / ("launch-p2-" + str(changed))
+                real_borrow = destination._assert_inherited_destination_fd
+                def borrow(fd, path, uid):
+                    self.assertEqual((locks,path,uid),([True],launch_lock,0))
+                    return real_borrow(fd,path,self.uid)
+                with actual_destination_lock(launch_lock,self.uid) as fd, ExitStack() as launch:
+                    borrowed = fcntl.fcntl(fd,fcntl.F_DUPFD_CLOEXEC,10)
+                    launch.callback(os.close,borrowed)
+                    locks.append(True)
+                    launch.callback(locks.pop)
+                    launch.enter_context(patch("auto_detect_gui_hostlist.AUTO_LOCK",launch_lock))
+                    launch.enter_context(patch.object(destination,"_assert_inherited_destination_fd",side_effect=borrow))
+                    launch.enter_context(patch.object(destination,"exclusive_destination_lock",
+                        side_effect=AssertionError("recursive P2")))
+                    launch.enter_context(patch("neutral_shared_apply_source_gate._read",
+                        return_value=b'{"capture":{"wan":"wan"}}'))
+                    wan = launch.enter_context(patch("neutral_schema3_saved_wan_preimage._native_wan_locked",
+                        return_value="wan"))
+                    config_witness = _config_observation_witness(d,active["found"]["plan_sha256"],d["base"])
+                    def launch_context(*args, **kwargs):
+                        self.assertTrue(kwargs["running"])
+                        return store,store.read(),body,rows,self.targets,lambda:True
+                    def guard(witness=config_witness, gui_fd=borrowed):
+                        return destination._guard_running_found_prelaunch_locked(d["id"],witness,
+                            config_fd=4,destination_fd=gui_fd)
+                    with patch.object(destination,"_read_native_found_wal_context",side_effect=launch_context):
+                        with self.assertRaisesRegex(DestinationRefused,"launch_base_scope"):
+                            guard()
+                        receipt = destination._write_running_found_prelaunch_locked(d["id"],
+                            config_fd=4,config_digest=d["base"],destination_fd=borrowed)
+                        written = store.read()
+                        wal_bytes = (store.root / "operation.json").read_bytes()
+                        pins = {name: destination._file_identity(path.stat()) for name,path in self.targets.items()}
+                        self.assertEqual(guard(),(written,physical_receipt))
+                        with self.assertRaisesRegex(DestinationRefused,"launch_base_scope"):
+                            guard("0"*64)
+                        with self.assertRaisesRegex(DestinationRefused,"launch_gui_fd_scope"):
+                            guard(gui_fd=4)
+                        foreign_open = os.open(launch_lock,os.O_RDONLY)
+                        try:
+                            foreign_fd = fcntl.fcntl(foreign_open,fcntl.F_DUPFD_CLOEXEC,10)
+                            try:
+                                with self.assertRaisesRegex(DestinationRefused,"foreign_gui_open_description"):
+                                    guard(gui_fd=foreign_fd)
+                            finally:
+                                os.close(foreign_fd)
+                        finally:
+                            os.close(foreign_open)
+                        # A different inode containing old bytes cannot be
+                        # confused with the attributed committed postimage.
+                        with patch.object(destination,"_read_native_found_wal_context",
+                                return_value=(store,written,body,rows,
+                                    {**self.targets,"youtube":foreign},lambda:True)):
+                            with self.assertRaises(DestinationRefused):
+                                guard()
+                        with patch.object(destination,"_attest_found_after_locked",return_value=False):
+                            with self.assertRaisesRegex(DestinationRefused,"launch_postimage_changed"):
+                                guard()
+                        wan.return_value = "other"
+                        with self.assertRaisesRegex(DestinationRefused,"launch_physical_refused"):
+                            guard()
+                        wan.return_value = "wan"
+                        observed.side_effect = [physical_receipt,replace(physical_receipt,release_sha256="7"*64)]
+                        with self.assertRaises(SharedOperationError):
+                            guard()
+                        observed.side_effect = physical
+                        self.assertEqual(guard(),(written,physical_receipt))
+                        self.assertEqual((store.root / "operation.json").read_bytes(),wal_bytes)
+                        self.assertEqual({name: destination._file_identity(path.stat())
+                                          for name,path in self.targets.items()},pins)
+                        with self.assertRaisesRegex(DestinationRefused,"gui_writer_busy"):
+                            with actual_destination_lock(launch_lock,self.uid):
+                                self.fail("parent P2 released")
                 self.assertEqual(locks,[])
                 self.assertEqual(writer.call_count,1)
                 self.assertGreater(observed.call_count,3)
