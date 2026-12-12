@@ -3164,6 +3164,76 @@ def _guard_running_found_prelaunch_locked(operation_id: str, config_witness: str
     return original, first
 
 
+def _attest_running_found_staged_locked(operation_id: str, config_witness: str, *,
+                                        config_fd: int, destination_fd: int,
+                                        queue_fd: int | None = None):
+    """Private D20 readback; retain both obligations and all original locks.
+
+    This is not ACTIVATED, a Config save permit, a launch or a rollback.
+    Only the original coordinator may consume the observation under its P2.
+    """
+    from auto_detect_gui_hostlist import AUTO_LOCK
+    from neutral_schema3_previous_physical import (
+        RunningBoundCutoverReceipt, PriorRunningToken, _observe_running_bound_cutover_locked)
+    from neutral_schema3_quiescent_preimage import (
+        _sealed_candidate_wan, _require_candidate_wan_address)
+    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+    from neutral_shared_apply_source_gate import _read, MAX_FILE
+    from shared_apply_operation import _validate_record, _config_observation_witness
+    from shared_apply_seal import WORK
+
+    if (type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (9, config_fd, queue_fd)):
+        raise DestinationRefused("running_found_staged_gui_fd_scope")
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    store, original, raw, rows, targets, attest = _read_native_found_wal_context(
+        operation_id, config_fd, running=True)
+    _validate_record(original)
+    base = original["detail"]["base"]
+    if (original["phase"] != "found-files-written" or "running_predecessor" not in original or
+            config_witness != _config_observation_witness(original["detail"],
+                original["found"]["plan_sha256"], base) or
+            not any(row[0] != row[1] for row in _qualified_shared_found_batch(rows).values())):
+        raise DestinationRefused("running_found_staged_base_scope")
+    witness = _bound_found_native_witness(store, original, attest)
+
+    def observe(current):
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        if (witness is None or not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_staged_postimage_changed")
+        value = _observe_running_bound_cutover_locked(current, config_fd=config_fd,
+            config_digest=base, stage="staged", queue_fd=queue_fd, found_prelaunch=True)
+        old_wan = json.loads(_read(WORK / current["previous"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        new_wan = json.loads(_read(WORK / current["detail"]["id"] / "release" /
+                                  "voice-plan.json", 0, MAX_FILE))["capture"]["wan"]
+        resolved = _sealed_candidate_wan(current, parent=WORK, owner_uid=0,
+                                         config_fd=config_fd, inert=True)
+        _require_candidate_wan_address(resolved)
+        if (type(value) is not RunningBoundCutoverReceipt or
+                value.generation != operation_id or
+                value.root_sha256 != original["manifest"]["root_sha256"] or
+                value.config_base_sha256 != base or
+                value.backup_sha256 != original["running_predecessor"]["release_sha256"] or
+                value.enabled is not True or type(value.running) is not PriorRunningToken or
+                type(value.executable_identity) is not tuple or
+                value.kernel_state != "native-managed-kernel-staged" or
+                _native_wan_locked(config_fd) != old_wan or resolved != new_wan or
+                not witness(current) or
+                not _attest_found_after_locked(rows, targets, current, uid=0)):
+            raise DestinationRefused("running_found_staged_physical_refused")
+        _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+        return value
+
+    first = observe(original)
+    store._attest_bound_found_checkpoint(original, lambda current: observe(current) == first)
+    _assert_inherited_destination_fd(destination_fd, AUTO_LOCK, 0)
+    return original, first
+
+
 def _write_shared_found_files_locked(store, record, raw, rows, targets, attest, *,
                                     before_save, bound_attest=None) -> dict:
     """One existing CAS/WAL path, already under original Config then P2."""

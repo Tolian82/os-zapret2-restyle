@@ -932,6 +932,57 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
                             guard()
                         observed.side_effect = physical
                         self.assertEqual(guard(),(written,physical_receipt))
+                        # D20 readback must join the exact staged native
+                        # owner to the same Found postimages and original P2.
+                        staged = replace(physical_receipt, running=proof.running,
+                            executable_identity=proof.executable_identity,
+                            kernel_state="native-managed-kernel-staged")
+                        def observe_staged(current, **kwargs):
+                            self.assertEqual((locks,current),([True],store.read()))
+                            self.assertEqual(kwargs,dict(config_fd=4,config_digest=d["base"],
+                                stage="staged",queue_fd=None,found_prelaunch=True))
+                            return staged
+                        with ExitStack() as stage_checks:
+                            staged_observer = stage_checks.enter_context(patch(
+                                "neutral_schema3_previous_physical._observe_running_bound_cutover_locked",
+                                side_effect=observe_staged))
+                            resolved = stage_checks.enter_context(patch(
+                                "neutral_schema3_quiescent_preimage._sealed_candidate_wan",return_value="wan"))
+                            address = stage_checks.enter_context(patch(
+                                "neutral_schema3_quiescent_preimage._require_candidate_wan_address"))
+                            def staged_guard(witness=config_witness, gui_fd=borrowed):
+                                return destination._attest_running_found_staged_locked(d["id"],witness,
+                                    config_fd=4,destination_fd=gui_fd)
+                            self.assertEqual(staged_guard(),(written,staged))
+                            with self.assertRaisesRegex(DestinationRefused,"staged_base_scope"):
+                                staged_guard("0"*64)
+                            with self.assertRaisesRegex(DestinationRefused,"staged_gui_fd_scope"):
+                                staged_guard(gui_fd=4)
+                            with patch.object(destination,"_attest_found_after_locked",return_value=False):
+                                with self.assertRaisesRegex(DestinationRefused,"staged_postimage_changed"):
+                                    staged_guard()
+                            for bad in (physical_receipt,replace(staged,running=None),
+                                        replace(staged,executable_identity=None),
+                                        replace(staged,backup_sha256="7"*64)):
+                                staged_observer.side_effect = None
+                                staged_observer.return_value = bad
+                                with self.assertRaisesRegex(DestinationRefused,"staged_physical_refused"):
+                                    staged_guard()
+                            staged_observer.side_effect = observe_staged
+                            for wan_reader in (wan,resolved):
+                                wan_reader.return_value = "other"
+                                with self.assertRaisesRegex(DestinationRefused,"staged_physical_refused"):
+                                    staged_guard()
+                                wan_reader.return_value = "wan"
+                            address.side_effect = RuntimeError("candidate WAN lost IP")
+                            with self.assertRaisesRegex(RuntimeError,"lost IP"):
+                                staged_guard()
+                            address.side_effect = None
+                            staged_observer.side_effect = [staged,replace(staged,release_sha256="7"*64)]
+                            with self.assertRaises(SharedOperationError):
+                                staged_guard()
+                            staged_observer.side_effect = observe_staged
+                            self.assertEqual(staged_guard(),(written,staged))
                         self.assertEqual((store.root / "operation.json").read_bytes(),wal_bytes)
                         self.assertEqual({name: destination._file_identity(path.stat())
                                           for name,path in self.targets.items()},pins)
