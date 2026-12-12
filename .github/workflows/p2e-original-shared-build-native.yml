@@ -69,6 +69,7 @@ jobs:
           python3 -m py_compile scripts/test-tz6v5-s03d-pid-fd9-force-red-native.py
           python3 -m py_compile scripts/test-tz6v5-s03e-public-cli-locale-red-native.py scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py scripts/test-voice-gui-contract.py
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-tz6v5-s03e-public-cli-locale-red-native.py --early-cli
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-tz6v5-s03d-pid-fd9-force-red-native.py --pid-source
           # S03e2 executes the extracted production JS listener with inert
           # jQuery/configd stubs; this is NOT an OPNsense browser GUI test.
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-tz6v5-s03e2-gui-lifecycle-handler.py
@@ -169,8 +170,8 @@ jobs:
             ZAPRET2_S03C_DISPOSABLE_NATIVE=1 PYTHONDONTWRITEBYTECODE=1 \
               /usr/local/bin/python3 scripts/test-tz6v5-s03c-prestart-lab-native.py
             # S03d: controlled test-owned /bin/sleep is the ONLY signal target;
-            # real old common/launcher and real source service original FD9.
-            # Historical direct PID RED plus current help/BUSY; no force-success claim.
+            # real common/launcher and real source service original FD9.
+            # Pinned PID/birth graceful Stop and current help/BUSY; no force-success claim.
             ZAPRET2_S03D_DISPOSABLE_NATIVE=1 PYTHONDONTWRITEBYTECODE=1 \
               /usr/local/bin/python3 scripts/test-tz6v5-s03d-pid-fd9-force-red-native.py
             # S03e: current help/invalid/Status contracts on the same cold
