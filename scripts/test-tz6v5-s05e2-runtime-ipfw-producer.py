@@ -63,8 +63,10 @@ esac
             "REAL_WRAPPER_" + response)
 
 source = "\n".join(actual(n) for n in (
-    "apply_runtime_clear", "apply_runtime_restore", "apply_runtime_abort",
-    "apply_runtime_activate",
+    "apply_runtime_clear", "apply_runtime_restore_quiesce", "apply_runtime_restore",
+    "apply_runtime_abort", "apply_runtime_finish_abort",
+    "apply_runtime_abort_after_launcher_failure", "apply_runtime_activate_prepare",
+    "apply_runtime_activate_finish", "apply_runtime_activate",
 ))
 mark = "ipfw-attach-failure=rule-add-rejected"
 need(all(mark in s for s in (firewall, settings, voice)), "LEGACY_FIXED_CAUSE_COMPATIBILITY")

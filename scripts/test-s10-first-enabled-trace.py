@@ -208,8 +208,14 @@ finally:
 print("PASS: managed refusal chain, exact PHP filter, four WAL phases and original joined call preserved")
 
 shell = (NATIVE / "backend/apply_runtime.sh").read_text()
-activate = shell[shell.index("apply_runtime_activate()\n{"):
-                 shell.index("\n\n# Private forward seam", shell.index("apply_runtime_activate()\n{"))]
+def runtime_function(name):
+    start = shell.index(name + "()\n{")
+    return shell[start:shell.index("\n}\n", start)+2]
+
+activate = "\n".join(runtime_function(name) for name in (
+    "apply_runtime_finish_abort", "apply_runtime_activate_prepare",
+    "apply_runtime_activate_finish", "apply_runtime_activate",
+))
 service = (NATIVE / "zapret_service.sh").read_text()
 route = service[service.index("        shared-apply-first-enabled-physical)"):
                 service.index("        extra-resources-preview-saved)", service.index("        shared-apply-first-enabled-physical)"))]
