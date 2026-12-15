@@ -219,26 +219,57 @@ BOUND_VOICE=
     mkdir -p "$TMP/stopped"
     printf '{}\n' > "$TMP/stopped/plan.json"
     shared_apply_workspace() { printf '%s\n' "$TMP/stopped"; }
-    shared_apply_json_field() { cat >/dev/null; printf '%s\n' "$FOUND_CHOICE"; }
+    shared_apply_json_field() { jq -er "$1"; }
     shared_apply_execute_bound_stopped_found_service() {
+        [ "$#" -eq 1 ] && [ "$1" = "$ID" ] || return 69
         echo "found:$1" >> "$LOG"
-        [ "$FOUND_CHOICE" = write ] || return 69
+        [ "${FOUND_OK:-1}" = 1 ] || return 70
         printf 'applied-id=%s\n' "$1"
     }
-    FOUND_CHOICE=unchanged
+    shared_apply_execute_bound_found_service() {
+        [ "$#" -eq 2 ] && [ "$1:$2" = "$ID:stopped-on" ] || return 69
+        echo "joined-found:$1:$2" >> "$LOG"
+        [ "${FOUND_OK:-1}" = 1 ] || return 70
+        printf 'apply-decision=START\napplied-id=%s\n' "$1"
+    }
     check 0 strategies c2FmZQ
     [ "$(tr '\n' ' ' < "$LOG")" = "guard:common-apply guard:common-bound-list-stopped-stage build:c2FmZQ:bound-list-stopped source:$ID:--bound-list-stopped-apply " ] ||
         fail "STOPPED Apply dispatch"
     LIST_REFUSED=1
     check 70 strategies c2FmZQ
-    ! grep -Eq '^(execute|found):' "$LOG" || fail "STOPPED refusal fell through"
-    LIST_REFUSED=0; FOUND_CHOICE=write
+    ! grep -Eq '^(execute|found|joined-found):' "$LOG" || fail "STOPPED refusal fell through"
+    LIST_REFUSED=0
+    for MODE in 0 1; do
+        printf '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"b"}},"candidate":{"general":{"enabled":"%s"}}}\n' "$MODE" > "$TMP/stopped/plan.json"
+        check 0 strategies c2FmZQ
+        if [ "$MODE" = 0 ]; then
+            grep -Fqx "found:$ID" "$LOG" || fail "original OFF Found executor lost"
+            ! grep -q '^joined-found:' "$LOG" || fail "OFF Found selected ON executor"
+        else
+            grep -Fqx "joined-found:$ID:stopped-on" "$LOG" || fail "original ON Found executor lost"
+            ! grep -q '^found:' "$LOG" || fail "ON Found selected OFF executor"
+            [ "$(cat "$TMP/response")" = "$(printf 'apply-decision=START\napplied-id=%s' "$ID")" ] || fail "STOPPED ON Found receipt"
+        fi
+        ! grep -Eq '^(execute|source):' "$LOG" || fail "Found edit entered ordinary executor"
+        FOUND_OK=0
+        check 70 strategies c2FmZQ
+        ! grep -Eq '^(execute|source):' "$LOG" || fail "Found refusal fell through"
+        [ "$(grep -Ec '^(found|joined-found):' "$LOG")" = 1 ] || fail "Found refusal dispatched another executor"
+        FOUND_OK=1
+    done
+    for PLAN in '{"found_intent":{}}' \
+        '{"found_batch":{}}' \
+        '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"b"}}}' \
+        '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"b"}},"candidate":{"general":{"enabled":"write"}}}' \
+        '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"b"}},"candidate":{"general":{"enabled":1}}}'; do
+        printf '%s\n' "$PLAN" > "$TMP/stopped/plan.json"
+        check 69 strategies c2FmZQ
+        ! grep -Eq '^(execute|found|joined-found|source):' "$LOG" || fail "malformed Found plan dispatched"
+    done
+    printf '%s\n' '{"found_intent":{},"found_batch":{"youtube":{"before":"a","after":"a"}}}' > "$TMP/stopped/plan.json"
     check 0 strategies c2FmZQ
-    grep -Fqx "found:$ID" "$LOG" || fail "original Found executor lost"
-    ! grep -Eq '^(execute|source):' "$LOG" || fail "Found edit entered ordinary executor"
-    FOUND_CHOICE=invalid
-    check 69 strategies c2FmZQ
-    ! grep -Eq '^(execute|found|source):' "$LOG" || fail "malformed Found plan dispatched"
+    grep -Fqx "source:$ID:--bound-list-stopped-apply" "$LOG" || fail "unchanged Found batch lost original selector"
+    ! grep -Eq '^(execute|found|joined-found):' "$LOG" || fail "unchanged Found batch dispatched write"
 )
 (
     BOUND_GUI=1; AUTO_SAVED=1

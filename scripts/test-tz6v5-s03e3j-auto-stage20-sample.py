@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -131,6 +132,50 @@ def classify_stage20(summary, physical_good, active_auto, *, original_rc=None):
     return result
 
 
+def switch_wal_evidence(before, after):
+    """Fixed labels from one observed WAL; never proof of rollback or retry."""
+    result = {"phase": "unknown", "owner_record_unchanged": None,
+              "candidate_schema": None, "previous_schema": None}
+    if (type(before) is not bytes or type(after) is not bytes or
+            not 0 < len(before) <= 8192 or not 0 < len(after) <= 8192):
+        return result
+    try:
+        row = json.loads(after)
+    except (ValueError, UnicodeError):
+        return result
+    if (type(row) is not dict or type(row.get("schema")) is not int
+            or row["schema"] != 1):
+        return result
+    phase = row.get("phase")
+    if phase not in ("prepared", "activating", "activated", "config-saved",
+                     "epoch-finalizing", "committed", "restored", "restore-failed",
+                     "requires-review", "running-auto-retiring", "running-auto-restore-required"):
+        return result
+    result["phase"] = phase
+    result["owner_record_unchanged"] = before == after
+    for key, name in (("manifest", "candidate_schema"), ("previous_manifest", "previous_schema")):
+        pin = row.get(key)
+        if type(pin) is dict and type(pin.get("schema")) is int and pin["schema"] in (1, 2, 3):
+            result[name] = pin["schema"]
+    return result
+
+
+def read_switch_wal():
+    # The original WAL is bounded at 8192. Never create it or replay a request.
+    try:
+        with os.fdopen(os.open(JOURNAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or not 0 < before.st_size <= 8192:
+                return None
+            data = stream.read(8193)
+            after = os.fstat(stream.fileno())
+            current = JOURNAL.lstat()
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            return data if identity(before) == identity(after) == identity(current) and len(data) == before.st_size else None
+    except OSError:
+        return None
+
+
 def self_test():
     good = {"stage_statuses": {"20": "PASS", "90": "FAIL", "99": "FAIL"},
             "restoration_verified": False}
@@ -189,6 +234,18 @@ def self_test():
             pass
         else:
             raise Refused("S03E3K_FORGED_NATIVE_TIMING_ACCEPTED")
+    prior = b'{"schema":1,"phase":"committed","manifest":{"schema":1}}'
+    pending = b'{"schema":1,"phase":"running-auto-retiring","manifest":{"schema":2},"previous_manifest":{"schema":1},"detail":{"private":"secret"}}'
+    evidence = switch_wal_evidence(prior, pending)
+    need(evidence == {"phase":"running-auto-retiring", "owner_record_unchanged":False,
+                      "candidate_schema":2, "previous_schema":1},
+         "S03E3J_SWITCH_WAL_PROGRESS_NOT_REPORTED")
+    need(switch_wal_evidence(prior, prior)["owner_record_unchanged"] is True,
+         "S03E3J_SWITCH_WAL_UNCHANGED_NOT_REPORTED")
+    for malformed in (None, b"{}", b"x" * 8193, b'{"schema":1,"phase":"secret"}'):
+        evidence = switch_wal_evidence(prior, malformed)
+        need(evidence["phase"] == "unknown" and evidence["owner_record_unchanged"] is None and
+             "secret" not in json.dumps(evidence), "S03E3J_SWITCH_WAL_UNSAFE_DIAGNOSTIC")
     print("S03E3J_STOP_SAMPLE_FAST=PASS", flush=True)
 
 
@@ -234,6 +291,7 @@ def setup():
     voice.login(web)
     initial_normal = h.physical(web, engine_sha=upstream_sha)
     config = web.api("GET", "/api/zapret/settings/get").get("zapret")
+    before_switch_wal = read_switch_wal()
     switched = web.api("POST", "/api/zapret/settings/apply",
                        old.test_mode_form(config))
     if switched.get("result") != "saved":
@@ -248,6 +306,8 @@ def setup():
             "requires_review": switched.get("requires_review") is True,
             "saved_mode_list": g04.model().findtext("hostlist/mode") == "list",
         }, sort_keys=True), flush=True)
+        print("S03E3J_AUTO_WAL_EVIDENCE=" + json.dumps(
+            switch_wal_evidence(before_switch_wal, read_switch_wal()), sort_keys=True), flush=True)
     need(switched.get("status") == "ok" and
          switched.get("result") == "saved" and
          switched.get("requires_review") is not True and

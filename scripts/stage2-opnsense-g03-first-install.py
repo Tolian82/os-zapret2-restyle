@@ -138,6 +138,103 @@ def five_list_guard_self_test():
     print("PASS_FIVE_HOSTLIST_FD9_GUARD_10_CASES")
 
 
+def five_hostlist_wal_evidence(record):
+    """Project a single WAL observation into fixed labels, not recovery authority.
+
+    No paths, inode numbers, digests, Config values or raw journal data leave
+    the disposable guest. Missing/malformed evidence never implies a clean
+    transaction. A ready pin does not assert that a rename did not occur.
+    """
+    names = ("youtube", "user", "auto")
+    unknown = {"phase": "unknown", "predecessor": "unknown",
+               "stages": {name: "unknown" for name in names},
+               "post_rows_recorded": False, "launch_claim_recorded": False}
+    if type(record) is not dict:
+        return unknown
+    phase = record.get("phase")
+    if phase not in ("prepared", "activating", "found-files-writing",
+                     "found-files-written", "found-config-saving",
+                     "found-config-saved", "found-restoring", "committed", "restored"):
+        return unknown
+    result = {**unknown, "phase": phase}
+    running = record.get("running_predecessor")
+    stopped = record.get("stopped_predecessor")
+    if type(running) is dict and "stopped_predecessor" not in record:
+        result["predecessor"] = "running"
+        result["launch_claim_recorded"] = running.get("found_launch_claimed") is True
+    elif type(stopped) is dict and "running_predecessor" not in record:
+        result["predecessor"] = "stopped"
+        result["launch_claim_recorded"] = stopped.get("found_launch_claimed") is True
+    elif "running_predecessor" not in record and "stopped_predecessor" not in record:
+        result["predecessor"] = "unmarked"
+    found = record.get("found")
+    if type(found) is not dict:
+        return result
+    stages = found.get("stages")
+    if type(stages) is dict and set(stages) <= set(names):
+        for name in names:
+            row = stages.get(name)
+            if name not in stages:
+                result["stages"][name] = "not-recorded"
+            elif type(row) is dict and row.get("state") in ("ready", "installed") and type(row.get("pin")) is dict:
+                result["stages"][name] = row["state"]
+    post = found.get("post")
+    result["post_rows_recorded"] = (type(post) is dict and set(post) == set(names) and
+                             all(type(post[n]) is dict for n in names))
+    return result
+
+
+def five_hostlist_wal_evidence_self_test():
+    import unittest
+
+    class Evidence(unittest.TestCase):
+        def test_empty_prefix(self):
+            value = five_hostlist_wal_evidence({"phase": "found-files-writing",
+                "running_predecessor": {}, "found": {"stages": {}}})
+            self.assertEqual(value["predecessor"], "running")
+            self.assertEqual(set(value["stages"].values()), {"not-recorded"})
+        def test_partial_prefix(self):
+            value = five_hostlist_wal_evidence({"phase": "found-files-writing", "found": {
+                "stages": {"youtube": {"state": "installed", "pin": {"inode": 123}},
+                           "user": {"state": "ready", "pin": {"temp": "private"}}}}})
+            self.assertEqual(value["stages"], {"youtube": "installed", "user": "ready", "auto": "not-recorded"})
+            self.assertFalse(value["post_rows_recorded"])
+            self.assertNotIn("private", json.dumps(value))
+            self.assertNotIn("123", json.dumps(value))
+        def test_all_installed(self):
+            names = ("youtube", "user", "auto")
+            value = five_hostlist_wal_evidence({"phase": "found-files-written", "found": {
+                "stages": {n: {"state": "installed", "pin": {}} for n in names},
+                "post": {n: {} for n in names}}, "stopped_predecessor": {"found_launch_claimed": True}})
+            self.assertEqual(set(value["stages"].values()), {"installed"})
+            self.assertTrue(value["post_rows_recorded"])
+            self.assertTrue(value["launch_claim_recorded"])
+            self.assertEqual(value["predecessor"], "stopped")
+        def test_untrusted_fields(self):
+            for record in (None, [], {"phase": "SECRET"}, {"phase": ["private"]},
+                    {"phase": "found-files-writing", "found": {"stages": {"secret.example": {}}}},
+                    {"phase": "found-files-writing", "found": {"stages": {"youtube": {"state": "SECRET", "pin": {}}}}}):
+                value = five_hostlist_wal_evidence(record)
+                self.assertEqual(value["stages"]["youtube"], "unknown")
+                self.assertNotIn("SECRET", json.dumps(value))
+                self.assertNotIn("secret.example", json.dumps(value))
+        def test_ambiguous_marker(self):
+            value = five_hostlist_wal_evidence({"phase": "found-files-writing",
+                "running_predecessor": {"found_launch_claimed": True}, "stopped_predecessor": {}})
+            self.assertEqual(value["predecessor"], "unknown")
+            self.assertFalse(value["launch_claim_recorded"])
+        def test_terminal_not_recovery_proof(self):
+            value = five_hostlist_wal_evidence({"phase": "committed", "detail": {"id": "secret"}})
+            self.assertEqual(value["phase"], "committed")
+            self.assertEqual(set(value["stages"].values()), {"unknown"})
+            self.assertNotIn("secret", json.dumps(value))
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(Evidence))
+    need(result.wasSuccessful() and result.testsRun == 6,
+         "FIVE_HOSTLIST_WAL_EVIDENCE_SOURCE_FAILED")
+    print("PASS_FIVE_HOSTLIST_WAL_EVIDENCE_6_CASES")
+
+
 def five_hostlist_native_apply(config_path: Path):
     """Exercise the installed configd/FD9 path on the existing G03 guest."""
     service = LAUNCHER.with_name("zapret_service.sh")
@@ -240,7 +337,8 @@ def five_hostlist_native_apply(config_path: Path):
         except urllib.error.HTTPError as error:
             raise Refusal("FIVE_HOSTLIST_HTTPS_APPLY_STATUS_" + str(error.code)) from None
         need(isinstance(reply, dict), "FIVE_HOSTLIST_HTTPS_APPLY_NOT_OBJECT")
-        phase = json.loads(journal.read_bytes()).get("phase")
+        observed_record = json.loads(journal.read_bytes())
+        phase = observed_record.get("phase")
         reason = str(reply.get("reason", ""))
         message = str(reply.get("message", ""))
         fixed_messages = (
@@ -265,6 +363,9 @@ def five_hostlist_native_apply(config_path: Path):
                                  "other" if message else "none"),
             "validation_fields": sorted((reply.get("validations") or {}).keys()),
         }), flush=True)
+        if reply.get("result") != "saved":
+            print("FIVE_HOSTLIST_WAL_EVIDENCE=" + json.dumps(
+                five_hostlist_wal_evidence(observed_record), sort_keys=True), flush=True)
         if reason == "native-preflight-found-intent-upload-directory":
             temp = Path("/var/lib/php/tmp").lstat()
             print(f"FIVE_HOSTLIST_PHP_TMP=mode:{stat.S_IMODE(temp.st_mode):04o},root:{temp.st_uid == 0}",
@@ -1016,6 +1117,7 @@ if __name__ == "__main__":
             sys.exit(_build_fault_native())
         if sys.argv[1:] == ["--five-list-guard-self-test"]:
             five_list_guard_self_test()
+            five_hostlist_wal_evidence_self_test()
             sys.exit(0)
         if sys.argv[1:] == ["--rollback-fault-self-test"]:
             _rollback_fault_self_test()

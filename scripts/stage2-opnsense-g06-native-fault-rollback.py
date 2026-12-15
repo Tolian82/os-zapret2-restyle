@@ -126,7 +126,7 @@ def execute():
     voice.login(https)
     # Create the old single committed native owner by the UNMODIFIED
     # authenticated HTTPS worker. No separate Engine/IPFW setup.
-    g06.strategies(https, "", first=True, target_mode="all")
+    g06.strategies(https, "", first=True, target_mode="all", before_submit=g06.await_strategy_apply_idle)
     g06.require_all_target_mode()
     foreign = g06.first_foreign_rules(cold_rules)
     g06.running(engine_sha, foreign, voice=0, ordinary=0, page="strategies")
@@ -236,13 +236,13 @@ def execute():
 
     # Same original installed HTTPS path must remain usable immediately
     # after rollback; no manual Config/IPFW/journal repair is permitted.
-    g06.strategies(https, g06.ORDINARY)
+    g06.strategies(https, g06.ORDINARY, before_submit=g06.await_strategy_apply_idle)
     combined = g06.running(engine_sha, foreign, voice=1,
                            ordinary=1, page="strategies")
     need(combined["id"] != before["id"] and
          combined["pid"] != after["pid"],
          "G06_FAULT_FOLLOWUP_COMBINED_APPLY_DID_NOT_ROTATE_OWNER")
-    g06.strategies(https, "")
+    g06.strategies(https, "", before_submit=g06.await_strategy_apply_idle)
     final = g06.running(engine_sha, foreign, voice=1,
                         ordinary=0, page="strategies")
     need(final["id"] != combined["id"] and

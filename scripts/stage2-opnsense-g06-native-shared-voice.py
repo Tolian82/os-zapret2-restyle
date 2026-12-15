@@ -203,6 +203,27 @@ def fast():
             continue
         raise AssertionError("G06_INVALID_FIXTURE_TARGET_MODE_ACCEPTED")
     need(len(fake.forms) == 2, "G06_INVALID_FIXTURE_MODE_POSTED")
+    events = []
+    class GuardedForm(FormCapture):
+        def api(self, method, path, form=None):
+            if method == "POST":
+                events.append("post")
+            return super().api(method, path, form)
+    guarded = GuardedForm()
+    strategies(guarded, ORDINARY, before_submit=lambda: events.append("idle"))
+    need(events == ["idle", "post"] and len(guarded.forms) == 1,
+         "G06_GUARD_NOT_BEFORE_SINGLE_POST")
+    def refused_guard():
+        events.append("refused")
+        raise Refusal("G06_TEST_FD9_REFUSED")
+    try:
+        strategies(guarded, ORDINARY, before_submit=refused_guard)
+    except Refusal:
+        pass
+    else:
+        raise AssertionError("G06_REFUSED_GUARD_ACCEPTED")
+    need(events == ["idle", "post", "refused"] and len(guarded.forms) == 1,
+         "G06_REFUSED_GUARD_POSTED")
     need(voice_refusal_codes(b"syslog S13_VOICE_APPLY_TRACE=detached-gate-refused\n"
           b"S13_RUNNING_APPLY_REFUSAL=S13_RUNNING_HANDOFF_PH01\n"
           b"S13_RUNNING_APPLY_REFUSAL=S10_SEMANTIC_PREPARED_REFUSED\n"
@@ -400,7 +421,57 @@ def running(engine_sha, foreign_before, voice, ordinary, page):
     return {"pid": int(value), "id": owner(page), "rules": rules}
 
 
-def strategies(web, text, first=False, *, target_mode=None, transport=False):
+def await_strategy_apply_idle():
+    """Use the already qualified G03 guard before one independent POST.
+
+    This is test-only admission, not a bypass, retry or substitute for the
+    controller guard. The original Config/WAL and process births must stay
+    identical throughout the bounded lifecycle-lock observation.
+    """
+    g03 = module("stage2-opnsense-g03-first-install.py")
+    monitor = Path("/var/run/zapret2-supervisor-monitor.pid")
+
+    def snapshot():
+        config = CONFIG.read_bytes()
+        journal = None
+        if os.path.lexists(JOURNAL):
+            info = JOURNAL.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+                 info.st_size <= 8192, "G06_GUARD_WAL_UNQUALIFIED")
+            journal = JOURNAL.read_bytes()
+            need(json.loads(journal).get("phase") in ("committed", "restored"),
+                 "G06_GUARD_WAL_NONTERMINAL")
+        processes = []
+        for path in (PID, monitor):
+            if not os.path.lexists(path):
+                processes.append(None)
+                continue
+            info = path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and
+                 info.st_size <= 64, "G06_GUARD_PID_UNQUALIFIED")
+            raw = path.read_bytes()
+            ident = raw.decode("ascii").strip()
+            need(re.fullmatch(r"[1-9][0-9]*", ident) is not None,
+                 "G06_GUARD_PID_INVALID")
+            observed = run("/bin/ps", "-p", ident, "-o", "lstart=", "-o", "command=", timeout=15)
+            need(observed.returncode == 0 and bool(observed.stdout.strip()),
+                 "G06_GUARD_PROCESS_MISSING")
+            processes.append((raw, info.st_dev, info.st_ino, info.st_mtime_ns,
+                              info.st_ctime_ns, observed.stdout))
+        need((processes[0] is None) == (processes[1] is None),
+             "G06_GUARD_PARTIAL_PROCESS_PAIR")
+        return config, journal, tuple(processes)
+
+    def guard():
+        return run("/usr/local/sbin/configctl", "zapret", "strategy_lab_guard", timeout=15)
+
+    baseline = snapshot()
+    g03.await_original_fd9_idle(guard, snapshot, baseline,
+                                label="G06_BEFORE_STRATEGIES", sleep=time.sleep)
+    print("G06_BEFORE_STRATEGIES_FD9_IDLE=PASS", flush=True)
+
+
+def strategies(web, text, first=False, *, target_mode=None, transport=False, before_submit=None):
     need(target_mode is None or (first and target_mode == "all"),
          "G06_FIXTURE_TARGET_MODE_SCOPE")
     node = web.api("GET", "/api/zapret/settings/get").get("zapret")
@@ -415,8 +486,12 @@ def strategies(web, text, first=False, *, target_mode=None, transport=False):
                      ("zapret[general][waninterface]", "lo0")])
         if target_mode is not None:
             form.append(("zapret[hostlist][mode]", target_mode))
-    reply = (transport_strategies_apply(web, form) if transport else
-             web.api("POST", "/api/zapret/settings/apply", form))
+    if transport:
+        reply = transport_strategies_apply(web, form, before_submit=before_submit)
+    else:
+        if before_submit is not None:
+            before_submit()
+        reply = web.api("POST", "/api/zapret/settings/apply", form)
     if not (reply.get("result") == "saved" and reply.get("status") == "ok" and
             reply.get("applied") is True):
         reason = reply.get("reason")
@@ -804,7 +879,7 @@ def strategy_wire(web, form):
     return form + [("strategies_lists_manifest", json.dumps(manifest, separators=(",", ":")))]
 
 
-def transport_strategies_apply(web, form):
+def transport_strategies_apply(web, form, *, before_submit=None):
     before = (CONFIG.read_bytes(), JOURNAL.read_bytes(), PID.read_bytes())
     form = strategy_wire(web, form)
     # A true >2 MiB same-request Preview exercises multipart reassembly
@@ -820,6 +895,8 @@ def transport_strategies_apply(web, form):
          "S14_NATIVE_STRATEGIES_MULTIPART_PREVIEW_REFUSED_OR_MUTATED")
     value = domain_fixture(1700)
     need(len(value.encode()) > 65536, "S14_TEST_HOSTLIST_APPLY_SIZE")
+    if before_submit is not None:
+        before_submit()
     reply = multipart_api(web, "settings/apply", form, {"userdomains": value.encode()})
     if reply.get("result") == "saved" and reply.get("applied") is True:
         need(saved_list("userdomains").splitlines() == value.splitlines(),
@@ -1139,7 +1216,7 @@ def execute():
     # This fixture intentionally keeps user HOSTLISTs empty and later adds
     # a profile without explicit targets. Select All through the real form:
     # default List would correctly require nonempty registered targets.
-    strategies(web, "", first=True, target_mode="all")
+    strategies(web, "", first=True, target_mode="all", before_submit=await_strategy_apply_idle)
     require_all_target_mode()
     foreign_before = first_foreign_rules(before)
     empty_initial = running(binary_sha, foreign_before, 0, 0, "strategies")
@@ -1168,7 +1245,7 @@ def execute():
          running(binary_sha, foreign_before, 1, 0, "voice") == only,
          "G06_STALE_VOICE_CHANGED_COMMON_OWNER")
 
-    strategies(web, ORDINARY, transport=True)
+    strategies(web, ORDINARY, transport=True, before_submit=await_strategy_apply_idle)
     combined = running(binary_sha, foreign_before, 1, 1, "strategies")
     need(combined["id"] != only["id"] and combined["pid"] != only["pid"],
          "G06_COMBINED_OWNER_NOT_ROTATED")
@@ -1188,7 +1265,7 @@ def execute():
              "G11_STAGE50_RUNTIME_ANCESTOR_WAS_LOOSENED")
     finally:
         private_run.chmod(private_mode)
-    strategies(web, "")
+    strategies(web, "", before_submit=await_strategy_apply_idle)
     back = running(binary_sha, foreign_before, 1, 0, "strategies")
     need(back["id"] != combined["id"] and back["rules"] == only["rules"],
          "G06_REMOVING_LAST_ORDINARY_DID_NOT_RESTORE_VOICE_ONLY")
