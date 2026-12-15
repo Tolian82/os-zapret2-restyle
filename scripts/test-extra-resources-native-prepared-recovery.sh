@@ -13,7 +13,23 @@ HASH=$(printf '%064d' 0 | tr 0 c)
 export OLD NEW HASH
 cat > "$TMP/fakepython" <<'MOCK'
 #!/bin/sh
-[ "$2" = remove-prepared-context ] || exit 69
+case "$2" in
+    dispatch-inert-remove-recovery)
+        [ "$#" -eq 5 ] && [ "$3" = "$OLD" ] &&
+        [ "$4" = voice ] && [ "$5" = "$HASH" ] || exit 69
+        printf '%s\n' dispatch >> "$ROUTE_LOG"
+        case "$BOUND_ROUTE" in
+            restored|not-needed|legacy) printf 'native-remove-bound=%s\n' "$BOUND_ROUTE" ;;
+            malformed) printf 'native-remove-bound=unknown\n' ;;
+            refused) exit 69 ;;
+            *) exit 69 ;;
+        esac
+        exit 0 ;;
+    remove-prepared-context)
+        [ "$#" -eq 2 ] || exit 69
+        printf '%s\n' legacy-probe >> "$ROUTE_LOG" ;;
+    *) exit 69 ;;
+esac
 if [ "${TRIAL_STATE:-prepared}" = other ]; then
     echo 'remove-prepared none'
 else
@@ -27,6 +43,8 @@ cp "$TMP/extracted" "$TMP/native.sh"
 sh -n "$TMP/native.sh" || fail syntax
 . "$TMP/native.sh"
 LOG="$TMP/log"
+ROUTE_LOG="$TMP/route-log"
+export ROUTE_LOG
 BACKEND_DIR="$TMP"
 ACTIVE_DIR="$TMP/active"
 CHILD_PIDFILE="$TMP/child"
@@ -92,6 +110,8 @@ shared_apply_inspect_service() {
 }
 reset() {
     : > "$LOG"
+    : > "$ROUTE_LOG"
+    BOUND_ROUTE=legacy; export BOUND_ROUTE
     SEAL_FAIL=0; TREE_FAIL=0; DRIFT=0; ENGINE=0; IPFW_FAIL=0; PRISTINE_FAIL=0; COLD_FAIL=0; WRONG_INSPECT=0; ACTIVE_VARIANT=old
     TRIAL_STATE=prepared; export TRIAL_STATE
 }
@@ -102,7 +122,25 @@ run() {
     status=$?
     set -e
     [ "$status" = "$expected" ] || fail "status $status expected $expected"
+    if [ "$BOUND_ROUTE" = legacy ]; then
+        [ "$(cat "$ROUTE_LOG")" = 'dispatch
+legacy-probe' ] || fail 'legacy route not explicitly admitted'
+    else
+        [ "$(cat "$ROUTE_LOG")" = dispatch ] || fail 'bound route fell through to legacy'
+    fi
 }
+# The exact original dispatcher is authoritative: a bound result must
+# not be followed by the legacy probe or a second physical action.
+for BOUND_CASE in restored not-needed refused malformed; do
+    reset; BOUND_ROUTE="$BOUND_CASE"; export BOUND_ROUTE
+    case "$BOUND_CASE" in
+        restored) run 0; grep -Fqx "native-remove-prepared-restored=$OLD" "$TMP/output" || fail 'bound restored receipt' ;;
+        not-needed) run 0; grep -Fqx 'native-remove-prepared=not-needed' "$TMP/output" || fail 'bound no-op receipt' ;;
+        *) run 69; [ ! -s "$TMP/output" ] || fail 'refused bound route claimed success' ;;
+    esac
+    [ ! -s "$LOG" ] || fail 'bound route reached legacy actuator'
+done
+echo 'PASS: original bound Remove dispatcher receipts and no legacy fallback'
 reset; run 0
 grep -Fqx "native-remove-prepared-restored=$OLD" "$TMP/output" || fail receipt
 grep -Fqx "recover:prepared $NEW strategies" "$LOG" || fail "canonical recovery not used"

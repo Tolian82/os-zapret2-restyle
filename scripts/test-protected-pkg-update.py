@@ -395,6 +395,34 @@ pkg_update_finish_service pkg-update-finish sha version
                     RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED"):
                 fixture.seed_qualified_stable_tag_for_disposable_guest(OfficialUpstream())
 
+    def test_inventory_cache_requires_explicit_disposable_scope(self):
+        from types import SimpleNamespace
+        fixture_path = ROOT / "scripts" / "stage5-native-protected-update.py"
+        spec = importlib.util.spec_from_file_location("inventory_cache_fixture", fixture_path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        env = {"GITHUB_ACTIONS": "true", "ZAPRET2_S04C_DISPOSABLE_NATIVE": "1",
+               "ZAPRET2_STAGE0_DISPOSABLE_OFFICIAL_MK": "1",
+               "ZAPRET2_STAGE2_REAL_CLEAN_INSTALL": "1", "ZAPRET2_NATIVE_BUILD_CI": "1"}
+        upstream = SimpleNamespace(RELEASE="v1.0.7")
+        class BeforeCacheAccess(Exception):
+            pass
+        with mock.patch.object(fixture.os, "geteuid", return_value=0), \
+             mock.patch.object(fixture.os, "uname", return_value=SimpleNamespace(sysname="FreeBSD")), \
+             mock.patch.object(fixture, "Path", side_effect=BeforeCacheAccess) as path:
+            for key in env:
+                with mock.patch.dict(fixture.os.environ, {k:v for k,v in env.items() if k != key}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_NOT_QUALIFIED"):
+                        fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True)
+            path.assert_not_called()
+            with mock.patch.dict(fixture.os.environ, env, clear=True):
+                with self.assertRaisesRegex(RuntimeError, "NATIVE_STABLE_RELEASE_CACHE_SCOPE_INVALID"):
+                    fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True, early_start=True)
+                path.assert_not_called()
+                with self.assertRaises(BeforeCacheAccess):
+                    fixture.seed_qualified_stable_tag_for_disposable_guest(upstream, inventory=True)
+                path.assert_called_once_with("/var/db/zapret2-restyle")
+
     def test_single_fd9_owner_and_deferred_postinstall(self):
         service = SERVICE.read_text()
         post = POST.read_text()

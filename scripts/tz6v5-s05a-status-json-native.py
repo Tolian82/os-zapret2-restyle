@@ -306,7 +306,7 @@ def cold():
     invalid_options()
     cases.append(status_witness("plugin-no-engine", installed))
     cases.append(setup_failure_witness(installed))
-    s04.upstream()
+    s04.upstream(inventory_cache=True)
     s04.drop_config()
     cases.append(status_witness("engine-no-config", {
         "plugin": "installed", "engine": "valid", "config": "absent",
@@ -318,7 +318,7 @@ def cold():
 def hot():
     clean = s04.load("s05a_hot_clean", "stage2-opnsense-real-native-clean-install.py")
     s04.install(clean)
-    s04.upstream()
+    s04.upstream(inventory_cache=True)
     g04 = s04.load("s05a_g04", "stage2-opnsense-g04-native-runtime.py")
     node = g04.model()
     traffic = node.findtext("strategy/trafficargs") or ""

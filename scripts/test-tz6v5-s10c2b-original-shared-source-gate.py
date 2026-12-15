@@ -5045,6 +5045,98 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             self.assertEqual(joined.call_count, 2)
             store._persist_record.assert_not_called()
 
+    def test_s14_running_list_to_auto_original_semantic_restart_only(self):
+        """Two genuine original builds; native readers modeled, no actuator.
+
+        Preserve the reusable S08d/P2e semantics for the future original
+        cross-schema transaction. This is not a native activation witness.
+        """
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from neutral_schema3_previous_physical import CompletePriorPreimage
+        from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
+        import xml.etree.ElementTree as ET
+
+        mode = "list"
+        builds = []
+        strategy = "--filter-tcp=443\n<HOSTLIST:user>\n--lua-desync=fake\n"
+        for target in (mode, "auto"):
+            fixture = self.p2e.OriginalSharedGeneration("runTest")
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            fixture.build(strategy, mode=target, voice_on=True, rule_max="19099")
+            kw = dict(work=fixture.work, sources=BACKEND,
+                inputs=original_input(strategy, mode=target, exclude="", exclude_ipset=""),
+                owned_known=None, owner_uid=os.geteuid(),
+                active_managed=fixture.active / "managed",
+                candidate_sha256="d" * 64 if target == "auto" else None)
+            xml = fixture.work / "candidate.xml"
+            tree = ET.parse(xml)
+            z = tree.find("./OPNsense/Zapret")
+            ET.SubElement(z.find("general"), "enabled").text = "1"
+            ET.SubElement(ET.SubElement(z, "strategy"), "trafficargs").text = strategy
+            tree.write(xml, encoding="utf-8")
+            self.original_plan(fixture)
+            if target == "auto":
+                origin.promote_learning_release(fixture.work, kw["candidate_sha256"])
+            create_seal(fixture.work, owner=os.geteuid())
+            source = qualify_source_to_managed(
+                **dict(kw, sealed=True, engine_version="v1.0.7"))
+            self.assertIs(source.requested_enabled, True)
+            builds.append((fixture, source))
+        (old_fixture, old), (new_fixture, new) = builds
+        self.assertNotEqual(old.generation, new.generation)
+        self.assertEqual(old.native.learning_native_count, 0)
+        self.assertGreater(new.native.learning_native_count, 0)
+        self.assertEqual(new.effective.external_ref_count, 0)
+        self.assertNotEqual(old.effective.structural_sha256, new.effective.structural_sha256)
+        self.assertEqual(gate._ordinary_effective_decision(
+            (old.effective, True), (new.effective, True)).kind, "RESTART_REQUIRED")
+        base, wanted = "a" * 64, "d" * 64
+        prior = {"id": old.generation, "page": "strategies", "candidate": base}
+        record = {"phase": "prepared", "detail": {"id": new.generation,
+            "page": "strategies", "base": base, "candidate": wanted,
+            "changed_fields": ["hostlist.mode"]}, "previous": prior,
+            "manifest": {"schema": 2, "root_sha256": "4" * 64,
+                         "seal_sha256": new.original_seal_sha256},
+            "previous_manifest": {"schema": 1, "root_sha256": "8" * 64,
+                                  "seal_sha256": old.original_seal_sha256}}
+        old_release = verify_seal(old_fixture.work, owner=os.geteuid())["sha256"]["release"]
+        physical = CompletePriorPreimage(new.generation, "4" * 64,
+            old.generation, old_release, old_release, base, "lo0", 5432,
+            "native-child-birth", 6543, "native-monitor-birth", "6" * 64)
+        state = PreviousRuntimeReceipt(new.generation, "4" * 64,
+            old.generation, base, "ready", 5, 2)
+        pins = {f.work: (f.work / "bundle-seal.json").read_bytes() for f, _ in builds}
+        store = Mock(read=Mock(return_value=record))
+        with ExitStack() as stack:
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation", return_value=store))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch.object(gate.sys, "platform", "freebsd15"))
+            stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
+            stack.enter_context(patch.object(gate, "_s10_native_bound_engine_readback",
+                return_value={"engine_version": "v1.0.7"}))
+            stack.enter_context(patch.object(gate, "_read_pinned_effective",
+                side_effect=lambda *, detail, **kw: (
+                    old.effective if detail["id"] == old.generation else new.effective, True)))
+            stack.enter_context(patch("neutral_schema3_previous_preimage.attest_prepared_previous_under_fd9",
+                return_value=state))
+            stack.enter_context(patch("neutral_schema3_previous_physical.attest_previous_physical_under_fd9",
+                return_value=physical))
+            proposal = gate.native_plan_original_prepared_fd9(new)
+            self.assertEqual(proposal.lifecycle_proposal, "RESTART")
+            self.assertEqual(proposal.decision.kind, "RESTART_REQUIRED")
+            self.assertEqual(proposal.previous_generation, old.generation)
+            self.assertIs(proposal.previous_physical, physical)
+            self.assertEqual(proposal.authorization, "NONE")
+            self.assertFalse(proposal.promotion_allowed)
+            self.assertFalse(proposal.physical_transition_allowed)
+            self.assertTrue(proposal.final_original_fd9_reattest_required)
+            store._persist_record.assert_not_called()
+            self.assertEqual(store.read(), record)
+        self.assertEqual({f.work: (f.work / "bundle-seal.json").read_bytes()
+                          for f, _ in builds}, pins)
+
     def test_s10_running_enabled_off_stop_overrides_legacy_restart_and_pinned_no_change(self):
         """Injected old running process: identical S08d can NEVER suppress STOP.
 

@@ -55,7 +55,7 @@ def command(argv, *, timeout=180, allowed=(0,)):
         name = Path(argv[0]).name
         # Only known literal pkg verbs, never operands or raw stderr.
         verb = (":" + argv[1] if name == "pkg" and len(argv) > 1 and
-                argv[1] in ("info", "query", "config", "repo", "update", "add", "upgrade", "install") else "")
+                argv[1] in ("info", "query", "rquery", "config", "repo", "update", "add", "upgrade", "install") else "")
         raise Refusal("NATIVE_COMMAND_FAILED:" + name + verb +
                       ":rc=" + str(result.returncode))
     return result
@@ -73,20 +73,87 @@ def pkg_version():
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def package(version, digest):
-    path = ASSETS / (PKGNAME + "-" + version + ".pkg")
-    need(path.is_file() and not path.is_symlink(), "PUBLISHED_PACKAGE_MISSING:" + version)
-    need(sha(path) == digest, "PUBLISHED_PACKAGE_SHA_MISMATCH:" + version)
+def read_manifest(path):
     result = command(["/usr/bin/tar", "-xOf", str(path), "+MANIFEST"])
     try:
         data = json.loads(result.stdout)
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise Refusal("PUBLISHED_PKG_MANIFEST_INVALID") from exc
+    need(isinstance(data, dict), "PUBLISHED_PKG_MANIFEST_INVALID")
+    return data
+
+def package(version, digest):
+    path = ASSETS / (PKGNAME + "-" + version + ".pkg")
+    need(path.is_file() and not path.is_symlink(), "PUBLISHED_PACKAGE_MISSING:" + version)
+    need(sha(path) == digest, "PUBLISHED_PACKAGE_SHA_MISMATCH:" + version)
+    data = read_manifest(path)
     need(data.get("name") == PKGNAME and data.get("version") == version and
          data.get("abi") == "FreeBSD:15:amd64" and
          data.get("arch") == "freebsd:15:x86:64",
          "PUBLISHED_PKG_IDENTITY_OR_ABI_MISMATCH:" + version)
     return path
+
+def published_dependency_origins(manifests):
+    # The two original SHA-pinned archives, not the current Makefile, own
+    # their dependency contract. Never add gmake to the current product.
+    result = {}
+    for manifest in manifests:
+        deps = manifest.get("deps")
+        need(isinstance(deps, dict) and deps, "G11_PUBLISHED_DEPS_INVALID")
+        for name, item in deps.items():
+            need(isinstance(name, str) and
+                 re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", name) and
+                 name != PKGNAME and isinstance(item, dict),
+                 "G11_PUBLISHED_DEP_INVALID")
+            origin = item.get("origin")
+            need(isinstance(origin, str) and
+                 re.fullmatch(r"[A-Za-z0-9_.+-]+/[A-Za-z0-9_.+-]+", origin),
+                 "G11_PUBLISHED_DEP_ORIGIN_INVALID")
+            need(name not in result or result[name] == origin,
+                 "G11_PUBLISHED_DEP_ORIGIN_CONFLICT")
+            result[name] = origin
+    return result
+
+
+def installed_dependency(name, origin):
+    result = command(["/usr/sbin/pkg", "query", "%n|%o", name],
+                     timeout=20, allowed=(0, 1))
+    expected = name + "|" + origin
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return False
+    need(result.returncode == 0 and result.stdout.strip() == expected and
+         not result.stderr.strip(), "G11_INSTALLED_DEP_PROVIDER_REFUSED:" + name)
+    return True
+
+
+def prepare_published_dependencies(manifests):
+    # Only from execute(), after disposable/fresh admission and immutable
+    # archive SHA/ABI checks, before the G11 unsigned local test catalog.
+    deps = published_dependency_origins(manifests)
+    missing = [name for name in sorted(deps)
+               if not installed_dependency(name, deps[name])]
+    for name in missing:
+        candidate = command(["/usr/sbin/pkg", "rquery", "-r", "OPNsense",
+                             "%n|%o", name], timeout=30, allowed=(0, 1))
+        need(candidate.returncode == 0 and not candidate.stderr.strip() and
+             candidate.stdout.strip() == name + "|" + deps[name],
+             "G11_OFFICIAL_DEP_PROVIDER_REFUSED:" + name)
+    print("G11_PUBLISHED_DEPENDENCIES=" + json.dumps({
+        "declared": sorted(deps), "missing": missing,
+        "official_repo": "OPNsense"}, sort_keys=True), flush=True)
+    if missing:
+        command(["/usr/sbin/pkg", "install", "-y", "-r", "OPNsense", *missing],
+                timeout=300)
+        # A dependency transaction can invalidate stock XML even with a
+        # supported Python branch. Reuse the qualified fresh-process gate.
+        command(["/usr/bin/env", "ZAPRET2_S14_BOOTSTRAP_PROBE=1",
+                 sys.executable, "-B", str(ROOT / "scripts/stage2-opnsense-s14-bootstrap-template.py"),
+                 "--qualify-after-bootstrap"], timeout=1100)
+        for name in sorted(deps):
+            need(installed_dependency(name, deps[name]),
+                 "G11_DEP_MISSING_AFTER_OFFICIAL_INSTALL:" + name)
+    return missing
+
 
 def gate():
     need(os.environ.get("GITHUB_ACTIONS") == "true" and
@@ -344,6 +411,10 @@ def execute():
     gate()
     older = package(*OLD)
     newer = package(*NEW)
+    # Resolve the original published manifests before exposing the local
+    # catalog. No changed archive, force-dependency bypass or pkg:add retry.
+    prepare_published_dependencies([read_manifest(older), read_manifest(newer)])
+    gate()
     # Run only native commands against the two SHA-pinned published bytes.
     prepare_file_repository(newer)
     command(["/usr/sbin/pkg", "add", "-f", str(older)], timeout=200)
@@ -426,6 +497,67 @@ def self_test():
                 assert str(error) == "NATIVE_COMMAND_FAILED:pkg" + suffix + ":rc=1"
             else:
                 raise AssertionError("failed pkg command accepted")
+    # Portable contract: manifest-based missing-provider admission, no
+    # installation on mismatch, no generic/foreign package fallback.
+    from contextlib import redirect_stdout
+    from io import StringIO
+    old = {"deps": {"gmake": {"origin": "devel/gmake"},
+                    "python313": {"origin": "lang/python313"}}}
+    new = {"deps": {"python313": {"origin": "lang/python313"}}}
+    def run_case(case):
+        calls = []
+        installed = {"python313": "lang/python313"}
+        if case == "already-installed":
+            installed["gmake"] = "devel/gmake"
+        if case == "wrong-installed":
+            installed["gmake"] = "foreign/gmake"
+        def fake(argv, **kwargs):
+            calls.append(argv)
+            if argv[0] == "/usr/bin/env":
+                assert case != "already-installed"
+                assert argv[-1] == "--qualify-after-bootstrap"
+                if case == "bootstrap-fail":
+                    raise Refusal("MOCK_STOCK_REFUSAL")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            assert argv[0] == "/usr/sbin/pkg"
+            if argv[1] == "query":
+                name = argv[-1]
+                if name in installed:
+                    return subprocess.CompletedProcess(argv, 0, name + "|" + installed[name] + "\n", "")
+                return subprocess.CompletedProcess(argv, 1, "", "db error" if case == "db-error" else "")
+            if argv[1] == "rquery":
+                assert argv[2:4] == ["-r", "OPNsense"] and argv[-1] == "gmake"
+                if case == "catalog-missing":
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                return subprocess.CompletedProcess(argv, 0, "gmake|" + ("foreign/gmake" if case == "wrong-catalog" else "devel/gmake") + "\n", "")
+            assert argv == ["/usr/sbin/pkg", "install", "-y", "-r", "OPNsense", "gmake"]
+            if case != "install-unproven":
+                installed["gmake"] = "devel/gmake"
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with patch(__name__ + ".command", side_effect=fake), redirect_stdout(StringIO()):
+            try:
+                missing = prepare_published_dependencies([old, new])
+            except Refusal:
+                assert case not in ("success", "already-installed")
+            else:
+                assert case in ("success", "already-installed")
+                assert missing == (["gmake"] if case == "success" else [])
+        writes = [a for a in calls if a[0] == "/usr/bin/env" or a[1] == "install"]
+        assert len(writes) == (2 if case in ("success", "bootstrap-fail", "install-unproven") else 0)
+    for case in ("success", "already-installed", "wrong-installed", "db-error",
+                 "catalog-missing", "wrong-catalog", "bootstrap-fail", "install-unproven"):
+        run_case(case)
+    for invalid in ({}, {"deps": {"--force": {"origin": "devel/gmake"}}},
+                    {"deps": {"gmake": {"origin": "../bad/extra"}}},
+                    {"deps": {"gmake": {"origin": "foreign/gmake"}}}):
+        with patch(__name__ + ".command") as untouched:
+            try:
+                prepare_published_dependencies([old, invalid])
+            except Refusal:
+                untouched.assert_not_called()
+            else:
+                raise AssertionError("invalid or conflicting manifest accepted")
+    print("PASS_G11_PUBLISHED_DEPENDENCY_PREFLIGHT=12/12")
     print("PASS_G11_PUBLISHED_SOURCE_SHAPES=1")
 
 if __name__ == "__main__":
