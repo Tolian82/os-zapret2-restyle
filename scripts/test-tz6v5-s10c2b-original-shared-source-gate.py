@@ -3274,6 +3274,99 @@ class OriginalFd9SourceGate(unittest.TestCase):
                     run.assert_called_once_with(operation,b"frame",
                         **options)
 
+    def test_s14_public_running_learning_candidate_stays_prepared_only(self):
+        """Existing detached selector qualifies Auto but does not publish a WAL.
+
+        Source parity and native observations are modeled here; the separate
+        original-generator regression proves genuine source-to-output parity.
+        """
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        import shared_apply_operation as journal
+        import shared_apply_seal as seal
+        import neutral_schema3_saved_wan_preimage as config
+        import neutral_schema3_previous_physical as physical
+        from neutral_effective_diff import EffectiveSnapshot
+        from neutral_native_parity import NativeParity
+        old_id, operation, base, candidate = "a"*32, "b"*32, "c"*64, "d"*64
+        old = EffectiveSnapshot("1"*64, "2"*64, (), (), 0)
+        new = replace(old, structural_sha256="3"*64, argv_sha256="4"*64)
+        prior = {"id": old_id, "page": "strategies", "candidate": base,
+                 "base": base, "changed_fields": []}
+        pin = {"schema": 1, "generation": old_id, "root_sha256":"a"*64,
+               "seal_sha256":"b"*64, "candidate_sha256":base}
+        before = {"schema": 1, "phase": "committed", "detail": prior, "manifest": pin}
+        cases = ("qualified", "config-mode-only", "disabled", "foreign-reference", "no-learner",
+                 "source-digest", "source-mode", "unchanged-runtime", "found-write", "owner-drift",
+                 "producer-drift", "wan-drift", "explicit-restart", "voice-lineage")
+        for case in cases:
+            with self.subTest(case=case), TemporaryDirectory() as folder, ExitStack() as stack:
+                root = Path(folder)
+                work = root / operation
+                for path, wan in ((root/old_id, "lo0"), (work, "lo1" if case == "wan-drift" else "lo0")):
+                    (path/"release").mkdir(parents=True)
+                    (path/"release/voice-plan.json").write_text(json.dumps({"capture":{"wan":wan}}))
+                fields = ["hostlist.mode", "general.autorestart"] if case == "config-mode-only" else ["hostlist.mode"]
+                plan = {"page":"strategies", "result":"prepared", "dependencies":base, "changed_fields":fields}
+                if case == "found-write":
+                    plan.update(found_intent={}, found_batch={})
+                plan_raw = json.dumps(plan).encode()
+                seal_raw = b"sealed"
+                (work/"plan.json").write_bytes(plan_raw)
+                (work/"bundle-seal.json").write_bytes(seal_raw)
+                native = NativeParity("auto", "4"*64, "5"*64, "qualified", 1, 1,
+                    0 if case == "no-learner" else 1, (), (), "6"*64, 19000, 19099)
+                source = gate.SourceGateReceipt("list" if case == "source-mode" else "auto", "e"*64, (),
+                    status="ORIGINAL_SEALED_POSTPROMOTION_PARITY_ONLY", generation=operation,
+                    native_candidate_sha256="0"*64 if case == "source-digest" else candidate,
+                    native=native, requested_enabled=case != "disabled",
+                    original_seal_sha256=hashlib.sha256(seal_raw).hexdigest(),
+                    effective=old if case == "unchanged-runtime" else replace(new, external_ref_count=1)
+                    if case == "foreign-reference" else new)
+                stack.enter_context(patch.object(gate.sys, "platform", "freebsd15"))
+                stack.enter_context(patch.object(gate.os, "geteuid", return_value=0))
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                store = stack.enter_context(patch.object(journal, "SharedApplyOperation")).return_value
+                store.read.return_value=before
+                owner = stack.enter_context(patch.object(journal, "native_bound_list_running_gate", return_value=before))
+                if case == "owner-drift":
+                    owner.side_effect=[before, {**before, "phase":"restored"}]
+                stack.enter_context(patch.object(seal, "WORK", root))
+                stack.enter_context(patch.object(gate, "decode_pipe", return_value={"mode":b"auto"}))
+                stack.enter_context(patch.object(gate, "_read", side_effect=lambda path,*a,**kw:path.read_bytes()))
+                stack.enter_context(patch.object(config, "_native_preflight", return_value={
+                    "result":"prepared", "snapshot":candidate, "enabled":"0" if case == "disabled" else "1",
+                    "changes":len(fields), "base":base, "candidate":candidate, "fields":fields}))
+                stack.enter_context(patch.object(gate, "_s10_native_bound_engine_readback", return_value={
+                    "engine_version":"v1.0.7", "engine_sha256":"f"*64}))
+                read_source = stack.enter_context(patch.object(gate, "native_original_bound_effective_fd9", return_value=source))
+                stack.enter_context(patch.object(gate, "_read_pinned_effective", return_value=(old,True)))
+                stack.enter_context(patch.object(gate, "verify_seal", side_effect=lambda path,owner: {
+                    "sha256":{"release":"old" if path.name==old_id else "new", "plan.json":hashlib.sha256(plan_raw).hexdigest()}}))
+                idle = stack.enter_context(patch("neutral_schema3_quiescent_preimage._observe_idle_producer", return_value=None))
+                if case == "producer-drift":
+                    idle.side_effect=[None, ((7,11,0,hashlib.sha256(b"").hexdigest()),
+                                             (7,12,0,hashlib.sha256(b"").hexdigest()))]
+                stack.enter_context(patch.object(physical, "_running_native", return_value=SimpleNamespace(pid=123)))
+                stack.enter_context(patch.object(physical, "_running_executable_identity", return_value=(1,2,"f"*64)))
+                run = stack.enter_context(patch.object(gate, "native_coordinate_original_prepared_fd9"))
+                if case == "qualified":
+                    with self.assertRaisesRegex(gate.BoundListChoiceRefused, "S14_RUNNING_LEARNING_CUTOVER_REQUIRED"):
+                        gate.native_bound_list_gui_apply_fd9(operation,b"frame")
+                    self.assertEqual(read_source.call_count, 2)
+                    read_source.assert_called_with(operation,b"frame",candidate)
+                    self.assertEqual(idle.call_count,2)
+                else:
+                    with self.assertRaises(gate.OriginalSourceGateRefused) as refused:
+                        gate.native_bound_list_gui_apply_fd9(operation,b"frame", explicit_restart=case=="explicit-restart",
+                            **({"voice_lineage_page":"strategies"} if case=="voice-lineage" else {}))
+                    self.assertNotEqual(str(refused.exception), "S14_RUNNING_LEARNING_CUTOVER_REQUIRED")
+                store.advance.assert_not_called()
+                store._persist_record.assert_not_called()
+                run.assert_not_called()
+                self.assertEqual(store.read(),before)
+
     def test_s13_managed_found_preview_uses_original_p1_cas(self):
         import auto_detect_destination_commit as destination
         import auto_detect_owned_sources as owned

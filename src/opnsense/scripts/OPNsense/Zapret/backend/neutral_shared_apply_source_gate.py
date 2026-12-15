@@ -4669,7 +4669,11 @@ def _bound_list_structural_wan(detail: dict, old_work: Path, work: Path) -> None
 def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
                                     explicit_restart: bool = False,
                                     voice_lineage_page: str | None = None) -> tuple[str, str]:
-    """Select before PREPARED; execute only the existing S10 managed transaction.
+    """Select before PREPARED; execute only qualified existing transactions.
+
+    An enabled mode-only schema1→learning candidate can reuse this detached
+    observer. The physical cross-schema transaction is still fenced before
+    any WAL advance until its original producer/epoch recovery qualifies.
 
     The native engine's documented list reread needs no new signal. Never
     claim that a packet already consumed the changed list. No fallback
@@ -4690,9 +4694,14 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
 
     require_lifecycle_lock()
     if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
-            type(operation) is not str or not _ID.fullmatch(operation) or
-            decode_pipe(raw_pipe)["mode"] not in (b"all", b"list")):
+            type(operation) is not str or not _ID.fullmatch(operation)):
         raise OriginalSourceGateRefused("S13_LIST_APPLY_NATIVE_REQUIRED")
+    input_mode = decode_pipe(raw_pipe)["mode"]
+    if input_mode not in (b"all", b"list", b"auto"):
+        raise OriginalSourceGateRefused("S13_LIST_APPLY_NATIVE_REQUIRED")
+    learning_transition = input_mode == b"auto"
+    if learning_transition and (explicit_restart or voice_lineage_page is not None):
+        raise BoundListChoiceRefused("S14_RUNNING_LEARNING_DETACHED_SCOPE_REQUIRED")
     if voice_lineage_page is not None and (
             voice_lineage_page not in ("strategies", "voice") or explicit_restart):
         raise OriginalSourceGateRefused("S13_RUNNING_VOICE_CHOICE_CHANGED")
@@ -4745,9 +4754,23 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         point = "ENGINE"
         engine = _s10_native_bound_engine_readback()
         point = "SOURCE"
-        source = native_original_bound_effective_fd9(operation, raw_pipe)
-        if source.mode not in ("all", "list") or source.requested_enabled is not enabled:
-            raise OriginalSourceGateRefused("S13_LIST_APPLY_SOURCE_REQUIRED")
+        if learning_transition:
+            # The exact candidate digest is supplied by the sole native PHP
+            # preflight. Reuse the same source/map/seal checks as first Auto.
+            if (not enabled or detail["changed_fields"] != ["hostlist.mode"] or
+                    pin.get("schema") != 1 or prior["page"] != "strategies"):
+                raise BoundListChoiceRefused("S14_RUNNING_LEARNING_DETACHED_SCOPE_REQUIRED")
+            source = native_original_bound_effective_fd9(operation, raw_pipe, detail["candidate"])
+            if (source.mode != "auto" or source.requested_enabled is not True or
+                    source.native_candidate_sha256 != detail["candidate"] or
+                    type(source.native) is not NativeParity or source.native.mode != "auto" or
+                    not 0 < source.native.learning_native_count <= 255 or
+                    type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count):
+                raise BoundListChoiceRefused("S14_RUNNING_LEARNING_DETACHED_SCOPE_REQUIRED")
+        else:
+            source = native_original_bound_effective_fd9(operation, raw_pipe)
+            if source.mode not in ("all", "list") or source.requested_enabled is not enabled:
+                raise OriginalSourceGateRefused("S13_LIST_APPLY_SOURCE_REQUIRED")
         point = "PRIOR"
         old = _read_pinned_effective(detail=prior, binding=pin, parent=WORK,
             sources=Path(__file__).parent, owner_uid=0, engine_version=engine["engine_version"])
@@ -4775,6 +4798,8 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
         choice = _bound_list_apply_choice(old, candidate,
             config_changed=bool(detail["changed_fields"]), old_hash=old_hash,
             new_hash=new_hash, projected_hash=projected)
+        if learning_transition and (choice != "RESTART" or decision.kind != "RESTART_REQUIRED"):
+            raise BoundListChoiceRefused("S14_RUNNING_LEARNING_DETACHED_SCOPE_REQUIRED")
         if explicit_restart:
             if choice != "NO_CHANGE":
                 raise BoundListChoiceRefused("S13_UNCHANGED_RESTART_NOT_UNCHANGED")
@@ -4822,6 +4847,11 @@ def native_bound_list_gui_apply_fd9(operation: str, raw_pipe: bytes, *,
             point = "SOURCE_DRIFT"
         raise OriginalSourceGateRefused("S13_LIST_PRECHECK_" + point) from None
     choice, detail, source, decision, _, running, executable, engine, idle = first
+    if learning_transition:
+        # A fully observed detached candidate is NOT a cutover permit. Keep
+        # the known old terminal WAL; this is an ordinary preflight refusal,
+        # not an uncertain committed outcome and never a legacy fallback.
+        raise BoundListChoiceRefused("S14_RUNNING_LEARNING_CUTOVER_REQUIRED")
     if choice == "NO_CHANGE":
         return choice, prior["id"]
     # All actual writes remain in the original S10 owner. A failure from

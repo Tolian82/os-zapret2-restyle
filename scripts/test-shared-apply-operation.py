@@ -299,9 +299,13 @@ class TestJournal(unittest.TestCase):
     def test_wal_rechecks_prior_after_pending_byte_verification(self):
         """A change during pending verification must not be overwritten."""
         import os
+        import time
         import shared_apply_operation as journal
         real_pread = os.pread
-        for fault in ("none", "prior-new-inode", "prior-same-size", "extra-entry"):
+        expected = {"prior-new-inode":"prior-inode", "prior-same-size":"prior-times",
+                    "prior-size":"prior-metadata", "prior-ctime":"prior-ctime",
+                    "prior-utime":"prior-times", "extra-entry":"namespace"}
+        for fault in ("none", *expected):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
                 store = SharedApplyOperation(Path(folder) / "journal")
                 d = detail()
@@ -317,6 +321,10 @@ class TestJournal(unittest.TestCase):
                             os.fstat(fd).st_ino == pending.stat().st_ino):
                         # Inject a real filesystem mutation after the writer's
                         # byte read, not during the earlier temporary fsync.
+                        previous = target.stat()
+                        # Make actual timestamps distinguishable even if a
+                        # fast temporary filesystem coalesces adjacent writes.
+                        time.sleep(0.01)
                         if fault == "prior-new-inode":
                             foreign = store.root / "foreign"
                             foreign.write_bytes(old)
@@ -327,6 +335,14 @@ class TestJournal(unittest.TestCase):
                             self.assertNotEqual(changed, old)
                             self.assertEqual(len(changed), len(old))
                             target.write_bytes(changed)
+                        elif fault == "prior-size":
+                            target.write_bytes(old + b" ")
+                        elif fault == "prior-ctime":
+                            target.chmod(0o600)
+                            self.assertEqual(target.stat().st_mtime_ns, previous.st_mtime_ns)
+                            self.assertNotEqual(target.stat().st_ctime_ns, previous.st_ctime_ns)
+                        elif fault == "prior-utime":
+                            os.utime(target, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
                         else:
                             (store.root / "foreign").write_bytes(b"keep")
                         observed.append((target.read_bytes(), target.stat().st_ino))
@@ -337,7 +353,7 @@ class TestJournal(unittest.TestCase):
                         self.assertEqual(store.advance("activating", d)["phase"], "activating")
                     else:
                         with self.assertRaisesRegex(SharedOperationError,
-                                                    "prior common Apply record changed"):
+                            r"^prior common Apply record changed before publication:" + expected[fault] + r"$"):
                             store.advance("activating", d)
                 if fault != "none":
                     self.assertEqual(len(observed), 1)
@@ -2161,6 +2177,117 @@ class TestJournal(unittest.TestCase):
             self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
             self.assertEqual(xml.read_bytes(), b"detached XML")
             self.assertEqual(json.loads(plan_file.read_bytes()), plan)
+
+    def test_bound_running_learning_prepare_is_detached_only(self):
+        """The real build gate may accept a mode-only candidate, never write WAL."""
+        import os
+        from shared_apply_operation import native_bound_prepare_gate
+        from shared_apply_render import regular
+        from neutral_schema3_saved_wan_preimage import SavedWanPreimageRefused
+        old = {**detail("1" * 32), "page": "strategies"}
+        op = "2" * 32
+        base, wanted = old["candidate"], "e" * 64
+        pin = {"schema": 1, "generation": old["id"], "root_sha256": "c" * 64,
+               "seal_sha256": "d" * 64, "candidate_sha256": base}
+        record = {"schema": 1, "phase": "committed", "detail": old, "manifest": pin}
+        plan = {"result": "prepared", "page": "strategies", "dependencies": base,
+                "changed_fields": ["hostlist.mode"],
+                "candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": "auto"}}}
+        receipt = {"result": "prepared", "snapshot": wanted, "enabled": "1",
+                   "changes": 1, "base": base, "candidate": wanted, "fields": ["hostlist.mode"]}
+        uid = os.geteuid()
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir(mode=0o700)
+            candidate = work / op
+            candidate.mkdir(mode=0o700)
+            xml = candidate / "candidate.xml"
+            xml.write_bytes(b"detached XML")
+            xml.chmod(0o600)
+            plan_file = candidate / "plan.json"
+            plan_file.write_text(json.dumps(plan))
+            plan_file.chmod(0o600)
+            store = SharedApplyOperation(root / "journal", owner=uid)
+            store._persist_record(record)
+            before = (store.root / "operation.json").read_bytes()
+            stack.enter_context(patch("shared_apply_operation.SharedApplyOperation", return_value=store))
+            stack.enter_context(patch("shared_apply_operation.sys.platform", "freebsd15"))
+            stack.enter_context(patch("shared_apply_operation.os.geteuid", return_value=0))
+            stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+            stack.enter_context(patch("shared_apply_seal.WORK", work))
+            stack.enter_context(patch("shared_apply_render.regular", side_effect=
+                lambda path, owner, **kw: regular(path, uid, **kw)))
+            stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+            owner = stack.enter_context(patch("shared_apply_operation.native_bound_list_running_gate",
+                                              return_value=record))
+            stack.enter_context(patch("shared_apply_operation.native_bound_list_stopped_gate",
+                                      return_value=record))
+            preflight = stack.enter_context(patch("neutral_schema3_saved_wan_preimage._native_preflight",
+                                                 return_value=receipt))
+            writer = stack.enter_context(patch.object(store, "_persist_record"))
+
+            def detached():
+                native_bound_prepare_gate(op, running_off=True)
+                self.assertEqual((store.root / "operation.json").read_bytes(), before)
+                self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
+                writer.assert_not_called()
+
+            detached()
+            self.assertEqual(owner.call_count, 2)
+            self.assertEqual(preflight.call_count, 2)
+            preflight.assert_called_with(op, "strategies")
+            # Only the existing running Strategies detached route is widened.
+            for opts in ({}, {"stopped_inert": True}, {"running_voice": True}):
+                with self.subTest(route=opts), self.assertRaises((SharedOperationError, SavedWanPreimageRefused)):
+                    native_bound_prepare_gate(op, **opts)
+            for delta in ({"changed_fields": []}, {"changed_fields": ["hostlist.mode", "general.waninterface"]},
+                          {"dependencies": "0" * 64}, {"page": "voice"},
+                          {"candidate": {"general": {"enabled": "0"}, "hostlist": {"mode": "auto"}}},
+                          {"found_intent": {}}, {"found_batch": {}},
+                          {"candidate": {"general": {"enabled": "1"}, "hostlist": {"mode": {
+                              "list": {"selected": 1}, "auto": {"selected": 1}}}}}):
+                with self.subTest(delta=delta):
+                    plan_file.write_text(json.dumps({**plan, **delta}))
+                    with self.assertRaises((SharedOperationError, SavedWanPreimageRefused)):
+                        detached()
+            # Real original Found preview, including its exact source rows.
+            # Equal bytes are validation only; one changed source is refused.
+            rows = {name: {"before": "", "after": "", "before_status": "present",
+                "before_revision": hashlib.sha256(b"present\0").hexdigest(),
+                "before_device": 1, "before_inode": i + 1, "before_ctime_ns": 1,
+                "before_mtime_ns": 1, "before_size": 0}
+                for i, name in enumerate(("youtube", "user", "auto"))}
+            preview = {**plan, "found_intent": {"config_revision": base, "commit_authorized": False},
+                       "found_batch": rows}
+            plan_file.write_text(json.dumps(preview))
+            detached()
+            for name in rows:
+                changed = {**rows, name: {**rows[name], "after": "example.org\n"}}
+                plan_file.write_text(json.dumps({**preview, "found_batch": changed}))
+                with self.subTest(found_write=name), self.assertRaises(SharedOperationError):
+                    detached()
+            # Accept the actual selected native OptionField shape as well.
+            plan_file.write_text(json.dumps({**plan, "candidate": {**plan["candidate"],
+                "hostlist": {"mode": {"list": {"selected": "0"}, "auto": {"selected": "1"}}}}}))
+            detached()
+            plan_file.write_text(json.dumps(plan))
+            for drift in ({"base": "0" * 64}, {"candidate": base, "snapshot": base},
+                          {"fields": ["general.waninterface"]}, {"enabled": "0"}):
+                preflight.return_value = {**receipt, **drift}
+                with self.subTest(receipt=drift), self.assertRaises((SharedOperationError, SavedWanPreimageRefused)):
+                    detached()
+            preflight.return_value = receipt
+            preflight.side_effect = [receipt, {**receipt, "candidate": "f" * 64, "snapshot": "f" * 64}]
+            with self.assertRaises(SharedOperationError):
+                detached()
+            preflight.side_effect = None
+            owner.side_effect = [record, {**record, "phase": "restored"}]
+            with self.assertRaises(SharedOperationError):
+                detached()
+            writer.assert_not_called()
+            self.assertEqual((store.root / "operation.json").read_bytes(), before)
+            self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
 
     def test_bound_voice_running_stage_is_page_scoped_read_only(self):
         import os

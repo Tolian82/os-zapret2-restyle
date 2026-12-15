@@ -4033,8 +4033,21 @@ class SharedApplyOperation:
                 raise SharedOperationError("prior common Apply record changed before publication:root")
             if set(os.listdir(self.root)) != entries | {temporary.name}:
                 raise SharedOperationError("prior common Apply record changed before publication:namespace")
-            if prior is not None and file_pin(_secure(target, directory=False, owner=self.owner)) != prior:
-                raise SharedOperationError("prior common Apply record changed before publication:prior")
+            if prior is not None:
+                observed = file_pin(_secure(target, directory=False, owner=self.owner))
+                # Preserve the identical strict pin comparison. Separate fixed
+                # refusal lines let the existing bounded native traceback
+                # identify the changed field class, never the values or bytes.
+                if observed[:2] != prior[:2]:
+                    raise SharedOperationError("prior common Apply record changed before publication:prior-inode")
+                if observed[2:7] != prior[2:7]:
+                    raise SharedOperationError("prior common Apply record changed before publication:prior-metadata")
+                if observed[7:] != prior[7:]:
+                    if observed[7] != prior[7] and observed[8] != prior[8]:
+                        raise SharedOperationError("prior common Apply record changed before publication:prior-times")
+                    if observed[7] != prior[7]:
+                        raise SharedOperationError("prior common Apply record changed before publication:prior-ctime")
+                    raise SharedOperationError("prior common Apply record changed before publication:prior-mtime")
             if (file_pin(_secure(temporary, directory=False, owner=self.owner)) != verified or
                     file_pin(os.fstat(fd)) != verified):
                 raise SharedOperationError("prior common Apply record changed before publication:writer")
@@ -9163,9 +9176,36 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                 plan.get("page") != (running_voice_page if running_voice else "strategies") or
                 plan.get("dependencies") != owner["candidate"] or
                 type(general) is not dict or general.get("enabled") not in ("0", "1") or
-                mode not in ("all", "list")):
+                mode not in ("all", "list", "auto")):
             raise SharedOperationError("bound prepare detached plan scope refused")
         found_plan = "found_intent" in plan or "found_batch" in plan
+        transition_receipt = None
+        if mode == "auto":
+            # Reuse the existing RUNNING schema1 Strategies build admission.
+            # Only the mode-only transition with an unchanged Found preview
+            # may reach the detached generator. No journal/producer/Config
+            # write or physical promotion is authorized by this branch.
+            if (running_off is not True or stopped_inert or running_voice or retired or
+                    retired_disable or retired_enable or general["enabled"] != "1" or
+                    plan.get("changed_fields") != ["hostlist.mode"] or
+                    native_bound_list_running_gate() != record):
+                raise SharedOperationError("bound prepare detached plan scope refused")
+            from auto_detect_destination_commit import DestinationRefused, _managed_unchanged_found_rows
+            from neutral_schema3_saved_wan_preimage import _native_preflight, _qualified_config
+            try:
+                _managed_unchanged_found_rows(plan)
+            except DestinationRefused as exc:
+                raise SharedOperationError("bound prepare detached Found batch refused") from exc
+            receipt = _native_preflight(operation, "strategies")
+            if (type(receipt) is not dict or type(receipt.get("candidate")) is not str or
+                    receipt["candidate"] == owner["candidate"]):
+                raise SharedOperationError("bound prepare detached plan scope refused")
+            transition_receipt = _qualified_config(receipt, {
+                "base": owner["candidate"], "candidate": receipt["candidate"],
+                "changed_fields": ["hostlist.mode"]}, True)
+            if ((identity(plan_path), identity(xml_path)) != identities or
+                    plan_path.read_bytes() != plan_raw or xml_path.read_bytes() != xml_raw):
+                raise SharedOperationError("bound prepare detached source changed")
         voice_receipt = None
         if running_voice:
             # PHP is still the sole model/field authority: use its existing
@@ -9235,7 +9275,7 @@ def native_bound_prepare_gate(operation: str, *, running_off: bool = False,
                 raise SharedOperationError("bound prepare detached Found batch refused") from exc
         if store.read() != record:
             raise SharedOperationError("bound prepare owner changed")
-        return identities, plan_raw, xml_raw, voice_receipt
+        return identities, plan_raw, xml_raw, voice_receipt, transition_receipt
 
     first = observe()
     if observe() != first:
