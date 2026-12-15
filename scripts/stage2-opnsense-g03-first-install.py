@@ -262,6 +262,103 @@ def five_hostlist_start_postconditions(reply, *, config_matches, previous_editor
     }
 
 
+# Keep independent registrable roots for the two real START operations.
+# P1 canonicalizes Found subdomains to their PSL registrable root, unlike
+# manual editor text. Deliberately submit a subdomain to exercise that policy.
+FIVE_HOSTLIST_START_DRAFTS = (
+    ("stopped-enable.example.org\n", "example.org\n"),
+    ("stopped-on.example.net\n", "example.net\n"),
+)
+
+
+def five_hostlist_start_drafts_self_test():
+    """Use the shipped, hash-verified P1 PSL, not a local suffix approximation."""
+    backend = (Path(__file__).resolve().parents[1] /
+        "src/opnsense/scripts/OPNsense/Zapret/backend/domain_policy.py")
+    policy = runpy.run_path(str(backend))
+    psl = policy["PublicSuffixList"].load()
+    canonicalize = policy["normalize_found_editor"]
+    # The old fixtures expected raw subdomains and collapsed into the same
+    # registrable root. Prove the actual parser's result for both old inputs.
+    old = ("stopped-enable.example.org\n", "stopped-on.example.org\n")
+    old_roots = [canonicalize(text, "auto", psl=psl)["normalized"] for text in old]
+    need(old_roots == ["example.org", "example.org"],
+         "FIVE_HOSTLIST_OLD_DRAFT_PSL_BASELINE_CHANGED")
+    roots = []
+    for draft, expected in FIVE_HOSTLIST_START_DRAFTS:
+        normalized = canonicalize(draft, "auto", psl=psl)["normalized"] + "\n"
+        need(normalized == expected and draft != expected,
+             "FIVE_HOSTLIST_START_DRAFT_NOT_CANONICAL")
+        roots.append(normalized)
+    need(len(set(roots)) == 2, "FIVE_HOSTLIST_START_DRAFT_ROOTS_COLLIDE")
+    print("PASS_FIVE_HOSTLIST_START_DISTINCT_CANONICAL_ROOTS")
+
+
+def five_hostlist_start_lineage_evidence(before, record, plan, snapshot, physical_shared,
+                                        expected_shared, *, enabled):
+    """Fixed comparisons, not a second Config or Found commit authority."""
+    detail = record["detail"]
+    old = before["detail"]
+    after = plan["found_batch"]["auto"]["after"]
+    editor = snapshot["editors"]["shared_found"]["content"]
+    return {
+        "wal_new_committed": (record["phase"] == "committed" and detail["id"] != old["id"]),
+        "wal_base_matches_previous": detail["base"] == old["candidate"],
+        "wal_enable_only": detail["changed_fields"] == ["general.enabled"],
+        "snapshot_revision_matches_wal": snapshot["config_revision"] == detail["candidate"],
+        "sealed_plan_enable_only": plan["changed_fields"] == ["general.enabled"],
+        "sealed_plan_base_matches_wal": plan["dependencies"] == detail["base"],
+        "sealed_plan_enabled_on": plan["candidate"]["general"]["enabled"] == "1",
+        "saved_enabled_on": enabled == "1",
+        "sealed_found_matches_expected": after == expected_shared,
+        "sealed_found_matches_editor": after == editor,
+        "physical_found_matches_editor": physical_shared == editor.encode("utf-8"),
+    }
+
+
+def five_hostlist_start_lineage_self_test():
+    import unittest
+    from copy import deepcopy
+
+    class StartLineage(unittest.TestCase):
+        def test_fixed_comparisons(self):
+            previous = {"detail": {"id": "private-old", "candidate": "private-base"}}
+            current = {"phase": "committed", "detail": {"id": "private-new",
+                "base": "private-base", "candidate": "private-next",
+                "changed_fields": ["general.enabled"]}}
+            plan = {"dependencies": "private-base", "changed_fields": ["general.enabled"],
+                    "candidate": {"general": {"enabled": "1"}},
+                    "found_batch": {"auto": {"after": "example.org\n"}}}
+            snapshot = {"config_revision": "private-next", "editors": {
+                "shared_found": {"content": "example.org\n"}}}
+            args = dict(before=previous, record=current, plan=plan, snapshot=snapshot,
+                        physical_shared=b"example.org\n", expected_shared="example.org\n", enabled="1")
+            self.assertTrue(all(five_hostlist_start_lineage_evidence(**args).values()))
+            for field, override, failures in (
+                ("physical", {"physical_shared": b"private.example\n"}, {"physical_found_matches_editor"}),
+                ("expected", {"expected_shared": "other.example\n"}, {"sealed_found_matches_expected"}),
+                ("enabled", {"enabled": "0"}, {"saved_enabled_on"}),
+                ("revision", {"snapshot": {**snapshot, "config_revision": "private-drift"}},
+                    {"snapshot_revision_matches_wal"}),
+            ):
+                with self.subTest(field=field):
+                    evidence = five_hostlist_start_lineage_evidence(**(args | override))
+                    self.assertEqual({k for k, v in evidence.items() if not v}, failures)
+                    self.assertTrue(all(type(v) is bool for v in evidence.values()))
+                    self.assertNotIn("private", json.dumps(evidence))
+                    self.assertNotIn("example", json.dumps(evidence))
+            changed = deepcopy(plan)
+            changed["found_batch"]["auto"]["after"] = "private.example\n"
+            evidence = five_hostlist_start_lineage_evidence(**(args | {"plan": changed}))
+            self.assertEqual({k for k, v in evidence.items() if not v},
+                             {"sealed_found_matches_expected", "sealed_found_matches_editor"})
+
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(StartLineage))
+    need(result.wasSuccessful(), "FIVE_HOSTLIST_START_LINEAGE_SOURCE_FAILED")
+    print("PASS_FIVE_HOSTLIST_START_LINEAGE_FIXED_COMPARISONS")
+
+
 def five_hostlist_start_postconditions_self_test():
     from copy import deepcopy
     import unittest
@@ -656,20 +753,59 @@ def five_hostlist_native_apply(config_path: Path):
     enabled_node.text = "1"
     combined_before = journal.read_bytes()
     combined_snapshot = read()
-    combined_domain = "stopped-enable.example.org\n"
+    combined_domain, combined_expected = FIVE_HOSTLIST_START_DRAFTS[0]
     combined_reply = apply({"general": {"enabled": "1"}}, combined_snapshot,
                            {"auto": combined_domain})
     combined_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
-    combined_editors = read()["editors"]
+    combined_readback = read()
+    combined_editors = combined_readback["editors"]
     combined_evidence = five_hostlist_start_postconditions(combined_reply,
         config_matches=(combined_plugin is not None and
                         plugin_xml_image(combined_plugin) == plugin_xml_image(expected_plugin)),
         previous_editors=combined_snapshot["editors"], actual_editors=combined_editors,
-        expected_shared=combined_domain, service_state=status()["service"],
+        expected_shared=combined_expected, service_state=status()["service"],
         native_status_rc=run([str(service), "status"]).returncode)
     if not all(combined_evidence.values()):
         print("FIVE_HOSTLIST_COMBINED_ON_FOUND_POSTCONDITIONS=" + json.dumps(
             combined_evidence, sort_keys=True), flush=True)
+        # Diagnostic only, after refusal. Bind the plan and physical shared
+        # file to the already-read WAL/API observations; never replay Apply.
+        try:
+            sys.path.insert(0, str(LAUNCHER.parent / "backend"))
+            old_bytecode = sys.dont_write_bytecode
+            sys.dont_write_bytecode = True
+            try:
+                from neutral_shared_apply_source_gate import _read
+                from shared_apply_operation import _validate_record
+                from shared_apply_seal import _stat
+            finally:
+                sys.dont_write_bytecode = old_bytecode
+                sys.path.pop(0)
+            observed = _read(journal, 0, 4 * 1024 * 1024)
+            record = _validate_record(json.loads(observed))
+            operation = record["detail"]["id"]
+            need(re.fullmatch(r"[a-f0-9]{32}", operation) is not None and
+                 record["phase"] == "committed", "FIVE_HOSTLIST_LINEAGE_NOT_TERMINAL")
+            work = Path("/var/db/zapret2/shared-work") / operation
+            _stat(work.parent, 0, directory=True)
+            _stat(work, 0, directory=True)
+            seal = _read(work / "bundle-seal.json", 0, 1024)
+            plan = _read(work / "plan.json", 0, 4 * 1024 * 1024)
+            sealed = json.loads(seal)
+            need(hashlib.sha256(seal).hexdigest() == record["manifest"]["seal_sha256"] and
+                 sealed["id"] == operation and
+                 sealed["sha256"]["plan.json"] == hashlib.sha256(plan).hexdigest(),
+                 "FIVE_HOSTLIST_LINEAGE_SEAL_CHANGED")
+            shared = _read(ROOT / "ipset/auto-domains.txt", 0, 40960, allow_empty=True)
+            evidence = five_hostlist_start_lineage_evidence(json.loads(combined_before),
+                record, json.loads(plan), combined_readback, shared, combined_expected,
+                enabled=combined_plugin.findtext("./general/enabled") if combined_plugin is not None else None)
+            need(_read(journal, 0, 4 * 1024 * 1024) == observed,
+                 "FIVE_HOSTLIST_LINEAGE_WAL_CHANGED")
+            print("FIVE_HOSTLIST_COMBINED_ON_FOUND_LINEAGE=" + json.dumps(
+                evidence, sort_keys=True), flush=True)
+        except (Refusal, OSError, ValueError, RuntimeError, TypeError, KeyError, ImportError):
+            print("FIVE_HOSTLIST_COMBINED_ON_FOUND_LINEAGE=DIAGNOSTIC_UNAVAILABLE", flush=True)
     need(all(combined_evidence.values()),
          "FIVE_HOSTLIST_COMBINED_ON_FOUND_NOT_COMMITTED_OR_STARTED")
     committed_new(combined_before, "FIVE_HOSTLIST_COMBINED_ON_FOUND")
@@ -687,14 +823,16 @@ def five_hostlist_native_apply(config_path: Path):
     on_config = config_path.read_bytes()
     on_before = journal.read_bytes()
     on_snapshot = read()
-    new_domain = "stopped-on.example.org\n"
+    new_domain, new_expected = FIVE_HOSTLIST_START_DRAFTS[1]
+    need(on_snapshot["editors"]["shared_found"]["content"] == combined_expected and
+         combined_expected != new_expected, "FIVE_HOSTLIST_STOPPED_ON_CHANGE_REQUIRED")
     on_reply = apply({}, on_snapshot, {"auto": new_domain})
     expected_editors = on_snapshot["editors"]
     actual_editors = read()["editors"]
     on_evidence = five_hostlist_start_postconditions(on_reply,
         config_matches=(saved_enabled() == "1" and config_path.read_bytes() == on_config),
         previous_editors=expected_editors, actual_editors=actual_editors,
-        expected_shared=new_domain, service_state=status()["service"],
+        expected_shared=new_expected, service_state=status()["service"],
         native_status_rc=run([str(service), "status"]).returncode)
     if not all(on_evidence.values()):
         print("FIVE_HOSTLIST_STOPPED_ON_POSTCONDITIONS=" + json.dumps(
@@ -1197,6 +1335,8 @@ if __name__ == "__main__":
             five_list_guard_self_test()
             five_hostlist_wal_evidence_self_test()
             five_hostlist_start_postconditions_self_test()
+            five_hostlist_start_drafts_self_test()
+            five_hostlist_start_lineage_self_test()
             sys.exit(0)
         if sys.argv[1:] == ["--rollback-fault-self-test"]:
             _rollback_fault_self_test()
