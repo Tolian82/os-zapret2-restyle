@@ -786,6 +786,19 @@ STUB
         fail "inherited disabled activation without SAVE_ONLY"
     fi
     [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired preimage changed"
+    # An inert ON successor borrowing P2a must have the explicitly scoped
+    # retired-inert START route. Even a rejected candidate must not prepare
+    # IPFW (module loading/sysctl), install a tree or touch the old owner.
+    rc=0
+    APPLY_EXPECT_STOPPED=1 apply_runtime_activate "$ROOT/two" 1 \
+        cccccccccccccccccccccccccccccccc \
+        cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc --inherited-queue || rc=$?
+    [ "$rc" = 69 ] && [ "$FW_PREPARE:$PROCESS:$MONITOR:$FW:$FW_STAGE" = 0:0:0:empty:0 ] &&
+        [ "$LAUNCH_CALLS" = "$before_launches" ] &&
+        [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] && [ ! -e "$BACKUP_ROOT" ] ||
+        fail "unsupported inherited ON touched kernel or predecessor"
+    # The refusal must not poison the in-memory activation phase either.
+    [ "$APPLY_PHASE" = idle ] || fail "unsupported inherited ON left prepared phase"
     APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=1 apply_runtime_activate "$ROOT/off" 0 \
         dddddddddddddddddddddddddddddddd \
         dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd --inherited-queue ||
@@ -796,9 +809,24 @@ STUB
         fail "retired SAVE_ONLY physical mutation"
     apply_runtime_restore || fail "retired SAVE_ONLY rollback"
     [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired map not restored"
+    # Positive existing retired-inert ON route still uses the original
+    # actuator and does not give the new process the inherited queue FD.
+    STOP_SUPERVISOR_FAIL=0; STOP_LAUNCHER_FAIL=0; FW_PREPARE=0
+    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_RETIRED_INERT_START=1 apply_runtime_activate "$ROOT/two" 1 \
+        eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee \
+        eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee --inherited-queue ||
+        fail "retired inert START lost original queue"
+    [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = activated:0:1:1 ] &&
+        [ "$PROCESS:$MONITOR:$FW:$FW_STAGE:$FW_PREPARE" = 1:1:active:1:1 ] &&
+        [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] ||
+        fail "retired inert START did not activate original actuator"
+    apply_runtime_restore || fail "retired inert START rollback"
+    [ "$APPLY_PHASE:$PROCESS:$MONITOR:$FW:$FW_STAGE" = idle:0:0:empty:0 ] &&
+        [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] || fail "retired inert START rollback drift"
     exec 3<&-
 )
 echo 'S13_RETIRED_SAVE_ONLY_INHERITED_P2A_SOURCE=PASS'
+echo 'S14_INHERITED_QUEUE_SCOPE_BEFORE_FIREWALL=PASS'
 apply_runtime_activate "$ROOT/two" 1 || fail "OFF to ON"
 apply_runtime_commit || fail "OFF to ON commit"
 MONITOR=0

@@ -235,6 +235,78 @@ def five_hostlist_wal_evidence_self_test():
     print("PASS_FIVE_HOSTLIST_WAL_EVIDENCE_6_CASES")
 
 
+def five_hostlist_start_postconditions(reply, *, config_matches, previous_editors,
+                                       actual_editors, expected_shared, service_state,
+                                       native_status_rc):
+    """Fixed postcondition labels only; never export the observed user data.
+
+    One successful HTTPS response/committed WAL is not independent proof of
+    the expected Config, editor or physical Start. Keep these facts separate.
+    """
+    unchanged = ("youtube_manual", "user_manual", "youtube_found", "user_found")
+    shared_row = actual_editors.get("shared_found")
+    return {
+        "reply_saved": reply.get("result") == "saved",
+        "reply_applied": reply.get("applied") is True,
+        "config_matches": config_matches is True,
+        "shared_found_matches": (type(shared_row) is dict and shared_row.get("content") == expected_shared),
+        **{name + "_matches": (name not in previous_editors or
+                              (name in actual_editors and actual_editors[name] == previous_editors[name]))
+           for name in unchanged},
+        # Preserve the original comparison of every other snapshot row,
+        # without exposing future editor names or changing the registry.
+        "other_snapshot_rows_match": all(key in actual_editors and actual_editors[key] == row
+            for key, row in previous_editors.items() if key not in (*unchanged, "shared_found")),
+        "setup_service_started": service_state == "started",
+        "native_status_running": type(native_status_rc) is int and native_status_rc == 0,
+    }
+
+
+def five_hostlist_start_postconditions_self_test():
+    from copy import deepcopy
+    import unittest
+
+    class StartPostconditions(unittest.TestCase):
+        def test_each_gate_remains_independent(self):
+            previous = {name: {"revision": "private-revision", "content": "private.example"}
+                        for name in ("youtube_manual", "user_manual", "youtube_found", "user_found", "shared_found")}
+            actual = deepcopy(previous)
+            actual["shared_found"]["content"] = "expected.example"
+            args = dict(reply={"result": "saved", "applied": True}, config_matches=True,
+                        previous_editors=previous, actual_editors=actual,
+                        expected_shared="expected.example", service_state="started", native_status_rc=0)
+            cases = [("reply_saved", {"reply": {"result": "failed", "applied": True}}),
+                     ("reply_applied", {"reply": {"result": "saved", "applied": False}}),
+                     ("config_matches", {"config_matches": False}),
+                     ("shared_found_matches", {"expected_shared": "other.example"}),
+                     ("setup_service_started", {"service_state": "stopped"}),
+                     ("native_status_running", {"native_status_rc": 2})]
+            for name in ("youtube_manual", "user_manual", "youtube_found", "user_found"):
+                modified = deepcopy(actual)
+                modified[name]["revision"] = "different-private-revision"
+                cases.append((name + "_matches", {"actual_editors": modified}))
+            expanded = dict(previous, private_extra={"content": "secret.example"})
+            cases.append(("other_snapshot_rows_match", {"previous_editors": expanded}))
+            # Extra returned rows were not part of the old snapshot; keep
+            # the original acceptance predicate and do not invent a limit.
+            extra = dict(actual, private_extra={"content": "secret.example"})
+            self.assertTrue(all(five_hostlist_start_postconditions(**(args | {"actual_editors": extra})).values()))
+            self.assertTrue(all(five_hostlist_start_postconditions(**args).values()))
+            for gate, override in cases:
+                with self.subTest(gate=gate):
+                    evidence = five_hostlist_start_postconditions(**(args | override))
+                    self.assertEqual([key for key, value in evidence.items() if not value], [gate])
+                    self.assertTrue(all(type(value) is bool for value in evidence.values()))
+                    self.assertNotIn("private", json.dumps(evidence))
+                    self.assertNotIn("example", json.dumps(evidence))
+
+    result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(StartPostconditions))
+    need(result.wasSuccessful() and result.testsRun == 1,
+         "FIVE_HOSTLIST_START_POSTCONDITIONS_SOURCE_FAILED")
+    print("PASS_FIVE_HOSTLIST_START_POSTCONDITIONS_11_INDEPENDENT_GATES")
+
+
 def five_hostlist_native_apply(config_path: Path):
     """Exercise the installed configd/FD9 path on the existing G03 guest."""
     service = LAUNCHER.with_name("zapret_service.sh")
@@ -589,13 +661,16 @@ def five_hostlist_native_apply(config_path: Path):
                            {"auto": combined_domain})
     combined_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
     combined_editors = read()["editors"]
-    need(combined_reply.get("result") == "saved" and combined_reply.get("applied") is True and
-         combined_plugin is not None and
-         plugin_xml_image(combined_plugin) == plugin_xml_image(expected_plugin) and
-         combined_editors["shared_found"]["content"] == combined_domain and
-         all(combined_editors[key] == row for key, row in combined_snapshot["editors"].items()
-             if key != "shared_found") and status()["service"] == "started" and
-         run([str(service), "status"]).returncode == 0,
+    combined_evidence = five_hostlist_start_postconditions(combined_reply,
+        config_matches=(combined_plugin is not None and
+                        plugin_xml_image(combined_plugin) == plugin_xml_image(expected_plugin)),
+        previous_editors=combined_snapshot["editors"], actual_editors=combined_editors,
+        expected_shared=combined_domain, service_state=status()["service"],
+        native_status_rc=run([str(service), "status"]).returncode)
+    if not all(combined_evidence.values()):
+        print("FIVE_HOSTLIST_COMBINED_ON_FOUND_POSTCONDITIONS=" + json.dumps(
+            combined_evidence, sort_keys=True), flush=True)
+    need(all(combined_evidence.values()),
          "FIVE_HOSTLIST_COMBINED_ON_FOUND_NOT_COMMITTED_OR_STARTED")
     committed_new(combined_before, "FIVE_HOSTLIST_COMBINED_ON_FOUND")
     combined_record = json.loads(journal.read_bytes())
@@ -616,12 +691,15 @@ def five_hostlist_native_apply(config_path: Path):
     on_reply = apply({}, on_snapshot, {"auto": new_domain})
     expected_editors = on_snapshot["editors"]
     actual_editors = read()["editors"]
-    need(on_reply.get("result") == "saved" and on_reply.get("applied") is True and
-         saved_enabled() == "1" and config_path.read_bytes() == on_config and
-         actual_editors["shared_found"]["content"] == new_domain and
-         all(actual_editors[key] == expected_editors[key] for key in expected_editors
-             if key != "shared_found") and status()["service"] == "started" and
-         run([str(service), "status"]).returncode == 0,
+    on_evidence = five_hostlist_start_postconditions(on_reply,
+        config_matches=(saved_enabled() == "1" and config_path.read_bytes() == on_config),
+        previous_editors=expected_editors, actual_editors=actual_editors,
+        expected_shared=new_domain, service_state=status()["service"],
+        native_status_rc=run([str(service), "status"]).returncode)
+    if not all(on_evidence.values()):
+        print("FIVE_HOSTLIST_STOPPED_ON_POSTCONDITIONS=" + json.dumps(
+            on_evidence, sort_keys=True), flush=True)
+    need(all(on_evidence.values()),
          "FIVE_HOSTLIST_STOPPED_ON_APPLY_NOT_STARTED_OR_EDITORS_CHANGED")
     committed_new(on_before, "FIVE_HOSTLIST_STOPPED_ON")
     await_stable_owner("FIVE_HOSTLIST_STOPPED_ON", running=True)
@@ -1118,6 +1196,7 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["--five-list-guard-self-test"]:
             five_list_guard_self_test()
             five_hostlist_wal_evidence_self_test()
+            five_hostlist_start_postconditions_self_test()
             sys.exit(0)
         if sys.argv[1:] == ["--rollback-fault-self-test"]:
             _rollback_fault_self_test()

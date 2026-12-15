@@ -384,9 +384,9 @@ apply_runtime_observer_previous_preflight()
     return 0
 }
 
-# Read-only refusal gate shared by the FD9 executor and the actual runtime
-# preflight. It never acquires a lock, writes Config, starts a process,
-# prepares pf/ipfw, or touches the durable Apply journal.
+# Final activation preflight: all refusal-only probes precede the existing
+# firewall prerequisites. This never acquires a new lock, writes Config,
+# starts a process, or touches the durable Apply journal.
 apply_runtime_preflight()
 {
     [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = --inherited-queue ]; } || return 64
@@ -405,6 +405,33 @@ apply_runtime_preflight()
         [ "$_apply_engine:$2" = 0:0 ] &&
             ! supervisor_is_running "$SUPERVISOR_DAEMON_PIDFILE" || return 69
         APPLY_SAVE_ONLY=1
+    fi
+    # Inherited P2a only admits the existing STOPPED learning successor
+    # or explicitly qualified retired inert successor. Reject all other
+    # shapes before firewall_prepare can load modules or alter sysctls,
+    # and before publishing the in-memory prepared state. Do not grant a
+    # RUNNING learning cutover just because a queue descriptor is present.
+    if [ "$#" -eq 3 ]; then
+        [ "$_apply_engine" = 0 ] || return 69
+        if [ "$2" = 1 ]; then
+            if [ "${APPLY_EXPECT_RETIRED_INERT_START:-0}" = 1 ]; then
+                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] && [ "$APPLY_SAVE_ONLY" = 0 ] &&
+                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] &&
+                    [ ! -e "$1/auto-detect-generation.json" ] &&
+                    [ ! -L "$1/auto-detect-generation.json" ] &&
+                    ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto([=-]|[[:space:]]|$)' "$1/dvtws.args" ||
+                    return 69
+            else
+                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$1/dvtws.args" || return 69
+            fi
+        else
+            [ "$APPLY_SAVE_ONLY" = 1 ] &&
+                [ ! -e "$1/auto-detect-generation.json" ] &&
+                [ ! -L "$1/auto-detect-generation.json" ] &&
+                ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$1/dvtws.args" ||
+                return 69
+        fi
     fi
     # The actual engine activation still repeats all observations after
     # the durable "activating" record (an external actor may change IPFW).
@@ -632,29 +659,6 @@ apply_runtime_activate_prepare()
         [ "${#4}" -eq 64 ] || return 64
     fi
     apply_runtime_preflight "$1" "$2" ${5:+"$5"} || return $?
-    if [ "$#" -eq 5 ]; then
-        [ "$APPLY_OLD_RUNNING" = 0 ] || return 69
-        if [ "$2" = 1 ]; then
-            [ "$APPLY_NEW_RUNNING" = 1 ] || return 69
-            if [ "${APPLY_EXPECT_RETIRED_INERT_START:-0}" = 1 ]; then
-                [ "${APPLY_EXPECT_STOPPED:-0}" = 1 ] && [ "$APPLY_SAVE_ONLY" = 0 ] &&
-                    [ -f "$ACTIVE_DIR/auto-detect-generation.json" ] &&
-                    [ ! -L "$ACTIVE_DIR/auto-detect-generation.json" ] &&
-                    [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
-                    [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
-                    ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto([=-]|[[:space:]]|$)' "$APPLY_CANDIDATE/dvtws.args" ||
-                    return 69
-            else
-                /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" || return 69
-            fi
-        else
-            [ "$APPLY_NEW_RUNNING" = 0 ] && [ "$APPLY_SAVE_ONLY" = 1 ] &&
-                [ ! -e "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
-                [ ! -L "$APPLY_CANDIDATE/auto-detect-generation.json" ] &&
-                ! /usr/bin/grep -Eq -- '(^|[[:space:]])--hostlist-auto=' "$APPLY_CANDIDATE/dvtws.args" ||
-                return 69
-        fi
-    fi
     APPLY_ACTIVATION_STEP=D15
     if [ "$#" -ge 3 ]; then
         APPLY_BACKUP=$(atomic_install_tree "$APPLY_CANDIDATE" "$ACTIVE_DIR" "$BACKUP_ROOT" "$3") || {
