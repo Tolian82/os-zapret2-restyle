@@ -4019,19 +4019,25 @@ class SharedApplyOperation:
             # Persist the directory entry, then sync the SAME published
             # inode before any caller observes a terminal checkpoint.
             # No extra scratch, journal, rewrite or timestamp adjustment.
-            # A failed or delayed write must not overwrite an unexpected
-            # prior image. Recheck the namespace and observed inodes after
-            # the temporary fsync, while the original owner still holds FD9.
-            # Keep the pending evidence on refusal; recovery remains blocked.
+            # Verify the pending bytes BEFORE the final namespace/prior CAS.
+            # The byte read is another filesystem observation: placing it
+            # after that CAS could overwrite a prior record changed during
+            # the read. Pin the verified writer image, not just two currently
+            # equal stat results. Original FD9 remains the sole writer fence;
+            # this is not a filesystem CAS against an arbitrary rogue root.
+            verified = file_pin(verify_writer_image(temporary))
             root_now = _secure(self.root, directory=True, owner=self.owner)
-            if ((root_now.st_dev, root_now.st_ino) != (root_before.st_dev, root_before.st_ino) or
-                    set(os.listdir(self.root)) != entries | {temporary.name} or
-                    (prior is not None and file_pin(_secure(
-                        target, directory=False, owner=self.owner)) != prior) or
-                    file_pin(_secure(temporary, directory=False, owner=self.owner)) !=
-                    file_pin(os.fstat(fd))):
-                raise SharedOperationError("prior common Apply record changed before publication")
-            verify_writer_image(temporary)
+            # Fixed, separate refusal points identify the failed observation
+            # without exposing a path or record contents. No cleanup/retry.
+            if (root_now.st_dev, root_now.st_ino) != (root_before.st_dev, root_before.st_ino):
+                raise SharedOperationError("prior common Apply record changed before publication:root")
+            if set(os.listdir(self.root)) != entries | {temporary.name}:
+                raise SharedOperationError("prior common Apply record changed before publication:namespace")
+            if prior is not None and file_pin(_secure(target, directory=False, owner=self.owner)) != prior:
+                raise SharedOperationError("prior common Apply record changed before publication:prior")
+            if (file_pin(_secure(temporary, directory=False, owner=self.owner)) != verified or
+                    file_pin(os.fstat(fd)) != verified):
+                raise SharedOperationError("prior common Apply record changed before publication:writer")
             os.replace(temporary, target)
             dirfd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                             getattr(os, "O_NOFOLLOW", 0))

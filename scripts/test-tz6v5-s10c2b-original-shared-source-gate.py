@@ -5053,7 +5053,8 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
         """
         from contextlib import ExitStack
         from unittest.mock import Mock
-        from neutral_schema3_previous_physical import CompletePriorPreimage
+        from neutral_schema3_previous_physical import (CompletePriorPreimage,
+            LockedRunningPredecessor, PriorRunningToken)
         from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
         import xml.etree.ElementTree as ET
 
@@ -5132,7 +5133,70 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             self.assertFalse(proposal.promotion_allowed)
             self.assertFalse(proposal.physical_transition_allowed)
             self.assertTrue(proposal.final_original_fd9_reattest_required)
+            # Reuse the existing FD4 recheck: genuine source and wire,
+            # modeled native readers, no learner creation or WAL write.
+            raw = MARKER + b"\0" + b"\0".join(original_input(
+                strategy, mode="auto", exclude="", exclude_ipset="")[k]
+                for k in FIELDS) + b"\0"
+            token = PriorRunningToken(5432, "native-child-birth", 6543,
+                                      "native-monitor-birth", "6" * 64)
+            locked = LockedRunningPredecessor(new.generation, old.generation,
+                "8" * 64, base, old_release, token, None)
+            stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+            fresh = stack.enter_context(patch.object(gate, "native_original_bound_effective_fd9",
+                return_value=new))
+            bound = stack.enter_context(patch(
+                "neutral_schema3_previous_physical.attest_bound_running_predecessor_under_fd9",
+                return_value=locked))
+            exe = stack.enter_context(patch(
+                "neutral_schema3_previous_physical._running_executable_identity",
+                return_value=(1, 2, "a" * 64)))
+            running = stack.enter_context(patch(
+                "neutral_schema3_previous_physical._running_native", return_value=token))
+            managed = stack.enter_context(patch.object(gate, "_managed_change_preimages"))
+            gate._s10_native_bound_engine_readback.return_value["engine_sha256"] = "a" * 64
+
+            def recheck(**overrides):
+                args = dict(source=new, semantic=proposal, config_fd=4, config_digest=base)
+                args.update(overrides)
+                return gate.native_recheck_running_prepared_fd9(new.generation, raw, **args)
+
+            proof = recheck()
+            self.assertEqual(proof, replace(locked, executable_identity=exe.return_value))
+            self.assertEqual(proof.authorization, "NONE")
+            self.assertFalse(proof.physical_transition_allowed)
+            self.assertIsNone(proof.epoch_sha256)
+            self.assertIsNone(proof.managed_preimages)
+            self.assertIsNone(proof.learning_single_edit)
+            self.assertEqual(fresh.call_count, 2)
+            fresh.assert_called_with(new.generation, raw, wanted, bound_record=record)
+            self.assertEqual(bound.call_count, 2)
+            # Never reuse the learning-to-learning queue admission for
+            # an ordinary prior, or interpret RESTART as RELOAD.
+            for bad in (dict(config_digest=wanted), dict(config_fd=9),
+                        dict(queue_fd=5), dict(semantic=replace(proposal, promotion_allowed=True)),
+                        dict(semantic=replace(proposal, lifecycle_proposal="RELOAD"))):
+                with self.subTest(bad=tuple(bad)):
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        recheck(**bad)
+            for mock, changed in (
+                (fresh, replace(new, original_seal_sha256="9" * 64)),
+                (running, replace(token, started="changed-birth")),
+                (exe, (1, 3, "a" * 64)),
+            ):
+                mock.side_effect = (mock.return_value, changed)
+                with self.assertRaises(OriginalSourceGateRefused):
+                    recheck()
+                mock.side_effect = None
+            # Old schema1-only actuator must stay fenced until the new
+            # complete owner/epoch transaction is implemented.
+            with self.assertRaisesRegex(OriginalSourceGateRefused,
+                                        "S13_RUNNING_PROMOTION_SCOPE_REQUIRED"):
+                gate.native_begin_running_bound_promotion_fd9(new.generation, raw,
+                    source=new, semantic=proposal, config_fd=4, config_digest=base)
+            managed.assert_not_called()
             store._persist_record.assert_not_called()
+            store._advance_bound_ordinary.assert_not_called()
             self.assertEqual(store.read(), record)
         self.assertEqual({f.work: (f.work / "bundle-seal.json").read_bytes()
                           for f, _ in builds}, pins)

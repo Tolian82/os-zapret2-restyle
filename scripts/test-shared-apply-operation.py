@@ -296,6 +296,60 @@ class TestJournal(unittest.TestCase):
                     with self.assertRaises(SharedOperationError):
                         store.read()
 
+    def test_wal_rechecks_prior_after_pending_byte_verification(self):
+        """A change during pending verification must not be overwritten."""
+        import os
+        import shared_apply_operation as journal
+        real_pread = os.pread
+        for fault in ("none", "prior-new-inode", "prior-same-size", "extra-entry"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                store = SharedApplyOperation(Path(folder) / "journal")
+                d = detail()
+                store.advance("prepared", d)
+                target = store.root / "operation.json"
+                pending = store.root / ("." + d["id"] + ".pending")
+                old = target.read_bytes()
+                observed = []
+
+                def pread(fd, size, offset):
+                    raw = real_pread(fd, size, offset)
+                    if (fault != "none" and not observed and pending.exists() and
+                            os.fstat(fd).st_ino == pending.stat().st_ino):
+                        # Inject a real filesystem mutation after the writer's
+                        # byte read, not during the earlier temporary fsync.
+                        if fault == "prior-new-inode":
+                            foreign = store.root / "foreign"
+                            foreign.write_bytes(old)
+                            foreign.chmod(0o600)
+                            os.replace(foreign, target)
+                        elif fault == "prior-same-size":
+                            changed = old.replace(b'"schema":1', b'"schema":2', 1)
+                            self.assertNotEqual(changed, old)
+                            self.assertEqual(len(changed), len(old))
+                            target.write_bytes(changed)
+                        else:
+                            (store.root / "foreign").write_bytes(b"keep")
+                        observed.append((target.read_bytes(), target.stat().st_ino))
+                    return raw
+
+                with patch.object(journal.os, "pread", side_effect=pread):
+                    if fault == "none":
+                        self.assertEqual(store.advance("activating", d)["phase"], "activating")
+                    else:
+                        with self.assertRaisesRegex(SharedOperationError,
+                                                    "prior common Apply record changed"):
+                            store.advance("activating", d)
+                if fault != "none":
+                    self.assertEqual(len(observed), 1)
+                    self.assertEqual((target.read_bytes(), target.stat().st_ino), observed[0])
+                    self.assertEqual(json.loads(pending.read_bytes())["phase"], "activating")
+                    if fault == "extra-entry":
+                        self.assertEqual((store.root / "foreign").read_bytes(), b"keep")
+                    with self.assertRaises(SharedOperationError):
+                        store.read()
+                else:
+                    self.assertEqual(store.read()["phase"], "activating")
+
     def test_found_config_publication_refuses_same_inode_changed_writer_bytes(self):
         """A durable receipt must describe the actual bytes, not just its inode."""
         import os
