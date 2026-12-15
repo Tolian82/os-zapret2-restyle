@@ -2571,7 +2571,8 @@ def _observe_learning_single_edit(*, previous: Path, successor: Path,
 def native_recheck_running_prepared_fd9(
         operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
         semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
-        queue_fd: int | None = None):
+        queue_fd: int | None = None, learning_cutover: bool = False,
+        idle_pin: str | None = None):
     """Join the ordinary PREPARED proposal to the original locked native owner.
 
     The original coordinator must obtain source/semantic before Config lock,
@@ -2587,7 +2588,9 @@ def native_recheck_running_prepared_fd9(
         _prepared_preview_scope, prepared_learning_observation_locked)
     from neutral_schema3_previous_physical import (
         CompletePriorPreimage, LockedRunningPredecessor,
+        DetachedLearningProducerPreimage, LockedRunningLearningPreimage,
         attest_bound_running_predecessor_under_fd9, _running_executable_identity,
+        _attest_running_cutover_producer_locked,
         _running_native, CHILD_EXEC, CHILD_PID, MONITOR_PID, COMMON_ACTIVE)
     from voice_ipfw_adapter import require_lifecycle_lock
 
@@ -2622,7 +2625,27 @@ def native_recheck_running_prepared_fd9(
                 semantic.previous_root_sha256 != old_pin["root_sha256"] or
                 source.original_seal_sha256 != pin["seal_sha256"]):
             raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_IDENTITY_CHANGED")
-        learning_locked = queue_fd is not None
+        if type(learning_cutover) is not bool or (idle_pin is not None and not learning_cutover):
+            raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_CUTOVER_SCOPE_REQUIRED")
+        if learning_cutover and (
+                pin.get("schema") != 2 or old_pin.get("schema") != 1 or
+                detail.get("page") != "strategies" or prior.get("page") != "strategies" or
+                detail.get("changed_fields") != ["hostlist.mode"] or
+                detail["base"] == detail["candidate"] or "running_predecessor" in before or
+                source.mode != "auto" or source.requested_enabled is not True or
+                source.native_candidate_sha256 != detail["candidate"] or
+                type(source.effective) is not EffectiveSnapshot or source.effective.external_ref_count or
+                type(source.native) is not NativeParity or source.native.mode != "auto" or
+                not 0 < source.native.learning_native_count <= 255 or
+                semantic.lifecycle_proposal != "RESTART" or
+                semantic.decision.kind != "RESTART_REQUIRED" or
+                (idle_pin is None) != (queue_fd is None) or
+                (idle_pin is not None and (type(idle_pin) is not str or
+                    not re.fullmatch(r"[a-f0-9]{64}", idle_pin) or
+                    type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd)))):
+            raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_CUTOVER_SCOPE_REQUIRED")
+        # The old learning-to-learning ACK preview is NOT an inert owner.
+        learning_locked = queue_fd is not None and not learning_cutover
         if learning_locked and (type(queue_fd) is not int or queue_fd < 3 or
                 queue_fd in (9, config_fd) or not _prepared_preview_scope(before) or
                 source.mode != "auto" or source.requested_enabled is not True or
@@ -2630,15 +2653,27 @@ def native_recheck_running_prepared_fd9(
                 semantic.decision.kind != "RELOAD_SAFE_CANDIDATE"):
             raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_SCOPE_REQUIRED")
         inputs = decode_pipe(raw_pipe)
-        if learning_locked and inputs["mode"] != b"auto":
+        if (learning_locked or learning_cutover) and inputs["mode"] != b"auto":
             raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_INPUT_CHANGED")
         digest = detail["candidate"] if inputs["mode"] == b"auto" else None
+
+        def observe_cutover_idle():
+            if not learning_cutover:
+                return None
+            marker = {} if idle_pin is None else {"idle_producer_sha256": idle_pin}
+            # This projection is never written to the journal. Both existing
+            # base inodes must match the caller's original pre-Config P2a
+            # observation; the absent/empty branch creates nothing.
+            return _attest_running_cutover_producer_locked(
+                {**before, "running_predecessor": marker}, config_fd=config_fd,
+                queue_fd=queue_fd, detached_learning=True)
 
         def observe():
             require_lifecycle_lock()
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
             if store.read() != before:
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_JOURNAL_CHANGED")
+            idle = observe_cutover_idle()
             engine = _s10_native_bound_engine_readback()
             fresh = native_original_bound_effective_fd9(
                 operation, raw_pipe, digest, bound_record=before)
@@ -2692,6 +2727,7 @@ def native_recheck_running_prepared_fd9(
                     physical.authorization != "NONE" or physical.physical_transition_allowed or
                     physical.executable_identity is not None or
                     physical.managed_preimages is not None or physical.learning_single_edit is not None or
+                    (learning_cutover and physical.epoch_sha256 is not None) or
                     (learning_locked and (physical.release_sha256 != learning_edit.before_tree_sha256 or
                                           physical.epoch_sha256 is None))):
                 raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_PHYSICAL_CHANGED")
@@ -2717,17 +2753,103 @@ def native_recheck_running_prepared_fd9(
                                managed_preimages=managed, learning_single_edit=learning_edit)
             require_lifecycle_lock()
             assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
-            return fresh, candidate, old, decision, physical, engine
+            if observe_cutover_idle() != idle:
+                raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_IDLE_CHANGED")
+            return fresh, candidate, old, decision, physical, engine, idle
 
         first = observe()
         if observe() != first or store.read() != before:
             raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_WITNESS_CHANGED")
         # In-flight observation only. A caller must not manufacture an
-        # ACTIVATING or terminal record from this return value.
+        # ACTIVATING or terminal record from this return value. Preserve
+        # the distinct original producer preimage rather than dropping it.
+        if learning_cutover:
+            if type(first[6]) is not DetachedLearningProducerPreimage:
+                raise OriginalSourceGateRefused("S14_LOCKED_LEARNING_PREIMAGE_REQUIRED")
+            return LockedRunningLearningPreimage(first[4], first[6])
         return first[4]
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError):
         raise OriginalSourceGateRefused("S10_LOCKED_RUNNING_PRECHECK_REFUSED") from None
+
+
+def native_checkpoint_running_learning_prepared_fd9(
+        operation: str, raw_pipe: bytes, *, source: SourceGateReceipt,
+        semantic: OriginalSemanticReceipt, config_fd: int, config_digest: str,
+        queue_fd: int | None = None, idle_pin: str | None = None) -> tuple:
+    """Private original pre-cut checkpoint, not a launch or Config permit.
+
+    This is still PREPARED and can only be closed by pristine abort.
+    Qualify the completed history under the existing P2a, never reclaim it.
+    The public physical selector remains fenced until post-cut recovery.
+    """
+    from auto_detect_epoch_receipts import EpochReceipts
+    from auto_detect_learning_gc import observe_completed_learning_history
+    from auto_detect_post_drop import _original_epoch_queue
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_schema3_quiescent_preimage import PRODUCER_ROOT, EPOCH_ROOT
+    from neutral_schema3_previous_physical import LockedRunningLearningPreimage
+    from shared_apply_operation import SharedApplyOperation, _running_learning_prepared_pin
+    from voice_ipfw_adapter import require_lifecycle_lock
+
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or
+            (queue_fd is not None and (type(queue_fd) is not int or queue_fd != 3)) or
+            (idle_pin is None) != (queue_fd is None)):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_LOCK_SCOPE")
+    require_lifecycle_lock()
+    assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+    store = SharedApplyOperation(owner=0)
+    before = store.read()
+    if (type(before) is not dict or before.get("phase") != "prepared" or
+            before.get("detail", {}).get("id") != operation or
+            before.get("manifest", {}).get("schema") != 2 or
+            before.get("previous_manifest", {}).get("schema") != 1 or
+            "running_predecessor" in before):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_OWNER_REQUIRED")
+    exclude = (operation, before["previous"]["id"])
+
+    def history():
+        if queue_fd is None:
+            return observe_completed_learning_history(
+                EpochReceipts(EPOCH_ROOT, owner_uid=0), None, exclude=exclude)
+        queue, receipts = _original_epoch_queue()
+        if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_HISTORY_SCOPE")
+        with queue.inherited_exclusive(queue_fd):
+            return observe_completed_learning_history(receipts, queue, exclude=exclude)
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != before:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_OWNER_CHANGED")
+        proof = native_recheck_running_prepared_fd9(operation, raw_pipe,
+            source=source, semantic=semantic, config_fd=config_fd,
+            config_digest=config_digest, queue_fd=queue_fd,
+            learning_cutover=True, idle_pin=idle_pin)
+        if (type(proof) is not LockedRunningLearningPreimage or
+                (proof.producer.layout[0] == "idle") != (queue_fd is not None)):
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_PREIMAGE_CHANGED")
+        # FD9 and the original borrowed P2a OFD exclude history writers.
+        # The history reader brackets its own complete qualification; the
+        # WAL writer repeats this joined observation once, not four full
+        # archive/ACK scans for the same pre-cut checkpoint.
+        old_history = history()
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != before:
+            raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_OWNER_CHANGED")
+        return proof, old_history
+
+    proof, old_history = observe()
+    result = store._checkpoint_running_learning_prepared(before, proof, old_history,
+        observe, config_fd=config_fd)
+    if (result != {**before, "running_predecessor":
+                   _running_learning_prepared_pin(before, proof, old_history)} or
+            store.read() != result):
+        raise OriginalSourceGateRefused("S14_RUNNING_LEARNING_CHECKPOINT_READBACK_REQUIRED")
+    return result, proof, old_history
 
 
 def native_begin_running_bound_promotion_fd9(

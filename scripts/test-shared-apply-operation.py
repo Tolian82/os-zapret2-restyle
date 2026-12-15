@@ -2703,6 +2703,119 @@ class TestJournal(unittest.TestCase):
                          "recovery must refuse missing FreeBSD FD9 instead of crashing")
         self.assertNotIn("Traceback",safe_recovery.stderr)
 
+    def test_running_learning_prepared_durable_pin_and_pristine_abort(self):
+        """One actual WAL, no launch and no old phase can consume the new proof."""
+        import copy
+        import stat
+        from io import StringIO
+        from contextlib import redirect_stdout
+        import shared_apply_operation as journal
+        from neutral_schema3_previous_physical import (
+            LockedRunningPredecessor, PriorRunningToken,
+            DetachedLearningProducerPreimage, LockedRunningLearningPreimage)
+        from auto_detect_learning_gc import completed_history_digest
+
+        prior = dict(id="a"*32,page="strategies",base="b"*64,
+                     candidate="c"*64,changed_fields=[])
+        wanted = dict(id="d"*32,page="strategies",base=prior["candidate"],
+                      candidate="e"*64,changed_fields=["hostlist.mode"])
+        def binding(row, schema):
+            return dict(schema=schema,generation=row["id"],candidate_sha256=row["candidate"],
+                        root_sha256="f"*64,seal_sha256="1"*64)
+        before = dict(schema=1,phase="prepared",detail=wanted,previous=prior,
+                      manifest=binding(wanted,2),previous_manifest=binding(prior,1))
+        owner = LockedRunningPredecessor(wanted["id"],prior["id"],"f"*64,
+            prior["candidate"],"2"*64,PriorRunningToken(123,"child birth",456,
+                "monitor birth","3"*64),None,executable_identity=(1,2,3,4,5,6,7,8,9,"4"*64))
+        root_id = (1,10,stat.S_IFDIR|0o700,0,0,2,10,11)
+        pending_id = (1,11,stat.S_IFDIR|0o700,0,0,2,10,11)
+        lock_id = (1,12,stat.S_IFREG|0o600,0,0,1,10,11)
+        empty = hashlib.sha256(b"").hexdigest()
+        rows = ((1,13,0,empty),(1,14,0,empty))
+        no_history = ("absent",None,0,completed_history_digest(()))
+        for producer, history in (
+                (DetachedLearningProducerPreimage(("absent",),None),no_history),
+                (DetachedLearningProducerPreimage(("empty",root_id),None),
+                 ("empty",root_id,0,completed_history_digest(()))),
+                (DetachedLearningProducerPreimage(("idle",root_id,pending_id,lock_id),rows),
+                 ("completed",(1,20,stat.S_IFDIR|0o700,0,0,3,10,11),1,"5"*64))):
+            with self.subTest(layout=producer.layout[0]), tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+                root=Path(folder)
+                store=SharedApplyOperation(root/"journal")
+                store._persist_record(before)
+                proof=LockedRunningLearningPreimage(owner,producer)
+                stack.enter_context(patch("voice_ipfw_adapter.require_lifecycle_lock"))
+                stack.enter_context(patch("auto_detect_original_lock_handoff.assert_inherited_config_fd"))
+                pins=stack.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                def checkpoint(attest, **kw):
+                    return store._checkpoint_running_learning_prepared(before,proof,history,attest,
+                            config_fd=4,shared_work_parent=root,**kw)
+                raw=(store.root/"operation.json").read_bytes()
+                for invalid in (lambda:False,lambda:(proof,no_history) if history!=no_history else None):
+                    with self.assertRaises(SharedOperationError):
+                        checkpoint(invalid)
+                    self.assertEqual((store.root/"operation.json").read_bytes(),raw)
+                if producer.layout[0] == "idle":
+                    # A lost receipt after the one fsynced write must not
+                    # trigger a replay or be mistaken for an unpinned owner.
+                    original_persist=store._persist_record
+                    def lose_reply(record):
+                        original_persist(record)
+                        raise OSError("test lost pre-cut WAL reply")
+                    with patch.object(store,"_persist_record",side_effect=lose_reply):
+                        with self.assertRaises(OSError):
+                            checkpoint(lambda:(proof,history))
+                    prepared=SharedApplyOperation(store.root).read()
+                else:
+                    prepared=checkpoint(lambda:(proof,history))
+                self.assertEqual(prepared["phase"],"prepared")
+                self.assertEqual(prepared["running_predecessor"],
+                    journal._running_learning_prepared_pin(before,proof,history))
+                self.assertIsNone(committed_owner(prepared))
+                self.assertEqual(SharedApplyOperation(store.root).read(),prepared)
+                self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+                for action in (None,"common-apply","common-recover-activating","strategy-lab-native"):
+                    self.assertFalse(native_lifecycle_gate(action,root=store.root)["safe_to_mutate"])
+                for mutate in (
+                        lambda x:x.update(phase="activating"),
+                        lambda x:x.update(phase="activated"),
+                        lambda x:x.update(phase="committed"),
+                        lambda x:x["detail"].update(changed_fields=[]),
+                        lambda x:x["manifest"].update(schema=1),
+                        lambda x:x["running_predecessor"].update(previous_id=wanted["id"]),
+                        lambda x:x["running_predecessor"]["producer"].update(rows=[]),
+                        lambda x:x["running_predecessor"]["history"].__setitem__(2,129),
+                        lambda x:x["running_predecessor"].update(launch_claimed=True)):
+                    bad=copy.deepcopy(prepared); mutate(bad)
+                    with self.assertRaises(SharedOperationError):
+                        journal._validate_record(bad)
+                with self.assertRaises(SharedOperationError):
+                    store._advance_bound_ordinary("activating",prepared,lambda:True,
+                        shared_work_parent=root)
+                with self.assertRaises(SharedOperationError):
+                    store.advance("activating",wanted)
+                with self.assertRaises(SharedOperationError):
+                    checkpoint(lambda:(proof,history))
+                with self.assertRaises(SharedOperationError):
+                    journal._running_predecessor_pin(before,proof)
+                # The actual original inspect dispatcher selects only the
+                # existing pristine PREPARED recovery, never a RUNNING actuator.
+                output=StringIO()
+                with patch.object(journal,"SharedApplyOperation",return_value=store), \
+                        patch("sys.platform","freebsd15"),patch("os.geteuid",return_value=0), \
+                        redirect_stdout(output):
+                    self.assertEqual(journal.main(["shared_apply_operation.py","inspect"]),0)
+                self.assertEqual(output.getvalue(),"prepared "+wanted["id"]+" strategies\n")
+                with self.assertRaises(SharedOperationError):
+                    store.recover_prepared(wanted["id"],lambda:False,shared_work_parent=root)
+                self.assertEqual(store.read(),prepared)
+                restored=store.recover_prepared(wanted["id"],lambda:True,shared_work_parent=root)
+                self.assertEqual(restored,{**before,"phase":"restored"})
+                self.assertEqual(committed_owner(restored),prior)
+                self.assertEqual(journal.committed_manifest(restored),before["previous_manifest"])
+                self.assertEqual(set(store.root.iterdir()),{store.root/"operation.json"})
+                self.assertGreaterEqual(pins.call_count,4)
+
     def test_prepared_only_recovery_attests_before_terminal_record(self):
         with tempfile.TemporaryDirectory() as folder:
             journal=SharedApplyOperation(Path(folder)/"shared-apply")

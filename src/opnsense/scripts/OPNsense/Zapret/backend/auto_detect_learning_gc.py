@@ -154,6 +154,81 @@ def qualified_completed_learning(receipts: EpochReceipts, queue: DurableInbox,
     return folder.stat().st_mtime_ns
 
 
+def completed_history_digest(rows: tuple) -> str:
+    """Fixed domain for an ordered original completed-history observation."""
+    return hashlib.sha256(b"running-learning-history-v1\0" + json.dumps(
+        rows, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")).hexdigest()
+
+
+def observe_completed_learning_history(receipts: EpochReceipts,
+                                       queue: DurableInbox | None, *,
+                                       exclude: tuple[str, ...]) -> tuple:
+    """Read-only pre-cut observation: no GC, creation, retirement or ACK.
+
+    This is deliberately limited to qualified completed native learning
+    archives. Unknown/unfinished/legacy epochs and pending GC tombstones
+    need separate qualification; they are not discarded. No P2a acquisition
+    here: caller already holds it, or proves that history is empty/absent.
+    """
+    from auto_detect_epoch_receipts import MAX_EPOCHS
+
+    if (not isinstance(receipts, EpochReceipts) or type(exclude) is not tuple or
+            not exclude or len(exclude) > 2 or
+            any(type(name) is not str or not HEX32.fullmatch(name) for name in exclude) or
+            len(set(exclude)) != len(exclude) or
+            (queue is not None and (not isinstance(queue, DurableInbox) or
+             not queue._held or queue.uid != receipts.uid or
+             queue.writer_gid != receipts.writer_gid))):
+        raise ReceiptRefused("historical_learning_preimage_scope")
+
+    def identity(path):
+        _directory(path, receipts.uid)
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != receipts.uid or
+                stat.S_IMODE(info.st_mode) != 0o700):
+            raise ReceiptRefused("historical_learning_preimage_directory_changed")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+
+    def namespace():
+        parent = identity(receipts.root.parent)
+        try:
+            receipts.root.lstat()
+        except FileNotFoundError:
+            return parent, None, ()
+        root = identity(receipts.root)
+        names = tuple(sorted(os.listdir(receipts.root)))
+        if (len(names) > MAX_EPOCHS or any(not HEX32.fullmatch(name) or name in exclude
+                                         for name in names)):
+            raise ReceiptRefused("historical_learning_preimage_namespace")
+        return parent, root, names
+
+    original = namespace()
+    root, names = original[1:]
+    if names and queue is None:
+        raise ReceiptRefused("historical_learning_preimage_p2a_required")
+    rows = []
+    for name in names:
+        folder = receipts._generation(name, create=False)
+        before = identity(folder)
+        epoch_path = folder / "epoch.json"
+        ready_path = folder / RETIRE_DIR / READY
+        epoch_raw = _read(epoch_path, receipts.uid)
+        ready_raw = _read(ready_path, receipts.uid)
+        ready_sha = hashlib.sha256(ready_raw).hexdigest()
+        qualified_completed_learning(receipts, queue, name,
+                                     expected_ready_sha256=ready_sha)
+        if (identity(folder) != before or _read(epoch_path, receipts.uid) != epoch_raw or
+                _read(ready_path, receipts.uid) != ready_raw):
+            raise ReceiptRefused("historical_learning_preimage_changed")
+        rows.append((name, before, hashlib.sha256(epoch_raw).hexdigest(), ready_sha))
+    if namespace() != original:
+        raise ReceiptRefused("historical_learning_preimage_changed")
+    return ("completed" if names else ("absent" if root is None else "empty"),
+            root, len(names), completed_history_digest(tuple(rows)))
+
+
 def erase_completed_learning(receipts: EpochReceipts, queue: DurableInbox,
                              tombstone: Path) -> None:
     """Resume ONLY the already-renamed schema3 .gc3- epoch, never an owner."""

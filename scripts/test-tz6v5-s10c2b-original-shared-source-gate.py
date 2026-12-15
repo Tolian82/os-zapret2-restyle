@@ -3891,6 +3891,147 @@ class OriginalFd9SourceGate(unittest.TestCase):
             self.assertEqual(empty_check.call_count,1)
             queue.exclusive.assert_not_called()
 
+    @unittest.skipUnless(os.geteuid() == 0, "real original root-owned P2a fixture requires root")
+    def test_s14_running_learning_inherited_idle_real_files(self):
+        """Real flock and original base files; no FreeBSD engine or Config mutation."""
+        import fcntl
+        import pwd
+        from tempfile import TemporaryDirectory
+        from auto_detect_queue import DurableInbox, QueueSafetyError
+        from auto_detect_epoch_receipts import EpochReceipts
+        import neutral_schema3_previous_physical as physical
+        import neutral_schema3_quiescent_preimage as cold
+        from shared_apply_operation import _running_idle_producer_digest
+
+        prior = {"id":"a"*32, "page":"strategies", "candidate":"b"*64}
+        detail = {"id":"c"*32, "page":"strategies", "base":"b"*64,
+                  "candidate":"d"*64, "changed_fields":["hostlist.mode"]}
+        record = {"phase":"prepared", "detail":detail, "previous":prior,
+                  "manifest":{"schema":2}, "previous_manifest":{"schema":1},
+                  "running_predecessor":{}}
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            base.chmod(0o701)
+            root, epoch = base / "producer", base / "epochs"
+            gid = pwd.getpwnam("nobody").pw_gid
+            self.assertGreater(gid, 0)
+            def fresh_queue():
+                return DurableInbox(root, owner_uid=0, writer_gid=gid)
+            receipts = EpochReceipts(epoch, owner_uid=0, writer_gid=gid)
+            with patch.object(cold, "PRODUCER_ROOT", root), patch.object(cold, "EPOCH_ROOT", epoch), \
+                    patch("auto_detect_post_drop._original_epoch_queue",
+                          side_effect=lambda: (fresh_queue(), receipts)) as original:
+                def observe(image=record, fd=None, **kw):
+                    return physical._attest_running_cutover_producer_locked(
+                        image, config_fd=4, queue_fd=fd, **kw)
+                absent = observe(detached_learning=True)
+                self.assertFalse(root.exists())
+                original.assert_not_called()
+                root.mkdir(mode=0o700)
+                empty_root = observe(detached_learning=True)
+                # Rollback must distinguish a previously absent producer
+                # from an existing empty directory (and its exact inode).
+                self.assertNotEqual(absent, empty_root)
+                self.assertEqual(absent.layout[0], "absent")
+                self.assertEqual(empty_root.layout[0], "empty")
+                self.assertEqual(list(root.iterdir()), [])
+                old_root = base / "old-producer"
+                root.rename(old_root)
+                root.mkdir(mode=0o700)
+                self.assertNotEqual(observe(detached_learning=True), empty_root)
+                original_check = cold._safe_empty_directory
+                def replace_during_check(path, uid):
+                    original_check(path, uid)
+                    path.rename(base / "changed-producer")
+                    path.mkdir(mode=0o700)
+                with patch.object(cold, "_safe_empty_directory", side_effect=replace_during_check):
+                    with self.assertRaises(physical.PreviousPhysicalRefused):
+                        observe(detached_learning=True)
+                os.chown(root, 0, gid)
+                root.chmod(0o710)
+                (root / "pending").mkdir(mode=0o700)
+                for name in ("inbox.txt", "debug.log"):
+                    file = root / name
+                    file.write_bytes(b"")
+                    os.chown(file, 0, gid)
+                    file.chmod(0o660)
+                epoch.mkdir(mode=0o700)
+                history = epoch / ("e"*32)
+                history.mkdir(mode=0o700)
+                history_file = history / "unchanged"
+                history_file.write_bytes(b"historical witness, not a validated epoch")
+                parent = fresh_queue()
+                with parent.exclusive():
+                    rows = cold._verify_idle_producer(parent, receipts)
+                    marked = {**record,"running_predecessor":{
+                        "idle_producer_sha256":_running_idle_producer_digest(rows)}}
+                    parent_fd = parent.locked_fd
+                    lock_inode = os.fstat(parent_fd).st_ino
+                    fd = fcntl.fcntl(parent_fd, fcntl.F_DUPFD, 10)
+                    try:
+                        idle = observe(marked, fd, detached_learning=True)
+                        self.assertEqual(idle.rows, rows)
+                        self.assertEqual(idle.layout[0], "idle")
+                        original_idle = cold._verify_idle_producer
+                        def replace_pending_during_check(queue, receipts):
+                            result = original_idle(queue, receipts)
+                            queue.pending.rename(base / "prior-pending")
+                            queue.pending.mkdir(mode=0o700)
+                            return result
+                        with patch.object(cold, "_verify_idle_producer", side_effect=replace_pending_during_check):
+                            with self.assertRaises(physical.PreviousPhysicalRefused):
+                                observe(marked, fd, detached_learning=True)
+                        # Root namespace identity changed but the original
+                        # P2a file lock and both data inodes remain intact.
+                        changed = observe(marked, fd, detached_learning=True)
+                        self.assertEqual(changed.rows, rows)
+                        self.assertNotEqual(changed.layout, idle.layout)
+                        # Default cold/ordinary observer stays schema1-only.
+                        with self.assertRaises(physical.PreviousPhysicalRefused):
+                            observe(marked, fd)
+                        with self.assertRaises(physical.PreviousPhysicalRefused):
+                            observe({**marked,"phase":"activating"}, fd, detached_learning=True)
+                        with self.assertRaises(physical.PreviousPhysicalRefused):
+                            observe({**marked,"running_predecessor":None}, fd, detached_learning=True)
+                        # Borrowing the original OFD may never release it.
+                        with self.assertRaises(QueueSafetyError):
+                            with fresh_queue().exclusive(existing_only=True):
+                                self.fail("borrowed recheck released the original lock")
+                        foreign = os.open(parent.lock, os.O_RDONLY | os.O_NOFOLLOW)
+                        other_fd = fcntl.fcntl(foreign, fcntl.F_DUPFD, 10)
+                        try:
+                            with self.assertRaises(QueueSafetyError):
+                                observe(marked, other_fd, detached_learning=True)
+                        finally:
+                            os.close(other_fd)
+                            os.close(foreign)
+                        with self.assertRaises(cold.QuiescentPreimageRefused):
+                            observe(detached_learning=True)
+                        debug = root / "debug.log"
+                        debug.write_bytes(b"retained\n")
+                        with self.assertRaises(cold.QuiescentPreimageRefused):
+                            observe(marked, fd, detached_learning=True)
+                        self.assertEqual(debug.read_bytes(), b"retained\n")
+                        debug.write_bytes(b"")
+                        self.assertEqual(observe(marked, fd, detached_learning=True).rows, rows)
+                        # Same empty content on a different inode is refused.
+                        replacement = base / "replacement"
+                        replacement.write_bytes(b"")
+                        os.chown(replacement, 0, gid)
+                        replacement.chmod(0o660)
+                        os.replace(replacement, parent.inbox)
+                        with self.assertRaises(physical.PreviousPhysicalRefused):
+                            observe(marked, fd, detached_learning=True)
+                        self.assertEqual(parent.inbox.read_bytes(), b"")
+                        self.assertEqual(history_file.read_bytes(), b"historical witness, not a validated epoch")
+                        self.assertEqual(parent.locked_fd, parent_fd)
+                        self.assertEqual(os.fstat(parent_fd).st_ino, lock_inode)
+                        with self.assertRaises(QueueSafetyError):
+                            with fresh_queue().exclusive(existing_only=True):
+                                self.fail("failed recheck released the original lock")
+                    finally:
+                        os.close(fd)
+
     def test_s13_running_voice_page_lineage_keeps_original_wal_and_queue(self):
         from contextlib import ExitStack, nullcontext
         from unittest.mock import Mock
@@ -5147,7 +5288,8 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
         from contextlib import ExitStack
         from unittest.mock import Mock
         from neutral_schema3_previous_physical import (CompletePriorPreimage,
-            LockedRunningPredecessor, PriorRunningToken)
+            LockedRunningPredecessor, PriorRunningToken,
+            DetachedLearningProducerPreimage, LockedRunningLearningPreimage)
         from neutral_schema3_previous_preimage import PreviousRuntimeReceipt
         import xml.etree.ElementTree as ET
 
@@ -5264,6 +5406,93 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             self.assertEqual(fresh.call_count, 2)
             fresh.assert_called_with(new.generation, raw, wanted, bound_record=record)
             self.assertEqual(bound.call_count, 2)
+            # The next cross-schema physical transaction must borrow the
+            # exact inert P2a lock before FD4 (or prove absent/empty root).
+            # This remains an observation, not an ACTIVATING permit.
+            import neutral_schema3_quiescent_preimage as cold
+            import shared_apply_operation as journal
+            from contextlib import nullcontext
+            empty = hashlib.sha256(b"").hexdigest()
+            rows = ((7, 11, 0, empty), (7, 12, 0, empty))
+            idle_pin = journal._running_idle_producer_digest(rows)
+            queue = Mock(root=cold.PRODUCER_ROOT, uid=0)
+            queue.inherited_exclusive.side_effect = lambda fd: nullcontext()
+            receipts = Mock(root=cold.EPOCH_ROOT)
+            queue_factory = stack.enter_context(patch(
+                "auto_detect_post_drop._original_epoch_queue", return_value=(queue, receipts)))
+            empty_root = stack.enter_context(patch.object(cold, "_safe_empty_directory"))
+            idle_rows = stack.enter_context(patch.object(cold, "_verify_idle_producer", return_value=rows))
+            empty_layout = ("absent",)
+            idle_layout = ("idle", (7, 10), (7, 14), (7, 15))
+            layout = stack.enter_context(patch(
+                "neutral_schema3_previous_physical._learning_producer_layout",
+                side_effect=lambda root, fd: empty_layout if fd is None else idle_layout))
+            self.assertEqual(recheck(learning_cutover=True),
+                LockedRunningLearningPreimage(proof, DetachedLearningProducerPreimage(empty_layout, None)))
+            self.assertGreaterEqual(empty_root.call_count, 4)
+            empty_root.assert_called_with(cold.PRODUCER_ROOT, 0)
+            queue_factory.assert_not_called()
+            learning = recheck(learning_cutover=True, queue_fd=3, idle_pin=idle_pin)
+            self.assertEqual(learning, LockedRunningLearningPreimage(
+                proof, DetachedLearningProducerPreimage(idle_layout, rows)))
+            # The existing durable ordinary pin must not accept the new
+            # read-only cross-schema receipt as an authorization.
+            with self.assertRaises(journal.SharedOperationError):
+                journal._running_predecessor_pin(record, learning)
+            # Two individually stable observations with different layouts
+            # are not the same producer preimage.
+            layout.side_effect = [("absent",)] * 4 + [("empty", (7, 10))] * 4
+            with self.assertRaises(OriginalSourceGateRefused):
+                recheck(learning_cutover=True)
+            layout.side_effect = lambda root, fd: empty_layout if fd is None else idle_layout
+            self.assertEqual(idle_rows.call_count, 4)
+            self.assertEqual(queue.inherited_exclusive.call_count, 4)
+            self.assertTrue(all(call.args == (3,) for call in queue.inherited_exclusive.call_args_list))
+            # The inert old-owner observer is NOT the schema2 ACK-preview route.
+            self.assertNotIn("queue_fd", bound.call_args.kwargs)
+            queue.exclusive.assert_not_called()
+            for bad in (dict(queue_fd=3), dict(idle_pin=idle_pin),
+                        dict(queue_fd=4, idle_pin=idle_pin), dict(queue_fd=9, idle_pin=idle_pin),
+                        dict(queue_fd=True, idle_pin=idle_pin), dict(queue_fd=3, idle_pin="0"*64),
+                        dict(queue_fd=3, idle_pin="bad"),
+                        dict(source=replace(new, native_candidate_sha256="0"*64)),
+                        dict(source=replace(new, requested_enabled=False)),
+                        dict(source=replace(new, native=replace(new.native, learning_native_count=0))),
+                        dict(semantic=replace(proposal, lifecycle_proposal="RELOAD"))):
+                with self.subTest(cutover_bad=tuple(bad)):
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        recheck(learning_cutover=True, **bad)
+            for fault in ("idle-inode", "idle-between-observations", "foreign-root", "foreign-epoch-root"):
+                with self.subTest(cutover_fault=fault):
+                    if fault == "idle-inode":
+                        idle_rows.return_value = ((7, 13, 0, empty), rows[1])
+                    elif fault == "idle-between-observations":
+                        idle_rows.side_effect = [rows, ((7, 13, 0, empty), rows[1])]
+                    elif fault == "foreign-root":
+                        queue.root = cold.PRODUCER_ROOT.with_name("foreign")
+                    else:
+                        receipts.root = cold.EPOCH_ROOT.with_name("foreign")
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        recheck(learning_cutover=True, queue_fd=3, idle_pin=idle_pin)
+                    idle_rows.return_value = rows
+                    idle_rows.side_effect = None
+                    queue.root = cold.PRODUCER_ROOT
+                    receipts.root = cold.EPOCH_ROOT
+            empty_root.side_effect = cold.QuiescentPreimageRefused("residual producer")
+            with self.assertRaises(OriginalSourceGateRefused):
+                recheck(learning_cutover=True)
+            empty_root.side_effect = None
+            for bad in (dict(learning_cutover=1), dict(idle_pin=idle_pin)):
+                with self.assertRaises(OriginalSourceGateRefused):
+                    recheck(**bad)
+            for invalid_record in ({**record, "detail":{**record["detail"], "changed_fields":["general.autorestart"]}},
+                                   {**record, "previous_manifest":{**record["previous_manifest"], "schema":2}},
+                                   {**record, "manifest":{**record["manifest"], "schema":1}}):
+                store.read.return_value = invalid_record
+                with self.assertRaises(OriginalSourceGateRefused):
+                    recheck(learning_cutover=True)
+            store.read.return_value = record
+            queue.exclusive.assert_not_called()
             # Never reuse the learning-to-learning queue admission for
             # an ordinary prior, or interpret RESTART as RELOAD.
             for bad in (dict(config_digest=wanted), dict(config_fd=9),
@@ -5291,6 +5520,59 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
             store._persist_record.assert_not_called()
             store._advance_bound_ordinary.assert_not_called()
             self.assertEqual(store.read(), record)
+            # Join the genuine generated pair to the actual existing WAL
+            # writer. Native process, kernel, FD4 and epoch history readers
+            # remain modeled here; separate filesystem tests exercise them.
+            import stat
+            from tempfile import TemporaryDirectory
+            from auto_detect_learning_gc import completed_history_digest
+            full = {**record,"schema":1,
+                "previous":{**prior,"base":"b"*64,"changed_fields":[]},
+                "manifest":{**record["manifest"],"generation":new.generation,
+                            "candidate_sha256":wanted},
+                "previous_manifest":{**record["previous_manifest"],"generation":old.generation,
+                                     "candidate_sha256":base}}
+            exe.return_value=(1,2,3,4,5,6,7,8,9,"a"*64)
+            root_id=(7,10,stat.S_IFDIR|0o700,0,0,2,10,11)
+            pending_id=(7,14,stat.S_IFDIR|0o700,0,0,2,10,11)
+            lock_id=(7,15,stat.S_IFREG|0o600,0,0,1,10,11)
+            layout.side_effect=lambda root, fd: (("absent",) if fd is None else
+                ("idle",root_id,pending_id,lock_id))
+            histories=(("absent",None,0,completed_history_digest(())),
+                       ("completed",(7,20,stat.S_IFDIR|0o700,0,0,3,10,11),1,"a"*64))
+            for queue_args, expected_history in (({},histories[0]),
+                    ({"queue_fd":3,"idle_pin":idle_pin},histories[1])):
+                with TemporaryDirectory() as directory, ExitStack() as joined:
+                    real=SharedApplyOperation(Path(directory)/"wal",owner=os.getuid())
+                    real._persist_record(full)
+                    joined.enter_context(patch.object(journal,"SharedApplyOperation",return_value=real))
+                    joined.enter_context(patch("neutral_root_stage.verify_original_operation_pins"))
+                    hist=joined.enter_context(patch("auto_detect_learning_gc.observe_completed_learning_history",
+                                                    return_value=expected_history))
+                    def checkpoint():
+                        return gate.native_checkpoint_running_learning_prepared_fd9(
+                            new.generation,raw,source=new,semantic=proposal,
+                            config_fd=4,config_digest=base,**queue_args)
+                    hist.side_effect=[expected_history,
+                        histories[1] if expected_history==histories[0] else histories[0]]
+                    with self.assertRaises(SharedOperationError):
+                        checkpoint()
+                    self.assertEqual(real.read(),full)
+                    hist.side_effect=None
+                    hist.reset_mock()
+                    written, observed, history=checkpoint()
+                    self.assertEqual(history,expected_history)
+                    self.assertEqual(written["phase"],"prepared")
+                    self.assertEqual(written["running_predecessor"],
+                        journal._running_learning_prepared_pin(full,observed,history))
+                    self.assertEqual(real.read(),written)
+                    self.assertEqual(hist.call_count,2)
+                    self.assertTrue(all(call.kwargs["exclude"]==(new.generation,old.generation)
+                                        for call in hist.call_args_list))
+                    with self.assertRaises(OriginalSourceGateRefused):
+                        checkpoint()
+                    self.assertEqual(real.recover_prepared(new.generation,lambda:True),
+                                     {**full,"phase":"restored"})
         self.assertEqual({f.work: (f.work / "bundle-seal.json").read_bytes()
                           for f, _ in builds}, pins)
 

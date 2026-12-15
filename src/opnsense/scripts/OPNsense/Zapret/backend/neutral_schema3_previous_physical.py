@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -649,8 +650,60 @@ class RunningBoundCutoverReceipt:
     kernel_state: str
 
 
+@dataclass(frozen=True)
+class DetachedLearningProducerPreimage:
+    """Original producer layout before a possible learning cutover; no authority."""
+    layout: tuple
+    rows: tuple | None
+
+
+@dataclass(frozen=True)
+class LockedRunningLearningPreimage:
+    """Keep the physical owner and producer observations together, read-only.
+
+    Do not extend the ordinary LockedRunningPredecessor serialization: it
+    is already bound by existing durable proof digests.
+    """
+    owner: LockedRunningPredecessor
+    producer: DetachedLearningProducerPreimage
+
+
+def _learning_producer_layout(root: Path, queue_fd: int | None) -> tuple:
+    """Capture stable identities, not atime, of original producer namespace."""
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+
+    def directory(path):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or
+                info.st_mode & 0o022):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_DIRECTORY")
+        return identity(info)
+
+    try:
+        root_identity = directory(root)
+    except FileNotFoundError:
+        if queue_fd is not None:
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_ABSENT") from None
+        return ("absent",)
+    if queue_fd is None:
+        # The existing empty-directory check remains the authority for
+        # emptiness. Bracket it with these exact namespace identities.
+        return ("empty", root_identity)
+    pending = directory(root / "pending")
+    held = os.fstat(queue_fd)
+    named = (root / "worker.lock").lstat()
+    if (not stat.S_ISREG(named.st_mode) or named.st_uid != 0 or
+            named.st_nlink != 1 or stat.S_IMODE(named.st_mode) != 0o600 or
+            identity(named) != identity(held)):
+        raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_LOCK_CHANGED")
+    return ("idle", root_identity, pending, identity(named))
+
+
 def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
-                                             queue_fd: int | None) -> tuple | None:
+                                             queue_fd: int | None,
+                                             detached_learning: bool = False) -> tuple | DetachedLearningProducerPreimage | None:
     """Observe the original idle P2a scope; never acquire P2a under FD4.
 
     The absent/empty layout remains the legacy branch. A pinned idle root
@@ -662,26 +715,51 @@ def _attest_running_cutover_producer_locked(record: dict, *, config_fd: int,
     from shared_apply_operation import _running_idle_producer_digest, _running_bound_page_scope, DIGEST
     from auto_detect_post_drop import _original_epoch_queue
 
-    if not _running_bound_page_scope(record):
+    if not _running_bound_page_scope(record) or type(detached_learning) is not bool:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PAGE_SCOPE")
+    if detached_learning:
+        # Only the read-only, PREPARED inert-to-learning observation may
+        # project this marker. No durable RUNNING marker or old recovery
+        # route is allowed to interpret a schema2 successor as schema1.
+        detail, prior = record["detail"], record["previous"]
+        if (record.get("phase") != "prepared" or "found" in record or
+                record.get("manifest", {}).get("schema") != 2 or
+                record.get("previous_manifest", {}).get("schema") != 1 or
+                detail.get("page") != "strategies" or prior.get("page") != "strategies" or
+                detail.get("changed_fields") != ["hostlist.mode"] or
+                detail.get("base") == detail.get("candidate") or
+                prior.get("candidate") != detail.get("base") or
+                type(record.get("running_predecessor")) is not dict or
+                set(record["running_predecessor"]) - {"idle_producer_sha256"}):
+            raise PreviousPhysicalRefused("RUNNING_LEARNING_IDLE_PREPARED_SCOPE")
     marker = record["running_predecessor"].get("idle_producer_sha256")
     if marker is None:
         if queue_fd is not None:
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
+        layout = _learning_producer_layout(PRODUCER_ROOT, None) if detached_learning else None
         _safe_empty_directory(PRODUCER_ROOT, 0)
+        if detached_learning:
+            if _learning_producer_layout(PRODUCER_ROOT, None) != layout:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_LAYOUT_CHANGED")
+            return DetachedLearningProducerPreimage(layout, None)
         return None
     if (type(marker) is not str or not DIGEST.fullmatch(marker) or
             type(queue_fd) is not int or queue_fd < 3 or queue_fd in (9, config_fd) or
-            record.get("manifest", {}).get("schema") != 1 or
+            record.get("manifest", {}).get("schema") != (2 if detached_learning else 1) or
             record.get("previous_manifest", {}).get("schema") != 1):
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_QUEUE_SCOPE")
     queue, receipts = _original_epoch_queue()
     if queue.root != PRODUCER_ROOT or queue.uid != 0 or receipts.root != EPOCH_ROOT:
         raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_ORIGINAL_SCOPE")
     with queue.inherited_exclusive(queue_fd):
+        layout = _learning_producer_layout(PRODUCER_ROOT, queue_fd) if detached_learning else None
         idle = _verify_idle_producer(queue, receipts)
         if _running_idle_producer_digest(idle) != marker:
             raise PreviousPhysicalRefused("RUNNING_CUTOVER_IDLE_PIN_CHANGED")
+        if detached_learning:
+            if _learning_producer_layout(PRODUCER_ROOT, queue_fd) != layout:
+                raise PreviousPhysicalRefused("RUNNING_LEARNING_PRODUCER_LAYOUT_CHANGED")
+            return DetachedLearningProducerPreimage(layout, idle)
         return idle
 
 

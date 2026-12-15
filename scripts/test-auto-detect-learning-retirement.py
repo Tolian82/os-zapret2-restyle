@@ -379,6 +379,54 @@ class StoppedLearningRetirementTests(unittest.TestCase):
             (self.root / "foreign").unlink()
             self.assertEqual(_verify_idle_producer(self.queue, self.receipts), idle)
 
+    def test_running_learning_history_preimage_is_read_only_and_refuses_drift(self):
+        from auto_detect_learning_gc import observe_completed_learning_history, completed_history_digest
+        from auto_detect_epoch_receipts import ReceiptRefused
+        tips = self._completed_learning_history(count=2)
+        names = tuple(tips)
+        with self.queue.exclusive(), patch.object(
+                CursorChain, "learning_tip",
+                side_effect=lambda proof, workspace, **kw: tips[proof.generation]):
+            def observe():
+                return observe_completed_learning_history(self.receipts, self.queue,
+                    exclude=("f"*32,"e"*32))
+            # The original fixture creates an additional empty generation;
+            # it is not a completed archive and must not be silently ignored.
+            with self.assertRaises(ReceiptRefused):
+                observe()
+            (self.epoch_root / GEN).rmdir()
+            first=observe()
+            self.assertEqual(first[0],"completed")
+            self.assertEqual(first[2],2)
+            self.assertEqual(observe(),first)
+            self.assertEqual(tuple(sorted(os.listdir(self.epoch_root))),names)
+            with self.assertRaises(ReceiptRefused):
+                observe_completed_learning_history(self.receipts,None,exclude=("f"*32,))
+            with self.assertRaises(ReceiptRefused):
+                observe_completed_learning_history(self.receipts,self.queue,exclude=(names[0],))
+            tomb=self.epoch_root/(".gc3-"+"a"*32)
+            tomb.mkdir(mode=0o700)
+            with self.assertRaises(ReceiptRefused):
+                observe()
+            self.assertTrue(tomb.exists())
+            tomb.rmdir()
+            native=self.epoch_root/names[0]/"learning-retirement"/f"old-learning-{names[0]}-1.txt"
+            self._file(native,b"foreign change\n")
+            with self.assertRaises((ReceiptRefused,LearningRetirementRefused)):
+                observe()
+            self.assertEqual(native.read_bytes(),b"foreign change\n")
+        # No history path is created merely to observe a first inert owner.
+        pristine=self.epoch_root.with_name("new-epochs")
+        fresh=EpochReceipts(pristine,owner_uid=self.uid,writer_gid=self.gid)
+        self.assertEqual(observe_completed_learning_history(fresh,None,exclude=("f"*32,)),
+                         ("absent",None,0,completed_history_digest(())))
+        self.assertFalse(pristine.exists())
+        pristine.mkdir(mode=0o700)
+        snapshot=observe_completed_learning_history(fresh,None,exclude=("f"*32,))
+        self.assertEqual(snapshot[0],"empty")
+        self.assertEqual(snapshot[2:],(0,completed_history_digest(())))
+        self.assertEqual(list(pristine.iterdir()),[])
+
     def test_inert_original_idle_preimage_borrows_existing_queue_only(self):
         from neutral_schema3_quiescent_preimage import (
             _observe_idle_producer, QuiescentPreimageRefused)
