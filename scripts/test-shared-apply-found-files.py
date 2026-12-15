@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """TZ6v2 original P2 destination owner: reversible 3-source file write tests.
 
-No new CLI, no Config writer, no service, no FD9 fake. These unit tests call
-only the private already-locked helper with disposable root-owned files. The
-public original-FD9 entry refuses on non-native hosts.
+The original file-batch tests call the private already-locked helper with
+disposable files. Portable S14 admission/recovery tests loaded below model
+Native FD9 and physical observers explicitly; they are not Native acceptance.
 """
 from __future__ import annotations
 
@@ -4221,6 +4221,20 @@ class OriginalFoundFileBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(DestinationRefused,
                                     "original_native_fd9_required"):
             shared_apply_found_files_original_fd9("a" * 32, -1)
+
+
+def load_tests(loader, tests, pattern):
+    """Keep the portable S14 admission/recovery regressions in the Found gate."""
+    from runpy import run_path
+
+    for filename, classes in (
+        ("test-stopped-found-public-route.py", ("Admission", "ShellRoute")),
+        ("test-stopped-found-pending.py", ("PendingRecovery",)),
+    ):
+        namespace = run_path(str(Path(__file__).with_name(filename)))
+        for name in classes:
+            tests.addTests(loader.loadTestsFromTestCase(namespace[name]))
+    return tests
 
 
 if __name__ == "__main__":
