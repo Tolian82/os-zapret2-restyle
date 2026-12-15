@@ -804,6 +804,118 @@ def _retired_stopped_fields(enabled: bool, fields: object) -> bool:
             {"general.enabled", "hostlist.mode"} <= set(fields))
 
 
+def _validate_stopped_found_prefix(record: dict) -> None:
+    """Private prelaunch file obligation, never an ordinary STOPPED owner."""
+    marker = record.get("stopped_predecessor")
+    fields = {"enabled", "found_preimage_sha256", "found_preimage"}
+    if type(marker) is dict and "found_launch_claimed" in marker:
+        if (marker["found_launch_claimed"] is not True or
+                record["phase"] not in ({"found-files-written", FOUND_RESTORING} | FOUND_CONFIG_PHASES) or
+                "post" not in record["found"]):
+            raise SharedOperationError("invalid STOPPED Found launch claim")
+        fields.add("found_launch_claimed")
+    if (record["phase"] in FOUND_CONFIG_PHASES or
+            (record["phase"] == FOUND_RESTORING and type(marker) is dict and
+             "activated_sha256" in marker)):
+        if (record["phase"] == FOUND_RESTORING and
+                record["detail"]["base"] == record["detail"]["candidate"]):
+            raise SharedOperationError("invalid STOPPED Found Config rollback pin")
+        if (type(marker) is not dict or marker.get("found_launch_claimed") is not True or
+                type(marker.get("activated_sha256")) is not str or
+                not DIGEST.fullmatch(marker["activated_sha256"])):
+            raise SharedOperationError("STOPPED Found Config requires exact activation pin")
+        fields.add("activated_sha256")
+    if (set(record) != {"schema", "phase", "detail", "previous", "manifest",
+                        "previous_manifest", "found", "stopped_predecessor"} or
+            record["phase"] not in {"activating", FOUND_RESTORING} | FOUND_FILE_PHASES | FOUND_CONFIG_PHASES or
+            type(marker) is not dict or
+            set(marker) != fields or
+            marker["enabled"] is not True or
+            type(marker["found_preimage_sha256"]) is not str or
+            not DIGEST.fullmatch(marker["found_preimage_sha256"]) or
+            type(marker["found_preimage"]) is not dict or
+            set(marker["found_preimage"]) != {"release_sha256", "wan_device", "kernel_state"} or
+            any(type(value) is not str for value in marker["found_preimage"].values()) or
+            not DIGEST.fullmatch(marker["found_preimage"]["release_sha256"]) or
+            not 0 < len(marker["found_preimage"]["wan_device"]) <= 64 or
+            marker["found_preimage"]["kernel_state"] not in (
+                "native-kernel-absent", "native-managed-kernel-empty") or
+            record["manifest"]["schema"] != 1 or record["previous_manifest"]["schema"] != 1 or
+            record["detail"]["page"] != "strategies" or record["previous"]["page"] != "strategies" or
+            record["previous"]["candidate"] != record["detail"]["base"] or
+            record["found"].get("runtime_mode") != "1" or
+            ((record["detail"]["base"] == record["detail"]["candidate"]) !=
+             (record["detail"]["changed_fields"] == []))):
+        raise SharedOperationError("invalid original STOPPED Found prefix")
+
+
+def _stopped_found_prepared_image(record: dict) -> dict:
+    """Project only immutable original PREPARED inputs, not file receipts."""
+    _validate_record(record)
+    _validate_stopped_found_prefix(record)
+    return {**{k: v for k, v in record.items() if k != "stopped_predecessor"},
+            "phase": "prepared", "found": {k: v for k, v in record["found"].items()
+                if k not in ("stages", "post", "restoring")}}
+
+
+def _stopped_found_preimage_pin(record: dict, proof) -> dict:
+    from dataclasses import asdict
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+    from neutral_schema3_saved_wan_preimage import _DEVICE
+
+    if (type(record) is not dict or set(record) != {"schema", "phase", "detail", "previous",
+            "manifest", "previous_manifest", "found"} or record["phase"] != "prepared" or
+            type(proof) is not QuiescentPreimage):
+        raise SharedOperationError("original STOPPED Found preimage scope refused")
+    _validate_record(record)
+    detail, prior, pin = record["detail"], record["previous"], record["manifest"]
+    if (type(proof.previous_release_sha256) is not str or
+            not DIGEST.fullmatch(proof.previous_release_sha256) or
+            type(proof.verified_wan_device) is not str or
+            not _DEVICE.fullmatch(proof.verified_wan_device) or
+            proof.kernel_state not in ("native-kernel-absent", "native-managed-kernel-empty") or
+            proof != QuiescentPreimage(detail["id"], pin["root_sha256"], prior["id"],
+                proof.previous_release_sha256, detail["base"], detail["candidate"],
+                proof.verified_wan_device, "committed-stopped", proof.kernel_state,
+                "inert-no-producer-data") or proof.physical_transition_allowed is not False or
+            proof.promotion_allowed is not False or proof.original_executor_recheck_required is not True):
+        raise SharedOperationError("original STOPPED Found preimage refused")
+    wire = json.dumps({"prepared": record, "preimage": asdict(proof)}, sort_keys=True,
+        separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    # Retain only the three observed values not already in the original
+    # PREPARED image. The digest still binds the COMPLETE typed preimage.
+    # This is the same bounded WAL, not a second snapshot or owner store.
+    marker = {"enabled": True, "found_preimage_sha256":
+              hashlib.sha256(b"stopped-found-preimage-v1\0" + wire).hexdigest(),
+              "found_preimage": {"release_sha256": proof.previous_release_sha256,
+                  "wan_device": proof.verified_wan_device, "kernel_state": proof.kernel_state}}
+    _validate_stopped_found_prefix({**record, "phase": "activating", "stopped_predecessor": marker})
+    return marker
+
+
+def _read_stopped_found_preimage(record: dict):
+    """Recover the originally recorded observation, not current live state.
+
+    This is only data readback across original native Config child scopes.
+    All physical, Config and FD9/P2 proofs remain separate and mandatory.
+    """
+    from neutral_schema3_quiescent_preimage import QuiescentPreimage
+
+    prepared = _stopped_found_prepared_image(record)
+    marker = record["stopped_predecessor"]
+    observed = marker["found_preimage"]
+    detail = prepared["detail"]
+    proof = QuiescentPreimage(detail["id"], prepared["manifest"]["root_sha256"],
+        prepared["previous"]["id"], observed["release_sha256"], detail["base"],
+        detail["candidate"], observed["wan_device"], "committed-stopped",
+        observed["kernel_state"], "inert-no-producer-data")
+    if _stopped_found_preimage_pin(prepared, proof) != {
+            k: v for k, v in marker.items()
+            if k not in ("found_launch_claimed", "activated_sha256")}:
+        raise SharedOperationError("original STOPPED Found retained preimage changed")
+    return proof
+
+
 def _validate_stopped_predecessor(record: dict) -> None:
     marker = record["stopped_predecessor"]
     phase = record["phase"]
@@ -1715,7 +1827,8 @@ def _validate_record(record: object) -> dict:
         raise SharedOperationError("found checkpoint missing original intent")
     if "found" in record:
         _validate_found_intent(record["found"], record["detail"], record["phase"],
-                               running_prefix="running_predecessor" in record)
+                               running_prefix=("running_predecessor" in record or
+                                   "stopped_predecessor" in record))
     if "previous" in record:
         _validate_detail(record["previous"])
         if record["previous"]["id"] == record["detail"]["id"]:
@@ -1749,7 +1862,8 @@ def _validate_record(record: object) -> dict:
         _validate_auto_remove_cold_prepared(record)
     if "found" in record and "manifest" in record:
         if (record["phase"] in FOUND_RUNTIME_PHASES and
-                not (record["phase"] == "activating" and "running_predecessor" in record)):
+                not (record["phase"] == "activating" and
+                     ("running_predecessor" in record or "stopped_predecessor" in record))):
             raise SharedOperationError("bound Found runtime witness not integrated")
         prior = record.get("previous")
         if ((prior is None and record["phase"] != "prepared") or
@@ -1765,7 +1879,10 @@ def _validate_record(record: object) -> dict:
     if "running_predecessor" in record:
         _validate_running_predecessor(record)
     if "stopped_predecessor" in record:
-        _validate_stopped_predecessor(record)
+        if "found" in record:
+            _validate_stopped_found_prefix(record)
+        else:
+            _validate_stopped_predecessor(record)
     if "linked_learning" in record:
         _validate_linked_learning(record)
     if "restored_remove_sha256" in record and not _restored_inert_shape(record):
@@ -1999,6 +2116,20 @@ class SharedApplyOperation:
         from shared_apply_seal import WORK
         from neutral_root_stage import verify_original_operation_pins
         from voice_ipfw_adapter import require_lifecycle_lock
+        if "stopped_predecessor" in record:
+            from auto_detect_destination_commit import (_StoppedFoundFileWitness,
+                _StoppedFoundRestoreFileWitness, _StoppedFoundInstalledTreeWitness,
+                _StoppedFoundConfigWitness)
+            if (not (type(bound_attest) in (_StoppedFoundFileWitness, _StoppedFoundRestoreFileWitness) or
+                    (type(bound_attest) is _StoppedFoundInstalledTreeWitness and
+                     (record["phase"] == "found-files-written" or
+                      (record["phase"] == "found-config-saving" and
+                       record["detail"]["base"] != record["detail"]["candidate"])) and
+                     record["stopped_predecessor"].get("found_launch_claimed") is True) or
+                    (type(bound_attest) is _StoppedFoundConfigWitness and
+                     record["phase"] in ({"found-files-written"} | FOUND_CONFIG_PHASES))) or
+                    bound_attest.store is not self):
+                raise SharedOperationError("STOPPED Found requires dedicated file witness")
         if ("manifest" not in record or "found" not in record or
                 type(record.get("previous")) is not dict or
                 record["previous"]["candidate"] != record["detail"]["base"] or
@@ -2019,11 +2150,104 @@ class SharedApplyOperation:
             raise SharedOperationError("bound found immutable proof refused") from None
 
     def _persist_found_checkpoint(self, before: dict, after: dict, bound_attest) -> dict:
+        if "stopped_predecessor" in before:
+            from auto_detect_destination_commit import (_StoppedFoundRestoreFileWitness,
+                _StoppedFoundInstalledTreeWitness, _StoppedFoundConfigWitness)
+            if (type(bound_attest) is _StoppedFoundConfigWitness or
+                    before["phase"] in FOUND_CONFIG_PHASES or after["phase"] in FOUND_CONFIG_PHASES):
+                config_rollback = (type(bound_attest) is _StoppedFoundInstalledTreeWitness and
+                    before["phase"] == "found-config-saving" and
+                    before["detail"]["base"] != before["detail"]["candidate"] and
+                    bound_attest.original == before and after == bound_attest.intent and
+                    after == {**before, "phase": FOUND_RESTORING, "found": {
+                        **before["found"], "restoring": {}}})
+                if (not config_rollback and
+                        (type(bound_attest) is not _StoppedFoundConfigWitness or
+                         not bound_attest.transition(before, after))):
+                    raise SharedOperationError("STOPPED Found requires original Config phase witness")
+            if (type(bound_attest) in (_StoppedFoundRestoreFileWitness, _StoppedFoundInstalledTreeWitness) and
+                    after["phase"] not in (FOUND_RESTORING, "restored")):
+                raise SharedOperationError("STOPPED Found restoration witness cannot advance forward")
         self._attest_bound_found_checkpoint(before, bound_attest)
         result = self._persist_record(after)
         if self.read() != result:
             raise SharedOperationError("original found durable readback refused")
         return result
+
+    def _begin_stopped_found_prefix(self, record: dict, sealed_plan: bytes, *,
+                                    config_fd: int, config_digest: str, observe) -> dict:
+        """Pin a STOPPED preimage in the existing WAL; no file/launch permission.
+
+        Only the existing semantic continuation may retain FD9/Config/P2
+        throughout this import-only checkpoint. No installed caller yet.
+        """
+        from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+        from voice_ipfw_adapter import require_lifecycle_lock
+        from auto_detect_destination_commit import _qualified_shared_found_batch
+        from neutral_root_stage import _verify_original_pinned_root
+        from shared_apply_seal import WORK
+
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if (type(config_fd) is not int or config_fd != 4 or type(record) is not dict or
+                record.get("phase") != "prepared" or self.read() != record or
+                "found" not in record or type(sealed_plan) is not bytes or
+                not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                config_digest != record["detail"]["base"] or not callable(observe)):
+            raise SharedOperationError("original STOPPED Found prepared scope refused")
+        try:
+            rows = _qualified_shared_found_batch(json.loads(sealed_plan)["found_batch"])
+            if not any(row[0] != row[1] for row in rows.values()):
+                raise SharedOperationError("original STOPPED Found change required")
+            first = observe()
+            marker = _stopped_found_preimage_pin(record, first)
+            advanced = {**record, "phase": "activating", "stopped_predecessor": marker}
+            _validate_record(advanced)
+
+            def witness(current):
+                assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+                for key, binding in (("detail", "manifest"), ("previous", "previous_manifest")):
+                    service = json.loads(_verify_original_pinned_root(detail=current[key],
+                        binding=current[binding], parent=WORK, owner_uid=self.owner))["service"]
+                    if (type(service["enabled"]) is not bool or
+                            service["target_mode"] not in ("all", "list") or
+                            (not service["enabled"] and (key == "detail" or
+                                current["detail"]["base"] == current["detail"]["candidate"] or
+                                "general.enabled" not in current["detail"]["changed_fields"]))):
+                        return False
+                return observe() == first
+
+            return self._persist_found_checkpoint(record, advanced, witness)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            if isinstance(exc, SharedOperationError):
+                raise
+            raise SharedOperationError("original STOPPED Found preimage refused") from None
+
+    def _claim_stopped_found_launch(self, record: dict, sealed_plan: bytes, *,
+                                    bound_attest) -> dict:
+        """Consume a private attempt in the original WAL, not a launch permit.
+
+        Only the exact inert predecessor and all recorded file postimages
+        under the original FD9/Config/P2 may establish this checkpoint. A
+        lost acknowledgement cannot authorize replay. No installed actuator
+        consumes this record until the joined physical recovery is qualified.
+        """
+        from auto_detect_destination_commit import _StoppedFoundFileWitness
+        _validate_record(record)
+        if (record["phase"] != "found-files-written" or
+                "stopped_predecessor" not in record or
+                "found_launch_claimed" in record["stopped_predecessor"] or
+                self.read() != record or type(sealed_plan) is not bytes or
+                not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                type(bound_attest) is not _StoppedFoundFileWitness or
+                bound_attest.store is not self or not bound_attest.postimage_ready):
+            raise SharedOperationError("original STOPPED Found launch claim refused")
+        claimed = {**record, "stopped_predecessor": {
+            **record["stopped_predecessor"], "found_launch_claimed": True}}
+        _validate_record(claimed)
+        return self._persist_found_checkpoint(record, claimed, bound_attest)
 
     def _begin_running_found_files(self, record: dict, sealed_plan: bytes, *,
                                    config_fd: int, config_digest: str, observe) -> dict:
@@ -2144,7 +2368,8 @@ class SharedApplyOperation:
                 "found" not in record or
                 (FOUND_NEXT.get(record["phase"]) != phase and not (
                     record["phase"] == "activating" and
-                    "running_predecessor" in record and phase == "found-files-writing")) or
+                    ("running_predecessor" in record or "stopped_predecessor" in record)
+                    and phase == "found-files-writing")) or
                 record["found"]["plan_sha256"] !=
                 hashlib.sha256(sealed_plan).hexdigest()):
             raise SharedOperationError("found-files original state/plan mismatch")
@@ -2271,7 +2496,7 @@ class SharedApplyOperation:
             raise SharedOperationError("invalid original found Config checkpoint")
         before = self.read()
         if (before is None or before["detail"] != detail or
-                "found" not in before or "running_predecessor" in before or
+                "found" not in before or {"running_predecessor", "stopped_predecessor"} & before.keys() or
                 FOUND_NEXT.get(before["phase"]) != phase or
                 before["found"]["plan_sha256"] !=
                 hashlib.sha256(sealed_plan).hexdigest()):
@@ -2293,11 +2518,14 @@ class SharedApplyOperation:
                 self.read() != record):
             raise SharedOperationError("original found rollback record changed")
         phase = record["phase"]
-        if "running_predecessor" in record and phase in FOUND_CONFIG_PHASES:
-            raise SharedOperationError("RUNNING Found Config image reconciliation required")
-        # A joined RUNNING prefix can be interrupted before its first
-        # file-write intent. Only this bound phase has no staged inodes.
-        prefix = phase == "activating" and "running_predecessor" in record
+        if "stopped_predecessor" in record and complete:
+            raise SharedOperationError("STOPPED Found requires original joined restoration proof")
+        if {"running_predecessor", "stopped_predecessor"} & record.keys() and phase in FOUND_CONFIG_PHASES:
+            raise SharedOperationError("bound Found Config image reconciliation required")
+        # A joined RUNNING or STOPPED prefix can be interrupted before its
+        # first file-write intent. This bound phase has no staged inodes.
+        prefix = phase == "activating" and (
+            "running_predecessor" in record or "stopped_predecessor" in record)
         if prefix and source is None and pin is None and not complete:
             return self._persist_found_checkpoint(record, {
                 **record, "phase": FOUND_RESTORING,
@@ -2323,6 +2551,23 @@ class SharedApplyOperation:
         return self._persist_found_checkpoint(record, {
             **record, "found": {**record["found"], "restoring": restoring},
         }, bound_attest)
+
+    def _finish_stopped_found_prelaunch_rollback(self, record: dict, sealed_plan: bytes, *,
+                                                  bound_attest) -> dict:
+        """Clear a joined file obligation only with exact inert and restored proof."""
+        from auto_detect_destination_commit import _StoppedFoundRestoreFileWitness
+        _validate_record(record)
+        if (record["phase"] != FOUND_RESTORING or "stopped_predecessor" not in record or
+                self.read() != record or type(sealed_plan) is not bytes or
+                not 0 < len(sealed_plan) <= MAX_FOUND_PLAN or
+                hashlib.sha256(sealed_plan).hexdigest() != record["found"]["plan_sha256"] or
+                type(bound_attest) is not _StoppedFoundRestoreFileWitness or
+                bound_attest.store is not self or not bound_attest.restoration_ready):
+            raise SharedOperationError("original STOPPED Found restoration scope refused")
+        restored = {k: v for k, v in record.items() if k not in ("found", "stopped_predecessor")}
+        restored["phase"] = "restored"
+        _validate_record(restored)
+        return self._persist_found_checkpoint(record, restored, bound_attest)
 
     def _finish_running_found_rollback(self, record: dict, sealed_plan: bytes, *,
                                        config_fd: int, config_digest: str, first, observe) -> dict:
@@ -3735,15 +3980,34 @@ class SharedApplyOperation:
             raise SharedOperationError("common Apply record size exceeded")
         if not _exists(self.root):
             self.root.mkdir(mode=0o700)
-        _secure(self.root, directory=True, owner=self.owner)
+        root_before = _secure(self.root, directory=True, owner=self.owner)
         # No directory entry is ever removed automatically during recovery;
         # a failed temporary write is preserved and blocks mutations.
         entries = set(os.listdir(self.root))
         if entries not in (set(), {RECORD}):
             raise SharedOperationError("untrusted common Apply root")
+        target = self.root / RECORD
+        def file_pin(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mode,
+                    info.st_uid, info.st_gid, info.st_nlink,
+                    info.st_ctime_ns, info.st_mtime_ns)
+        prior = (file_pin(_secure(target, directory=False, owner=self.owner))
+                 if RECORD in entries else None)
         temporary = self.root / ("." + detail["id"] + ".pending")
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR |
                      getattr(os, "O_NOFOLLOW", 0), 0o600)
+        def verify_writer_image(path):
+            # The same inode and size do not prove the bytes we wrote.
+            # Read the bounded record through the retained writer descriptor;
+            # refuse an observed change without rewriting or removing evidence.
+            pinned = os.fstat(fd)
+            if (pinned.st_size != len(raw) or
+                    file_pin(_secure(path, directory=False, owner=self.owner)) != file_pin(pinned) or
+                    os.pread(fd, MAX_RECORD + 1, 0) != raw or
+                    file_pin(os.fstat(fd)) != file_pin(pinned) or
+                    file_pin(_secure(path, directory=False, owner=self.owner)) != file_pin(pinned)):
+                raise SharedOperationError("common Apply writer image changed")
+            return pinned
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb", closefd=False) as stream:
@@ -3755,21 +4019,29 @@ class SharedApplyOperation:
             # Persist the directory entry, then sync the SAME published
             # inode before any caller observes a terminal checkpoint.
             # No extra scratch, journal, rewrite or timestamp adjustment.
-            target = self.root / RECORD
+            # A failed or delayed write must not overwrite an unexpected
+            # prior image. Recheck the namespace and observed inodes after
+            # the temporary fsync, while the original owner still holds FD9.
+            # Keep the pending evidence on refusal; recovery remains blocked.
+            root_now = _secure(self.root, directory=True, owner=self.owner)
+            if ((root_now.st_dev, root_now.st_ino) != (root_before.st_dev, root_before.st_ino) or
+                    set(os.listdir(self.root)) != entries | {temporary.name} or
+                    (prior is not None and file_pin(_secure(
+                        target, directory=False, owner=self.owner)) != prior) or
+                    file_pin(_secure(temporary, directory=False, owner=self.owner)) !=
+                    file_pin(os.fstat(fd))):
+                raise SharedOperationError("prior common Apply record changed before publication")
+            verify_writer_image(temporary)
             os.replace(temporary, target)
             dirfd = os.open(self.root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                             getattr(os, "O_NOFOLLOW", 0))
             try:
                 os.fsync(dirfd)
-                pinned = os.fstat(fd)
-                named = _secure(target, directory=False, owner=self.owner)
+                pinned = verify_writer_image(target)
                 identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mode,
                                        st.st_uid, st.st_gid, st.st_nlink)
-                if identity(pinned) != identity(named) or pinned.st_size != len(raw):
-                    raise SharedOperationError("published common Apply inode changed")
                 os.fsync(fd)
-                if (identity(os.fstat(fd)) != identity(pinned) or
-                        identity(_secure(target, directory=False, owner=self.owner)) != identity(pinned)):
+                if identity(verify_writer_image(target)) != identity(pinned):
                     raise SharedOperationError("published common Apply inode changed")
             finally:
                 os.close(dirfd)
@@ -5173,8 +5445,8 @@ def restored_retired_found_owner(record: dict | None) -> bool:
             not any(key in record for key in ("found", "failure")))
 
 
-def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
-    """Read-only FD9 admission for a disabled List/All Found successor.
+def native_bound_stopped_gui_gate(operation: str | None = None, *, start_found: bool = False) -> int:
+    """Read-only FD9 admission for an explicitly selected List/All Found successor.
 
     Stage/execution admission is NOT a physical permit. The original locked
     PHP/Python P1 writer and terminal owner reattest Config, immutable roots,
@@ -5194,6 +5466,8 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
             (operation is not None and
              (type(operation) is not str or not OP_ID.fullmatch(operation)))):
         raise SharedOperationError("bound GUI gate original native FD9 required")
+    if type(start_found) is not bool or (start_found and operation is None):
+        raise SharedOperationError("bound GUI gate explicit Found Start scope required")
     require_lifecycle_lock()
     store = SharedApplyOperation(owner=0)
     record = store.read()
@@ -5219,6 +5493,8 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
     detail, pin = committed_owner(record), committed_manifest(record)
     old_work = WORK / detail["id"]
     retired = pin["schema"] == 2
+    if start_found and (retired or record["phase"] != "committed" or detail["page"] != "strategies"):
+        raise SharedOperationError("bound GUI gate Found Start predecessor refused")
 
     def observe_retired():
         # The same original FD9/P2a lifetime as the private retired save.
@@ -5261,7 +5537,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
                 raise SharedOperationError("bound GUI gate retired proof changed")
             return proof, hashlib.sha256(raw).hexdigest(), idle
 
-    def observe_old():
+    def observe_old(explicit_disable=False):
         require_lifecycle_lock()
         if store.read() != record:
             raise SharedOperationError("bound GUI gate journal changed")
@@ -5272,10 +5548,15 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
             if (root["service"]["enabled"] is not True or
                     root["service"]["target_mode"] != "auto"):
                 raise SharedOperationError("bound GUI gate retired Auto root required")
-        elif (root["service"]["enabled"] is not False or
+        elif (not (root["service"]["enabled"] is False or
+                   ((explicit_disable or start_found) and detail["page"] == "strategies" and
+                    root["service"]["enabled"] is True)) or
                 root["service"]["target_mode"] not in ("list", "all") or
                 inspect_inert_release(old_work / "release", owner_uid=0) != "inactive"):
             raise SharedOperationError("bound GUI gate old root not inert")
+        if (start_found and root["service"]["enabled"] is False and
+                "general.enabled" not in plan["changed_fields"]):
+            raise SharedOperationError("bound GUI gate Found Start requires explicit enable")
         current = examine_shared(record)
         if (type(current) is not dict or current.get("state") != "stopped" or
                 current.get("source") != "native-common" or
@@ -5291,7 +5572,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
             raise SharedOperationError("bound GUI gate predecessor changed")
         return tree, kernel, history
 
-    previous = observe_old()
+    explicit_disable = False
     if operation is not None:
         if operation in (detail["id"], record["detail"]["id"]):
             raise SharedOperationError("bound GUI gate cannot reuse generation")
@@ -5322,7 +5603,7 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
         if (type(plan) is not dict or plan.get("page") != "strategies" or
                 plan.get("result") != "prepared" or
                 plan.get("dependencies") != detail["candidate"] or
-                type(general) is not dict or general.get("enabled") != "0" or
+                type(general) is not dict or general.get("enabled") != ("1" if start_found else "0") or
                 mode not in ("all", "list") or
                 type(plan.get("changed_fields")) is not list or
                 type(plan.get("found_intent")) is not dict or
@@ -5331,11 +5612,20 @@ def native_bound_stopped_gui_gate(operation: str | None = None) -> int:
                 type(plan.get("found_batch")) is not dict):
             raise SharedOperationError("bound GUI gate candidate not stopped Found")
         from auto_detect_destination_commit import _qualified_shared_found_batch
-        _qualified_shared_found_batch(plan["found_batch"])
+        qualified = _qualified_shared_found_batch(plan["found_batch"])
+        if start_found and not any(row[0] != row[1] for row in qualified.values()):
+            raise SharedOperationError("bound GUI gate Found Start requires a real Found change")
+        # A manually stopped enabled predecessor is not a running owner.
+        # OFF needs the explicit disable; ON needs the separate sealed Start scope.
+        explicit_disable = (not retired and detail["page"] == "strategies" and
+                            "general.enabled" in plan["changed_fields"])
         if verify_seal(work, owner=0) != signed:
             raise SharedOperationError("bound GUI gate candidate changed")
-    if observe_old() != previous:
+    previous = observe_old(explicit_disable)
+    if observe_old(explicit_disable) != previous:
         raise SharedOperationError("bound GUI gate previous owner changed")
+    if operation is not None and verify_seal(work, owner=0) != signed:
+        raise SharedOperationError("bound GUI gate candidate changed")
     return pin["schema"]
 
 
@@ -9956,6 +10246,9 @@ def native_lifecycle_gate(action: str | None = None, *,
                 "reason": ("original-stop-force-incomplete" if "stop_force" in record
                            else "original-stop-cleanup-incomplete"),
                 "phase": record["phase"], "safe_to_mutate": False}
+    if record is not None and {"found", "stopped_predecessor"} <= record.keys():
+        return {"state": "blocked", "reason": "bound-stopped-found-recovery-required",
+                "phase": record["phase"], "safe_to_mutate": False}
     if record is not None and {"found", "running_predecessor"} <= record.keys():
         return {"state": "blocked", "reason": "bound-running-found-recovery-required",
                 "phase": record["phase"], "safe_to_mutate": False}
@@ -10259,6 +10552,9 @@ def main(argv: list[str]) -> int:
     bound_gui_execute_request = (
         len(argv) == 4 and argv[1:3] == ["native-gate", "common-bound-stopped-execute"] and
         bool(OP_ID.fullmatch(argv[3])))
+    bound_gui_start_request = (len(argv) == 4 and
+        argv[1:3] == ["native-gate", "common-bound-stopped-found-start"] and
+        bool(OP_ID.fullmatch(argv[3])))
     native_gate_request = len(argv) in (2, 3) and argv[1] == "native-gate" and (
         len(argv) == 2 or argv[2] in (
             "common-apply", "common-recover-saved",
@@ -10314,7 +10610,7 @@ def main(argv: list[str]) -> int:
     ) and all(OP_ID.fullmatch(value) for value in argv[2:4])
     if not (inspection or found_pending or owner_witness or remove_prepared_context or remove_trial_context or remove_pin_trial or remove_verify_committed or remove_pair or remove_revert or review or finish_review or review_native or finish_review_native or recording or early_start or ipfw_attach or runtime_record or runtime_clear or recovery or archive_first or retry_context or retry_stage or retry_work or first_pristine or managed_recovery or finish or pristine or cold_restore or native_gate_request or bound_prepare_request or bound_retired_disable_build or bound_changed_auto_request or bound_saved_start_build_request or bound_saved_start_sealed_request or bound_saved_start_record_request or bound_remove_stop_request or bound_auto_stop_request or bound_stop_noop_request or
             bound_list_stopped_stage or bound_list_stopped_build or bound_inert_saved or
-            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_cold_build or auto_remove_recovery_build or auto_remove_recovery_read or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
+            bound_list_stage or bound_list_build or bound_voice_stage or bound_voice_build or bound_no_change_stage or bound_no_change_work or bound_gui_stage_request or bound_gui_execute_request or bound_gui_start_request or bound_start_request or bound_inert_stop_request or bound_inert_exit_request or bound_stop_continuation_request or bound_stop_finalization_request or bound_cleanup_request or bound_force_request or pending_auto_stop_request or auto_remove_cold_build or auto_remove_recovery_build or auto_remove_recovery_read or running_auto_recovery_build or running_auto_recovery_abort or running_auto_changed_build or running_auto_rebuild):
         print("usage: shared_apply_operation.py inspect|record PHASE ID PAGE BASE CANDIDATE FIELDS",
               file=sys.stderr)
         return 64
@@ -10359,7 +10655,18 @@ def main(argv: list[str]) -> int:
                 stderr_code=argv[4] if len(argv) == 5 else None)
             print("original-ipfw-attach=refused")
         elif found_pending:
-            record = SharedApplyOperation().read()
+            store = SharedApplyOperation()
+            record = store.read()
+            if record is not None and {"found", "stopped_predecessor"} <= record.keys():
+                # Publish only the ID for the existing dedicated Found recovery
+                # parent. Generic inspect and lifecycle gates stay blocked;
+                # this read-only selector cannot authorize a physical action.
+                if not sys.platform.startswith("freebsd") or os.geteuid() != 0:
+                    raise SharedOperationError("STOPPED Found recovery scope refused")
+                _read_stopped_found_preimage(record)
+                require_lifecycle_lock()
+                if store.read() != record:
+                    raise SharedOperationError("STOPPED Found recovery owner changed")
             if record is not None and {"found", "running_predecessor"} <= record.keys():
                 # The original Found recovery dispatcher now owns this
                 # joined scope. Generic inspect/lifecycle remain fenced.
@@ -10537,6 +10844,10 @@ def main(argv: list[str]) -> int:
         elif bound_gui_execute_request:
             schema = native_bound_stopped_gui_gate(argv[3])
             print("bound-stopped-schema=" + str(schema))
+        elif bound_gui_start_request:
+            if native_bound_stopped_gui_gate(argv[3], start_found=True) != 1:
+                raise SharedOperationError("bound GUI gate Found Start schema refused")
+            print("bound-stopped-found-start=qualified")
         elif native_gate_request:
             action = argv[2] if len(argv) == 3 else None
             state = native_lifecycle_gate(action)
@@ -10629,6 +10940,8 @@ def main(argv: list[str]) -> int:
             print("reviewed-legacy-restored")
         elif inspection:
             record = SharedApplyOperation(owner=0).read()
+            if record is not None and {"found", "stopped_predecessor"} <= record.keys():
+                raise SharedOperationError("STOPPED Found requires dedicated recovery")
             if record is not None and {"found", "running_predecessor"} <= record.keys():
                 raise SharedOperationError("RUNNING Found requires dedicated recovery")
             if record is None:

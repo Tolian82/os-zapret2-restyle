@@ -21,6 +21,8 @@ namespace {
         public bool $saveFails = false;
         public bool $raceAfterSave = false;
         public bool $relockFailsAfterSave = false;
+        public bool $firstUnlockFails = false;
+        public int $unlocks = 0;
         public function __construct(array $state) { $this->disk = $state; }
         public function lock(): void {
             if ($this->relockFailsAfterSave && $this->saves > 0) {
@@ -30,7 +32,12 @@ namespace {
             $this->locks = 1;
             FakeModel::$state = $this->disk; // Native Config::lock(reload=true)
         }
-        public function unlock(): void { $this->locks = 0; }
+        public function unlock(): void {
+            $this->locks = 0;
+            if (++$this->unlocks === 1 && $this->firstUnlockFails) {
+                throw new \RuntimeException('simulated lost Config unlock acknowledgement');
+            }
+        }
         public function save(array $audit): void {
             verify($this->locks === 1, 'native save without Config lock');
             $this->saves++;
@@ -236,6 +243,14 @@ namespace {
     verify(\OPNsense\Zapret\Native\SharedApplyConfigWorker::main(
         ['shared_apply_config.php','managed-apply',$id,'strategies','--queue-fd=3'])===64,
         'managed learning parent admitted prematurely');
+    foreach ([
+        ['shared_apply_config.php','found-bound-save',$id,'strategies','0','--stopped-predecessor'],
+        ['shared_apply_config.php','found-save',$id,'strategies','1','--stopped-predecessor'],
+        ['shared_apply_config.php','found-bound-save',$id,'strategies','1','--stopped-predecessor','--queue-fd=3']
+    ] as $invalidStopped) {
+        verify(\OPNsense\Zapret\Native\SharedApplyConfigWorker::main($invalidStopped)===64,
+            'invalid stopped predecessor selector admitted');
+    }
     echo "S14_MANAGED_CONFIG_ADAPTER=PASS\n";
 
     $config->disk['strategylab']['enablequic'] = '0';
@@ -680,6 +695,45 @@ namespace {
     } catch (\RuntimeException $expected) {}
     verify($refused->saves === 0 && $refused->locks === 0,
            'Config changed despite absent found-save WAL');
+
+    // A lost reply from the durable intent or first unlock is uncertainty,
+    // not an ordinary failure before the transaction reached Config.
+    foreach ([$nativeFound, $unchangedFound] as $boundaryPlan) {
+        $hasChanges = count($boundaryPlan['changed_fields']) > 0;
+        $boundaryBase = $hasChanges ? $config->disk : $orig->disk;
+        foreach (['intent-reply', 'unlock-reply'] as $fault) {
+            $boundary = new FakeConfig($boundaryBase);
+            $boundary->firstUnlockFails = $fault === 'unlock-reply';
+            $phases = [];
+            $scopes = 0;
+            $caught = null;
+            try {
+                SharedConfigCommit::persistFoundUnderOriginalOwner(
+                    $boundaryPlan, 'strategies', $boundary, static fn()=>new FakeModel(),
+                    static function (callable $run) use (&$scopes): string {
+                        $scopes++;
+                        return $run();
+                    },
+                    static fn(string $stage, string $digest): bool => true,
+                    static function (string $phase) use (&$phases, $fault): bool {
+                        $phases[] = $phase; // The original durable-intent stand-in.
+                        if ($fault === 'intent-reply') {
+                            throw new \RuntimeException('lost durable intent acknowledgement');
+                        }
+                        return true;
+                    }
+                );
+            } catch (\RuntimeException $error) { $caught = $error; }
+            verify($caught instanceof \OPNsense\Zapret\Native\SharedConfigSaveUncertain,
+                'Found outcome lost uncertainty at '.$fault.' / changed='.(int)$hasChanges);
+            $expectedSaves = (int)($fault === 'unlock-reply' && $hasChanges);
+            verify($boundary->saves === $expectedSaves && $boundary->locks === 0 &&
+                $boundary->unlocks === 1 && $scopes === 1 && $phases === ['found-config-saving'],
+                'uncertain Found boundary retried or advanced Config');
+            verify($boundary->disk === ($expectedSaves ? $boundaryPlan['candidate'] : $boundaryBase),
+                'uncertain Found boundary unexpectedly changed Config');
+        }
+    }
 
     // Native IO error after the durable intent: no automatic rollback or
     // invented restored. The saved outcome is uncertain.

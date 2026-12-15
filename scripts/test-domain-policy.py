@@ -99,6 +99,81 @@ class DomainPolicyTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(policy.AutoDomainPolicyError):
                 policy.PublicSuffixList(data, hashlib.sha256(data).hexdigest())
 
+    def test_psl_reuses_only_verified_immutable_parsed_rules(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'public_suffix_list.dat'
+            raw = policy.PSL_PATH.read_bytes() + b'\n// cache fixture\n'
+            metadata = json.loads(policy.PSL_PATH.with_suffix('.json').read_text())
+            metadata['sha256'] = hashlib.sha256(raw).hexdigest()
+            target.write_bytes(raw)
+            meta = target.with_suffix('.json')
+            meta.write_text(json.dumps(metadata))
+            with patch.object(policy, '_ascii_host', wraps=policy._ascii_host) as parse:
+                first = policy.PublicSuffixList.load(target)
+                self.assertGreater(parse.call_count, 0)
+                parse.reset_mock()
+                second = policy.PublicSuffixList.load(target)
+                self.assertEqual(parse.call_count, 0)
+                self.assertIs(first.exact, second.exact)
+                self.assertIsInstance(second.exact, frozenset)
+                self.assertIsInstance(second.wildcard, frozenset)
+                self.assertIsInstance(second.exception, frozenset)
+                first.counts['ICANN'] = 0
+                self.assertGreater(second.counts['ICANN'], 0)
+                first.exact = frozenset()
+                self.assertIn('com', second.exact)
+                # Revalidate metadata even on a hit, without rebuilding identical rules.
+                metadata['commit'] = 'b' * 40
+                meta.write_text(json.dumps(metadata))
+                third = policy.PublicSuffixList.load(target)
+                self.assertEqual(third.commit, 'b' * 40)
+                self.assertEqual(parse.call_count, 0)
+                control = policy.PublicSuffixList.load(target, use_cache=False)
+                self.assertGreater(parse.call_count, 0)
+                self.assertEqual((control.exact, control.wildcard, control.exception, control.counts),
+                                 (third.exact, third.wildcard, third.exception, third.counts))
+                # Same-length replacement must never be treated as a hit on old bytes.
+                self.assertIn(b'\ncom\n', raw)
+                self.assertNotIn(b'\nxqz\n', raw)
+                changed = raw.replace(b'\ncom\n', b'\nxqz\n', 1)
+                self.assertEqual(len(changed), len(raw))
+                self.assertNotEqual(changed, raw)
+                before = target.stat()
+                target.write_bytes(changed)
+                os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+                with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'psl_hash_mismatch'):
+                    policy.PublicSuffixList.load(target)
+                metadata['sha256'] = hashlib.sha256(changed).hexdigest()
+                meta.write_text(json.dumps(metadata))
+                parse.reset_mock()
+                fresh = policy.PublicSuffixList.load(target)
+                self.assertGreater(parse.call_count, 0)
+                self.assertEqual(fresh.sha256, metadata['sha256'])
+                self.assertIsNot(fresh.exact, third.exact)
+                self.assertEqual(fresh.registrable_domain('a.example.xqz'), 'example.xqz')
+                with self.assertRaises(policy.AutoDomainPolicyError):
+                    third.registrable_domain('a.example.xqz')
+                metadata['source'] = 'https://unqualified.invalid/list'
+                meta.write_text(json.dumps(metadata))
+                with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'invalid_psl_metadata'):
+                    policy.PublicSuffixList.load(target)
+                metadata['source'] = 'https://github.com/publicsuffix/list'
+                meta.write_text(json.dumps(metadata))
+                # A warm cache is not permission to use missing data or a symlink.
+                target.unlink()
+                with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'psl_unavailable'):
+                    policy.PublicSuffixList.load(target)
+                target.symlink_to(policy.PSL_PATH)
+                with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'psl_unavailable'):
+                    policy.PublicSuffixList.load(target)
+
+    def test_psl_warm_cache_cannot_hide_missing_idna(self):
+        policy.PublicSuffixList.load()
+        with patch.dict(sys.modules, {'idna': None}):
+            with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'idna_unavailable'):
+                policy.PublicSuffixList.load()
+
     def test_missing_idna_is_explicit_and_not_stdlib_fallback(self):
         with patch.dict(sys.modules, {'idna': None}):
             with self.assertRaisesRegex(policy.AutoDomainPolicyError, 'idna_unavailable'):

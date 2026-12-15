@@ -7,7 +7,7 @@ A stopped old owner and a genuinely empty first-install scope are distinct.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import stat
@@ -406,6 +406,224 @@ def _require_candidate_wan_address(device: str) -> None:
         raise QuiescentPreimageRefused("S13_RUNNING_WAN_ADDRESS_UNAVAILABLE")
 
 
+def _attest_stopped_found_prepared_locked(record: dict, *, config_fd: int,
+                                         config_digest: str) -> QuiescentPreimage:
+    """Private STOPPED+ON Found PREPARED observation, not a Start permit.
+
+    The existing semantic continuation owns P2 and verifies the Found CAS.
+    Reuse the original inert stopped observer and inherited Config FD4;
+    never reacquire P2, mutate a file, or advance the journal here.
+    """
+    return _observe_stopped_found_preimage_locked(record, config_fd=config_fd,
+        config_digest=config_digest, prefix=False)
+
+
+def _attest_stopped_found_prefix_locked(record: dict, *, config_fd: int,
+                                       config_digest: str) -> QuiescentPreimage:
+    """Re-attest the exact durable pre-write pin, with no mutation authority.
+
+    This is still a read-only observation under the caller's original
+    FD9/Config/P2 scope, before any file stage or physical activation.
+    """
+    return _observe_stopped_found_preimage_locked(record, config_fd=config_fd,
+        config_digest=config_digest, prefix=True)
+
+
+def _attest_stopped_found_file_locked(record: dict, *, config_fd: int,
+                                      config_digest: str, recovery: bool = False) -> QuiescentPreimage:
+    """Recheck the exact inert owner; recovery does not require candidate IP."""
+    return _observe_stopped_found_preimage_locked(record, config_fd=config_fd,
+        config_digest=config_digest, prefix=True, file_phase=True, recovery=recovery)
+
+
+@dataclass(frozen=True)
+class _StoppedFoundInstalledTreeEvidence:
+    historical_preimage: QuiescentPreimage
+    installed_release_sha256: str
+    authorization: str = "NONE"
+    observed_kernel_state: str | None = None
+
+
+def _attest_stopped_found_installed_tree_locked(record: dict, *, config_fd: int,
+                                                config_digest: str) -> _StoppedFoundInstalledTreeEvidence:
+    """Read-only tree evidence after a spent attempt; never restore or launch.
+
+    This is restricted to an exact installed candidate and its original old
+    backup, with no live process or changed kernel. The distinct evidence
+    type cannot be consumed as an ordinary inert preimage and does not qualify
+    Found postimages or authorize physical recovery.
+    """
+    return _observe_stopped_found_preimage_locked(record, config_fd=config_fd,
+        config_digest=config_digest, prefix=True, file_phase=True, installed_tree=True,
+        recovery=True)
+
+
+def _attest_stopped_found_installed_restore_intent_locked(record: dict, *, config_fd: int,
+                                                          config_digest: str) -> _StoppedFoundInstalledTreeEvidence:
+    """Re-observe the installed layout after the original durable rollback intent.
+
+    This is not a recovery selector: a later invocation cannot replay the
+    physical action merely because this nonterminal record remains present.
+    """
+    return _observe_stopped_found_preimage_locked(record, config_fd=config_fd,
+        config_digest=config_digest, prefix=True, file_phase=True, installed_tree=True,
+        restore_intent=True, recovery=True)
+
+
+def _observe_stopped_found_preimage_locked(record: dict, *, config_fd: int,
+                                            config_digest: str, prefix: bool,
+                                            file_phase: bool = False,
+                                            installed_tree: bool = False,
+                                            restore_intent: bool = False,
+                                            recovery: bool = False) -> QuiescentPreimage | _StoppedFoundInstalledTreeEvidence:
+    import json
+    import sys
+    from auto_detect_destination_commit import _attest_bound_inert_found_predecessor
+    from auto_detect_original_lock_handoff import CONFIG_PATH, assert_inherited_config_fd
+    from neutral_root_stage import verify_original_operation_pins, _verify_original_pinned_root
+    from neutral_shared_apply_source_gate import transferred_saved_config_fd4, _read, MAX_XML
+    from shared_apply_operation import (_validate_record, _stopped_found_preimage_pin,
+        _stopped_found_prepared_image, FOUND_FILE_PHASES, FOUND_RESTORING)
+    from shared_apply_seal import _stat
+
+    keys = {"schema", "phase", "detail", "previous", "manifest", "previous_manifest", "found"}
+    # Only an installed, inert candidate may reconcile an uncertain save
+    # against the distinct prior Config; ordinary file/forward readers stay fenced.
+    saving = (installed_tree and not restore_intent and recovery and
+              type(record) is dict and record.get("phase") == "found-config-saving")
+    if (not sys.platform.startswith("freebsd") or os.geteuid() != 0 or
+            type(config_fd) is not int or config_fd != 4 or type(record) is not dict or
+            type(recovery) is not bool or (recovery and not (prefix and file_phase)) or
+            set(record) != (keys | {"stopped_predecessor"} if prefix else keys) or
+            record["phase"] not in ({"activating", FOUND_RESTORING} | FOUND_FILE_PHASES |
+                ({"found-config-saving"} if saving else set())
+                if file_phase and prefix else {"activating" if prefix else "prepared"})):
+        raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_SCOPE")
+    _validate_record(record)
+    if installed_tree and (not prefix or not file_phase or
+            (saving and record["detail"]["base"] == record["detail"]["candidate"]) or
+            (not saving and record["phase"] != (FOUND_RESTORING if restore_intent else "found-files-written")) or
+            (restore_intent and record["found"].get("restoring") != {}) or
+            record["stopped_predecessor"].get("found_launch_claimed") is not True):
+        raise QuiescentPreimageRefused("STOPPED_FOUND_INSTALLED_TREE_SCOPE")
+    detail, prior = record["detail"], record["previous"]
+    pin, old_pin = record["manifest"], record["previous_manifest"]
+    if (pin["schema"] != 1 or old_pin["schema"] != 1 or
+            detail["page"] != "strategies" or prior["page"] != "strategies" or
+            detail["base"] != config_digest or prior["candidate"] != config_digest or
+            record["found"].get("runtime_mode") != "1" or
+            ((detail["base"] == detail["candidate"]) != (detail["changed_fields"] == []))):
+        raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_OWNER_SCOPE")
+    store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
+    old_work, work = WORK / prior["id"], WORK / detail["id"]
+    old_release, release = old_work / "release", work / "release"
+    name = COMMON_ACTIVE.name
+    backup_root = COMMON_ACTIVE.with_name("runtime-v2-backups")
+
+    def observe():
+        require_lifecycle_lock()
+        assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
+        if store.read() != record:
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_WAL_CHANGED")
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        old, new = (json.loads(_verify_original_pinned_root(detail=d, binding=p,
+                    parent=WORK, owner_uid=0))["service"]
+                    for d, p in ((prior, old_pin), (detail, pin)))
+        if (type(old["enabled"]) is not bool or new["enabled"] is not True or
+                old["target_mode"] not in ("all", "list") or
+                new["target_mode"] not in ("all", "list") or
+                (not old["enabled"] and (detail["base"] == detail["candidate"] or
+                    "general.enabled" not in detail["changed_fields"])) or
+                inspect_inert_release(release, owner_uid=0) != "inactive"):
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_INERT_SCOPE")
+        # Compare the same inherited descriptor, never call PHP preflight
+        # while Config is held. The original prior sealed XML is the source.
+        config = transferred_saved_config_fd4(
+            _read(old_work / "candidate.xml", 0, MAX_XML), config_fd)
+        _stat(COMMON_ACTIVE.parent, 0, directory=True)
+        if _present(backup_root):
+            _stat(backup_root, 0, directory=True)
+        backup = backup_root / f"{name}-{detail['id']}"
+        if (any(p.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                   f"{name}.rollback-old."))
+                for p in COMMON_ACTIVE.parent.iterdir()) or
+                (not installed_tree and _present(backup)) or
+                _present(backup_root / f"{name}-{detail['id']}-aborted-stage")):
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_ATOMIC_RESIDUE")
+        if any((m["rule_base"], m["rule_max"]) != (19000, 19099)
+               for m in (shared_release_manifest(old_release), shared_release_manifest(release))):
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_KERNEL_SCOPE")
+        if installed_tree:
+            if not _present(backup) or not _present(COMMON_ACTIVE):
+                raise QuiescentPreimageRefused("STOPPED_FOUND_INSTALLED_TREE_REQUIRED")
+            _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+            tree = _full_prior_tree(old_work, backup, 0)
+            candidate_tree = _full_prior_tree(work, COMMON_ACTIVE, 0)
+            if tree == candidate_tree:
+                raise QuiescentPreimageRefused("STOPPED_FOUND_INSTALLED_TREE_AMBIGUOUS")
+            if inspect_inert_release(old_release, owner_uid=0) != "inactive":
+                raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_INERT_SCOPE")
+            _safe_empty_directory(PRODUCER_ROOT, 0)
+            kernel = _empty_kernel(old_release)
+        else:
+            tree, kernel = _attest_bound_inert_found_predecessor(record)
+            candidate_tree = None
+        if _empty_kernel(release) != kernel:
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_KERNEL_CHANGED")
+        # The canonical actuator may load IPFW after consuming the launch
+        # claim. An empty loaded kernel can represent the same STOPPED owner,
+        # but only for recovery and only with the safe native default policy.
+        # Keep the actual observation for the repeated census below.
+        historical_absent = (prefix and recovery and
+            record["stopped_predecessor"].get("found_launch_claimed") is True and
+            record["stopped_predecessor"]["found_preimage"]["kernel_state"] == "native-kernel-absent")
+        if historical_absent and kernel == "native-managed-kernel-empty":
+            if _run(subprocess.run, ["/sbin/sysctl", "-n",
+                    "net.inet.ip.fw.default_to_accept"]) != "1\n":
+                raise QuiescentPreimageRefused("STOPPED_FOUND_RECOVERY_IPFW_POLICY")
+        wan = _sealed_candidate_wan(record, parent=WORK, owner_uid=0,
+                                    config_fd=config_fd, inert=True)
+        # Restore only to the same pinned inert owner. IP availability is a
+        # forward Start prerequisite, not a prerequisite for returning to STOPPED.
+        # The resolved device and full original preimage remain pinned below.
+        if not recovery:
+            _require_candidate_wan_address(wan)
+        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+        verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+        if (store.read() != record or transferred_saved_config_fd4(
+                _read(old_work / "candidate.xml", 0, MAX_XML), config_fd) != config):
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_CONFIG_CHANGED")
+        return QuiescentPreimage(detail["id"], pin["root_sha256"], prior["id"], tree,
+            detail["base"], detail["candidate"], wan, "committed-stopped", kernel,
+            "inert-no-producer-data"), config, candidate_tree
+
+    first = observe()
+    if observe() != first:
+        raise QuiescentPreimageRefused("STOPPED_FOUND_PREPARED_OBSERVATION_CHANGED")
+    observed = first[0]
+    proof = observed
+    if prefix:
+        # Reconstruct only the immutable PREPARED image used by the original
+        # hash domain, never an alternative journal or a new operation.
+        prepared = _stopped_found_prepared_image(record)
+        # A consumed attempt does not change the preimage hash domain or
+        # authorize a replay. The full current WAL is checked by observe().
+        marker = {k: v for k, v in record["stopped_predecessor"].items()
+                  if k not in ("found_launch_claimed", "activated_sha256")}
+        # Compare the complete historical pin, projecting only the one
+        # qualified kernel transition. No WAL rewrite or renewed claim.
+        if (recovery and record["stopped_predecessor"].get("found_launch_claimed") is True and
+                marker["found_preimage"]["kernel_state"] == "native-kernel-absent" and
+                observed.kernel_state == "native-managed-kernel-empty"):
+            proof = replace(observed, kernel_state="native-kernel-absent")
+        if _stopped_found_preimage_pin(prepared, proof) != marker:
+            raise QuiescentPreimageRefused("STOPPED_FOUND_PREWRITE_PIN_CHANGED")
+    if installed_tree:
+        return _StoppedFoundInstalledTreeEvidence(proof, first[2],
+            observed_kernel_state=observed.kernel_state)
+    return proof
+
+
 def _attest_quiescent(*, generation: str, native: NativeParity,
                       effective: EffectiveSnapshot, enabled: bool,
                       parent: Path, journal_root: Path, owner_uid: int,
@@ -550,13 +768,78 @@ class StagedBoundRuntimeReceipt:
     idle_producer: tuple | None = None
 
 
+@dataclass(frozen=True)
+class _StoppedFoundStagedEvidence:
+    """In-flight joined readback, not a launch, Config or recovery permit."""
+    runtime: StagedBoundRuntimeReceipt
+    running_sha256: str
+    authorization: str = "NONE"
+
+
+def _attest_stopped_found_staged_locked(record: dict, *, preimage: QuiescentPreimage,
+                                         config_fd: int, config_digest: str,
+                                         destination_fd: int, config_stage: str | None = None) -> _StoppedFoundStagedEvidence:
+    """Observe an already staged STOPPED+ON Found attempt under original P2.
+
+    This is not a new caller of the physical actuator. Require the exact
+    in-flight preimage and spent claim, not a reconstructed cold preimage.
+    The ordinary staged/activated writer continues to refuse joined records.
+    """
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9)):
+        raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_P2_SCOPE")
+    return _observe_bound_quiescent_staged_under_fd9(record, preimage=preimage,
+        config_fd=config_fd, config_digest=config_digest, _stopped_found_fd=destination_fd,
+        _stopped_found_config_stage=config_stage)
+
+
+@dataclass(frozen=True)
+class _StoppedFoundRollbackEvidence:
+    """In-flight candidate observation for rollback only; never forward staged evidence."""
+    runtime: StagedBoundRuntimeReceipt
+    process_identity: str | tuple | None
+    authorization: str = "NONE"
+
+
+def _attest_stopped_found_rollback_locked(record: dict, *, preimage: QuiescentPreimage,
+                                           config_fd: int, config_digest: str,
+                                           destination_fd: int) -> _StoppedFoundRollbackEvidence:
+    """Qualify the same claimed installed candidate, including partial launch.
+
+    No process or firewall mutation. Do not equate missing WAN address,
+    missing pidfiles or a failed process observation with a restored owner.
+    """
+    if (type(destination_fd) is not int or destination_fd < 3 or
+            destination_fd in (config_fd, 9)):
+        raise QuiescentPreimageRefused("STOPPED_FOUND_ROLLBACK_P2_SCOPE")
+    return _observe_bound_quiescent_staged_under_fd9(record, preimage=preimage,
+        config_fd=config_fd, config_digest=config_digest,
+        _stopped_found_fd=destination_fd, _stopped_found_rollback=True)
+
+
 def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: QuiescentPreimage,
                                             config_fd: int, config_digest: str,
                                             queue_fd: int | None = None,
                                             saved: bool = False,
                                             _auto_remove_recovery: bool = False,
                                             _auto_remove_cold: bool = False) -> StagedBoundRuntimeReceipt:
-    """Reversible ordinary cutover before Config::save, not cold recovery.
+    """Original ordinary staged reader; joined Found stays fenced."""
+    return _observe_bound_quiescent_staged_under_fd9(record, preimage=preimage,
+        config_fd=config_fd, config_digest=config_digest, queue_fd=queue_fd, saved=saved,
+        _auto_remove_recovery=_auto_remove_recovery, _auto_remove_cold=_auto_remove_cold)
+
+
+def _observe_bound_quiescent_staged_under_fd9(record: dict, *, preimage: QuiescentPreimage,
+                                            config_fd: int, config_digest: str,
+                                            queue_fd: int | None = None,
+                                            saved: bool = False,
+                                            _auto_remove_recovery: bool = False,
+                                            _auto_remove_cold: bool = False,
+                                            _stopped_found_fd: int | None = None,
+                                            _stopped_found_rollback: bool = False,
+                                            _stopped_found_config_stage: str | None = None
+                                            ) -> StagedBoundRuntimeReceipt | _StoppedFoundStagedEvidence | _StoppedFoundRollbackEvidence:
+    """Reversible physical readback before Config::save, not cold recovery.
 
     Use the original in-flight quiescent preimage, not a reconstruction
     of the old state after installation. Inert and learning candidates
@@ -586,15 +869,27 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                 type(record) is not dict or type(preimage) is not QuiescentPreimage or
                 type(config_fd) is not int or config_fd < 3 or config_fd == 9 or
                 type(saved) is not bool or type(_auto_remove_recovery) is not bool or
-                type(_auto_remove_cold) is not bool or (_auto_remove_cold and _auto_remove_recovery)):
+                type(_auto_remove_cold) is not bool or (_auto_remove_cold and _auto_remove_recovery) or
+                type(_stopped_found_rollback) is not bool or
+                (_stopped_found_rollback and _stopped_found_fd is None) or
+                _stopped_found_config_stage not in (None, "confirm", "saved", "final") or
+                (_stopped_found_config_stage is not None and
+                 (_stopped_found_fd is None or _stopped_found_rollback))):
             raise QuiescentPreimageRefused("BOUND_STAGED_NATIVE_SCOPE_REQUIRED")
         require_lifecycle_lock()
         assert_inherited_config_fd(config_fd, CONFIG_PATH, owner_uid=None)
         store = SharedApplyOperation(DEFAULT_ROOT, owner=0)
-        phases = (AUTO_REMOVE_COLD_POSTINSTALL_PHASES if _auto_remove_cold else
+        joined = _stopped_found_fd is not None
+        config_stage = _stopped_found_config_stage
+        phases = (({None: "found-files-written", "confirm": "found-config-saving",
+                    "saved": "found-config-saved", "final": "found-config-saved"}[config_stage],) if joined else
+                  AUTO_REMOVE_COLD_POSTINSTALL_PHASES if _auto_remove_cold else
                   AUTO_REMOVE_RECOVERY_POSTINSTALL_PHASES if _auto_remove_recovery else ("activating","activated"))
-        if (store.read() != record or record["phase"] not in phases or
-                "found" in record or record.get("manifest", {}).get("schema") not in (1, 2) or
+        saving_rollback = (joined and _stopped_found_rollback and
+            record["phase"] == "found-config-saving" and
+            record["detail"]["base"] != record["detail"]["candidate"])
+        if (store.read() != record or (record["phase"] not in phases and not saving_rollback) or
+                ("found" in record) != joined or record.get("manifest", {}).get("schema") not in (1, 2) or
                 record.get("previous_manifest", {}).get("schema", 1) not in (1, 2) or
                 (saved and record["phase"] != "activated")):
             raise QuiescentPreimageRefused("BOUND_STAGED_ORDINARY_REQUIRED")
@@ -602,6 +897,52 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         learning = pin["schema"] == 2
         retired = record.get("previous_manifest", {}).get("schema") == 2
         prior_idle = preimage.idle_producer
+        if joined:
+            from auto_detect_destination_commit import (
+                _assert_inherited_destination_fd, _read_native_found_wal_context,
+                _attest_found_after_locked, _qualified_shared_found_batch)
+            from auto_detect_gui_hostlist import AUTO_LOCK
+            from neutral_shared_apply_source_gate import transferred_saved_config_fd4, _read, MAX_XML
+            from shared_apply_operation import _stopped_found_prepared_image, _stopped_found_preimage_pin
+            observed_digest = detail["base"] if config_stage is None else detail["candidate"]
+            marker = {k: v for k, v in record.get("stopped_predecessor", {}).items()
+                      if k != "activated_sha256"}
+            if (saved or _auto_remove_cold or _auto_remove_recovery or config_fd != 4 or
+                    queue_fd is not None or type(_stopped_found_fd) is not int or
+                    _stopped_found_fd < 3 or _stopped_found_fd in (config_fd, 9) or
+                    learning or retired or config_digest != observed_digest or
+                    marker != {
+                        **_stopped_found_preimage_pin(_stopped_found_prepared_image(record), preimage),
+                        "found_launch_claimed": True}):
+                raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_SCOPE")
+            _assert_inherited_destination_fd(_stopped_found_fd, AUTO_LOCK, 0)
+            found_store, current, _raw, rows, targets, attest = _read_native_found_wal_context(
+                detail["id"], config_fd, running=False, stopped=True)
+            if (current != record or not any(row[0] != row[1] for row in
+                    _qualified_shared_found_batch(rows).values())):
+                raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_INTENT_CHANGED")
+
+            def joined_source():
+                _assert_inherited_destination_fd(_stopped_found_fd, AUTO_LOCK, 0)
+                if (found_store.read() != record or store.read() != record or attest() is not True or
+                        not _attest_found_after_locked(rows, targets, record, uid=0)):
+                    raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_POSTIMAGE_CHANGED")
+                config_owner = record["previous"]["id"] if config_stage is None else detail["id"]
+                config = transferred_saved_config_fd4(
+                    _read(WORK / config_owner / "candidate.xml", 0, MAX_XML), config_fd)
+                wan = _sealed_candidate_wan(record, parent=WORK, owner_uid=0,
+                                            config_fd=config_fd, inert=True)
+                if not _stopped_found_rollback:
+                    _require_candidate_wan_address(wan)
+                if config_stage is not None:
+                    from neutral_schema3_saved_wan_preimage import _native_wan_locked
+                    if _native_wan_locked(config_fd) != wan:
+                        raise QuiescentPreimageRefused("STOPPED_FOUND_SAVED_WAN_CHANGED")
+                if (wan != preimage.verified_wan_device or store.read() != record or
+                        attest() is not True or not _attest_found_after_locked(rows, targets, record, uid=0)):
+                    raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_SOURCE_CHANGED")
+                _assert_inherited_destination_fd(_stopped_found_fd, AUTO_LOCK, 0)
+                return config, wan
         if _auto_remove_recovery and (saved or config_fd != 4 or queue_fd != 3 or
                 not learning or not retired or
                 record["auto_remove_recovery"]["activation"].get("launch_claimed") is not True or
@@ -633,7 +974,7 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
         old_id = None if prior is None else prior["id"]
         if (preimage.generation != detail["id"] or preimage.root_sha256 != pin["root_sha256"] or
                 preimage.config_base_sha256 != detail["base"] or
-                config_digest != detail["candidate" if saved else "base"] or
+                config_digest != detail["candidate" if saved or config_stage is not None else "base"] or
                 preimage.config_candidate_sha256 != detail["candidate"] or
                 preimage.previous_generation != old_id or preimage.authorization != "NONE" or
                 preimage.physical_transition_allowed or preimage.promotion_allowed or
@@ -673,6 +1014,12 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
             if store.read() != record:
                 raise QuiescentPreimageRefused("BOUND_STAGED_OWNER_CHANGED")
             verify_original_operation_pins(record=record, parent=WORK, owner_uid=0)
+            if joined:
+                source_before = joined_source()
+                if (any(p.name.startswith((f".{name}.stage.", f".{name}.old.",
+                                           f"{name}.rollback-old.")) for p in COMMON_ACTIVE.parent.iterdir()) or
+                        _present(backup.with_name(backup.name + "-aborted-stage"))):
+                    raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_RESIDUE")
             if _auto_remove_recovery or _auto_remove_cold:
                 from auto_detect_owner import _secure_bytes
                 from neutral_shared_apply_source_gate import transferred_saved_config_fd4
@@ -720,6 +1067,10 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                                 else _full_prior_tree(old_work, backup, 0))
                 if old_tree != preimage.previous_release_sha256:
                     raise QuiescentPreimageRefused("BOUND_STAGED_BACKUP_CHANGED")
+                if joined and (tree == old_tree or any(
+                        (m["rule_base"], m["rule_max"]) != (19000, 19099) for m in
+                        (shared_release_manifest(old_work / "release"), shared_release_manifest(release)))):
+                    raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_TREE_SCOPE")
             idle = None
             if not learning:
                 if prior_idle is not None:
@@ -734,16 +1085,53 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                     _safe_empty_directory(PRODUCER_ROOT, 0)
             process = pretraffic = None
             if enabled:
-                process = _running_native(release, owner_uid=0,
-                                          child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+                if _stopped_found_rollback:
+                    # Classify only explicit, complete native owner shapes. A
+                    # failed full observation must not fall through to a weaker
+                    # process identity or infer absence from a stale pidfile.
+                    from neutral_schema3_previous_physical import _running_native_engine_only
+                    child, monitor, daemon = (_present(p) for p in
+                        (CHILD_PID, MONITOR_PID, DAEMON_PID))
+                    if not (child or monitor or daemon):
+                        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                    elif child and not monitor and not daemon:
+                        process = _running_native_engine_only(release, owner_uid=0,
+                            child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+                            daemon_pidfile=DAEMON_PID)
+                    elif child and monitor:
+                        process = _running_native(release, owner_uid=0,
+                            child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
+                    else:
+                        raise QuiescentPreimageRefused("STOPPED_FOUND_ROLLBACK_PROCESS_RESIDUE")
+                else:
+                    process = _running_native(release, owner_uid=0,
+                                              child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID)
                 desired = shared_release_manifest(release)
                 if desired["rule_base"] != 19000 or desired["rule_max"] not in (19010, 19099):
                     raise QuiescentPreimageRefused("BOUND_STAGED_KERNEL_SCOPE_INVALID")
                 empty = {"rule_base": 19000, "rule_max": 19099, "rules": {}, "tables": {}}
                 # Stopped prior has an empty physical kernel, even when its
                 # sealed manifest describes previously enabled Voice rules.
-                verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
-                kernel = "native-managed-kernel-staged"
+                if _stopped_found_rollback:
+                    # Only the complete old empty kernel or the complete
+                    # reversible staged candidate is qualified. A mixed or
+                    # unreadable image stays refused, not "already stopped".
+                    try:
+                        kernel = _empty_kernel(release)
+                    except VoiceFirewallError:
+                        verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
+                        kernel = "native-managed-kernel-staged"
+                elif config_stage == "saved":
+                    from voice_firewall_transaction import plan_postcommit_cleanup
+                    plan_postcommit_cleanup(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
+                    kernel = "native-managed-kernel-saved"
+                elif config_stage == "final":
+                    from voice_firewall_transaction import verify_prior_state
+                    verify_prior_state(FreeBSDIPFWAdapter(19000, 19099), desired, desired)
+                    kernel = "native-managed-kernel-final"
+                else:
+                    verify_staged_state(FreeBSDIPFWAdapter(19000, 19099), empty, desired)
+                    kernel = "native-managed-kernel-staged"
                 if learning:
                     def attest():
                         return attest_bound_learning_staged_generation(record, config_fd)
@@ -787,15 +1175,51 @@ def attest_bound_quiescent_staged_under_fd9(record: dict, *, preimage: Quiescent
                 if (pins["release_sha256"] != tree or pins["pretraffic_sha256"] != pretraffic or
                         pins["running_sha256"] != _first_running_digest(release,process,config_fd=config_fd)):
                     raise QuiescentPreimageRefused("AUTO_REMOVE_COLD_STAGED_DURABLE_PIN_CHANGED")
-            return StagedBoundRuntimeReceipt(detail["id"], pin["root_sha256"], detail["base"],
+            receipt = StagedBoundRuntimeReceipt(detail["id"], pin["root_sha256"], detail["base"],
                                              tree, old_tree, process, kernel,
                                              config_digest, pretraffic,
                                              preimage.retired_ready_sha256, idle)
+            if joined:
+                if _stopped_found_rollback:
+                    from neutral_schema3_previous_physical import (
+                        CandidateEngineOnlyToken, _running_native_engine_only, _running_executable_identity)
+                    from neutral_shared_apply_source_gate import _s10_native_bound_engine_readback
+                    if process is None:
+                        _zero_processes((CHILD_PID, MONITOR_PID, DAEMON_PID))
+                        identity = None
+                    elif type(process) is CandidateEngineOnlyToken:
+                        engine = _s10_native_bound_engine_readback()
+                        identity = _running_executable_identity(process.pid, engine["engine_sha256"],
+                            executable=Path(CHILD_EXEC), runner=subprocess.run)
+                        if (_running_native_engine_only(release, owner_uid=0,
+                                child_pidfile=CHILD_PID, monitor_pidfile=MONITOR_PID,
+                                daemon_pidfile=DAEMON_PID) != process or
+                                _s10_native_bound_engine_readback() != engine):
+                            raise QuiescentPreimageRefused("STOPPED_FOUND_ROLLBACK_ENGINE_CHANGED")
+                    else:
+                        identity = _first_running_digest(release, process, config_fd=config_fd)
+                        if saving_rollback:
+                            from auto_detect_destination_commit import _stopped_found_activation_digest
+                            if (_stopped_found_activation_digest(_StoppedFoundStagedEvidence(receipt, identity)) !=
+                                    record["stopped_predecessor"]["activated_sha256"]):
+                                raise QuiescentPreimageRefused("STOPPED_FOUND_CONFIG_ROLLBACK_ACTIVATION_CHANGED")
+                    evidence = _StoppedFoundRollbackEvidence(receipt, identity)
+                else:
+                    evidence = _StoppedFoundStagedEvidence(receipt,
+                        _first_running_digest(release, process, config_fd=config_fd))
+                    if config_stage is not None:
+                        from auto_detect_destination_commit import _stopped_found_activation_digest
+                        if _stopped_found_activation_digest(evidence) != record["stopped_predecessor"]["activated_sha256"]:
+                            raise QuiescentPreimageRefused("STOPPED_FOUND_CONFIG_ACTIVATION_CHANGED")
+                if (joined_source() != source_before or store.read() != record):
+                    raise QuiescentPreimageRefused("STOPPED_FOUND_STAGED_SOURCE_CHANGED")
+                return evidence, source_before
+            return receipt
 
         first = observe()
         if observe() != first:
             raise QuiescentPreimageRefused("BOUND_STAGED_WITNESS_CHANGED")
-        return first
+        return first[0] if joined else first
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError):
         raise QuiescentPreimageRefused("BOUND_STAGED_PHYSICAL_ATTEST_REFUSED") from None

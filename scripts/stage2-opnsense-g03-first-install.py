@@ -377,8 +377,40 @@ def five_hostlist_native_apply(config_path: Path):
          running["shared_found"]["content"] == drafts["auto"],
          "FIVE_HOSTLIST_RUNNING_RESTART_OR_PERSISTENCE_UNVERIFIED")
 
-    need(run([str(service), "stop"]).returncode == 0 and status()["service"] == "stopped",
-         "FIVE_HOSTLIST_STOP_FAILED")
+    # Manual Stop preserves saved Enabled=ON. Under TZ6v5 §5.2 an Apply
+    # with requested ON must START; it is not the STOPPED SAVE_ONLY case.
+    def saved_enabled():
+        return ET.fromstring(config_path.read_bytes()).findtext("./OPNsense/Zapret/general/enabled")
+
+    def committed_new(before, label):
+        after = json.loads(journal.read_bytes())
+        need(after.get("phase") == "committed" and
+             re.fullmatch(r"[a-f0-9]{32}", after.get("detail", {}).get("id", "")) and
+             after["detail"]["id"] != json.loads(before)["detail"]["id"] and
+             "found" not in after and "stopped_predecessor" not in after and
+             "running_predecessor" not in after, label + "_WAL_NOT_COMMITTED")
+
+    def stop_preserving_config(label):
+        saved = config_path.read_bytes()
+        need(saved_enabled() == "1", label + "_ENABLED_NOT_ON")
+        need(run([str(service), "stop"]).returncode == 0 and
+             status()["service"] == "stopped" and config_path.read_bytes() == saved,
+             label + "_STOP_FAILED_OR_CONFIG_CHANGED")
+        await_stable_owner(label, running=False)
+
+    def set_enabled(enabled, label):
+        snapshot = read()
+        before = journal.read_bytes()
+        reply = apply({"general": {"enabled": enabled}}, snapshot, {})
+        need(reply.get("result") == "saved" and reply.get("applied") is True and
+             saved_enabled() == enabled and read()["editors"] == snapshot["editors"] and
+             status()["service"] == ("started" if enabled == "1" else "stopped"),
+             label + "_NOT_SAVED_OR_EDITORS_CHANGED")
+        committed_new(before, label)
+        await_stable_owner(label, running=(enabled == "1"))
+
+    stop_preserving_config("FIVE_HOSTLIST_INITIAL_MANUAL_STOP")
+    set_enabled("0", "FIVE_HOSTLIST_EXPLICIT_OFF")
     same_config = hashlib.sha256(config_path.read_bytes()).hexdigest()
 
     # TZ6V2 approved three-way user intent: two actual HTTPS submissions
@@ -427,6 +459,73 @@ def five_hostlist_native_apply(config_path: Path):
          hashlib.sha256(config_path.read_bytes()).hexdigest() == same_config,
          "FIVE_HOSTLIST_STOPPED_APPLY_STARTED_SERVICE_OR_CHANGED_CONFIG")
     need(invalid_confirmed, "FIVE_HOSTLIST_INVALID_DRAFT_LACKS_FIELD_ERROR")
+    print("FIVE_HOSTLIST_NATIVE_STOPPED_OFF=PASS_SAVE_ONLY", flush=True)
+
+    # Combine the explicit OFF -> ON Config change and changed Found in
+    # ONE genuine HTTPS request. Do not separately enable, then edit Found:
+    # that would leave the joined START + Config save route unqualified.
+    def plugin_xml_image(node):
+        # Ignore XML indentation between elements, not saved leaf values.
+        children = list(node)
+        text = node.text or ""
+        return (node.tag, tuple(sorted(node.attrib.items())),
+                "" if children and not text.strip() else text,
+                tuple((plugin_xml_image(child), (child.tail or "").strip())
+                      for child in children))
+
+    expected_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
+    need(expected_plugin is not None, "FIVE_HOSTLIST_COMBINED_MODEL_MISSING")
+    enabled_node = expected_plugin.find("./general/enabled")
+    need(enabled_node is not None and enabled_node.text == "0" and
+         status()["service"] == "stopped" and not pidfile.exists(),
+         "FIVE_HOSTLIST_COMBINED_OFF_PRECONDITION_FAILED")
+    await_stable_owner("FIVE_HOSTLIST_BEFORE_COMBINED", running=False)
+    enabled_node.text = "1"
+    combined_before = journal.read_bytes()
+    combined_snapshot = read()
+    combined_domain = "stopped-enable.example.org\n"
+    combined_reply = apply({"general": {"enabled": "1"}}, combined_snapshot,
+                           {"auto": combined_domain})
+    combined_plugin = ET.fromstring(config_path.read_bytes()).find("./OPNsense/Zapret")
+    combined_editors = read()["editors"]
+    need(combined_reply.get("result") == "saved" and combined_reply.get("applied") is True and
+         combined_plugin is not None and
+         plugin_xml_image(combined_plugin) == plugin_xml_image(expected_plugin) and
+         combined_editors["shared_found"]["content"] == combined_domain and
+         all(combined_editors[key] == row for key, row in combined_snapshot["editors"].items()
+             if key != "shared_found") and status()["service"] == "started" and
+         run([str(service), "status"]).returncode == 0,
+         "FIVE_HOSTLIST_COMBINED_ON_FOUND_NOT_COMMITTED_OR_STARTED")
+    committed_new(combined_before, "FIVE_HOSTLIST_COMBINED_ON_FOUND")
+    combined_record = json.loads(journal.read_bytes())
+    need(combined_record["detail"]["base"] == json.loads(combined_before)["detail"]["candidate"] and
+         combined_record["detail"]["base"] != combined_record["detail"]["candidate"] and
+         combined_record["detail"]["changed_fields"] == ["general.enabled"],
+         "FIVE_HOSTLIST_COMBINED_CONFIG_LINEAGE_UNVERIFIED")
+    await_stable_owner("FIVE_HOSTLIST_COMBINED_ON_FOUND", running=True)
+    print("FIVE_HOSTLIST_NATIVE_COMBINED_ON_FOUND=PASS_START", flush=True)
+
+    # Independently exercise changed Found with unchanged Enabled=ON after
+    # manual Stop. The same public HTTPS endpoint must commit and START.
+    stop_preserving_config("FIVE_HOSTLIST_ON_MANUAL_STOP")
+    on_config = config_path.read_bytes()
+    on_before = journal.read_bytes()
+    on_snapshot = read()
+    new_domain = "stopped-on.example.org\n"
+    on_reply = apply({}, on_snapshot, {"auto": new_domain})
+    expected_editors = on_snapshot["editors"]
+    actual_editors = read()["editors"]
+    need(on_reply.get("result") == "saved" and on_reply.get("applied") is True and
+         saved_enabled() == "1" and config_path.read_bytes() == on_config and
+         actual_editors["shared_found"]["content"] == new_domain and
+         all(actual_editors[key] == expected_editors[key] for key in expected_editors
+             if key != "shared_found") and status()["service"] == "started" and
+         run([str(service), "status"]).returncode == 0,
+         "FIVE_HOSTLIST_STOPPED_ON_APPLY_NOT_STARTED_OR_EDITORS_CHANGED")
+    committed_new(on_before, "FIVE_HOSTLIST_STOPPED_ON")
+    await_stable_owner("FIVE_HOSTLIST_STOPPED_ON", running=True)
+    print("FIVE_HOSTLIST_NATIVE_STOPPED_ON=PASS_START", flush=True)
+    stop_preserving_config("FIVE_HOSTLIST_BEFORE_EXPLICIT_START")
     # Read-only diagnostics after the actual refusal. Do not repeat Restart,
     # alter guards, stage another candidate, or print Config/list/argv bytes.
     work_root = Path("/var/db/zapret2/shared-work")
@@ -543,7 +642,8 @@ def five_hostlist_native_apply(config_path: Path):
     need(lifecycle("start"), "FIVE_HOSTLIST_START_AFTER_STOPPED_APPLY_FAILED")
     start_pid = pidfile.read_text().split()[0]
     need(lifecycle("restart") and pidfile.read_text().split()[0] != start_pid and
-         read()["editors"]["shared_found"]["content"] == "",
+         read()["editors"]["shared_found"]["content"] == new_domain and
+         config_path.read_bytes() == on_config,
          "FIVE_HOSTLIST_EXPLICIT_RESTART_OR_PERSISTENCE_UNVERIFIED")
     print("FIVE_HOSTLIST_NATIVE=PASS_HTTPS_RUNNING_STOPPED_APPLY_START_RESTART", flush=True)
 

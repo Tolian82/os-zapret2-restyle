@@ -9,6 +9,7 @@ No Config, IPFW, service, FD9, or release mutations.
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import hashlib
 import ipaddress
 import json
@@ -161,7 +162,20 @@ class PublicSuffixList:
             raise AutoDomainPolicyError("invalid_psl_exception")
 
     @classmethod
-    def load(cls, path: Path = PSL_PATH) -> PublicSuffixList:
+    def _parse_snapshot(cls, raw: bytes, digest: str):
+        parsed = cls(raw, digest)
+        return (frozenset(parsed.exact), frozenset(parsed.wildcard),
+                frozenset(parsed.exception), tuple(parsed.counts.items()))
+
+    @classmethod
+    @lru_cache(maxsize=1)
+    def _cached_snapshot(cls, raw: bytes, digest: str, idna_encode):
+        # Exact bytes and parser dependency identity, never timestamps alone.
+        # Only successfully parsed immutable rules enter this bounded cache.
+        return cls._parse_snapshot(raw, digest)
+
+    @classmethod
+    def load(cls, path: Path = PSL_PATH, *, use_cache: bool = True) -> PublicSuffixList:
         try:
             metadata_path = path.with_suffix(".json")
             if path.is_symlink() or metadata_path.is_symlink():
@@ -180,7 +194,26 @@ class PublicSuffixList:
                 raise AutoDomainPolicyError("invalid_psl_metadata")
             with path.open("rb") as stream:
                 raw = stream.read(MAX_PSL_BYTES + 1)
-            result = cls(raw, metadata["sha256"])
+            # Reopen and verify both inputs on every call, including warm hits.
+            if not 0 < len(raw) <= MAX_PSL_BYTES:
+                raise AutoDomainPolicyError("invalid_psl")
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != metadata["sha256"]:
+                raise AutoDomainPolicyError("psl_hash_mismatch")
+            if use_cache:
+                try:
+                    from idna import encode as idna_encode
+                except ImportError:
+                    idna_encode = None
+                snapshot = cls._cached_snapshot(raw, digest, idna_encode)
+            else:
+                snapshot = cls._parse_snapshot(raw, digest)
+            # Per-call wrapper: callers cannot mutate the shared parsed rules
+            # or leak their metadata/counts into another observation.
+            result = cls.__new__(cls)
+            result.sha256 = digest
+            result.exact, result.wildcard, result.exception, counts = snapshot
+            result.counts = dict(counts)
             result.commit = metadata["commit"]
             return result
         except (OSError, ValueError, TypeError) as error:

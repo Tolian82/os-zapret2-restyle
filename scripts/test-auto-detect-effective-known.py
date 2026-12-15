@@ -636,13 +636,14 @@ class EffectiveKnownTests(unittest.TestCase):
                 _config_observation_witness(detail,"e"*64,base),4))
             self.assertEqual(current[0],active)
             current[0]=saved; before_save(); return saved,object()
-        def invoke(frame,**kw):
+        def invoke(frame,*,stopped=False,**kw):
             r,w=os.pipe()
             fd=fcntl.fcntl(r,fcntl.F_DUPFD,10); os.close(r)
             try:
                 os.write(w,frame); os.close(w); w=None
                 return begin_native_bound_found_save_locked(operation,4,candidate,
-                    base_digest=base,runtime_mode="1",source_fd=fd,before_save=ready,running=True,**kw)
+                    base_digest=base,runtime_mode="1",source_fd=fd,before_save=ready,
+                    running=not stopped,stopped=stopped,**kw)
             finally:
                 os.close(fd)
                 if w is not None: os.close(w)
@@ -678,6 +679,22 @@ class EffectiveKnownTests(unittest.TestCase):
             current[0]=initial; bind.side_effect=RuntimeError("sealed source refused")
             with self.assertRaises(RuntimeError): invoke(raw)
             self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            bind.side_effect=None; bind.return_value=(witness,None)
+            def stopped_prefix(w, fd, *, config_digest, before_save):
+                self.assertEqual((w,fd,config_digest),(witness,4,base))
+                current[0]=saved; before_save(); return saved,object()
+            stopped_join=mock("neutral_shared_apply_source_gate._begin_native_stopped_found_prepared_fd9",
+                side_effect=stopped_prefix)
+            current[0]=initial
+            self.assertEqual(invoke(raw,stopped=True),saved)
+            self.assertEqual(prepare.call_args.kwargs,{"runtime_mode":"1","base_digest":base,"stopped_only":True})
+            stopped_join.assert_called_once_with(witness,4,config_digest=base,before_save=ready)
+            self.assertEqual(callbacks,["ready","ready"])
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            current[0]=initial; stopped_join.side_effect=RuntimeError("STOPPED proof refused")
+            with self.assertRaises(RuntimeError): invoke(raw,stopped=True)
+            self.assertEqual(run.call_count,1); legacy.assert_not_called()
+            with self.assertRaises(RuntimeError): invoke(raw,stopped=True,queue_fd=3)
 
     def test_found_pristine_recovery_has_no_portable_or_cli_entry(self):
         # The first true cold terminal writer must remain import-only until

@@ -32,7 +32,7 @@ DEV-006. **A project decision must have an evidentiary or owner-authority basis.
 
 ## Engineering quality and change discipline
 
-DEV-008. **Preserve working behavior before optimizing it.** Optimization is justified only when the relevant cost or defect is measured or otherwise demonstrated and required semantics are preserved.
+DEV-008. **Preserve working behavior before optimizing it.** Optimization is justified only when the relevant cost or defect is measured or otherwise demonstrated and required semantics are preserved. **Owner-approved 14 December 2026: fix measured recurring waste when discovered, within a bounded independently verifiable increment.** Reuse expensive immutable data and computations within their valid lifetime after verifying current input identity and qualification. Bound cache memory, use explicit invalidation, never treat cache hits as authorization or skip required freshness, integrity, ownership, failure or transactional checks. A failed or unavailable input must not fall back to stale cached data. Do not cache mutable runtime observations, Config, credentials or safety proofs merely for speed. Record the measured cause and before/after evidence; if safe immediate repair is blocked, preserve the exact blocker and next action instead of repeatedly paying the same cost.
 
 DEV-009. **Do not hide behavior behind silent magic.** Important defaults, fallback, state mutation, lossy normalization, recovery, or failure handling must be explicit enough to reason about and verify.
 

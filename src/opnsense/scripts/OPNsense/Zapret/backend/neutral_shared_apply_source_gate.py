@@ -1659,6 +1659,7 @@ class FoundSemanticReceipt:
     decision: EffectiveDecision
     reload_candidate: bool
     previous_running_epoch_sha256: str | None = None
+    previous_stopped_preimage: object | None = None
     status: str = "ORIGINAL_FOUND_BOUND_SEMANTIC_PROPOSAL_ONLY"
     authorization: str = "NONE"
     physical_transition_allowed: bool = False
@@ -1689,7 +1690,7 @@ def native_plan_found_prepared_fd9(witness: FoundPreparedSourceReceipt,
 
 def _with_native_found_prepared_semantic(witness: FoundPreparedSourceReceipt,
                                         config_fd: int, *, config_digest: str,
-                                        continue_locked=None):
+                                        continue_locked=None, borrow_destination=False):
     """Read bound Found source and old native owner under original FD9/FD4/P2.
 
     The original PHP Config owner supplies its current whole-model digest
@@ -1712,6 +1713,8 @@ def _with_native_found_prepared_semantic(witness: FoundPreparedSourceReceipt,
     from auto_detect_owned_sources import OWNED_ROOT
     from neutral_root_bound_preflight import BoundRootReceipt, _attest_bound_candidate
     from neutral_schema3_previous_physical import _full_prior_tree, _running_native
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, _attest_stopped_found_prepared_locked)
     from shared_apply_seal import WORK
     from voice_ipfw_adapter import require_lifecycle_lock
     from voice_live_inspect import (
@@ -1809,17 +1812,39 @@ def _with_native_found_prepared_semantic(witness: FoundPreparedSourceReceipt,
                         type(epoch_sha) is not str or
                         not re.fullmatch(r"[a-f0-9]{64}", epoch_sha)):
                     raise OriginalSourceGateRefused("S10_FOUND_SEMANTIC_EPOCH_CHANGED")
+            stopped_preimage = None
+            if (observed["state"] == "stopped" and source.requested_enabled and
+                    source.mode in ("all", "list") and changed_sources > 0 and
+                    old_pin is not None and old_pin["schema"] == 1 and
+                    before["found"].get("runtime_mode") == "1" and
+                    prior.get("page") == detail.get("page") == "strategies"):
+                stopped_preimage = _attest_stopped_found_prepared_locked(
+                    before, config_fd=config_fd, config_digest=config_digest)
+                if (type(stopped_preimage) is not QuiescentPreimage or
+                        stopped_preimage.previous_release_sha256 != tree or
+                        stopped_preimage.generation != generation or
+                        stopped_preimage.previous_generation != prior["id"] or
+                        stopped_preimage.root_sha256 != pin["root_sha256"] or
+                        stopped_preimage.config_base_sha256 != detail["base"] or
+                        stopped_preimage.config_candidate_sha256 != detail["candidate"] or
+                        stopped_preimage.authorization != "NONE" or
+                        stopped_preimage.physical_transition_allowed or
+                        stopped_preimage.promotion_allowed or
+                        stopped_preimage.original_executor_recheck_required is not True):
+                    raise OriginalSourceGateRefused("S10_FOUND_SEMANTIC_STOPPED_PROOF_CHANGED")
+                _verify_planned_preimages_locked(
+                    verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
             if store.read() != before or attest() is not True:
                 raise OriginalSourceGateRefused("S10_FOUND_SEMANTIC_OWNER_CHANGED")
-            return root, old, candidate, observed, tree, runtime, epoch_sha
+            return root, old, candidate, observed, tree, runtime, epoch_sha, stopped_preimage
 
-        with exclusive_destination_lock(AUTO_LOCK, 0):
+        with exclusive_destination_lock(AUTO_LOCK, 0) as destination_fd:
             first = observe_locked()
             if (observe_locked() != first or
                     _s10_native_bound_engine_readback() != engine or
                     store.read() != before or attest() is not True):
                 raise OriginalSourceGateRefused("S10_FOUND_SEMANTIC_OBSERVATION_CHANGED")
-            _, old, candidate, observed, _, _, epoch_sha = first
+            _, old, candidate, observed, _, _, epoch_sha, stopped_preimage = first
             decision = _found_effective_decision(old, candidate, changed_sources)
             receipt = FoundSemanticReceipt(
                 generation, prior["id"], pin["root_sha256"],
@@ -1827,14 +1852,95 @@ def _with_native_found_prepared_semantic(witness: FoundPreparedSourceReceipt,
                 plan_sha, observed["state"], source.requested_enabled, decision,
                 observed["state"] == "ready" and source.requested_enabled and
                 decision.kind == "RELOAD_SAFE_CANDIDATE",
-                previous_running_epoch_sha256=epoch_sha)
+                previous_running_epoch_sha256=epoch_sha,
+                previous_stopped_preimage=stopped_preimage)
             if continue_locked is None:
                 return receipt
             if not callable(continue_locked):
                 raise OriginalSourceGateRefused("S10_FOUND_CONTINUATION_INVALID")
+            if borrow_destination:
+                return continue_locked(receipt, store, before, raw, rows, targets, attest,
+                                       destination_fd=destination_fd)
             return continue_locked(receipt, store, before, raw, rows, targets, attest)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         raise OriginalSourceGateRefused("S10_FOUND_SEMANTIC_REFUSED") from None
+
+
+def _begin_native_stopped_found_prepared_fd9(witness: FoundPreparedSourceReceipt,
+                                               config_fd: int, *, config_digest: str,
+                                               before_save=None):
+    """Original semantic P2 continuation; optional private original save scope."""
+    from auto_detect_destination_commit import _qualified_shared_found_batch
+    from auto_detect_effective_known import _verify_planned_preimages_locked
+    from auto_detect_owned_sources import OWNED_ROOT
+    from neutral_schema3_quiescent_preimage import (
+        QuiescentPreimage, _attest_stopped_found_prepared_locked)
+    from shared_apply_operation import _stopped_found_preimage_pin
+
+    if ((before_save is not None and not callable(before_save)) or
+            type(witness) is not FoundPreparedSourceReceipt or
+            type(witness.source) is not SourceGateReceipt or
+            witness.source.mode not in ("all", "list") or witness.source.requested_enabled is not True or
+            type(witness.source.effective) is not EffectiveSnapshot or
+            witness.source.effective.external_ref_count != 0 or type(config_fd) is not int or config_fd != 4):
+        raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_SOURCE_SCOPE")
+
+    def continue_locked(semantic, store, before, raw, rows, targets, attest, *, destination_fd=None):
+        if (type(semantic) is not FoundSemanticReceipt or
+                semantic.status != "ORIGINAL_FOUND_BOUND_SEMANTIC_PROPOSAL_ONLY" or
+                semantic.authorization != "NONE" or semantic.physical_transition_allowed or
+                semantic.promotion_allowed or semantic.final_original_fd9_reattest_required is not True or
+                semantic.previous_state != "stopped" or semantic.candidate_enabled is not True or
+                semantic.previous_running_epoch_sha256 is not None or
+                type(semantic.previous_stopped_preimage) is not QuiescentPreimage or
+                before.get("phase") != "prepared" or
+                before.get("manifest", {}).get("schema") != 1 or
+                before.get("previous_manifest", {}).get("schema") != 1 or
+                before["detail"]["page"] != "strategies" or before["previous"]["page"] != "strategies" or
+                before["found"].get("runtime_mode") != "1" or
+                semantic.generation != before["detail"]["id"] or
+                semantic.previous_generation != before["previous"]["id"] or
+                semantic.candidate_root_sha256 != before["manifest"]["root_sha256"] or
+                semantic.previous_root_sha256 != before["previous_manifest"]["root_sha256"] or
+                semantic.plan_sha256 != before["found"]["plan_sha256"] or
+                semantic.plan_sha256 != witness.plan_sha256 or
+                store.read() != before or attest() is not True):
+            raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_SEMANTIC_SCOPE")
+        verified = _qualified_shared_found_batch(rows)
+        if not any(row[0] != row[1] for row in verified.values()):
+            raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_CHANGE_REQUIRED")
+        first = semantic.previous_stopped_preimage
+        if before_save is not None and (first.kernel_state not in (
+                "native-managed-kernel-empty", "native-kernel-absent") or
+                type(destination_fd) is not int or destination_fd < 3 or destination_fd in (4, 9)):
+            raise OriginalSourceGateRefused("STOPPED_FOUND_ACTIVATION_SCOPE_REQUIRED")
+
+        def observe():
+            if store.read() != before or attest() is not True:
+                raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_OWNER_CHANGED")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            proof = _attest_stopped_found_prepared_locked(before, config_fd=config_fd,
+                                                           config_digest=config_digest)
+            if proof != first or store.read() != before or attest() is not True:
+                raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_PROOF_CHANGED")
+            _verify_planned_preimages_locked(verified, targets, owned_root=OWNED_ROOT, owner_uid=0)
+            return proof
+
+        record = store._begin_stopped_found_prefix(before, raw, config_fd=config_fd,
+            config_digest=config_digest, observe=observe)
+        if (store.read() != record or record != {**before, "phase": "activating",
+                "stopped_predecessor": _stopped_found_preimage_pin(before, first)}):
+            raise OriginalSourceGateRefused("STOPPED_FOUND_PREPARED_READBACK_REQUIRED")
+        if before_save is not None:
+            from auto_detect_destination_commit import _run_stopped_found_activation_locked
+            return _run_stopped_found_activation_locked(record["detail"]["id"], preimage=first,
+                config_fd=config_fd, config_digest=config_digest,
+                destination_fd=destination_fd, before_save=before_save)
+        return record, first
+
+    return _with_native_found_prepared_semantic(witness, config_fd,
+        config_digest=config_digest, continue_locked=continue_locked,
+        **({"borrow_destination": True} if before_save is not None else {}))
 
 
 def _begin_native_running_found_prepared_fd9(witness: FoundPreparedSourceReceipt,

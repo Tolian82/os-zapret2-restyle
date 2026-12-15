@@ -238,6 +238,128 @@ class TestJournal(unittest.TestCase):
                 self.assertEqual(store.read()["phase"],"prepared")
                 self.assertEqual(set(os.listdir(store.root)),{"operation.json"})
 
+    def test_found_config_publication_preserves_changed_prior_wal(self):
+        """An uncertain pre-rename outcome must not destroy the observed WAL."""
+        import os
+        import stat
+        import shared_apply_operation as journal
+        real_sync, real_replace = os.fsync, os.replace
+        d = {"id": "e" * 32, "page": "strategies", "base": "a" * 64,
+             "candidate": "b" * 64, "changed_fields": []}
+        plan = json.dumps({"page": "strategies", "result": "prepared",
+            "dependencies": d["base"],
+            "found_intent": {"config_revision": d["base"], "commit_authorized": False},
+            "found_batch": {name: {"before": "", "after": "", "before_status": "present"}
+                            for name in ("youtube", "user", "auto")}}).encode()
+        for phase in ("found-config-saving", "found-config-saved"):
+            for fault in ("same-bytes-new-inode", "changed-bytes", "removed", "extra-entry"):
+                with self.subTest(phase=phase, fault=fault), tempfile.TemporaryDirectory() as folder:
+                    store = SharedApplyOperation(Path(folder) / "journal")
+                    store.prepare_found(d, plan, lambda *_: True)
+                    store.advance_found_files("found-files-writing", d, plan, lambda *_: True)
+                    store.advance_found_files("found-files-written", d, plan, lambda *_: True,
+                                              post_images=trivial_post())
+                    if phase == "found-config-saved":
+                        store.advance_found_config("found-config-saving", d, plan, lambda *_: True)
+                    target = store.root / "operation.json"
+                    old = target.read_bytes()
+                    pending = store.root / ("." + d["id"] + ".pending")
+                    observed = []
+                    def sync(fd):
+                        real_sync(fd)
+                        st = os.fstat(fd)
+                        if (not observed and stat.S_ISREG(st.st_mode) and pending.exists()
+                                and pending.stat().st_ino == st.st_ino):
+                            if fault == "same-bytes-new-inode":
+                                foreign = store.root / "foreign"
+                                foreign.write_bytes(old)
+                                foreign.chmod(0o600)
+                                real_replace(foreign, target)
+                            elif fault == "changed-bytes":
+                                target.write_bytes(old + b" ")
+                            elif fault == "removed":
+                                target.unlink()
+                            else:
+                                (store.root / "foreign").write_bytes(b"keep")
+                            observed.append((target.read_bytes(), target.stat().st_ino)
+                                            if target.exists() else None)
+                    with patch.object(journal.os, "fsync", side_effect=sync):
+                        with self.assertRaisesRegex(SharedOperationError, "prior common Apply record changed"):
+                            store.advance_found_config(phase, d, plan, lambda *_: True)
+                    self.assertEqual(len(observed), 1)
+                    self.assertEqual((target.read_bytes(), target.stat().st_ino)
+                                     if target.exists() else None, observed[0])
+                    self.assertTrue(pending.is_file())
+                    self.assertEqual(json.loads(pending.read_bytes())["phase"], phase)
+                    if fault == "extra-entry":
+                        self.assertEqual((store.root / "foreign").read_bytes(), b"keep")
+                    with self.assertRaises(SharedOperationError):
+                        store.read()
+
+    def test_found_config_publication_refuses_same_inode_changed_writer_bytes(self):
+        """A durable receipt must describe the actual bytes, not just its inode."""
+        import os
+        import stat
+        import shared_apply_operation as journal
+        real_sync = os.fsync
+        d = {"id": "e" * 32, "page": "strategies", "base": "a" * 64,
+             "candidate": "b" * 64, "changed_fields": []}
+        plan = json.dumps({"page": "strategies", "result": "prepared",
+            "dependencies": d["base"],
+            "found_intent": {"config_revision": d["base"], "commit_authorized": False},
+            "found_batch": {name: {"before": "", "after": "", "before_status": "present"}
+                            for name in ("youtube", "user", "auto")}}).encode()
+        for phase in ("prepared", "found-config-saving", "found-config-saved"):
+            for fault in ("temporary-sync", "directory-sync", "published-sync", "none"):
+                with self.subTest(phase=phase, fault=fault), tempfile.TemporaryDirectory() as folder:
+                    store = SharedApplyOperation(Path(folder) / "journal")
+                    if phase != "prepared":
+                        store.prepare_found(d, plan, lambda *_: True)
+                        store.advance_found_files("found-files-writing", d, plan, lambda *_: True)
+                        store.advance_found_files("found-files-written", d, plan, lambda *_: True,
+                                                  post_images=trivial_post())
+                        if phase == "found-config-saved":
+                            store.advance_found_config("found-config-saving", d, plan, lambda *_: True)
+                    def publish():
+                        if phase == "prepared":
+                            return store.advance("prepared", detail(d["id"]))
+                        return store.advance_found_config(phase, d, plan, lambda *_: True)
+                    target = store.root / "operation.json"
+                    pending = store.root / ("." + d["id"] + ".pending")
+                    old = (target.read_bytes(), target.stat().st_ino) if target.exists() else None
+                    observed = []
+                    def sync(fd):
+                        real_sync(fd)
+                        st = os.fstat(fd)
+                        stage = ("directory-sync" if stat.S_ISDIR(st.st_mode) else
+                                 "temporary-sync" if pending.exists() else "published-sync")
+                        if fault == stage and not observed:
+                            path = pending if stage == "temporary-sync" else target
+                            before = path.read_bytes()
+                            inode = path.stat().st_ino
+                            changed = before.replace(b'"schema":1', b'"schema":2', 1)
+                            self.assertNotEqual(before, changed)
+                            self.assertEqual(len(before), len(changed))
+                            # In-place overwrite; no replacement inode, same length/mode.
+                            path.write_bytes(changed)
+                            self.assertEqual(path.stat().st_ino, inode)
+                            observed.append((path, changed, inode))
+                    with patch.object(journal.os, "fsync", side_effect=sync):
+                        if fault == "none":
+                            result = publish()
+                            self.assertEqual(store.read(), result)
+                        else:
+                            with self.assertRaisesRegex(SharedOperationError, "common Apply writer image changed"):
+                                publish()
+                    if fault != "none":
+                        self.assertEqual(len(observed), 1)
+                        path, changed, inode = observed[0]
+                        self.assertEqual((path.read_bytes(), path.stat().st_ino), (changed, inode))
+                        if fault == "temporary-sync":
+                            self.assertEqual((target.read_bytes(), target.stat().st_ino) if target.exists() else None, old)
+                        with self.assertRaises(SharedOperationError):
+                            store.read()
+
     def test_bound_inert_saved_state_requires_saved_config_and_exact_physical_owner(self):
         import os
         from unittest.mock import Mock
@@ -2079,6 +2201,74 @@ class TestJournal(unittest.TestCase):
                 self.assertEqual(set(candidate.iterdir()), {xml, plan_file})
                 self.assertEqual(xml.read_bytes(), b"detached XML")
                 self.assertEqual(json.loads(plan_file.read_bytes()), plan)
+
+    def test_s14_stopped_explicit_disable_readonly_gate(self):
+        """Explicit OFF is SAVE_ONLY; detached ON and foreign lineage stay fenced."""
+        import os
+        from shared_apply_operation import native_bound_stopped_gui_gate
+
+        uid = os.geteuid()
+        for label, page, old_on, new_on, changed, sealed, expected in (
+                ("off-off", "strategies", False, "0", [], True, 1),
+                ("explicit-disable", "strategies", True, "0", ["general.enabled"], True, 1),
+                ("detached-on", "strategies", True, "0", ["general.enabled"], False, None),
+                ("missing-intent", "strategies", True, "0", [], True, None),
+                ("enabled-successor", "strategies", True, "1", ["general.enabled"], True, None),
+                ("voice-lineage", "voice", True, "0", ["general.enabled"], True, None)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                prior = dict(id="a"*32, page=page, base="b"*64,
+                             candidate="c"*64, changed_fields=[])
+                pin = dict(schema=1, generation=prior["id"], root_sha256="d"*64,
+                           seal_sha256="e"*64, candidate_sha256=prior["candidate"])
+                record = dict(schema=1, phase="committed", detail=prior, manifest=pin)
+                store = SharedApplyOperation(root / "wal", owner=uid)
+                store._persist_record(record)
+                wal = store.root / "operation.json"
+                plan_root = root / "work"
+                operation = "f"*32
+                work = plan_root / operation
+                work.mkdir(parents=True)
+                plan = dict(page="strategies", result="prepared", dependencies=prior["candidate"],
+                            candidate={"general": {"enabled": new_on}, "hostlist": {"mode": "list"}},
+                            changed_fields=changed, found_intent={"commit_authorized": False,
+                            "config_revision": prior["candidate"]}, found_batch={})
+                plan_file = work / "plan.json"
+                raw = json.dumps(plan).encode()
+                plan_file.write_bytes(raw)
+                before = (wal.read_bytes(), wal.stat().st_ino, plan_file.read_bytes(),
+                          plan_file.stat().st_ino)
+                with ExitStack() as stack:
+                    def seam(name, **kwargs):
+                        return stack.enter_context(patch(name, **kwargs))
+                    seam("shared_apply_operation.sys.platform", new="freebsd15")
+                    seam("shared_apply_operation.os.geteuid", return_value=0)
+                    seam("shared_apply_operation.SharedApplyOperation", return_value=store)
+                    seam("shared_apply_seal.WORK", new=plan_root)
+                    seam("voice_ipfw_adapter.require_lifecycle_lock")
+                    seam("neutral_root_stage.verify_original_operation_pins")
+                    seam("neutral_root_stage._verify_original_pinned_root", return_value=json.dumps(
+                        {"service": {"enabled": old_on, "target_mode": "list"}}).encode())
+                    seam("auto_detect_minute.inspect_inert_release", return_value="inactive")
+                    seam("voice_live_inspect.examine_shared", return_value={"state": "stopped",
+                        "source": "native-common", "config_digest": prior["candidate"]})
+                    seam("neutral_schema3_quiescent_preimage._zero_processes")
+                    seam("neutral_schema3_quiescent_preimage._safe_empty_directory")
+                    seam("neutral_schema3_previous_physical._full_prior_tree", return_value="tree")
+                    seam("neutral_schema3_quiescent_preimage._empty_kernel", return_value="kernel")
+                    seam("shared_apply_seal.verify_seal", return_value={"sha256": {
+                        "plan.json": hashlib.sha256(raw).hexdigest()}})
+                    seam("auto_detect_destination_commit._qualified_shared_found_batch")
+                    try:
+                        if expected is None:
+                            with self.assertRaises(SharedOperationError):
+                                native_bound_stopped_gui_gate(operation if sealed else None)
+                        else:
+                            self.assertEqual(native_bound_stopped_gui_gate(operation), expected)
+                    finally:
+                        self.assertEqual((wal.read_bytes(), wal.stat().st_ino, plan_file.read_bytes(),
+                                          plan_file.stat().st_ino), before)
+                        self.assertEqual(store.read(), record)
 
     def test_retired_gui_stage_requires_completed_original_p2a_no_repair(self):
         import os

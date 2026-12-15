@@ -275,7 +275,7 @@ final class SharedConfigCommit
                 'Original sealed three-source Config owner required'
             );
         }
-        $attemptRecorded = false;
+        $intentAttempted = false;
         $saveAttempted = false;
         $changeCount = count($plan['changed_fields']);
         $targetDigest = null;
@@ -294,7 +294,7 @@ final class SharedConfigCommit
             }
             $p2Invocations = 0;
             $status = $withOriginalP2(static function () use (
-                &$p2Invocations, &$attemptRecorded, &$saveAttempted,
+                &$p2Invocations, &$intentAttempted, &$saveAttempted,
                 $attestOriginal, $recordFoundPhase, $targetDigest,
                 $config, $changeCount
             ): string {
@@ -304,10 +304,12 @@ final class SharedConfigCommit
                 }
                 // A native Config::save exception may mean it wrote part of
                 // the XML. WAL must be durable BEFORE the first save call.
+                // A failed reply can follow durable publication of the intent.
+                // Record that possibility before crossing the callback boundary.
+                $intentAttempted = true;
                 if ($recordFoundPhase('found-config-saving') !== true) {
                     throw new \RuntimeException('Original Config-save intent not durable');
                 }
-                $attemptRecorded = true;
                 if ($changeCount > 0) {
                     $saveAttempted = true;
                     self::saveNativeModel($config, 'strategies');
@@ -318,14 +320,23 @@ final class SharedConfigCommit
                 throw new \RuntimeException('Original Config/P2 owner did not release scope');
             }
         } catch (\Throwable $error) {
-            if ($saveAttempted || $attemptRecorded) {
+            if ($saveAttempted || $intentAttempted) {
                 throw new SharedConfigSaveUncertain(
                     'Original Config save/intent outcome requires review', 0, $error
                 );
             }
             throw $error;
         } finally {
-            $config->unlock();
+            try {
+                $config->unlock();
+            } catch (\Throwable $error) {
+                if ($intentAttempted || $saveAttempted) {
+                    throw new SharedConfigSaveUncertain(
+                        'Original Config unlock after save intent requires review', 0, $error
+                    );
+                }
+                throw $error;
+            }
         }
 
         // FIRST P2 scope has ended. Acquire original Config, THEN new P2:

@@ -258,6 +258,15 @@ atomic_install_tree()
         if ! mv \
             "${_atomic_install_old}" \
             "${_atomic_install_backup}"; then
+            # A failed response may follow a completed or partial move.
+            # Keep all observed images rather than guessing which is valid.
+            if [ -e "${_atomic_install_backup}" ] ||
+               [ -L "${_atomic_install_backup}" ] ||
+               [ -e "${_atomic_install_destination}" ] ||
+               [ -L "${_atomic_install_destination}" ]; then
+                common_error "backup move outcome uncertain; existing trees preserved"
+                return 1
+            fi
             mv \
                 "${_atomic_install_old}" \
                 "${_atomic_install_destination}" 2>/dev/null || true
@@ -270,6 +279,13 @@ atomic_install_tree()
     if ! mv \
         "${_atomic_install_stage}" \
         "${_atomic_install_destination}"; then
+        # Never move a backup into an occupied destination after an
+        # uncertain activation response. Retain the stage and backup.
+        if [ -e "${_atomic_install_destination}" ] ||
+           [ -L "${_atomic_install_destination}" ]; then
+            common_error "activation move outcome uncertain; existing trees preserved"
+            return 1
+        fi
         atomic_remove_tree "${_atomic_install_stage}"
 
         if [ -n "${_atomic_install_backup}" ] &&
@@ -420,6 +436,15 @@ atomic_restore_tree()
             _atomic_restore_parked=1
         fi
         if ! mv "${_atomic_restore_backup}" "${_atomic_restore_destination}"; then
+            # A nonzero reply does not prove that the destination is absent:
+            # the move may have completed or left an unexpected object. Do
+            # not nest the parked candidate inside a restored/foreign tree or
+            # overwrite a link. Preserve the observed layout for review.
+            if [ -e "${_atomic_restore_destination}" ] ||
+               [ -L "${_atomic_restore_destination}" ]; then
+                common_error "rollback backup move outcome uncertain; existing destination and parked tree preserved"
+                return 1
+            fi
             if [ "${_atomic_restore_parked}" = 1 ]; then
                 mv "${_atomic_restore_park}" "${_atomic_restore_destination}" || {
                     common_error "rollback failed and candidate restore also failed; parked tree preserved"

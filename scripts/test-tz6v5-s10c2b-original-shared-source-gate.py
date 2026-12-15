@@ -5668,6 +5668,7 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
         from neutral_effective_diff import EffectiveSnapshot
         from neutral_native_parity import NativeParity
         from neutral_root_bound_preflight import BoundRootReceipt
+        from neutral_schema3_quiescent_preimage import QuiescentPreimage
 
         op, old_id = "d" * 32, "e" * 32
         base, digest, seal, root_sha = "a" * 64, "b" * 64, "c" * 64, "d" * 64
@@ -5685,7 +5686,8 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
         native = NativeParity("list", "4" * 64, "4" * 64, "absent",
                               0, 1, 0, (), (), "6" * 64, 19000, 19001)
         for case in ("legacy", "single", "multiple-active", "multiple-source",
-                     "stopped", "disabled", "bad-base", "cas-drift", "pid-drift",
+                     "stopped", "stopped-qualified", "stopped-proof-drift",
+                     "disabled", "bad-base", "cas-drift", "pid-drift",
                      "epoch", "epoch-drift", "epoch-refusal"):
             with self.subTest(case=case), ExitStack() as stack:
                 effective = (replace(candidate, linked=(changed[0],
@@ -5703,6 +5705,12 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                     "id": op, "base": base, "candidate": digest},
                     "found": {"plan_sha256": plan_sha}, "previous": prior,
                     "manifest": pin}
+                stopped_qualified = case in ("stopped-qualified", "stopped-proof-drift")
+                if stopped_qualified:
+                    before["detail"]["page"] = prior["page"] = "strategies"
+                    before["found"]["runtime_mode"] = "1"
+                else:
+                    prior.pop("page", None)
                 if case != "legacy":
                     before["previous_manifest"] = {
                         **old_pin, "schema": 2 if case.startswith("epoch") else 1}
@@ -5752,10 +5760,21 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                 stack.enter_context(patch(
                     "voice_live_inspect.examine_pending_found_previous",
                     return_value={"id": old_id,
-                                  "state": "stopped" if case == "stopped" else "ready"}))
+                                  "state": "stopped" if case.startswith("stopped") else "ready"}))
                 stack.enter_context(patch(
                     "neutral_schema3_previous_physical._full_prior_tree",
                     return_value="9" * 64))
+                proof = QuiescentPreimage(op,root_sha,old_id,"9"*64,base,digest,
+                    "wan0","committed-stopped","native-managed-kernel-empty",
+                    "inert-no-producer-data")
+                def stopped(*args, **kwargs):
+                    self.assertTrue(held[0])
+                    self.assertEqual((args,kwargs),((before,),{"config_fd":4,"config_digest":base}))
+                    return replace(proof,verified_wan_device="wan1") if (
+                        case=="stopped-proof-drift" and stopped_observer.call_count==2) else proof
+                stopped_observer = stack.enter_context(patch(
+                    "neutral_schema3_quiescent_preimage._attest_stopped_found_prepared_locked",
+                    side_effect=stopped,create=True))
                 from types import SimpleNamespace
                 runtime = SimpleNamespace(pid=1733, started="birth")
                 running = stack.enter_context(patch(
@@ -5770,14 +5789,14 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                                  else [(learning, "1" * 64),
                                        (learning, ("2" if case == "epoch-drift" else "1") * 64)])))
                 if case in ("bad-base", "cas-drift", "pid-drift",
-                            "epoch-drift", "epoch-refusal"):
+                            "epoch-drift", "epoch-refusal", "stopped-proof-drift"):
                     with self.assertRaises(OriginalSourceGateRefused):
                         gate.native_plan_found_prepared_fd9(
                             witness, 4, config_digest="0" * 64 if case == "bad-base" else base)
                 else:
                     receipt = gate.native_plan_found_prepared_fd9(witness, 4, config_digest=base)
                     self.assertEqual(receipt.decision.kind,
-                        "RELOAD_SAFE_CANDIDATE" if case in ("single", "stopped", "epoch")
+                        "RELOAD_SAFE_CANDIDATE" if case in ("single", "stopped", "stopped-qualified", "epoch")
                         else "RESTART_REQUIRED")
                     self.assertEqual(receipt.reload_candidate, case in ("single", "epoch"))
                     self.assertEqual(receipt.previous_running_epoch_sha256,
@@ -5791,8 +5810,11 @@ shared_apply_resume_running_service "$PENDING" "$VERB"
                                      None if case == "legacy" else old_pin["root_sha256"])
                     self.assertEqual(bound.call_count, 2)
                     self.assertEqual(bound.call_args.kwargs["found_plan_sha256"], plan_sha)
-                    self.assertEqual(cas.call_count, 2)
-                    self.assertEqual(running.call_count, 0 if case == "stopped" else 2)
+                    self.assertEqual(cas.call_count, 4 if stopped_qualified else 2)
+                    self.assertEqual(running.call_count, 0 if case.startswith("stopped") else 2)
+                    self.assertEqual(stopped_observer.call_count, 2 if stopped_qualified else 0)
+                    self.assertEqual(getattr(receipt,"previous_stopped_preimage",None),
+                                     proof if stopped_qualified else None)
                 store._persist_record.assert_not_called()
                 store.advance.assert_not_called()
                 store.bind_prepared_manifest.assert_not_called()

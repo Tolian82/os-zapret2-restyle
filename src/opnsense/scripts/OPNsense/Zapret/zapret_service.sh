@@ -2389,6 +2389,12 @@ shared_apply_execute_bound_found_service()
                 bound-stopped-schema=1|bound-stopped-schema=2) ;;
                 *) return 69 ;;
             esac ;;
+        stopped-on)
+            case "${HOSTLIST_MODE:-}" in all|list) ;; *) return 69 ;; esac
+            extra_resources_block_pending_start_service || return 69
+            [ "$(preflight_shared_apply_journal common-bound-stopped-found-start "$_bound_id")" = bound-stopped-found-start=qualified ] || return 69
+            _bound_expected_mode=1
+            _bound_route=bound-stopped-found-start ;;
         1)
             case "${HOSTLIST_MODE:-}" in all|list) ;; *) return 69 ;; esac
             # The detached build gate requires only plan.json/candidate.xml.
@@ -2422,6 +2428,8 @@ shared_apply_execute_bound_found_service()
                 "${EXCLUDE_IPSET:-}" "${HOSTLIST_MODE:-}" "${DIVERT_PORT:-}" "${WAN_IF:-}"
         } | {
             case "$_bound_route" in
+                bound-stopped-found-start)
+                    shared_apply_native_config found-bound-save "$_bound_id" strategies 1 --stopped-predecessor ;;
                 bound-stopped-schema=1|bound-running-schema=1)
                     shared_apply_native_config found-bound-save "$_bound_id" strategies "$_bound_mode" ;;
                 bound-stopped-schema=2)
@@ -2440,7 +2448,7 @@ shared_apply_execute_bound_found_service()
     # Original Config locked readback, both root pins, exact three P1
     # post-images, physical runtime/IPFW, then original WAL commit.
     case "$_bound_route" in
-        bound-stopped-schema=1|bound-running-schema=1)
+        bound-stopped-found-start|bound-stopped-schema=1|bound-running-schema=1)
             _bound_terminal=$(shared_apply_native_config found-bound-finish "$_bound_id" strategies) ||
                 return 70 ;;
         bound-stopped-schema=2)
@@ -2457,7 +2465,11 @@ shared_apply_execute_bound_found_service()
         >/dev/null || return 70
     if [ "$_bound_mode" = 1 ]; then
         [ "$(preflight_shared_apply_journal common-bound-start "$_bound_id" strategies)" = bound-start=running ] || return 70
-        printf 'apply-decision=RESTART\n'
+        case "$_bound_route" in
+            bound-stopped-found-start) printf 'apply-decision=START\n' ;;
+            bound-running-schema=1) printf 'apply-decision=RESTART\n' ;;
+            *) return 70 ;;
+        esac
     fi
     printf 'applied-id=%s\n' "$_bound_id"
 }
@@ -3598,7 +3610,7 @@ shared_apply_run_service()
     if [ "$_shared_run_bound_stopped" = bound-list-stopped ]; then
         [ "${_shared_prepare_receipt:-}" = "prepared-id=$_shared_run_id" ] || return 69
         _shared_stopped_work=$(shared_apply_workspace "$_shared_run_id") || return 69
-        # A genuine P1 edit keeps its established disabled Found executor;
+        # A genuine P1 edit uses the matching original STOPPED Found executor;
         # unchanged previews never create a Found write merely to Apply.
         _shared_stopped_found=$(shared_apply_json_field '
             if has("found_intent") and has("found_batch") then
@@ -3607,7 +3619,12 @@ shared_apply_run_service()
             else "unchanged" end' < "$_shared_stopped_work/plan.json") || return 69
         case "$_shared_stopped_found" in
             write)
-                shared_apply_execute_bound_stopped_found_service "$_shared_run_id"
+                _shared_stopped_mode=$(shared_apply_json_field '.candidate.general.enabled | select(.=="0" or .=="1")' < "$_shared_stopped_work/plan.json") || return 69
+                case "$_shared_stopped_mode" in
+                    0) shared_apply_execute_bound_stopped_found_service "$_shared_run_id" ;;
+                    1) shared_apply_execute_bound_found_service "$_shared_run_id" stopped-on ;;
+                    *) return 69 ;;
+                esac
                 return $? ;;
             unchanged) ;;
             *) return 69 ;;
@@ -6440,50 +6457,30 @@ service_dispatch()
             [ "$APPLY_OLD" = - ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
             printf '%s\n' saved-start-physical=activated
             ;;
-        shared-apply-stopped-bound-restore-physical|shared-apply-changed-auto-restore-physical)
-            [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
-            case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
-            [ "${#2}" -eq 32 ] || return 64
-            case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
-            [ "${#3}" -eq 64 ] || return 64
-            [ -x "$PYTHON_RUNTIME" ] || return 69
-            _stopped_restore_verb=guard-stopped-bound-restore-shell
-            if [ "$1" = shared-apply-changed-auto-restore-physical ]; then
-                [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ] || return 64
-                _stopped_restore_verb=guard-changed-auto-restore-shell
-            fi
-            _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                "$_stopped_restore_verb" "$2" "$3" ${4:+--inherited-queue}) || return 69
-            [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
-            apply_runtime_clear
-            APPLY_PHASE=activated
-            APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
-            APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
-            APPLY_OLD=-
-            APPLY_OLD_RUNNING=0
-            APPLY_NEW_RUNNING=1
-            APPLY_NEW="$ACTIVE_DIR"
-            APPLY_IPFW_INSTALLED=1
-            apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
-            [ "$APPLY_PHASE" = idle ] || return 70
-            printf '%s\n' stopped-bound-physical=restored
-            ;;
-        shared-apply-running-bound-restore-physical)
+        shared-apply-stopped-bound-restore-physical|shared-apply-changed-auto-restore-physical|shared-apply-running-bound-restore-physical)
             # Original inherited FD9 and FD4, exact base Config witness and
             # durable staged receipt. No new Stop/Start executor.
             case "${4:-}" in
                 --found-quiesce-fd=5|--found-quiesce-fd=6|--found-quiesce-fd=7|--found-quiesce-fd=8)
-                    [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                    case "$1" in
+                        shared-apply-running-bound-restore-physical)
+                            [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
+                            _found_quiet_kind=running ;;
+                        shared-apply-stopped-bound-restore-physical)
+                            [ "$#" -eq 4 ] || return 64
+                            _found_quiet_kind=stopped ;;
+                        *) return 64 ;;
+                    esac
                     case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
                     case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
                     [ "${#2}" -eq 32 ] && [ "${#3}" -eq 64 ] && [ -x "$PYTHON_RUNTIME" ] || return 64
                     _found_quiet_fd="${4##*=}"
                     _found_quiet_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
-                        guard-running-found-quiesce-shell "$2" "$3" "--found-fd=$_found_quiet_fd" ${5:+"$5"}) || return 69
+                        "guard-$_found_quiet_kind-found-quiesce-shell" "$2" "$3" "--found-fd=$_found_quiet_fd" ${5:+"$5"}) || return 69
                     case "$_found_quiet_guard" in
-                        running-bound-found-quiesce=prior:quiet|running-bound-found-quiesce=prior:running|\
-                        running-bound-found-quiesce=staged:quiet|running-bound-found-quiesce=staged:running) ;;
-                        running-bound-found-quiesce=prior:engine-only:*|running-bound-found-quiesce=staged:engine-only:*)
+                        "$_found_quiet_kind-bound-found-quiesce="prior:quiet|"$_found_quiet_kind-bound-found-quiesce="prior:running|\
+                        "$_found_quiet_kind-bound-found-quiesce="staged:quiet|"$_found_quiet_kind-bound-found-quiesce="staged:running) ;;
+                        "$_found_quiet_kind-bound-found-quiesce="prior:engine-only:*|"$_found_quiet_kind-bound-found-quiesce="staged:engine-only:*)
                             _found_engine_pin="${_found_quiet_guard#*:engine-only:}"
                             _found_engine_pid="${_found_engine_pin%%:*}"
                             _found_engine_birth="${_found_engine_pin#*:}"
@@ -6498,18 +6495,25 @@ service_dispatch()
                     apply_runtime_clear
                     APPLY_PHASE=installed; APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
                     APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
-                    APPLY_OLD="$APPLY_BACKUP"; APPLY_NEW="$ACTIVE_DIR"
-                    APPLY_OLD_RUNNING=1; APPLY_NEW_RUNNING=1
+                    APPLY_NEW="$ACTIVE_DIR"; APPLY_NEW_RUNNING=1
+                    if [ "$_found_quiet_kind" = running ]; then
+                        APPLY_OLD="$APPLY_BACKUP"; APPLY_OLD_RUNNING=1
+                    else
+                        # Prior tree may describe enabled rules, but the prior
+                        # physical owner was STOPPED. Roll back to empty IPFW.
+                        APPLY_OLD=-; APPLY_OLD_RUNNING=0
+                    fi
                     case "$_found_quiet_guard" in *staged:*) APPLY_IPFW_INSTALLED=1 ;; esac
                     case "$_found_quiet_guard" in
                         *:quiet) apply_runtime_restore_quiesce candidate-quiescent >/dev/null 3<&- 4<&- || return 70 ;;
                         *:running) apply_runtime_restore_quiesce >/dev/null 3<&- 4<&- || return 70 ;;
                         *:engine-only:*) apply_runtime_restore_quiesce candidate-engine-only "$_found_engine_pid" "$_found_engine_birth" >/dev/null 3<&- 4<&- || return 70 ;;
                     esac
-                    printf '%s\n' running-bound-found-physical=quiescent
+                    printf '%s\n' "$_found_quiet_kind-bound-found-physical=quiescent"
                     return 0
                     ;;
                 --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
+                    [ "$1" = shared-apply-running-bound-restore-physical ] || return 64
                     # Original parent retains the one P2 OFD through this
                     # joined D15 rollback. The guard checks it, not a token.
                     [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
@@ -6543,6 +6547,35 @@ service_dispatch()
                     return 0
                     ;;
             esac
+            if [ "$1" != shared-apply-running-bound-restore-physical ]; then
+                [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
+                case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                [ "${#2}" -eq 32 ] || return 64
+                case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                [ "${#3}" -eq 64 ] || return 64
+                [ -x "$PYTHON_RUNTIME" ] || return 69
+                _stopped_restore_verb=guard-stopped-bound-restore-shell
+                if [ "$1" = shared-apply-changed-auto-restore-physical ]; then
+                    [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ] || return 64
+                    _stopped_restore_verb=guard-changed-auto-restore-shell
+                fi
+                _stopped_restore_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                    "$_stopped_restore_verb" "$2" "$3" ${4:+--inherited-queue}) || return 69
+                [ "$_stopped_restore_guard" = stopped-bound-restore-shell=qualified ] || return 69
+                apply_runtime_clear
+                APPLY_PHASE=activated
+                APPLY_CANDIDATE="/var/db/zapret2/shared-work/$2/release"
+                APPLY_BACKUP="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                APPLY_OLD=-
+                APPLY_OLD_RUNNING=0
+                APPLY_NEW_RUNNING=1
+                APPLY_NEW="$ACTIVE_DIR"
+                APPLY_IPFW_INSTALLED=1
+                apply_runtime_restore >/dev/null 3<&- 4<&- || return 70
+                [ "$APPLY_PHASE" = idle ] || return 70
+                printf '%s\n' stopped-bound-physical=restored
+                return 0
+            fi
             [ "$#" -eq 3 ] || { [ "$#" -eq 4 ] && [ "$4" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#2}" -eq 32 ] || return 64
@@ -6651,6 +6684,47 @@ service_dispatch()
             printf '%s\n' running-bound-physical=activated
             ;;
         shared-apply-stopped-bound-physical)
+            case "${4:-}" in
+                --found-fd=5|--found-fd=6|--found-fd=7|--found-fd=8)
+                    [ "$#" -eq 4 ] || return 64
+                    case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
+                    [ "${#2}" -eq 32 ] && [ "${#3}" -eq 64 ] && [ -x "$PYTHON_RUNTIME" ] || return 64
+                    # The exact in-flight preimage arrives on stdin. The
+                    # native guard consumes the ORIGINAL WAL claim once,
+                    # after P2/Config/postimage and inert-owner readback.
+                    _stopped_found_guard=$("$PYTHON_RUNTIME" "$BACKEND_DIR/auto_detect_effective_known.py" \
+                        claim-stopped-found-launch-shell "$2" "$3" "$4") || return 69
+                    case "$_stopped_found_guard" in
+                        stopped-bound-found-shell=claimed:*) ;;
+                        *) return 69 ;;
+                    esac
+                    _stopped_found_digest="${_stopped_found_guard#*:}"
+                    case "$_stopped_found_digest" in ""|*[!a-f0-9]*) return 69 ;; esac
+                    [ "${#_stopped_found_digest}" -eq 64 ] || return 69
+                    case "$4" in
+                        --found-fd=5) exec 5<&- ;; --found-fd=6) exec 6<&- ;;
+                        --found-fd=7) exec 7<&- ;; --found-fd=8) exec 8<&- ;;
+                    esac
+                    apply_runtime_clear
+                    _stopped_found_release="/var/db/zapret2/shared-work/$2/release"
+                    _stopped_found_backup="$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$2"
+                    APPLY_EXPECT_STOPPED=1 APPLY_EXPECT_SAVE_ONLY=0 \
+                        apply_runtime_activate_prepare "$_stopped_found_release" 1 "$2" "$_stopped_found_digest" \
+                        >/dev/null 3<&- 4<&- || return 70
+                    [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:$APPLY_NEW:$APPLY_OLD" = installed:0:1:0:-:- ] &&
+                        [ "$APPLY_BACKUP" = "$_stopped_found_backup" ] || return 70
+                    # No ordinary abort: the attributed Found postimages
+                    # still belong to this candidate. Joined recovery owns
+                    # all partial physical results and the retained backup.
+                    apply_runtime_activate_finish joined-stopped-found "$_stopped_found_release" 1 "$2" "$_stopped_found_digest" \
+                        >/dev/null 3<&- 4<&- || return 70
+                    [ "$APPLY_PHASE:$APPLY_ACTIVATION_STEP:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED" = activated:D20:0:1:1 ] &&
+                        [ "$APPLY_BACKUP" = "$_stopped_found_backup" ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 70
+                    printf '%s\n' stopped-bound-found-physical=staged
+                    return 0
+                    ;;
+            esac
             # Same original FD9/FD4 physical actuator, not public Start.
             [ "$#" -eq 4 ] || { [ "$#" -eq 5 ] && [ "$5" = --inherited-queue ]; } || return 64
             case "$2" in ""|*[!a-f0-9]*) return 64 ;; esac

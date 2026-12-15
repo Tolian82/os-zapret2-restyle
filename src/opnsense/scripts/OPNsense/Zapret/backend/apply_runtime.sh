@@ -444,14 +444,17 @@ apply_runtime_restore_quiesce()
         # The caller proved zero processes: D15 alone, or the claimed
         # candidate with a fully identified kernel image. Never Stop
         # an owner that appeared after that proof.
-        [ -n "$APPLY_BACKUP" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69
+        [ -n "$APPLY_BACKUP" ] || return 69
         case "$1" in
             quiescent)
                 [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
-                    [ "$APPLY_NEW" = - ] || return 69 ;;
+                    [ "$APPLY_OLD" = "$APPLY_BACKUP" ] && [ "$APPLY_NEW" = - ] || return 69 ;;
             candidate-quiescent)
                 case "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" in
-                    installed:1:1:0:0|installed:1:1:1:0) ;;
+                    installed:1:1:0:0|installed:1:1:1:0)
+                        [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69 ;;
+                    installed:0:1:0:0|installed:0:1:1:0)
+                        [ "$APPLY_OLD" = - ] || return 69 ;;
                     *) return 69 ;;
                 esac
                 [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 69 ;;
@@ -463,11 +466,13 @@ apply_runtime_restore_quiesce()
         # Original native guard proved exactly the claimed candidate engine,
         # with no supervisor. Do not select or signal a later monitor.
         case "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" in
-            installed:1:1:0:0|installed:1:1:1:0) ;;
+            installed:1:1:0:0|installed:1:1:1:0)
+                [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69 ;;
+            installed:0:1:0:0|installed:0:1:1:0)
+                [ "$APPLY_OLD" = - ] || return 69 ;;
             *) return 69 ;;
         esac
-        [ -n "$APPLY_BACKUP" ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] &&
-            [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 69
+        [ -n "$APPLY_BACKUP" ] && [ "$APPLY_NEW" = "$ACTIVE_DIR" ] || return 69
         for _apply_restore_pidfile in "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
             [ ! -e "$_apply_restore_pidfile" ] && [ ! -L "$_apply_restore_pidfile" ] || return 70
         done
@@ -583,7 +588,7 @@ apply_runtime_finish_abort()
     [ "$#" -eq 2 ] || return 64
     case "$1" in
         ordinary) apply_runtime_abort "$2" ;;
-        joined-found)
+        joined-found|joined-stopped-found)
             common_error "$2; joined Found recovery required"
             return 70 ;;
         *) return 64 ;;
@@ -698,9 +703,10 @@ apply_runtime_activate_prepare()
     return 0
 }
 
-# Private continuation: no CLI selects joined-found. Its future original
-# FD9/Config/P2 caller must independently prove the exact D15 postimage
-# and close borrowed descriptors in the child before entering this seam.
+# Private joined continuation. The original FD9/Config/P2 caller must
+# prove its exact one-shot claim and close borrowed descriptors in the
+# child before entering this seam. STOPPED and RUNNING retain distinct
+# old-owner/kernel prerequisites and share the same physical actuator.
 apply_runtime_activate_finish()
 {
     [ "$#" -ge 1 ] || return 64
@@ -708,15 +714,20 @@ apply_runtime_activate_finish()
     shift
     case "$_apply_finish_mode" in
         ordinary) ;;
-        joined-found)
+        joined-found|joined-stopped-found)
             [ "$#" -eq 4 ] && [ "$2" = 1 ] || return 64
             case "$3" in ""|*[!a-f0-9]*) return 64 ;; esac
             case "$4" in ""|*[!a-f0-9]*) return 64 ;; esac
             [ "${#3}" -eq 32 ] && [ "${#4}" -eq 64 ] || return 64
-            [ "$APPLY_PHASE:$APPLY_OLD_RUNNING:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:1:0:0 ] &&
+            case "$_apply_finish_mode" in
+                joined-found)
+                    [ "$APPLY_OLD_RUNNING" = 1 ] && [ "$APPLY_OLD" = "$APPLY_BACKUP" ] || return 69 ;;
+                joined-stopped-found)
+                    [ "$APPLY_OLD_RUNNING" = 0 ] && [ "$APPLY_OLD" = - ] || return 69 ;;
+            esac
+            [ "$APPLY_PHASE:$APPLY_NEW_RUNNING:$APPLY_IPFW_INSTALLED:${APPLY_SAVE_ONLY:-0}" = installed:1:0:0 ] &&
                 [ "$APPLY_NEW" = - ] && [ "$APPLY_CANDIDATE" = "$1" ] &&
                 [ "$APPLY_BACKUP" = "$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$3" ] &&
-                [ "$APPLY_OLD" = "$APPLY_BACKUP" ] &&
                 [ -d "$APPLY_BACKUP" ] && [ ! -L "$APPLY_BACKUP" ] || return 69
             for _apply_finish_pidfile in "$CHILD_PIDFILE" "$SUPERVISOR_MONITOR_PIDFILE" "$SUPERVISOR_DAEMON_PIDFILE"; do
                 [ ! -e "$_apply_finish_pidfile" ] && [ ! -L "$_apply_finish_pidfile" ] || return 70

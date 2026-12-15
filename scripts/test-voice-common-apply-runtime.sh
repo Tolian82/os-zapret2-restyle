@@ -473,25 +473,113 @@ for borrowed in 5 6 7 8; do
     done
 done
 echo 'S14_JOINED_FORWARD_SHELL_HANDOFF=PASS'
+# The STOPPED Found path must consume a distinct original claim before
+# installation and must not invoke the ordinary abort after D16.
+cat > "$ROOT/stopped-found-guard" <<'SH'
+#!/bin/sh
+[ "$#" -eq 5 ] && [ "$2" = claim-stopped-found-launch-shell ] || exit 64
+case "$5" in
+    --found-fd=5) : <&5 ;; --found-fd=6) : <&6 ;; --found-fd=7) : <&7 ;; --found-fd=8) : <&8 ;; *) exit 64 ;;
+esac
+: <&4
+[ ! -e "$CLAIM_FILE" ] || exit 69
+case "$GUARD_MODE" in refuse) exit 69 ;; malformed) printf 'bad\n'; exit 0 ;; esac
+: > "$CLAIM_FILE"
+printf 'stopped-bound-found-shell=claimed:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n'
+SH
+chmod 0700 "$ROOT/stopped-found-guard"
+for borrowed in 5 6 7 8; do
+    for failure in none launcher ipfw staged supervisor; do
+        (
+            . "$ROOT/joined-dispatch.sh"
+            PYTHON_RUNTIME="$ROOT/stopped-found-guard"; BACKEND_DIR="$BASE"
+            ACTIVE_DIR="$ROOT/stopped-joined-$borrowed-$failure"; BACKUP_ROOT="$ROOT/stopped-joined-backup-$borrowed-$failure"
+            CHILD_PIDFILE="$ROOT/stopped-joined-child-$borrowed-$failure"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/stopped-joined-sd-$borrowed-$failure"
+            SUPERVISOR_MONITOR_PIDFILE="$ROOT/stopped-joined-sm-$borrowed-$failure"
+            cp -R "$ROOT/one" "$ACTIVE_DIR"
+            operation=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            witness=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            CLAIM_FILE="$ROOT/stopped-claim-$borrowed-$failure"; GUARD_MODE=ok; export CLAIM_FILE GUARD_MODE
+            PROCESS=0; MONITOR=0; FW=empty; FW_STAGE=0; before_launches=$LAUNCH_CALLS
+            open_descriptors() {
+                exec 3<"$ROOT/stopped-found-guard" 4<"$ROOT/stopped-found-guard"
+                case "$borrowed" in
+                    5) exec 5<"$ROOT/stopped-found-guard" ;; 6) exec 6<"$ROOT/stopped-found-guard" ;;
+                    7) exec 7<"$ROOT/stopped-found-guard" ;; 8) exec 8<"$ROOT/stopped-found-guard" ;;
+                esac
+            }
+            closed_descriptors() {
+                if ( : <&3 ) 2>/dev/null || ( : <&4 ) 2>/dev/null; then fail "Config/queue FD leaked"; fi
+                case "$borrowed" in
+                    5) if ( : <&5 ) 2>/dev/null; then fail "FD5 leaked"; fi ;;
+                    6) if ( : <&6 ) 2>/dev/null; then fail "FD6 leaked"; fi ;;
+                    7) if ( : <&7 ) 2>/dev/null; then fail "FD7 leaked"; fi ;;
+                    8) if ( : <&8 ) 2>/dev/null; then fail "FD8 leaked"; fi ;;
+                esac
+            }
+            launcher_start_once() {
+                closed_descriptors
+                LAUNCH_CALLS=$((LAUNCH_CALLS + 1))
+                [ "$FAIL_LAUNCH" = 0 ] || return 1
+                PROCESS=1
+            }
+            supervisor_start() { closed_descriptors; [ "$failure" != supervisor ] || return 1; MONITOR=1; }
+            apply_runtime_restore() { fail "STOPPED joined invoked ordinary rollback"; }
+            for GUARD_MODE in refuse malformed; do
+                open_descriptors; rc=0
+                service_dispatch shared-apply-stopped-bound-physical "$operation" "$witness" \
+                    "--found-fd=$borrowed" || rc=$?
+                [ "$rc" = 69 ] && [ "$PROCESS:$MONITOR:$FW_STAGE" = 0:0:0 ] &&
+                    [ "$LAUNCH_CALLS" = "$before_launches" ] && [ ! -e "$BACKUP_ROOT" ] || fail "STOPPED invalid guard mutated runtime (rc=$rc)"
+            done
+            GUARD_MODE=ok; open_descriptors
+            case "$failure" in launcher) FAIL_LAUNCH=1 ;; ipfw) FAIL_FW=1 ;; staged) FAIL_STAGE_CHECK=1 ;; esac
+            rc=0; service_dispatch shared-apply-stopped-bound-physical "$operation" "$witness" \
+                "--found-fd=$borrowed" > "$ROOT/stopped-joined-reply" || rc=$?
+            [ -e "$CLAIM_FILE" ] && [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "STOPPED D16 did not consume one claim (rc=$rc)"
+            if [ "$failure" = none ]; then
+                [ "$rc" = 0 ] && [ "$(cat "$ROOT/stopped-joined-reply")" = stopped-bound-found-physical=staged ] &&
+                    [ "$PROCESS:$MONITOR:$FW_STAGE" = 1:1:1 ] || fail "STOPPED D20 missing staged image"
+            else
+                [ "$rc" = 70 ] && [ ! -s "$ROOT/stopped-joined-reply" ] || fail "STOPPED D16-D19 false success"
+            fi
+            open_descriptors; rc=0
+            service_dispatch shared-apply-stopped-bound-physical "$operation" "$witness" \
+                "--found-fd=$borrowed" || rc=$?
+            [ "$rc" = 69 ] && [ "$LAUNCH_CALLS" -eq "$((before_launches + 1))" ] || fail "STOPPED D16 replay admitted"
+            [ -d "$BACKUP_ROOT/$(basename "$ACTIVE_DIR")-$operation" ] || fail "STOPPED joined backup lost"
+        ) || fail "STOPPED joined forward FD$borrowed $failure"
+    done
+done
+echo 'S14_STOPPED_JOINED_FORWARD_SHELL_HANDOFF=PASS'
 # Test the actual candidate quiesce dispatch before the Found rollback.
 # Neither an invalid guard nor a successful quiesce may launch the old tree.
 cat > "$ROOT/quiesce-guard" <<'SH'
 #!/bin/sh
-[ "$#" -eq 6 ] && [ "$2" = guard-running-found-quiesce-shell ] && [ "$6" = --inherited-queue ] || exit 64
+case "$2" in
+    guard-running-found-quiesce-shell)
+        [ "$#" -eq 6 ] && [ "$6" = --inherited-queue ] || exit 64
+        prefix=running-bound-found-quiesce; : <&3 ;;
+    guard-stopped-found-quiesce-shell)
+        [ "$#" -eq 5 ] || exit 64
+        prefix=stopped-bound-found-quiesce ;;
+    *) exit 64 ;;
+esac
 case "$5" in
     --found-fd=5) : <&5 ;; --found-fd=6) : <&6 ;; --found-fd=7) : <&7 ;; --found-fd=8) : <&8 ;; *) exit 64 ;;
 esac
-: <&3; : <&4
+: <&4
 [ "$QUIESCE_MODE" != refuse ] || exit 69
-printf 'running-bound-found-quiesce=%s\n' "$QUIESCE_MODE"
+printf '%s=%s\n' "$prefix" "$QUIESCE_MODE"
 SH
 chmod 0700 "$ROOT/quiesce-guard"
+for predecessor in running stopped; do
 for borrowed in 5 6 7 8; do
     for mode in prior:quiet prior:running staged:quiet staged:running prior:engine-only staged:engine-only; do
         (
             . "$ROOT/joined-dispatch.sh"
             PYTHON_RUNTIME="$ROOT/quiesce-guard"; BACKEND_DIR="$BASE"
-            ACTIVE_DIR="$ROOT/quiesce-active-$borrowed-$mode"; BACKUP_ROOT="$ROOT/quiesce-backup-$borrowed-$mode"
+            ACTIVE_DIR="$ROOT/quiesce-active-$predecessor-$borrowed-$mode"; BACKUP_ROOT="$ROOT/quiesce-backup-$predecessor-$borrowed-$mode"
             CHILD_PIDFILE="$ROOT/quiesce-child-$borrowed-$mode"; SUPERVISOR_DAEMON_PIDFILE="$ROOT/quiesce-sd-$borrowed-$mode"
             SUPERVISOR_MONITOR_PIDFILE="$ROOT/quiesce-sm-$borrowed-$mode"
             cp -R "$ROOT/one" "$ACTIVE_DIR"
@@ -499,6 +587,8 @@ for borrowed in 5 6 7 8; do
             witness=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             backup=$(atomic_install_tree "$ROOT/two" "$ACTIVE_DIR" "$BACKUP_ROOT" "$operation")
             PROCESS=0; MONITOR=0; FW=active; FW_STAGE=0
+            prior="$backup"; queue=--inherited-queue
+            if [ "$predecessor" = stopped ]; then prior=-; queue=; FW=empty; fi
             case "$mode" in *:running) PROCESS=1; MONITOR=1 ;; *:engine-only) PROCESS=1 ;; esac
             case "$mode" in staged:*) FW_STAGE=1 ;; esac
             initial="$PROCESS:$MONITOR:$FW_STAGE"
@@ -535,9 +625,9 @@ for borrowed in 5 6 7 8; do
             firewall_shared_runtime() {
                 [ "$PROCESS:$MONITOR" = 0:0 ] || fail "IPFW changed before Stop"
                 case "$1" in
-                    rollback) [ "$2:$3:$FW_STAGE" = "$backup:$ACTIVE_DIR:1" ] || fail "wrong rollback image"
+                    rollback) [ "$2:$3:$FW_STAGE" = "$prior:$ACTIVE_DIR:1" ] || fail "wrong rollback image"
                         ROLLBACK_CALLS=$((ROLLBACK_CALLS+1)); FW_STAGE=0 ;;
-                    verify) [ "$3:$FW_STAGE" = "$backup:0" ] || fail "prior IPFW not verified" ;;
+                    verify) [ "$3:$FW_STAGE" = "$prior:0" ] || fail "prior IPFW not verified" ;;
                     *) fail "unexpected firewall action" ;;
                 esac
             }
@@ -546,8 +636,8 @@ for borrowed in 5 6 7 8; do
             supervisor_start() { fail "candidate quiesce launched old supervisor"; }
             for QUIESCE_MODE in refuse malformed; do
                 export QUIESCE_MODE; open_descriptors
-                rc=0; service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
-                    "--found-quiesce-fd=$borrowed" --inherited-queue || rc=$?
+                rc=0; service_dispatch "shared-apply-$predecessor-bound-restore-physical" "$operation" "$witness" \
+                    "--found-quiesce-fd=$borrowed" ${queue:+"$queue"} || rc=$?
                 [ "$rc" = 69 ] && [ "$PROCESS:$MONITOR:$FW_STAGE" = "$initial" ] || fail "invalid quiesce guard mutated"
             done
             QUIESCE_MODE="$mode"
@@ -557,23 +647,24 @@ for borrowed in 5 6 7 8; do
                     # The partial path must not Stop an intervening supervisor.
                     : > "$SUPERVISOR_MONITOR_PIDFILE"
                     open_descriptors; rc=0
-                    service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
-                        "--found-quiesce-fd=$borrowed" --inherited-queue || rc=$?
+                    service_dispatch "shared-apply-$predecessor-bound-restore-physical" "$operation" "$witness" \
+                        "--found-quiesce-fd=$borrowed" ${queue:+"$queue"} || rc=$?
                     [ "$rc" = 70 ] && [ "$STOP_CALLS:$ROLLBACK_CALLS" = 0:0 ] &&
                         [ "$PROCESS:$MONITOR:$FW_STAGE" = "$initial" ] || fail "partial Stop accepted new supervisor"
                     rm -f "$SUPERVISOR_MONITOR_PIDFILE" ;;
             esac
             open_descriptors
-            service_dispatch shared-apply-running-bound-restore-physical "$operation" "$witness" \
-                "--found-quiesce-fd=$borrowed" --inherited-queue > "$ROOT/quiesce-reply" || fail "candidate quiesce"
-            [ "$(cat "$ROOT/quiesce-reply")" = running-bound-found-physical=quiescent ] &&
+            service_dispatch "shared-apply-$predecessor-bound-restore-physical" "$operation" "$witness" \
+                "--found-quiesce-fd=$borrowed" ${queue:+"$queue"} > "$ROOT/quiesce-reply" || fail "candidate quiesce"
+            [ "$(cat "$ROOT/quiesce-reply")" = "$predecessor-bound-found-physical=quiescent" ] &&
                 [ "$PROCESS:$MONITOR:$FW_STAGE" = 0:0:0 ] && [ "$LAUNCH_CALLS" = "$before_launches" ] &&
                 [ "$(cat "$ACTIVE_DIR/voice-plan.json")" = two ] && [ "$(cat "$backup/voice-plan.json")" = one ] ||
                 fail "quiesce lost evidence or restored runtime"
             case "$mode" in *:running|*:engine-only) [ "$STOP_CALLS" = 1 ] ;; *) [ "$STOP_CALLS" = 0 ] ;; esac || fail "wrong Stop count"
             case "$mode" in staged:*) [ "$ROLLBACK_CALLS" = 1 ] ;; *) [ "$ROLLBACK_CALLS" = 0 ] ;; esac || fail "wrong kernel rollback count"
-        ) || fail "joined quiesce FD$borrowed $mode"
+        ) || fail "joined $predecessor quiesce FD$borrowed $mode"
     done
+done
 done
 echo 'S14_JOINED_CANDIDATE_QUIESCE_SOURCE=PASS'
 # ON -> ON is a full replacement, but must NEVER start the new engine

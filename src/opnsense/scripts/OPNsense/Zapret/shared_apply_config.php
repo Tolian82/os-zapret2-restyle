@@ -591,7 +591,8 @@ final class SharedApplyConfigWorker
         $firstTrace = in_array($mode, ['write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked'], true) || $managedStep !== null || $stoppedTrace !== null || $runningTrace !== null;
         if ($managedStep !== null) { @fwrite(STDERR, "S10_MANAGED_STEP=$managedStep\n"); }
         if ($firstTrace) { @fwrite(STDERR, "S10_FIRST_TRACE=D01\n"); }
-        $boundBegin = $mode === 'begin-bound-found-save-locked';
+        $boundBegin = in_array($mode, ['begin-bound-found-save-locked',
+            'begin-stopped-found-save-locked'], true);
         $begin = $mode === 'begin-found-save-locked' || $boundBegin;
         $runningFoundBegin = $boundBegin && $runtimeMode === '1';
         $runningBoundWrite = in_array($mode, ['write-running-bound-handoff-locked',
@@ -603,7 +604,7 @@ final class SharedApplyConfigWorker
             'confirm-changed-auto-config-locked', 'recover-changed-auto-config-locked'], true);
         $savedStartExecute = $mode === 'execute-saved-start-locked';
         $savedStartReconcile = $mode === 'reconcile-saved-auto-running-locked';
-        $joined = $changedAuto || in_array($mode, ['confirm-running-found-save-locked', 'recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
+        $joined = $changedAuto || in_array($mode, ['confirm-running-found-save-locked', 'confirm-stopped-found-save-locked', 'recover-bound-found-locked', 'finish-bound-found-locked', 'finish-ordinary-restore-locked', 'recover-managed-config-locked',
             'begin-managed-config-save-locked', 'confirm-managed-config-save-locked',
             'write-managed-handoff-locked', 'write-first-disabled-handoff-locked',
             'write-first-enabled-handoff-locked', 'recover-first-config-locked', 'archive-first-restored-locked', 'prepare-first-retry-locked', 'recover-first-retry-prepared-locked',
@@ -809,9 +810,10 @@ final class SharedApplyConfigWorker
 
     private static function saveFoundNative(
         array $plan, string $id, string $mode, object $config, callable $factory,
-        bool $bound = false, $queueStream = null
+        bool $bound = false, $queueStream = null, bool $stoppedBound = false
     ): array {
-        if ($queueStream !== null && (!$bound || !is_resource($queueStream))) {
+        if (($stoppedBound && (!$bound || $mode !== '1' || $queueStream !== null)) ||
+            ($queueStream !== null && (!$bound || !is_resource($queueStream)))) {
             throw new \InvalidArgumentException('Original bound Found queue scope required');
         }
         $scopes = 0;
@@ -821,7 +823,7 @@ final class SharedApplyConfigWorker
                 $plan, 'strategies', $config, $factory,
                 static function (callable $saveScope, string $observedDigest) use (
                     &$scopes, $config, $mode, $id, $candidate, $plan, $bound,
-                    $queueStream
+                    $queueStream, $stoppedBound
                 ): string {
                     if (++$scopes === 1) {
                         if (!hash_equals($plan['dependencies'], $observedDigest)) {
@@ -829,8 +831,9 @@ final class SharedApplyConfigWorker
                         }
                         $status = null;
                         $ready = self::originalLockedFileEvidence(
-                            $config, $id, $bound ? 'begin-bound-found-save-locked' :
-                                'begin-found-save-locked', $candidate, $mode,
+                            $config, $id, $stoppedBound ? 'begin-stopped-found-save-locked' :
+                                ($bound ? 'begin-bound-found-save-locked' : 'begin-found-save-locked'),
+                            $candidate, $mode,
                             static function () use ($saveScope, &$status): void {
                                 $status = $saveScope();
                             }, $queueStream, $observedDigest
@@ -844,8 +847,9 @@ final class SharedApplyConfigWorker
                         throw new \RuntimeException('Original Found saved Config changed');
                     }
                     $receipt = self::originalLockedFileEvidence(
-                        $config, $id, ($bound && $mode === '1')
-                            ? 'confirm-running-found-save-locked' : 'confirm-found-save-locked', $observedDigest,
+                        $config, $id, $stoppedBound ? 'confirm-stopped-found-save-locked' :
+                            (($bound && $mode === '1') ? 'confirm-running-found-save-locked' :
+                                'confirm-found-save-locked'), $observedDigest,
                         null, null, $queueStream
                     );
                     if ($receipt !== ['result' => 'found-config-saved', 'mode' => $mode]) {
@@ -1470,6 +1474,10 @@ final class SharedApplyConfigWorker
             'found-runtime-epoch-finalizing', 'found-runtime-committed'];
         $found = in_array($action, $foundActions, true);
         $queueFd = null;
+        // Explicit internal predecessor selector. Never switch from a refused
+        // RUNNING transition to STOPPED or accept an inherited queue here.
+        $stoppedBound = ($action === 'found-bound-save' && count($argv) === 6 &&
+            $argv[4] === '1' && $argv[5] === '--stopped-predecessor');
         $queueSave = ($action === 'found-bound-save' && count($argv) === 6 &&
             preg_match('/^--queue-fd=([1-9][0-9]{0,3})$/D',
                 (string)$argv[5], $matches) === 1);
@@ -1490,7 +1498,7 @@ final class SharedApplyConfigWorker
         if ($queueSave || $queueOther || $queueRetry) {
             $queueFd = (int)$matches[1];
         }
-        $expectedCount = ($queueSave || $queueRetry) ? 6 :
+        $expectedCount = ($queueSave || $queueRetry || $stoppedBound) ? 6 :
             ((in_array($action, ['found-save', 'found-bound-save'], true) ||
                 $queueOther) ? 5 : 4);
         // Only this outer trial handoff borrows a dynamically numbered OFD.
@@ -1574,7 +1582,7 @@ final class SharedApplyConfigWorker
                 }
                 $result = self::saveFoundNative(
                     $plan, $argv[2], $argv[4], $config, $factory,
-                    $bound, $queueStream);
+                    $bound, $queueStream, $stoppedBound);
                 $receipt = self::postSaveReceipt($result);
                 if (fwrite(STDOUT, $receipt) !== strlen($receipt)) {
                     throw new SharedConfigSaveUncertain('Original Found save receipt unavailable');
